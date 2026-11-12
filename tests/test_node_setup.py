@@ -49,6 +49,14 @@ class NodeSetupTests(unittest.TestCase):
         bundle.update(files=files,digest=hashlib.sha256(json.dumps(files,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest())
         self.assertTrue(setup.install_node(bundle,self.home,run=self.runner)['readonly'])
 
+    def test_weight_reader_release_requires_its_exact_fixed_module(self):
+        files = dict(self.bundle['files'], **{'agents/model_inventory.py':'# 固定模型清单\n'})
+        bundle = dict(self.bundle,version='0.7.0',files=files,digest=hashlib.sha256(json.dumps(files,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest())
+        with self.assertRaises(ValueError): setup.install_node(bundle,self.home,run=self.runner)
+        files['agents/weight_files.py']='# 固定权重清单与读取\n'
+        bundle['digest']=hashlib.sha256(json.dumps(files,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+        self.assertTrue(setup.install_node(bundle,self.home,run=self.runner)['readonly'])
+
     def test_real_inventory_release_imports_all_modules_and_keeps_device_actions_absent(self):
         root=Path(__file__).resolve().parents[1]; legacy=self.home/'spark-mode'; legacy.mkdir()
         legacy.joinpath('remote_agent.py').write_text("import json\nprint(json.dumps({'files_match':True,'containers':{'model':{'running':False,'identity_matches':True}},'engines':{},'memory':{}}))\n")
@@ -56,8 +64,8 @@ class NodeSetupTests(unittest.TestCase):
         legacy.joinpath('manifest.json').write_text('{"containers":{}}')
         policy={'version':1,'node_id':'head','kind':'spark','legacy_root':str(legacy),'observers':{},
             'files':{path.name:hashlib.sha256(path.read_bytes()).hexdigest() for path in legacy.glob('*.py')}}
-        files={name:(root/name).read_text() for name in ('agents/node_rpc.py','agents/readonly_probe.py','agents/model_inventory.py')}
-        bundle={'version':'0.4.0','files':files,'policy':policy,'digest':hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()}
+        files={name:(root/name).read_text() for name in ('agents/node_rpc.py','agents/readonly_probe.py','agents/model_inventory.py','agents/weight_files.py')}
+        bundle={'version':'0.7.0','files':files,'policy':policy,'digest':hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()}
         def run(command,**kwargs): return subprocess.run(command,env=dict(os.environ,HOME=str(self.home)),**kwargs)
         self.assertTrue(setup.install_node(bundle,self.home,run=run)['readonly'])
         entry=self.home/'.local/share/sparkmanager-node/current/spark_node.py'
