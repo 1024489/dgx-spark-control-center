@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -138,3 +139,15 @@ class MacGuardTests(unittest.TestCase):
         with self.assertRaises(ValueError): guard.set_owner(self.root, 'owner-one', 'legacy')
         guard.set_owner(self.root, 'owner-one', 'handoff')
         self.assertEqual(guard.verify(self.root, 'owner-one')['owner'], 'handoff')
+
+    def test_loaded_old_dashboard_prevents_install_before_any_source_changes(self):
+        path = self.root / 'dashboard.py'; source = DASHBOARD + "\nif __name__=='__main__':\n    import time\n    from pathlib import Path\n    (Path(__file__).parent/'runtime/dashboard-active').touch()\n    time.sleep(60)\n"
+        path.write_text(source)
+        with subprocess.Popen([sys.executable, '-B', str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                deadline = time.monotonic() + 3
+                while not (self.root / 'runtime/dashboard-active').exists() and time.monotonic() < deadline: time.sleep(.02)
+                self.assertIsNone(process.poll()); self.assertTrue((self.root / 'runtime/dashboard-active').exists())
+                with self.assertRaises(ValueError): guard.prepare(self.root, 'owner-one')
+                self.assertEqual(path.read_text(), source); self.assertEqual((self.root / 'spark_modes.py').read_text(), MODES)
+            finally: process.terminate(); process.communicate(timeout=3)

@@ -9,6 +9,7 @@ import time
 import unittest
 import copy
 from pathlib import Path
+from test_mac_guard import guard, fixture as mac_fixture
 
 spec = importlib.util.spec_from_file_location('writer_workflow', Path(__file__).resolve().parents[1] / 'scripts/provision-nodes.py')
 provision = importlib.util.module_from_spec(spec); spec.loader.exec_module(provision)
@@ -87,14 +88,18 @@ class WriterWorkflowTests(unittest.TestCase):
                 'enabled': request['owner'] == 'manager', 'component_digest': request['component_digest']}
 
     def change_owners(self, expected, owner):
+        if not (self.root / guard.RECORD).exists():
+            mac_fixture(self.root); guard.prepare(self.root, 'owner-one')
         return provision.transition_writers(self.config, self.control, self.root, expected, owner, self.ownership_invoke)
 
     def test_two_explicit_stages_keep_coordinator_closed_and_legacy_lock_held(self):
         self.assertEqual(self.change_owners('legacy', 'handoff')['owner'], 'handoff')
         result = self.change_owners('handoff', 'manager')
         self.assertEqual(result['owner'], 'manager'); self.assertFalse(result['control_enabled'])
+        self.assertEqual(guard.verify(self.root, 'owner-one')['owner'], 'manager')
         self.assertTrue(all(owner == 'manager' for owner in self.owners.values()))
         self.change_owners('manager', 'handoff'); self.change_owners('handoff', 'legacy')
+        self.assertEqual(guard.verify(self.root, 'owner-one')['owner'], 'legacy')
         self.assertTrue(all(owner == 'legacy' for owner in self.owners.values()))
         self.assertTrue(all(action in ('ownership_preflight', 'check_writer_transition', 'transition_writer') for _, action in self.calls))
 
@@ -103,6 +108,9 @@ class WriterWorkflowTests(unittest.TestCase):
         with self.assertRaises(TimeoutError): self.change_owners('legacy', 'handoff')
         self.assertEqual(self.owners, {'head': 'handoff', 'worker': 'legacy', 'business': 'legacy'})
         self.assertFalse(self.control['enabled'])
+        self.assertEqual(guard.verify(self.root, 'owner-one')['owner'], 'handoff')
+        result = subprocess.run([sys.executable, '-B', str(self.root / 'spark_modes.py')], capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0); self.assertFalse((self.root / 'runtime/effect').exists())
         self.change_owners('legacy', 'handoff')
         self.assertTrue(all(owner == 'handoff' for owner in self.owners.values()))
 
@@ -126,3 +134,8 @@ class WriterWorkflowTests(unittest.TestCase):
         self.owners = {'head': 'handoff', 'worker': 'legacy', 'business': 'handoff'}; before = dict(self.owners)
         with self.assertRaises(ValueError): self.change_owners('handoff', 'manager')
         self.assertEqual(self.owners, before)
+
+    def test_missing_mac_guard_refuses_before_any_remote_request(self):
+        mac_fixture(self.root)
+        with self.assertRaises(ValueError): provision.transition_writers(self.config, self.control, self.root, 'legacy', 'handoff', self.ownership_invoke)
+        self.assertEqual(self.calls, [])
