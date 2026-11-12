@@ -4,6 +4,7 @@ import importlib.util
 import json
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,45 @@ class ControlSetupTests(unittest.TestCase):
                     'result': {'node_id': 'worker', 'role': 'worker', 'generation': 'owner-one', 'enabled': self.bad_capability,
                                'component_digest': meta['digest'], 'component_version': meta['version']}}
         return subprocess.CompletedProcess(args, 0, json.dumps(response), '')
+
+    def test_preflight_checks_live_capability_and_entire_task_database(self):
+        state = self.home / '.local/state/sparkmanager'; state.mkdir(parents=True, mode=0o700)
+        database = state / 'control.sqlite'
+        with sqlite3.connect(database) as db:
+            db.execute('CREATE TABLE tasks(status TEXT)')
+            db.execute("INSERT INTO tasks VALUES ('succeeded')")
+        database.chmod(0o600)
+        caps = {'execute_modes': False, 'worker': {'alive': True}}
+        def run(command, **kwargs):
+            request = json.loads(kwargs['input'])
+            self.assertEqual(request['method'], 'system.capabilities')
+            return subprocess.CompletedProcess(command, 0, json.dumps({'version': 1, 'id': request['id'], 'ok': True, 'result': caps}), '')
+        self.assertEqual(setup.control_preflight(self.home, run)['nonterminal_tasks'], 0)
+        with sqlite3.connect(database) as db:
+            db.executemany('INSERT INTO tasks VALUES (?)', [('succeeded',)] * 205)
+            db.execute("INSERT INTO tasks VALUES ('needs_attention')")
+        with self.assertRaises(ValueError): setup.control_preflight(self.home, run)
+        with sqlite3.connect(database) as db: db.execute("DELETE FROM tasks WHERE status='needs_attention'")
+        caps['execute_modes'] = True
+        with self.assertRaises(ValueError): setup.control_preflight(self.home, run)
+
+    def test_real_closed_bundle_can_start_capabilities_and_reject_actions(self):
+        import os
+        root = Path(__file__).resolve().parents[1]; legacy = self.home / 'spark-mode'; legacy.mkdir()
+        names = ('remote_agent.py', 'resources.py', 'production_routes.py', 'power_control.py')
+        for name in (*names, 'manifest.json'): (legacy / name).write_text('{}')
+        files = {name: (root / name).read_text() for name in ('agents/__init__.py', 'agents/control_rpc.py', 'core/__init__.py', 'core/database.py')}
+        policy = dict(self.policy, version=1, legacy_root=str(legacy), files={name: hashlib.sha256((legacy / name).read_bytes()).hexdigest() for name in names},
+                      manifest_sha256=hashlib.sha256((legacy / 'manifest.json').read_bytes()).hexdigest())
+        bundle = dict(self.bundle, policy=policy, files=files, digest=hashlib.sha256(json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest())
+        def run(command, **kwargs): return subprocess.run(command, env=dict(os.environ, HOME=str(self.home)), **kwargs)
+        result = setup.install_control(bundle, self.home, run)
+        self.assertFalse(result['control_enabled'])
+        entry = self.home / '.local/share/sparkmanager-control/current/spark_control.py'
+        request = {'version': 1, 'id': 'disabled-check', 'method': 'action', 'params': {}}
+        response = run([sys.executable, '-B', str(entry)], input=json.dumps(request), capture_output=True, text=True, timeout=10)
+        self.assertEqual(json.loads(response.stdout)['error']['code'], 'control_rejected')
+        self.assertFalse((self.home / '.local/state/sparkmanager-control/actions.sqlite').exists())
 
     def test_installs_only_control_component_and_verifies_disabled_capabilities(self):
         result = setup.install_control(self.bundle, self.home, run=self.runner)
