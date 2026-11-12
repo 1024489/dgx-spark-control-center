@@ -24,12 +24,12 @@ class InstallTests(unittest.TestCase):
         self.home = Path(self.tmp.name)
         self.calls = []
 
-    def run(self, args, **kwargs):
+    def run_command(self, args, **kwargs):
         self.calls.append(args)
         return subprocess.CompletedProcess(args, 3 if 'is-active' in args else 0, '', '')
 
     def test_first_install_is_private_and_only_touches_own_service(self):
-        result = installer.install_bundle(payload(), self.home, self.run)
+        result = installer.install_bundle(payload(), self.home, self.run_command)
         base = self.home / '.local/share/sparkmanager'
         self.assertTrue((base / 'current/controller/daemon.py').exists())
         self.assertTrue((base / 'current/spark_rpc.py').exists())
@@ -40,23 +40,23 @@ class InstallTests(unittest.TestCase):
 
     def test_modified_payload_is_rejected_before_writes(self):
         data = payload(); data['files']['core/database.py'] += 'changed'
-        with self.assertRaises(ValueError): installer.install_bundle(data, self.home, self.run)
+        with self.assertRaises(ValueError): installer.install_bundle(data, self.home, self.run_command)
         self.assertFalse((self.home / '.local/share/sparkmanager').exists())
 
     def test_path_escape_is_rejected(self):
         data = payload(); data['files']['../../forbidden'] = 'bad'
-        with self.assertRaises(ValueError): installer.install_bundle(data, self.home, self.run)
+        with self.assertRaises(ValueError): installer.install_bundle(data, self.home, self.run_command)
         self.assertFalse((self.home / 'forbidden').exists())
 
     def test_foreign_unit_is_not_overwritten(self):
         unit = self.home / '.config/systemd/user/spark-manager.service'
         unit.parent.mkdir(parents=True); unit.write_text('other application')
         with self.assertRaisesRegex(ValueError, '自有'):
-            installer.install_bundle(payload(), self.home, self.run)
+            installer.install_bundle(payload(), self.home, self.run_command)
         self.assertEqual(unit.read_text(), 'other application')
 
     def test_live_existing_service_is_not_replaced(self):
-        installer.install_bundle(payload(), self.home, self.run)
+        installer.install_bundle(payload(), self.home, self.run_command)
         previous = (self.home / '.local/share/sparkmanager/current').readlink()
         def active(args, **kwargs): return subprocess.CompletedProcess(args, 0, '', '')
         with self.assertRaisesRegex(ValueError, '运行'):
