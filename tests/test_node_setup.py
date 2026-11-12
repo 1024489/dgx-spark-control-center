@@ -67,6 +67,14 @@ class NodeSetupTests(unittest.TestCase):
         self.assertEqual(keys.read_text(), first)
         self.assertEqual(keys.stat().st_mode & 0o777, 0o600)
 
+    def test_existing_owned_ssh_directory_is_tightened_without_losing_keys(self):
+        ssh = self.home / '.ssh'; ssh.mkdir(); ssh.chmod(0o775)
+        keys = ssh / 'authorized_keys'; keys.write_text('ssh-rsa existing administrator\n'); keys.chmod(0o600)
+        result = setup.authorize_reader(self.public, self.home)
+        self.assertEqual(ssh.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(result['directory_mode_before'], 0o775)
+        self.assertTrue(keys.read_text().startswith('ssh-rsa existing administrator\n'))
+
     def test_same_key_with_unrestricted_access_or_symlink_is_rejected(self):
         ssh = self.home / '.ssh'; ssh.mkdir(mode=0o700)
         keys = ssh / 'authorized_keys'; keys.write_text(self.public + '\n'); keys.chmod(0o600)
