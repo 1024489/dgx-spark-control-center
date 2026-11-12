@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from controller.daemon import ControllerServer, rpc_exchange
 from controller.rpc import RPCService
@@ -129,6 +130,29 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(current['status'], 'failed')
         self.assertEqual(len(attempts), 1)
         self.assertIn('节点角色不完整', self.service.tasks.events(task['id'])[-1]['message'])
+
+    def test_write_worker_exception_is_marked_for_attention_without_reexecution(self):
+        import sqlite3
+        from test_executor import Adapter
+        from test_modes import mode
+        self.service.mode_adapter_factory = lambda task_id: Adapter()
+        item = self.service.modes.save(mode()); attempts = []
+        def interrupted(executor, task_id):
+            tasks = self.service.tasks; tasks.claim(task_id, ['entry:managed'])
+            tasks.transition(task_id, 'waiting_drain', '准备执行'); tasks.begin_running(task_id)
+            attempts.append(task_id)
+            raise sqlite3.OperationalError('注入执行后的数据库不可用')
+        with patch('controller.daemon.ModeExecutor.run', interrupted):
+            task = self.call('tasks.submit', {'key': 'write-exception', 'action': 'apply_mode', 'payload': {'mode_id': item['id'], 'revision': 1}})['result']
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                current = self.service.tasks.get(task['id'])
+                if current['status'] == 'needs_attention': break
+                time.sleep(.02)
+            self.assertEqual(current['status'], 'needs_attention')
+        self.assertEqual(attempts, [task['id']])
+        other = self.service.tasks.submit('admin', 'locked-after-error', 'apply_mode', {'mode_id': item['id'], 'revision': 1})
+        with self.assertRaises(ValueError): self.service.tasks.claim(other['id'], ['entry:managed'])
 
     def test_failed_result_persistence_is_cleaned_after_database_recovers(self):
         import sqlite3
