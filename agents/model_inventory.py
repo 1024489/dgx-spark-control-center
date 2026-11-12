@@ -165,12 +165,23 @@ def declared_engine_bindings(policy):
     except (OSError, ValueError, SyntaxError, UnicodeError, RecursionError) as error:
         raise ValueError('固定服务绑定源码未通过核对') from error
     aliases = {'QWEN': 'qwen', 'DEEP': 'deepseek', 'EMBED': 'embedding'}
-    stores = {key: [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == key and isinstance(node.ctx, (ast.Store, ast.Del))] for key in aliases}
+    nodes = list(ast.walk(tree)); shadowed = set()
+    for node in nodes:
+        if isinstance(node, ast.alias):
+            if node.name == '*': return {}
+            shadowed.add(node.asname or node.name.split('.')[0])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)):
+            shadowed.add(node.name)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('globals', 'locals', 'vars', 'exec', 'eval'):
+            return {}
+        elif type(node).__name__ in ('MatchAs', 'MatchStar', 'MatchMapping'):
+            shadowed.add(getattr(node, 'name', None)); shadowed.add(getattr(node, 'rest', None))
+    stores = {key: [node for node in nodes if isinstance(node, ast.Name) and node.id == key and isinstance(node.ctx, (ast.Store, ast.Del))] for key in aliases}
     bindings = {}
     for statement in tree.body:
         if not isinstance(statement, ast.Assign) or len(statement.targets) != 1: continue
         target = statement.targets[0]; value = statement.value
-        if not isinstance(target, ast.Name) or target.id not in aliases or stores[target.id] != [target]: continue
+        if not isinstance(target, ast.Name) or target.id not in aliases or target.id in shadowed or stores[target.id] != [target]: continue
         if not isinstance(value, ast.Constant) or not isinstance(value.value, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', value.value): continue
         if value.value in bindings.values(): raise ValueError('多个引擎声明指向同一容器，不能确定服务绑定')
         bindings[aliases[target.id]] = value.value
