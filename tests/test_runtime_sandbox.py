@@ -1,11 +1,16 @@
 """隔离导入使用固定镜像和独立容器；中断恢复只清理原对象。"""
 import copy
 import json
+import io
+import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from agents.runtime_sandbox import RuntimeImageProbe, decode_probe_output
+from agents.runtime_sandbox import PROBE, RuntimeImageProbe, _DockerAPI, decode_probe_output
 
 IMAGE = 'sha256:' + 'a' * 64
 CONTAINER = 'b' * 64
@@ -31,7 +36,7 @@ class DockerFixture:
         self.output = frame('library message\n' + PREFIX + json.dumps(imports()) + '\n')
         self.exit_code = 0; self.lost_create = False; self.delayed_create = False
         self.lost_start = False; self.lost_delete = False; self.delete_unavailable = False
-        self.volumes = None; self.drift = False
+        self.volumes = None; self.drift = False; self.warnings = []
 
     def create_record(self):
         self.record = copy.deepcopy(self.body)
@@ -53,7 +58,7 @@ class DockerFixture:
             if self.delayed_create: raise TimeoutError('create pending')
             self.create_record()
             if self.lost_create: raise TimeoutError('create acknowledgment lost')
-            return {'Id': CONTAINER, 'Warnings': []}
+            return {'Id': CONTAINER, 'Warnings': self.warnings}
         if path.endswith('/start'):
             if self.lost_start: raise TimeoutError('start acknowledgment lost')
             return None
@@ -203,6 +208,46 @@ class RuntimeSandboxTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.run_probe()
         self.assertEqual(self.api.count('/create?'), 0)
 
+    def test_namespaces_do_not_inherit_host_defaults(self):
+        self.run_probe(); host = self.api.body['HostConfig']
+        self.assertEqual(host['IpcMode'], 'private'); self.assertEqual(host['PidMode'], '')
+        self.assertEqual(host['UTSMode'], ''); self.assertEqual(host['CgroupnsMode'], 'private')
+
+    def test_resource_warnings_do_not_allow_start(self):
+        self.api.warnings = ['Your kernel does not support memory limit capabilities']
+        result = self.run_probe()
+        self.assertEqual(result['status'], 'failed'); self.assertTrue(result['cleanup_confirmed'])
+        self.assertEqual(self.api.count('/start'), 0)
+
+    def test_nonregular_lock_is_rejected_before_docker(self):
+        os.mkfifo(self.root/'runtime.lock', 0o600)
+        with self.assertRaises(ValueError): self.run_probe()
+        self.assertEqual(self.api.calls, [])
+
+    def test_lost_authorization_before_cleanup_preserves_attention_then_only_cleans(self):
+        request = self.api.request
+        def revoke(method, path, *args, **kwargs):
+            value = request(method, path, *args, **kwargs)
+            if path.endswith('/start'): self.authorized = False
+            return value
+        self.api.request = revoke
+        self.assertEqual(self.run_probe()['status'], 'needs_attention')
+        self.assertIsNotNone(self.api.record)
+        self.authorized = True; self.api.request = request; self.probe = self.new_probe()
+        self.assertEqual(self.run_probe()['status'], 'failed')
+        self.assertIsNone(self.api.record); self.assertEqual(self.api.count('/start'), 1)
+
+    def test_boot_change_before_cleanup_does_not_mutate_new_boot(self):
+        request = self.api.request
+        def reboot(method, path, *args, **kwargs):
+            value = request(method, path, *args, **kwargs)
+            if '/wait?' in path: self.boot = '22222222-2222-3333-4444-555555555555'
+            return value
+        self.api.request = reboot
+        result = self.run_probe()
+        self.assertEqual(result['status'], 'needs_attention'); self.assertFalse(result['cleanup_confirmed'])
+        self.assertFalse(any(method == 'DELETE' for method, _, _ in self.api.calls))
+
 
 class RuntimeProbeOutputTests(unittest.TestCase):
     def test_stdout_framing_and_single_fixed_marker(self):
@@ -218,3 +263,54 @@ class RuntimeProbeOutputTests(unittest.TestCase):
         for name, value in [('extra', {}), ('torch', {'imported': False, 'version': None, 'module_file': None, 'error': 'token=secret'})]:
             payload = imports(); payload['packages'][name] = value
             with self.assertRaises(ValueError): decode_probe_output(frame(PREFIX + json.dumps(payload)))
+
+    def test_real_probe_program_imports_modules_and_omits_exception_message(self):
+        def load(name):
+            if name == 'transformers': raise ImportError('token=secret')
+            return SimpleNamespace(__version__='2.1.0', __file__='/opt/'+name+'/__init__.py', version=SimpleNamespace(cuda='13.0'))
+        output = io.StringIO()
+        with patch('importlib.import_module', side_effect=load) as imported, patch('signal.signal'), patch('signal.alarm'), redirect_stdout(output):
+            exec(compile(PROBE, '<fixed-runtime-probe>', 'exec'), {})
+        value = decode_probe_output(frame(output.getvalue()))
+        self.assertEqual([call.args[0] for call in imported.call_args_list], ['vllm', 'torch', 'transformers', 'ray'])
+        self.assertEqual(value['packages']['transformers']['error'], 'ImportError'); self.assertNotIn('secret', output.getvalue())
+        self.assertEqual(value['torch_cuda'], '13.0')
+
+
+class DockerAPITests(unittest.TestCase):
+    def make_api(self, status, raw):
+        response = io.BytesIO(raw); response.status = status
+        socket = SimpleNamespace(settimeout=lambda _: None)
+        self.calls = []; self.closed = []
+        connection = SimpleNamespace(sock=socket, getresponse=lambda: response, close=lambda: self.closed.append(True),
+                                     request=lambda *args, **kwargs: self.calls.append((args, kwargs)))
+        return _DockerAPI(connection_factory=lambda **kwargs: connection)
+
+    def test_create_json_body_and_no_redirect(self):
+        api = self.make_api(201, json.dumps({'Id': CONTAINER}).encode())
+        self.assertEqual(api.request('POST', '/containers/create?name=spark-manager-runtime-'+ACTION, {'Image': IMAGE}), {'Id': CONTAINER})
+        self.assertEqual(json.loads(self.calls[0][1]['body']), {'Image': IMAGE}); self.assertEqual(self.closed, [True])
+        api = self.make_api(302, b'')
+        with self.assertRaises(ValueError): api.request('GET', '/images/'+IMAGE+'/json')
+        self.assertEqual(len(self.calls), 1); self.assertEqual(self.closed, [True])
+
+    def test_only_own_exact_id_api_paths_are_allowed(self):
+        api = self.make_api(200, b'{}')
+        for method, path in [('POST', '/images/create'), ('GET', 'http://example.com/'), ('DELETE', '/containers/production?force=1&v=0')]:
+            with self.assertRaises(ValueError): api.request(method, path)
+        self.assertEqual(self.calls, [])
+
+    def test_absence_empty_ack_raw_logs_and_nonfinite_response(self):
+        api = self.make_api(404, b'not exposed')
+        self.assertIsNone(api.request('GET', '/containers/'+CONTAINER+'/json'))
+        api = self.make_api(204, b'')
+        self.assertIsNone(api.request('POST', '/containers/'+CONTAINER+'/start'))
+        api = self.make_api(200, frame('hello'))
+        self.assertEqual(api.request('GET', '/containers/'+CONTAINER+'/logs?stdout=1&stderr=0&tail=all'), frame('hello'))
+        api = self.make_api(200, b'{"value":NaN}')
+        with self.assertRaises(ValueError): api.request('GET', '/containers/'+CONTAINER+'/json')
+
+    def test_log_limit_and_connection_cleanup_on_failure(self):
+        api = self.make_api(200, b'x'*65537)
+        with self.assertRaises(ValueError): api.request('GET', '/containers/'+CONTAINER+'/logs?stdout=1&stderr=0&tail=all')
+        self.assertEqual(self.closed, [True])
