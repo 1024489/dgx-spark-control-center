@@ -137,3 +137,11 @@ class RuntimeControlTests(unittest.TestCase):
     def test_policy_change_after_instantiation_denies_runtime_guard(self):
         self.enable(); (self.state/'policy.json').write_text(json.dumps(dict(self.policy, enabled=False)))
         self.assertFalse(self.call()['ok']); self.assertEqual(self.docker.count('/create?'), 0)
+
+    def test_orphaned_driver_record_cannot_recreate_node_intent_or_rebind_task(self):
+        self.enable(); self.assertTrue(self.call()['ok'])
+        with self.node.journal().connect(write=True) as db: db.execute('DELETE FROM node_actions WHERE action_id=?', (ACTION,))
+        result = self.call(params=dict(self.params(), task_id='another-task'))
+        self.assertFalse(result['ok'])
+        with self.node.journal().connect() as db: self.assertEqual(db.execute('SELECT COUNT(*) FROM node_actions').fetchone()[0], 0)
+        self.assertEqual(self.docker.count('/create?'), 1); self.assertEqual(self.docker.count('/start'), 1)
