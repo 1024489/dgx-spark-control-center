@@ -1,6 +1,7 @@
 """GPU任务暂停、排空、原对象验证/清理与原入口恢复的持久闭环。"""
 import copy
 import time
+import uuid
 import unittest
 
 from controller.errors import UnconfirmedNodeAction
@@ -127,6 +128,24 @@ class ModelWorkflowTests(unittest.TestCase):
         self.node_result=lambda params,**kwargs:dict(original(params,**kwargs),profile_sha256='0'*64)
         self.models.run(task['id']);self.assertEqual(self.store.get(task['id'])['status'],'needs_attention')
         self.assertTrue(self.blocked);self.assertGreater(self.locks(),0)
+
+    def test_rejected_cleanup_does_not_prove_original_gpu_absence(self):
+        self.unknown=True;task=self.submit();self.models.run(task['id']);original=self.transport.exchange
+        def rejected(node,request,spec):
+            if request['method']=='model.recover':return {'ok':False,'error':{'code':'control_rejected'}}
+            return original(node,request,spec)
+        self.transport.exchange=rejected;self.models.recover(task['id'])
+        self.assertEqual(self.store.get(task['id'])['status'],'needs_attention');self.assertTrue(self.blocked)
+        self.assertGreater(self.locks(),0);self.assertNotIn('model-node:probe',self.store.checkpoints(task['id']))
+
+    def test_new_gpu_intent_requires_fresh_admission_and_known_paused_entry(self):
+        task=self.submit();plan=self.plan();self.store.claim(task['id'],['entry:managed','node:n1','source:'+plan['source_id']])
+        self.store.transition(task['id'],'running','模拟缺少准入记录的调用')
+        params={'node_id':'n1','generation':plan['control_generation'],'task_id':task['id'],'action_id':uuid.uuid4().hex,
+            'expected_boot':plan['spec']['expected_boot'],**{key:plan['spec'][key] for key in ('source','manifest_sha256','profile')}}
+        request={'version':1,'id':uuid.uuid4().hex,'method':'model.probe','params':params}
+        with self.assertRaises(ValueError):self.store.record_model_intent(task['id'],'probe',request)
+        self.assertNotIn('model-intent:probe',self.store.checkpoints(task['id']))
 
 
 if __name__=='__main__':unittest.main()
