@@ -75,8 +75,11 @@ class WriterWorkflowTests(unittest.TestCase):
             return dict({'control': self.control, 'execute_modes': False, 'nonterminal_tasks': 0, 'worker_alive': True,
                 'fleet': {'version': 1, 'local_node': 'head', 'peers': {item['id']: {'host': item['host'], 'user': item['user'], 'port': 22}
                            for item in self.config['nodes'] if item['id'] != 'head'}}}, **self.preflight_change)
-        self.assertEqual(request['action'], 'transition_writer')
+        self.assertIn(request['action'], ('check_writer_transition', 'transition_writer'))
         if self.owners[node['id']] not in (request['expected_owner'], request['owner']): raise ValueError('节点不在该交接阶段')
+        if request['action'] == 'check_writer_transition':
+            return {'node_id': node['id'], 'prepared': True, 'generation': 'owner-one', 'owner': self.owners[node['id']],
+                'enabled': self.owners[node['id']] == 'manager', 'component_digest': request['component_digest'], 'ready_for_owner': request['owner']}
         self.owners[node['id']] = request['owner']
         if self.lost_ack:
             self.lost_ack = False; raise TimeoutError('模拟交接回执丢失')
@@ -93,7 +96,7 @@ class WriterWorkflowTests(unittest.TestCase):
         self.assertTrue(all(owner == 'manager' for owner in self.owners.values()))
         self.change_owners('manager', 'handoff'); self.change_owners('handoff', 'legacy')
         self.assertTrue(all(owner == 'legacy' for owner in self.owners.values()))
-        self.assertTrue(all(action in ('ownership_preflight', 'transition_writer') for _, action in self.calls))
+        self.assertTrue(all(action in ('ownership_preflight', 'check_writer_transition', 'transition_writer') for _, action in self.calls))
 
     def test_lost_transition_ack_does_not_reverse_or_enable_and_same_stage_can_resume(self):
         self.lost_ack = True

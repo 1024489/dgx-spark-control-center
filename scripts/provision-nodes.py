@@ -226,6 +226,11 @@ def transition_writers(config, control, legacy_root, expected_owner, owner, invo
     with legacy_switch_lock(legacy_root) as legacy_sources:
         before = preflight(); _, digest = control_source(); receipts = {}
         for node in nodes:
+            result = invoke(node, {'action': 'check_writer_transition', 'node_id': node['id'], 'generation': control['generation'],
+                'component_digest': digest, 'expected_owner': expected_owner, 'owner': owner})
+            if result.get('node_id') != node['id'] or result.get('prepared') is not True or result.get('owner') not in (expected_owner, owner) or result.get('generation') != control['generation'] or type(result.get('enabled')) is not bool or result.get('component_digest') != digest or result.get('ready_for_owner') != owner:
+                raise ValueError('节点尚未就绪，未开始交接：' + node['id'])
+        for node in nodes:
             result = invoke(node, {'action': 'transition_writer', 'node_id': node['id'], 'generation': control['generation'],
                 'component_digest': digest, 'expected_owner': expected_owner, 'owner': owner})
             if result.get('node_id') != node['id'] or result.get('prepared') is not True or result.get('owner') != owner or result.get('generation') != control['generation'] or result.get('enabled') is not (owner == 'manager') or result.get('component_digest') != digest:

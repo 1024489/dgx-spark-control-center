@@ -509,7 +509,7 @@ def write_durable_private(path, text):
     finally: os.close(descriptor)
 
 
-def transition_writer(home, node_id, generation, component_digest, expected_owner, owner, run=subprocess.run):
+def transition_writer(home, node_id, generation, component_digest, expected_owner, owner, run=subprocess.run, *, check_only=False):
     """固定管理操作；调用方须先关闭协调执行并持有旧Mac切换锁。"""
     if (expected_owner, owner) not in (('legacy', 'handoff'), ('manager', 'handoff'), ('handoff', 'manager'), ('handoff', 'legacy')):
         raise ValueError('控制权必须经过双方禁止写入的交接状态')
@@ -551,6 +551,9 @@ def transition_writer(home, node_id, generation, component_digest, expected_owne
         current_owner = json.loads(actual['writer'])['owner']
         if caps.get('writer') != {'prepared': True, 'owner': current_owner, 'generation': generation} or active_legacy_writers(paths['entry']):
             raise ValueError('保护能力未通过或仍有固定写进程')
+        if check_only:
+            return {'node_id': node_id, 'prepared': True, 'owner': current_owner, 'generation': generation,
+                    'enabled': policy['enabled'], 'component_digest': component_digest, 'ready_for_owner': owner}
         for path in pending: path.unlink()
         # 已加载旧启用策略的进程也必须被writer阻止；所有中间态保持handoff。
         order = ('writer', 'control_policy') if owner == 'handoff' else ('control_policy', 'writer')
@@ -635,6 +638,7 @@ def main():
               'prepare_writer': {'node_id', 'generation', 'component_digest'}, 'restore_writer': {'node_id', 'generation'},
               'transition_writer': {'node_id', 'generation', 'component_digest', 'expected_owner', 'owner'}}
     fields['ownership_preflight'] = {'control'}
+    fields['check_writer_transition'] = fields['transition_writer']
     if action not in fields or set(request) != fields[action]: raise ValueError('不支持的固定引导操作')
     if action == 'install': result = install_node(request['bundle'], home)
     elif action == 'authorize': result = authorize_reader(request['public_key'], home)
@@ -649,6 +653,7 @@ def main():
     elif action == 'restore_writer': result = restore_writer(home, request['node_id'], request['generation'])
     elif action == 'transition_writer': result = transition_writer(home, request['node_id'], request['generation'], request['component_digest'], request['expected_owner'], request['owner'])
     elif action == 'ownership_preflight': result = ownership_preflight(home, request['control'])
+    elif action == 'check_writer_transition': result = transition_writer(home, request['node_id'], request['generation'], request['component_digest'], request['expected_owner'], request['owner'], check_only=True)
     elif action == 'discover_control': result = discover_control(home, request['node_id'], request['role'], request['generation'])
     else: result = discover(home, request['node_id'], request['kind'], request['observers'])
     print(json.dumps(result, ensure_ascii=False))
