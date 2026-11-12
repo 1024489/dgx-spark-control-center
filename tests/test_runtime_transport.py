@@ -15,13 +15,13 @@ class RuntimeTransportTests(unittest.TestCase):
     def setUp(self):
         fixture.NodeClientTests.setUp(self)
         self.control.update(enabled=False,runtime_probes=True); self.write('control.json',self.control)
-        self.enabled=True; self.digest='a'*64
+        self.enabled=True; self.digest='a'*64; self.component_version='0.6.0'
         self.transport=RuntimeControlTransport(self.root,home=self.home,runner=self.runner)
 
     def runner(self,command,**kwargs):
         request=json.loads(kwargs['input']); self.calls.append((command,request,kwargs))
         node='head' if command[0]!='ssh' else {'192.0.2.12':'worker','192.0.2.13':'business'}[command[-2]]
-        result={'node_id':node,'role':node,'generation':'owner-one','enabled':self.enabled,'component_version':'0.6.0','component_digest':self.digest,
+        result={'node_id':node,'role':node,'generation':'owner-one','enabled':self.enabled,'component_version':self.component_version,'component_digest':self.digest,
                 'writer':{'prepared':True,'owner':'manager' if self.enabled else 'legacy','generation':'owner-one'},
                 'runtime_probe_protocol':None if node=='business' else 1,'runtime_probes':self.enabled and node!='business'} if request['method']=='capabilities' else {'done':True}
         return subprocess.CompletedProcess(command,0,json.dumps({'version':1,'id':request['id'],'ok':True,'result':result}),'')
@@ -40,6 +40,13 @@ class RuntimeTransportTests(unittest.TestCase):
         self.assertTrue(service.verify_recipe_runtime); self.assertFalse(service.execute_modes)
         self.control['runtime_probes']=False; self.write('control.json',self.control)
         self.assertFalse(service.verify_recipe_runtime)
+
+    def test_gpu_control_release_preserves_pinned_cpu_protocol(self):
+        self.component_version='0.7.0'
+        spec=self.spec()
+        self.assertTrue(self.transport.exchange('worker',self.request(),spec)['ok'])
+        self.digest='f'*64
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
 
     def test_context_pins_source_component_and_uses_dedicated_ssh(self):
         context=self.transport.context(['worker'],write=True); self.assertEqual(context['generation'],'owner-one')

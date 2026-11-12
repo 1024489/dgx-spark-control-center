@@ -87,4 +87,4 @@ class ProvisionControlTests(unittest.TestCase):
         provision.provision_controls(self.config, self.control, self.invoke)
         bundles = [request['bundle'] for _, request in self.calls if request['action'] == 'install_control']
         required = {'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py'}
-        self.assertTrue(all(bundle['version'] == '0.6.0' and required <= set(bundle['files']) for bundle in bundles))
+        self.assertTrue(all(bundle['version'] == '0.7.0' and required <= set(bundle['files']) for bundle in bundles))
