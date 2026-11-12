@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import socket
 import subprocess
 import tempfile
 import threading
@@ -130,10 +131,19 @@ class ModelControlTests(unittest.TestCase):
         self.assertFalse(self.call()['ok']);self.assertEqual(self.docker.count('/create?'),0)
 
     def test_registered_cpu_only_relay_is_preserved_during_gpu_validation(self):
-        self.add_cpu_helper();self.enable();before=copy.deepcopy(self.helpers)
+        self.add_cpu_helper();(self.folder/'relay-config/relay.conf').write_text('worker_processes 1;')
+        self.enable();before=copy.deepcopy(self.helpers)
         response=self.call();self.assertTrue(response['ok'],response);self.assertEqual(response['result']['status'],'succeeded')
         self.assertEqual(self.helpers,before);self.assertEqual(self.docker.count('/create?'),1)
         self.assertTrue(all(command[-1]=='status' for command in self.calls))
+
+    def test_cpu_helper_config_directory_cannot_expose_socket_or_symlink(self):
+        self.add_cpu_helper();self.enable();config=self.folder/'relay-config';endpoint=config/'daemon.sock'
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+            server.bind(str(endpoint));self.assertFalse(self.call()['ok'])
+        endpoint.unlink();(config/'outside').symlink_to(self.folder/'models',target_is_directory=True)
+        self.assertFalse(self.call(params=dict(self.params(),action_id='a'*32))['ok'])
+        self.assertEqual(self.docker.count('/create?'),0)
 
     def test_registered_gpu_privileged_or_writable_helpers_are_rejected(self):
         self.enable()
