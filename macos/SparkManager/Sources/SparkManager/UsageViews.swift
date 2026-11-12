@@ -197,9 +197,13 @@ struct APIUsageView: View {
             let client = ManagementClient(node: origin); _ = try await capabilities(client, generation: generation, identity: actor)
             var result = try UsageExport(snapshot: snapshot)
             repeat {
+                let offset = result.rowCount
+                let detail: UsagePage?
+                if offset == 0 { detail = nil }
+                else { detail = try await client.call("usage.page", ["query_id": .string(snapshot.queryId), "offset": .int(offset), "limit": .int(100)]) }
                 let page: UsageCSVPage = try await client.call("usage.csv", ["query_id": .string(snapshot.queryId), "offset": .int(result.rowCount), "limit": .int(100)])
                 try context(generation, client.node); guard self.snapshot?.queryId == snapshot.queryId else { throw ValidationError("统计快照已变化") }
-                try result.append(page)
+                try result.append(page, records: detail)
             } while !result.isComplete
             _ = try await capabilities(client, generation: generation, identity: actor)
             exportedURL = try result.write(to: directory); error = nil

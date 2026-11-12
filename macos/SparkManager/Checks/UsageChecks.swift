@@ -84,11 +84,19 @@ func checkUsageContracts() throws {
     let manySnapshot: UsageSnapshot = try decode(many, as: UsageSnapshot.self)
     var paginated = try UsageExport(snapshot: manySnapshot)
     var firstPage = chunkDocument; firstPage["rows"] = 100; firstPage["next_offset"] = 100
-    let lines = csv.components(separatedBy: "\r\n"); firstPage["csv"] = lines[0] + "\r\n" + Array(repeating: lines[1] + "\r\n", count: 100).joined()
+    let lines = csv.components(separatedBy: "\r\n"); firstPage["csv"] = lines[0] + "\r\n" + (0..<100).map { lines[1].replacingOccurrences(of: "request-a", with: "req-\($0)") + "\r\n" }.joined()
+    var duplicateFirst = firstPage; duplicateFirst["csv"] = lines[0] + "\r\n" + Array(repeating: lines[1].replacingOccurrences(of: "request-a", with: "req-0") + "\r\n", count: 100).joined()
+    rejects("首批CSV不能用重复请求凑满冻结快照行数") { var value = try UsageExport(snapshot: manySnapshot); try value.append(decode(duplicateFirst, as: UsageCSVPage.self)) }
     try paginated.append(decode(firstPage, as: UsageCSVPage.self))
     expect(!paginated.isComplete && paginated.rowCount == 100, "原生导出以100行预算获取，首批不能提前发布")
     var lastPage = chunkDocument; lastPage["offset"] = 100
-    lastPage["csv"] = lines[1] + "\r\n"
-    try paginated.append(decode(lastPage, as: UsageCSVPage.self))
+    lastPage["csv"] = lines[1].replacingOccurrences(of: "request-a", with: "req-100") + "\r\n"
+    var finalRecord = record; finalRecord["id"] = "req-100"
+    let detailDocument: [String: Any] = ["query_id": snapshot.queryId, "records": [finalRecord], "offset": 100, "total_rows": 101, "next_offset": NSNull()]
+    let detail: UsagePage = try decode(detailDocument, as: UsagePage.self)
+    rejects("后续CSV页没有冻结明细不能宣告完整") { var value = paginated; try value.append(decode(lastPage, as: UsageCSVPage.self)) }
+    var duplicateLast = lastPage; duplicateLast["csv"] = lines[1].replacingOccurrences(of: "request-a", with: "req-0") + "\r\n"
+    rejects("后续CSV页不能重复已导出的请求") { var value = paginated; try value.append(decode(duplicateLast, as: UsageCSVPage.self), records: detail) }
+    try paginated.append(decode(lastPage, as: UsageCSVPage.self), records: detail)
     expect(paginated.isComplete && paginated.rowCount == 101, "后续导出页严格接续同快照位置")
 }

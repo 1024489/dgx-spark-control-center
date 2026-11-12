@@ -208,6 +208,7 @@ public struct UsageExport {
     public let snapshot: UsageSnapshot
     public private(set) var rowCount = 0
     private var bytes = Data()
+    private var exportedIDs = Set<String>()
     private var finished = false
     public var isComplete: Bool { finished }
     public init(snapshot: UsageSnapshot) throws {
@@ -215,7 +216,7 @@ public struct UsageExport {
         guard snapshot.canExport else { throw ValidationError("未知来源不能导出为空调用文件") }
         self.snapshot = snapshot
     }
-    public mutating func append(_ page: UsageCSVPage) throws {
+    public mutating func append(_ page: UsageCSVPage, records: UsagePage? = nil) throws {
         let header = "timestamp_beijing,id,kind,route,caller_id,caller,model,outcome,status,duration_ms,input_tokens,output_tokens,total_tokens,source,source_status,coverage_complete"
         let lines = page.csv.components(separatedBy: "\r\n")
         guard lines.last == "", lines.count == page.rows + (rowCount == 0 ? 2 : 1), rowCount != 0 || lines.first == header,
@@ -225,7 +226,55 @@ public struct UsageExport {
               page.metadata.source == snapshot.source, page.metadata.complete == snapshot.complete,
               page.nextOffset == (rowCount+page.rows < total ? rowCount+page.rows : nil), !page.csv.isEmpty,
               bytes.count+page.csv.utf8.count <= 64*1024*1024 else { throw ValidationError("CSV分页与原快照、位置或覆盖说明不符") }
+        let expected: [UsageRecord]
+        if rowCount == 0 { expected = snapshot.recent }
+        else {
+            guard let records else { throw ValidationError("后续CSV页必须同时核对冻结明细") }
+            try records.validate(snapshot: snapshot, offset: rowCount, existingIDs: exportedIDs)
+            expected = records.records
+        }
+        guard expected.count == page.rows else { throw ValidationError("CSV与冻结明细数量不符") }
+        let fractional = ISO8601DateFormatter(); fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let seconds = ISO8601DateFormatter()
+        for (line, record) in zip(lines.dropFirst(rowCount == 0 ? 1 : 0).dropLast(), expected) {
+            let fields = try Self.csvFields(line)
+            guard fields.count == 16, fields[0].hasSuffix("+08:00"), let date = fractional.date(from: fields[0]) ?? seconds.date(from: fields[0]),
+                  Int((date.timeIntervalSince1970*1000).rounded()) == record.timestampMs else { throw ValidationError("CSV列数或请求时间与冻结明细不符") }
+            for (index, value) in [(1, record.id), (2, record.kind), (3, record.route), (4, record.callerId), (5, record.caller), (6, record.model), (7, record.outcome), (13, record.source), (14, snapshot.source.status), (15, String(snapshot.complete))] {
+                guard fields[index] == Self.safeCell(value) else { throw ValidationError("CSV请求身份、来源或结果与冻结明细不符") }
+            }
+            for (index, value) in [(8, record.status), (10, record.inputTokens), (11, record.outputTokens), (12, record.totalTokens)] {
+                guard fields[index] == (value.map(String.init) ?? "") else { throw ValidationError("CSV状态或Token与冻结明细不符") }
+            }
+            if let duration = record.durationMs {
+                guard fields[9].range(of: "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$", options: .regularExpression) != nil, Double(fields[9]) == duration else { throw ValidationError("CSV耗时与冻结明细不符") }
+            } else if !fields[9].isEmpty { throw ValidationError("CSV不能将缺报耗时写成已知数值") }
+        }
+        exportedIDs.formUnion(expected.map(\.id))
         bytes.append(contentsOf: page.csv.utf8); rowCount += page.rows; finished = page.nextOffset == nil
+    }
+    private static func safeCell(_ value: String) -> String {
+        if let first = value.trimmingCharacters(in: .whitespacesAndNewlines).first, "=+-@".contains(first) { return "'" + value }
+        return value
+    }
+    private static func csvFields(_ line: String) throws -> [String] {
+        guard !line.unicodeScalars.contains(where: { $0.value < 32 }) else { throw ValidationError("CSV元数据含有不支持的控制字符") }
+        var values: [String] = [], field = "", quoted = false, closed = false
+        for character in line {
+            if quoted {
+                if character == "\"" { quoted = false; closed = true } else { field.append(character) }
+            } else if closed {
+                if character == "\"" { field.append(character); quoted = true; closed = false }
+                else if character == "," { values.append(field); field = ""; closed = false }
+                else { throw ValidationError("CSV引号结束位置无效") }
+            } else if character == "," { values.append(field); field = "" }
+            else if character == "\"" {
+                guard field.isEmpty else { throw ValidationError("CSV字段引号位置无效") }
+                quoted = true
+            } else { field.append(character) }
+        }
+        guard !quoted else { throw ValidationError("CSV字段引号未闭合") }
+        values.append(field); return values
     }
     public func write(to directory: URL) throws -> URL {
         guard finished, rowCount == snapshot.totalRows else { throw ValidationError("CSV尚未完整获取，不发布部分导出") }
