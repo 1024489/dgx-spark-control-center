@@ -93,3 +93,23 @@ class MacGuardTests(unittest.TestCase):
         with self.assertRaises(ValueError): guard.prepare(self.root, 'owner-one')
         self.assertEqual((self.root / 'spark_modes.py').read_text(), MODES)
         self.assertFalse((self.root / 'runtime/manager-writer.json').exists())
+
+    def test_restore_then_prepare_again_keeps_same_guard_and_original_sources(self):
+        guard.prepare(self.root, 'owner-one'); once = (self.root / 'spark_modes.py').read_text()
+        guard.restore(self.root, 'owner-one'); guard.prepare(self.root, 'owner-one')
+        self.assertEqual((self.root / 'spark_modes.py').read_text(), once)
+
+    def test_initial_intent_and_known_phase_temporary_record_can_restore(self):
+        guard.prepare(self.root, 'owner-one'); path = self.root / guard.RECORD; value = json.loads(path.read_text())
+        guard.restore(self.root, 'owner-one'); path.unlink()
+        pending = path.with_name(path.name + '.next'); pending.write_text(json.dumps(dict(value, phase='preparing'))); pending.chmod(0o600)
+        guard.restore(self.root, 'owner-one')
+        self.assertFalse(pending.exists()); self.assertEqual((self.root / 'spark_modes.py').read_text(), MODES)
+        self.assertEqual(json.loads(path.read_text())['phase'], 'restored')
+
+    def test_unknown_phase_temporary_record_rejects_before_changing_any_source(self):
+        guard.prepare(self.root, 'owner-one'); before = {name: (self.root / name).read_bytes() for name in guard.FILES}
+        pending = (self.root / guard.RECORD).with_name('manager-guard-install.json.next'); pending.write_text('{"external":true}'); pending.chmod(0o600)
+        with self.assertRaises(ValueError): guard.restore(self.root, 'owner-one')
+        self.assertEqual({name: (self.root / name).read_bytes() for name in guard.FILES}, before)
+        self.assertEqual(pending.read_text(), '{"external":true}')
