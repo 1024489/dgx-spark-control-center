@@ -93,8 +93,9 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         if action == .assessRecipe { return capabilities.assessRecipes == true && capabilities.role == "admin" }
         if action == .verifyRecipeRuntime { return capabilities.runtimeVerifications == true && capabilities.verifyRecipeRuntime == true && capabilities.role == "admin" && runtimePlanVersion.map { capabilities.runtimePlanVersions?.contains($0) == true } == true }
         if action == .recoverRecipeRuntime { return capabilities.runtimeRecoveryRequests == true && capabilities.recoverRecipeRuntime == true && capabilities.role == "admin" }
-        if action == .verifyRecipeModel { return capabilities.modelVerifications == true && capabilities.verifyRecipeModel == true && capabilities.role == "admin" && payload["control_generation"] == capabilities.controlGeneration.map(RPCValue.string) }
-        if action == .recoverRecipeModel { return capabilities.modelRecoveryRequests == true && capabilities.recoverRecipeModel == true && capabilities.role == "admin" && payload["control_generation"] == capabilities.controlGeneration.map(RPCValue.string) }
+        // GPU代际绑定原预览和原任务；模式关闭时不提供模式代际能力字段。
+        if action == .verifyRecipeModel { return capabilities.modelVerifications == true && capabilities.verifyRecipeModel == true && capabilities.role == "admin" }
+        if action == .recoverRecipeModel { return capabilities.modelRecoveryRequests == true && capabilities.recoverRecipeModel == true && capabilities.role == "admin" }
         if action == .recipeSave {
             guard case .object(let document)? = payload["document"], case .object(let overrides)? = document["overrides"] else { return false }
             for value in overrides.values {
