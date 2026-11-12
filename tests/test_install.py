@@ -141,6 +141,26 @@ class InstallTests(unittest.TestCase):
             with installer.stopped_idle_service(self.home, self.run_command): self.fail('有在途任务仍停机')
         self.assertEqual(self.calls, [])
 
+    def test_runtime_profile_must_be_closed_before_stopping_or_replacing_service(self):
+        self.idle_database()
+        path = self.home / '.local/state/sparkmanager/control.json'
+        current = (self.home / '.local/share/sparkmanager/current').readlink()
+        for invalid in (True, 0, None, 'false'):
+            path.write_text(json.dumps({'enabled': False, 'runtime_probes': invalid}))
+            with self.assertRaises(ValueError):
+                with installer.stopped_idle_service(self.home, self.run_command): self.fail('运行时执行未关闭仍停机')
+            with self.assertRaises(ValueError): installer.install_bundle(payload(), self.home, self.run_command)
+            self.assertEqual((self.home / '.local/share/sparkmanager/current').readlink(), current)
+            self.assertEqual(self.calls, [])
+
+    def test_started_service_cannot_advertise_active_runtime_verification(self):
+        bundle = payload(); release = self.home / 'release'; release.mkdir()
+        def active(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, json.dumps({'version': 1, 'id': 'installation-check', 'ok': True,
+                'result': {'component_digest': bundle['digest'], 'server_version': bundle['version'], 'execute_modes': False,
+                           'verify_recipe_runtime': True, 'worker': {'alive': True}}}), '')
+        with self.assertRaises(ValueError): installer.verify_started(release, bundle, active)
+
     def test_submit_cannot_overtake_idle_check_and_confirmed_stop(self):
         store = self.idle_database()
         attempting, accepted = threading.Event(), threading.Event()
