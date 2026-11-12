@@ -1,6 +1,6 @@
 # Spark 管理中心
 
-按已审阅的完整计划开发 DGX Spark 原生 Mac 管理应用。当前Mac构建包及协调服务均为0.10.0，三台只读节点为0.7.0。支持真实服务目录、动态模式模板、只读诊断、模型资产与配方管理；协调端已接入完整文件摘要、本地基线与对比任务，原生校验入口仍待接入。配方新建、编辑、复制和归档已接入原生统一提交记录；模式执行与配方配置共用待确认槽位，绑定认证身份及完整请求。两个原生进程间的配置提交恢复已实测。生产模型控制、实际部署恢复及完整v1.0尚未验收；新增页面的实际GUI验收因Mac锁屏待继续。
+按已审阅的完整计划开发 DGX Spark 原生 Mac 管理应用。当前Mac构建包及协调服务均为0.11.0，三台只读节点为0.7.0。支持真实服务目录、动态模式模板、只读诊断、模型资产与配方管理；原生文件校验入口已构建，含基线选择、完整读取预览、统一持久提交和任务结果。配方新建、编辑、复制和归档也使用同一待确认槽位，绑定认证身份及完整请求。原生配置与文件任务均已完成跨进程恢复实连检查。生产模型控制、实际部署恢复及完整v1.0尚未验收；新增页面的实际GUI验收因Mac锁屏待继续。
 
 - [完整计划](设计方案/DGX%20Spark%20管理应用完整实施计划.md)
 - [实施进度](docs/实施进度.md)
@@ -39,6 +39,8 @@ swift run --package-path macos/SparkManager --build-system native SparkCoreCheck
 
 协调0.10已接入完整文件校验持久任务，包含读取进度、文件边界取消、断线后的请求关闭确认、原连接固定和原子完整基线。第一次本地摘要不代表官方来源或部署兼容认证；实际整文件任务、回读和剩余范围见[完整权重文件任务验收](docs/完整权重文件任务验收-20261112.md)。
 
+原生0.11已完成文件计划/基线/回执实连查询、原主记录跨进程恢复、排队取消和阶段断点恢复检查。千问3分片约21.9GB已建立完整本地基线，双机DeepSeek的96文件任务仍在运行；见[原生文件校验与大模型基线](docs/原生文件校验与大模型基线-20261112.md)。
+
 ## 后续增加或调整模式
 
 现有三种模式是初始模板，数量和名称不写死。已有服务的分工调整，可在“运行模式”中复制或新建模板、选择设备与服务目标、保存新修订并检查影响。旧修订和已提交任务保留原配置；保存模板不会改变设备。当前应用已具备模板管理和预检查，真实模型切换仍待接管。
@@ -68,6 +70,19 @@ swift run --package-path macos/SparkManager --build-system native SparkCoreCheck
 
 ```sh
 swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --recipes-live /path/to/connections.local.json
+```
+
+原生文件计划、基线和完整回执只读实连检查（需要已有单机/双机及向量基线）：
+
+```sh
+swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --weights-live /path/to/connections.local.json
+```
+
+开发阶段的原生文件提交恢复验收会创建一次完整向量对比请求；需有其他长任务使其保持排队，随后另一进程按原主记录恢复并取消此测试请求。再次恢复只查询原任务，不生成新编号：
+
+```sh
+swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --weight-submit-live /path/to/connections.local.json
+swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --weight-recover-live /path/to/connections.local.json
 ```
 
 开发阶段的跨进程配置验收：第一条命令创建临时草稿并保留待确认记录，第一进程正常结束后再运行第二条恢复、修订、复制和归档；需要管理员，只在设备执行关闭时运行，不部署模型。已有验收记录时不会重新生成请求。
