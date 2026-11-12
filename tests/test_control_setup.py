@@ -110,7 +110,10 @@ class ControlSetupTests(unittest.TestCase):
         path = self.home / '.local/state/sparkmanager-control/actions.sqlite'
         with sqlite3.connect(path) as db:
             db.execute('CREATE TABLE node_actions(status TEXT)'); db.execute("INSERT INTO node_actions VALUES ('running')")
-        with self.assertRaises(ValueError): setup.install_control(self.bundle, self.home, run=self.runner)
+        for status in ('running', 'unconfirmed', 'unknown'):
+            with self.subTest(status=status):
+                with sqlite3.connect(path) as db: db.execute('UPDATE node_actions SET status=?', (status,))
+                with self.assertRaises(ValueError): setup.install_control(self.bundle, self.home, run=self.runner)
 
     def test_same_generation_cannot_rebind_node_identity_or_role(self):
         setup.install_control(self.bundle, self.home, run=self.runner)
