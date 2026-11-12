@@ -205,15 +205,17 @@ class TaskStore(Database):
 
     def request_cancel(self, task_id):
         with self.connect(write=True) as db:
-            row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row is None or row['status'] not in ('queued', 'checking', 'waiting_drain'):
+            row = db.execute('SELECT action,status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            file_check = row is not None and row['action'] == 'verify_model_files'
+            allowed = ('queued', 'checking', 'waiting_drain') + (('running', 'verifying', 'needs_attention') if file_check else ())
+            if row is None or row['status'] not in allowed:
                 raise ValueError('当前阶段不能取消')
             if row['status'] == 'queued':
                 db.execute("UPDATE tasks SET status='cancelled' WHERE id=?", (task_id,))
                 self._event(db, task_id, 'cancelled', '执行前取消')
             else:
                 db.execute('INSERT OR IGNORE INTO cancel_requests VALUES (?,?)', (task_id, time.time()))
-                self._event(db, task_id, row['status'], '已请求取消，等待入口恢复后完成')
+                self._event(db, task_id, row['status'], '已请求取消，等待当前文件读取结束' if file_check else '已请求取消，等待入口恢复后完成')
 
     def begin_running(self, task_id):
         with self.connect(write=True) as db:
