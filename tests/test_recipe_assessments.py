@@ -96,11 +96,16 @@ class RecipeAssessmentTests(unittest.TestCase):
             with self.subTest(field=field),self.assertRaises(ValueError): self.store.submit_assessment('uid:501','bad',dict(payload,plan_sha256=bad['plan_sha256']),bad)
         self.assertEqual(len(self.store.list()),2)
 
-    def test_baseline_cannot_cover_changed_files_or_different_recipe_source(self):
+    def test_preview_and_submission_do_not_wait_for_remote_sampling(self):
+        with patch.object(self.files,'preview',side_effect=AssertionError('预览不得等待实时节点采样')):
+            task=self.submit()
+        self.assertEqual(task['status'],'queued'); self.assertEqual(self.fleet.runtime_calls,[])
+
+    def test_queued_read_detects_changed_files_or_different_current_source(self):
         self.fleet.data['n1']=b'changed-size'
-        with self.assertRaises(ValueError): self.checks.preview(self.recipe['id'],1,self.baseline_id)
+        task=self.submit(); self.checks.run(task['id']); self.assertEqual(self.store.get(task['id'])['status'],'failed')
         self.fleet.data['n1']=b'original-weights'; self.sources['chat1']=dict(self.source,fingerprint='f'*64)
-        with self.assertRaises(ValueError): self.checks.preview(self.recipe['id'],1,self.baseline_id)
+        task=self.submit('second'); self.checks.run(task['id']); self.assertEqual(self.store.get(task['id'])['status'],'failed')
 
     def test_runtime_drift_between_reads_does_not_publish_success(self):
         task=self.submit(); count=[0]
