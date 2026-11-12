@@ -22,6 +22,18 @@ public struct SSHImportProfile: Identifiable {
     }
 }
 
+public enum SSHImportSelection {
+    private static func target(_ node: NodeConnection) -> String { node.host.lowercased() + ":\(node.sshPort)" }
+    public static func all(_ candidates: [NodeConnection]) -> Set<String> {
+        var targets = Set<String>(), selected = Set<String>()
+        for node in candidates where targets.insert(target(node)).inserted { selected.insert(node.id) }
+        return selected
+    }
+    public static func selecting(_ node: NodeConnection, among candidates: [NodeConnection], selected: Set<String>) -> Set<String> {
+        Set(candidates.filter { selected.contains($0.id) && target($0) != target(node) }.map(\.id)).union([node.id])
+    }
+}
+
 private indirect enum SSHDirective {
     case option(String, [String])
     case include([[SSHDirective]])
