@@ -62,6 +62,18 @@ public struct TaskEvent: Decodable, Identifiable {
     public let at: Double
 }
 
+public struct ModePlan: Decodable {
+    public struct Step: Decodable, Identifiable {
+        public var id: String { service + ":" + action }
+        public let service: String
+        public let node: String
+        public let action: String
+    }
+    public let steps: [Step]
+    public let estimatedMemoryGib: [String: Double]
+    public let scope: [String]
+}
+
 public enum RPCCodec {
     private struct Envelope<T: Decodable>: Decodable {
         struct Failure: Decodable { let code: String; let message: String }

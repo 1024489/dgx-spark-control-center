@@ -1,0 +1,194 @@
+import SwiftUI
+import Combine
+import SparkCore
+
+private typealias ControlState<Value> = SwiftUI.State<Value>
+
+func taskStatus(_ value: String) -> String {
+    ["queued": "等待执行", "checking": "检查条件", "waiting_drain": "等待排空", "running": "正在执行", "verifying": "验证结果", "succeeded": "已完成", "failed": "失败", "cancelled": "已取消", "rolling_back": "恢复中", "rolled_back": "已恢复", "needs_attention": "需要核查"][value] ?? value
+}
+
+struct ModeListView: View {
+    @EnvironmentObject var store: AppStore
+    @ControlState private var editing: ModeRevision?
+    @ControlState private var newMode = false
+    @ControlState private var preview: ModePlan?
+    @ControlState private var previewError: String?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text("模式是可调整的运行配置；保存模板后，需单独检查和应用。").foregroundStyle(.secondary)
+                Spacer()
+                Button("新建模式") { newMode = true }.disabled(store.capabilities?.authorModes != true)
+            }
+            if let error = store.controlError { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
+            if store.modes.isEmpty { ContentUnavailableView("尚无模式模板", systemImage: "rectangle.3.group", description: Text("连接管理服务后，可以创建或复制配置模板。已有运行服务不会自动导入或变更。")) }
+            ForEach(store.modes) { mode in
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack { Text(mode.name).font(.title3.bold()); Text("修订 \(mode.revision)").font(.caption).foregroundStyle(.secondary); Spacer(); Text("配置模板").font(.caption) }
+                    if !mode.description.isEmpty { Text(mode.description).foregroundStyle(.secondary) }
+                    ForEach(mode.desired.keys.sorted(), id: \.self) { key in
+                        HStack { Text(key).font(.system(.body, design: .monospaced)); Spacer(); Text(mode.desired[key] == "running" ? "运行" : "停止").foregroundStyle(.secondary) }
+                    }
+                    Text("设备范围：" + mode.scope.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("编辑") { editing = mode }.disabled(store.capabilities?.authorModes != true)
+                        Button("复制") { Task { await store.cloneMode(mode) } }.disabled(store.capabilities?.authorModes != true)
+                        Button("检查变更") {
+                            Task {
+                                do { preview = try await store.management().call("modes.preflight", ["mode_id": .string(mode.id), "revision": .int(mode.revision)]); previewError = nil }
+                                catch { preview = nil; previewError = error.localizedDescription }
+                            }
+                        }.disabled(store.capabilities == nil)
+                        Spacer()
+                        Button("归档", role: .destructive) { Task { await store.archiveMode(mode) } }.disabled(store.capabilities?.authorModes != true)
+                    }
+                }.padding(20).background(.background, in: RoundedRectangle(cornerRadius: 14))
+            }
+            if let error = previewError { Text("检查未通过：" + error).foregroundStyle(.orange) }
+            if let preview {
+                GroupBox("变更预览") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if preview.steps.isEmpty { Text("目标服务状态已匹配，没有停启步骤。") }
+                        ForEach(preview.steps) { step in Text("\(step.node)：\(step.action == "start" ? "启动" : "停止") \(step.service)") }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                }
+            }
+            if store.capabilities?.executeModes != true { Text("当前管理服务可管理模板和诊断任务，模型切换尚未接管。").font(.callout).foregroundStyle(.secondary) }
+        }
+        .sheet(isPresented: $newMode) { ModeEditor(editing: nil).environmentObject(store) }
+        .sheet(item: $editing) { mode in ModeEditor(editing: mode).environmentObject(store) }
+    }
+}
+
+struct ServiceTarget: Identifiable {
+    var id = UUID()
+    var service: String
+    var state: String
+}
+
+struct ModeEditor: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) var dismiss
+    let editing: ModeRevision?
+    @ControlState private var name = ""
+    @ControlState private var description = ""
+    @ControlState private var scope = Set<String>()
+    @ControlState private var targets: [ServiceTarget] = []
+    @ControlState private var error: String?
+    @ControlState private var saving = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(editing == nil ? "新建模式" : "创建新修订").font(.title2.bold())
+            TextField("模式名称", text: $name)
+            TextField("用途说明", text: $description)
+            Text("作用设备").font(.headline)
+            ForEach(store.config.nodes) { node in
+                Toggle(node.label, isOn: Binding(get: { scope.contains(node.id) }, set: { value in if value { scope.insert(node.id) } else { scope.remove(node.id) } }))
+            }
+            HStack { Text("服务目标").font(.headline); Spacer(); Button("添加服务") { targets.append(ServiceTarget(service: "", state: "running")) } }
+            ScrollView {
+                VStack(spacing: 10) {
+                    ForEach($targets) { $target in
+                        HStack {
+                            TextField("服务登记 ID", text: $target.service)
+                            Picker("目标", selection: $target.state) { Text("运行").tag("running"); Text("停止").tag("stopped") }.labelsHidden().frame(width: 90)
+                            Button { targets.removeAll { $0.id == target.id } } label: { Image(systemName: "minus.circle") }.help("移除此目标")
+                        }
+                    }
+                }
+            }.frame(minHeight: 100, maxHeight: 220)
+            Text("保存只创建配置修订。服务须先登记且通过能力、依赖和资源检查，才能应用。").font(.caption).foregroundStyle(.secondary)
+            if let error { Text(error).foregroundStyle(.orange) }
+            HStack {
+                Spacer(); Button("取消") { dismiss() }.disabled(saving)
+                Button(saving ? "保存中…" : "保存配置") {
+                    Task {
+                        saving = true; defer { saving = false }
+                        do {
+                            let names = targets.map { $0.service.trimmingCharacters(in: .whitespaces) }
+                            guard !names.isEmpty, !names.contains(""), Set(names).count == names.count else { throw ValidationError("服务目标不能为空或重复") }
+                            let desired = Dictionary(uniqueKeysWithValues: zip(names, targets.map(\.state)))
+                            try await store.saveMode(name: name, description: description, scope: scope.sorted(), desired: desired, editing: editing)
+                            dismiss()
+                        } catch { self.error = error.localizedDescription }
+                    }
+                }.disabled(saving).keyboardShortcut(.defaultAction)
+            }
+        }.padding(24).frame(width: 580)
+        .onAppear {
+            name = editing?.name ?? ""; description = editing?.description ?? ""
+            scope = Set(editing?.scope ?? store.config.nodes.map(\.id))
+            targets = editing?.desired.keys.sorted().map { ServiceTarget(service: $0, state: editing?.desired[$0] ?? "running") } ?? [ServiceTarget(service: "", state: "running")]
+        }
+    }
+}
+
+struct TaskListView: View {
+    @EnvironmentObject var store: AppStore
+    @ControlState private var selected: ManagedTask?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text("任务由协调节点独立执行，关闭 Mac 窗口不会取消已受理任务。").foregroundStyle(.secondary)
+                Spacer(); Button("运行只读诊断") { Task { await store.inspectController() } }.disabled(store.capabilities?.inspect != true)
+            }
+            if let error = store.controlError { Text(error).foregroundStyle(.orange) }
+            if store.tasks.isEmpty { ContentUnavailableView("暂无任务", systemImage: "checklist", description: Text("已受理的操作及执行结果将在这里保留。")) }
+            ForEach(store.tasks) { task in
+                HStack {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(task.action == "inspect" ? "管理节点只读诊断" : "应用运行模式").font(.headline)
+                        Text(Date(timeIntervalSince1970: task.createdAt).formatted(date: .abbreviated, time: .standard)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(); Text(taskStatus(task.status)).font(.callout)
+                    Button("查看进度") { selected = task }
+                    if ["queued", "checking", "waiting_drain"].contains(task.status) {
+                        Button("请求取消") { Task { await store.cancelTask(task) } }
+                    }
+                }.padding(18).background(.background, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }.sheet(item: $selected) { task in TaskDetails(task: task).environmentObject(store) }
+    }
+}
+
+struct TaskDetails: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) var dismiss
+    let task: ManagedTask
+    @ControlState private var events: [TaskEvent] = []
+    @ControlState private var result: String?
+    @ControlState private var error: String?
+    let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack { Text("任务进度").font(.title2.bold()); Spacer(); Button("关闭") { dismiss() } }
+            Text(task.id).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(events) { event in
+                        HStack(alignment: .top) {
+                            Text(Date(timeIntervalSince1970: event.at).formatted(date: .omitted, time: .standard)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            VStack(alignment: .leading) { Text(taskStatus(event.status)).font(.headline); Text(event.message) }
+                        }
+                    }
+                    if let result { DisclosureGroup("只读诊断详情") { Text(result).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
+                }
+            }
+            if let error { Text(error).foregroundStyle(.orange) }
+        }.padding(24).frame(width: 680, height: 520)
+        .task { await reload() }.onReceive(timer) { _ in Task { await reload() } }
+    }
+    func reload() async {
+        do {
+            let client = try store.management()
+            let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
+            events = items; error = nil
+            if items.last?.status == "succeeded", task.action == "inspect", result == nil {
+                let value: RPCValue = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                result = String(data: try encoder.encode(value), encoding: .utf8)
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+}

@@ -22,11 +22,13 @@ struct ContentView: View {
             List(selection: $page) {
                 Label("运行总览", systemImage: "square.grid.2x2").tag("运行总览")
                 Label("设备资源", systemImage: "desktopcomputer").tag("设备资源")
+                Label("运行模式", systemImage: "rectangle.3.group").tag("运行模式")
+                Label("任务中心", systemImage: "checklist").tag("任务中心")
                 Label("连接设置", systemImage: "network").tag("连接设置")
                 Section("开发进度") { Label("完整管控模块开发中", systemImage: "hammer").foregroundStyle(.secondary) }
             }
             .navigationTitle("Spark 管理中心")
-            .safeAreaInset(edge: .bottom) { Text("开发构建 · 只读接入阶段").font(.caption).foregroundStyle(.secondary).padding() }
+            .safeAreaInset(edge: .bottom) { Text("开发构建 · 配置与诊断").font(.caption).foregroundStyle(.secondary).padding() }
         } detail: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
@@ -37,7 +39,10 @@ struct ContentView: View {
                         Button { Task { await store.refresh() } } label: { Label("刷新", systemImage: "arrow.clockwise") }.disabled(store.refreshing)
                     }
                     if let message = store.message { Text(message).foregroundStyle(.orange).textSelection(.enabled) }
-                    if page == "连接设置" { connections } else { overview }
+                    if page == "连接设置" { connections }
+                    else if page == "运行模式" { ModeListView().environmentObject(store) }
+                    else if page == "任务中心" { TaskListView().environmentObject(store) }
+                    else { overview }
                 }.padding(28)
             }
             .background(Color(nsColor: .windowBackgroundColor))
@@ -45,8 +50,8 @@ struct ContentView: View {
         }
         .frame(minWidth: 900, minHeight: 650)
         .sheet(isPresented: $showEditor) { ConnectionEditor().environmentObject(store) }
-        .task { await store.refresh() }
-        .onReceive(timer) { _ in Task { await store.refresh() } }
+        .task { await store.refresh(); await store.refreshControl() }
+        .onReceive(timer) { _ in Task { await store.refresh(); await store.refreshControl() } }
     }
 
     var overview: some View {
@@ -54,7 +59,7 @@ struct ContentView: View {
             HStack(spacing: 16) {
                 summary("登记设备", "\(store.config.nodes.count)", "server.rack")
                 summary("本轮采样成功", "\(store.readings.values.filter { $0.error == nil && $0.sample != nil }.count)", "waveform.path.ecg")
-                summary("控制状态", "尚未接管", "lock.shield")
+                summary("管理服务", store.capabilities == nil ? "未连接" : "配置与诊断", "lock.shield")
             }
             if store.config.nodes.isEmpty {
                 ContentUnavailableView { Label("添加你的 Spark", systemImage: "network") } description: { Text("导入现有只读连接配置，或添加设备。连接密钥继续由系统 SSH 管理。") } actions: { Button("导入连接配置") { store.importConfig() } }
@@ -73,6 +78,8 @@ struct ContentView: View {
     var connections: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack { Button("导入现有 JSON 配置") { store.importConfig() }; Button("添加设备") { showEditor = true } }
+            if let caps = store.capabilities { Text("管理服务 \(caps.serverVersion) · \(caps.role) · \(caps.identity)").font(.callout) }
+            if let error = store.controlError { Text(error).foregroundStyle(.orange) }
             Text("仅保存连接参数和密钥文件引用，不复制私钥。初次连接的主机指纹需要事先核对；移除登记不会卸载设备上的服务。").foregroundStyle(.secondary)
             ForEach(store.config.nodes) { node in
                 HStack {

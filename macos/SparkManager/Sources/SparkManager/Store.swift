@@ -18,6 +18,12 @@ final class AppStore: ObservableObject {
     @Published var readings: [String: NodeReading] = [:]
     @Published var refreshing = false
     @Published var message: String?
+    @Published var capabilities: ControllerCapabilities?
+    @Published var modes: [ModeRevision] = []
+    @Published var tasks: [ManagedTask] = []
+    @Published var controlError: String?
+    @Published var controlRefreshing = false
+    private var controlGeneration = UUID()
     private let directory: URL
     var connectionURL: URL { directory.appendingPathComponent("connections.local.json") }
 
@@ -34,9 +40,78 @@ final class AppStore: ObservableObject {
         try data.write(to: connectionURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: connectionURL.path)
         let unchanged = proposed.unchangedNodeIDs(comparedTo: config)
+        let previousController = config.nodes.first { $0.id == (config.controllerNodeId ?? config.nodes.first?.id) }
+        let nextController = proposed.nodes.first { $0.id == (proposed.controllerNodeId ?? proposed.nodes.first?.id) }
+        if previousController != nextController {
+            controlGeneration = UUID(); capabilities = nil; modes = []; tasks = []; controlError = nil
+        }
         config = proposed
         readings = readings.filter { id, _ in unchanged.contains(id) }
         message = nil
+    }
+
+    func management() throws -> ManagementClient {
+        guard let node = config.nodes.first(where: { $0.id == (config.controllerNodeId ?? config.nodes.first?.id) }) else {
+            throw ValidationError("请先登记并选择管理协调节点")
+        }
+        return ManagementClient(node: node)
+    }
+
+    func refreshControl() async {
+        guard !controlRefreshing, !config.nodes.isEmpty else { return }
+        controlRefreshing = true; defer { controlRefreshing = false }
+        let generation = controlGeneration
+        do {
+            let client = try management()
+            let caps: ControllerCapabilities = try await client.call("system.capabilities")
+            let modeList: [ModeRevision] = try await client.call("modes.list")
+            let taskList: [ManagedTask] = try await client.call("tasks.list")
+            guard generation == controlGeneration else { return }
+            capabilities = caps; modes = modeList; tasks = taskList; controlError = nil
+        } catch {
+            guard generation == controlGeneration else { return }
+            capabilities = nil; controlError = error.localizedDescription
+        }
+    }
+
+    func saveMode(name: String, description: String, scope: [String], desired: [String: String], editing: ModeRevision?) async throws {
+        let generation = controlGeneration
+        let document: [String: RPCValue] = ["name": .string(name), "description": .string(description),
+                                          "scope": .array(scope.map(RPCValue.string)),
+                                          "desired": .object(desired.mapValues(RPCValue.string))]
+        var params: [String: RPCValue] = ["document": .object(document)]
+        if let editing { params["mode_id"] = .string(editing.id); params["expected_revision"] = .int(editing.revision) }
+        let _: ModeRevision = try await management().call("modes.save", params)
+        guard generation == controlGeneration else { throw ValidationError("连接已切换，请回到原协调节点核对保存结果") }
+        await refreshControl()
+    }
+
+    func cloneMode(_ mode: ModeRevision) async {
+        do {
+            let _: ModeRevision = try await management().call("modes.clone", ["mode_id": .string(mode.id), "revision": .int(mode.revision), "name": .string(String(mode.name.prefix(72)) + " 副本")])
+            await refreshControl()
+        } catch { controlError = error.localizedDescription }
+    }
+
+    func archiveMode(_ mode: ModeRevision) async {
+        do {
+            let _: RPCValue = try await management().call("modes.archive", ["mode_id": .string(mode.id)])
+            await refreshControl()
+        } catch { controlError = error.localizedDescription }
+    }
+
+    func inspectController() async {
+        do {
+            let _: ManagedTask = try await management().call("tasks.submit", ["key": .string(UUID().uuidString), "action": .string("inspect"), "payload": .object([:])])
+            await refreshControl()
+        } catch { controlError = error.localizedDescription }
+    }
+
+    func cancelTask(_ task: ManagedTask) async {
+        do {
+            let _: ManagedTask = try await management().call("tasks.cancel", ["task_id": .string(task.id)])
+            await refreshControl()
+        } catch { controlError = error.localizedDescription }
     }
 
     func importConfig() {
