@@ -11,11 +11,16 @@ struct NodeReading: Identifiable {
     var cpuPercent: Double?
     var networkRates: [String: NetworkRate] = [:]
     var error: String?
+    func health(at date: Date) -> SampleHealth {
+        SampleHealth.resources(online: sample?.online == true && error == nil, sampledAt: sample?.resources.sampledAt, receivedAt: receivedAt?.timeIntervalSince1970, now: date.timeIntervalSince1970)
+    }
 }
 
 @MainActor
 final class AppStore: ObservableObject {
     @Published var config = ConnectionConfig()
+    @Published var page = "运行总览"
+    @Published private(set) var samplingStates: [String: SamplingState] = [:]
     @Published var readings: [String: NodeReading] = [:]
     @Published var refreshing = false
     @Published private(set) var resourceHistoryRevision = 0
@@ -44,6 +49,12 @@ final class AppStore: ObservableObject {
     private var resourceCache: ResourceHistoryStore?
     private var resourceWrites = ResourceWriteBuffer()
     private var resourceWriter: Task<Void, Never>?
+    private var samplingSchedule = SamplingSchedule()
+    private var samplingTasks: [UUID: Task<Void, Never>] = [:]
+    private var resourceMonitor: Task<Void, Never>?
+    private var controlMonitor: Task<Void, Never>?
+    private var monitoringStarted = false
+    private var samplingProgram: String?
     var connectionURL: URL { directory.appendingPathComponent("connections.local.json") }
     private var submissionJournal: SubmissionJournal { SubmissionJournal(directory: directory) }
 
@@ -56,23 +67,27 @@ final class AppStore: ObservableObject {
         do { resourceCache = try ResourceHistoryStore(directory: directory.appendingPathComponent("resource-cache")) }
         catch { resourceHistoryError = error.localizedDescription }
         reloadPendingSubmission()
+        do { try samplingSchedule.synchronize(config.nodes) }
+        catch { message = error.localizedDescription }
     }
 
     func save(_ proposed: ConnectionConfig) throws {
         guard !submissionInFlight else { throw ValidationError("正在发送原操作，请等待回执后再修改连接登记") }
         do { try submissionJournal.updateConnections(proposed, replacing: config) }
         catch { reloadPendingSubmission(); throw error }
-        applyConnections(proposed)
+        try applyConnections(proposed)
         reloadPendingSubmission()
     }
 
     func reloadConnections() {
         guard !submissionInFlight else { message = "正在发送原操作，请等待回执后重新载入连接"; return }
-        do { applyConnections(try submissionJournal.loadConnections() ?? ConnectionConfig()); reloadPendingSubmission() }
+        do { try applyConnections(submissionJournal.loadConnections() ?? ConnectionConfig()); reloadPendingSubmission() }
         catch { message = "连接登记重新载入未完成：" + error.localizedDescription }
     }
 
-    private func applyConnections(_ proposed: ConnectionConfig) {
+    private func applyConnections(_ proposed: ConnectionConfig) throws {
+        var updatedSchedule = samplingSchedule
+        try updatedSchedule.synchronize(proposed.nodes)
         let unchanged = proposed.unchangedNodeIDs(comparedTo: config)
         let previousController = config.nodes.first { $0.id == config.controllerNodeId }
         let nextController = proposed.nodes.first { $0.id == proposed.controllerNodeId }
@@ -82,7 +97,9 @@ final class AppStore: ObservableObject {
             recipes = []; recipesRefreshing = false; recipesError = nil; recipesReceivedAt = nil
         }
         config = proposed
+        samplingSchedule = updatedSchedule
         readings = readings.filter { id, _ in unchanged.contains(id) }
+        publishSamplingState()
         message = nil
     }
 
@@ -494,37 +511,76 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func refresh() async {
-        guard !refreshing else { return }
-        refreshing = true; defer { refreshing = false }
-        let nodes = config.nodes
+    func startMonitoring() {
+        guard !monitoringStarted else { return }
+        monitoringStarted = true
+        resourceMonitor = Task { [weak self] in
+            while !Task.isCancelled, self != nil {
+                self?.pumpSampling()
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+            }
+        }
+        controlMonitor = Task { [weak self] in
+            while !Task.isCancelled, self != nil {
+                await self?.refreshControl()
+                do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+            }
+        }
+    }
+
+    func stopMonitoring() {
+        monitoringStarted = false
+        resourceMonitor?.cancel(); resourceMonitor = nil
+        controlMonitor?.cancel(); controlMonitor = nil
+        for task in samplingTasks.values { task.cancel() }
+    }
+
+    func refresh(force: Bool = false) async { pumpSampling(force: force) }
+
+    private func publishSamplingState() {
+        let states = samplingSchedule.states
+        if states != samplingStates { samplingStates = states }
+        let active = samplingSchedule.activeCount > 0
+        if refreshing != active { refreshing = active }
+    }
+
+    private func pumpSampling(force: Bool = false) {
+        guard monitoringStarted, !config.nodes.isEmpty else { return }
         do {
-            guard let url = Bundle.main.url(forResource: "readonly_probe", withExtension: "py") else { throw ValidationError("应用缺少只读探针资源，请重新打包") }
-            let program = try String(contentsOf: url, encoding: .utf8)
-            var observations: [ResourcePoint] = []
-            await withTaskGroup(of: (String, DeviceSample?, String?, Date).self) { group in
-                for node in nodes {
-                    group.addTask {
-                        do { let sample = try await ReadOnlySampler.sample(node: node, program: program); return (node.id, sample, nil, Date()) }
-                        catch { return (node.id, nil, error.localizedDescription, Date()) }
-                    }
-                }
-                for await (id, sample, error, received) in group {
-                    // 编辑连接期间返回的旧样本不能覆盖新目标。
-                    guard config.nodes.first(where: { $0.id == id }) == nodes.first(where: { $0.id == id }) else { continue }
-                    let previous = readings[id]?.sample
-                    let rate = sample?.cpuPoint.flatMap { CPURate.percent(previous: previous?.cpuPoint, current: $0) }
-                    let network = sample?.networkPoint.map { NetworkRates.calculate(previous: previous?.networkPoint, current: $0) } ?? [:]
-                    readings[id] = NodeReading(id: id, sample: sample, receivedAt: sample == nil ? readings[id]?.receivedAt : received, cpuPercent: rate, networkRates: network, error: error)
-                    if let origin = nodes.first(where: { $0.id == id }) {
-                        do {
-                            let point = try ResourcePoint.capture(node: origin, sample: sample, previous: previous, receivedAt: received.timeIntervalSince1970)
-                            observations.append(point)
-                        } catch { resourceHistoryError = "本机资源历史未能保存：" + error.localizedDescription }
-                    }
+            if samplingProgram == nil {
+                guard let url = Bundle.main.url(forResource: "readonly_probe", withExtension: "py") else { throw ValidationError("应用缺少只读探针资源，请重新打包") }
+                samplingProgram = try String(contentsOf: url, encoding: .utf8)
+            }
+            guard let program = samplingProgram else { return }
+            let leases = try samplingSchedule.start(now: ProcessInfo.processInfo.systemUptime, force: force)
+            publishSamplingState()
+            for lease in leases {
+                samplingTasks[lease.id] = Task.detached(priority: .utility) { [weak self] in
+                    let sample: DeviceSample?, failure: String?
+                    do { sample = try await ReadOnlySampler.sample(node: lease.node, program: program); failure = nil }
+                    catch { sample = nil; failure = error.localizedDescription }
+                    let received = Date()
+                    await self?.finishSampling(lease, sample: sample, failure: failure, received: received)
                 }
             }
-            queueResourceHistory(observations)
+        } catch { message = error.localizedDescription }
+    }
+
+    private func finishSampling(_ lease: SamplingLease, sample: DeviceSample?, failure: String?, received: Date) {
+        defer { if monitoringStarted { pumpSampling() } }
+        samplingTasks.removeValue(forKey: lease.id)
+        do {
+            let accepted = try samplingSchedule.finish(lease, succeeded: sample?.online == true && failure == nil, now: ProcessInfo.processInfo.systemUptime)
+            publishSamplingState()
+            guard accepted, monitoringStarted else { return }
+            let id = lease.node.id, previous = readings[lease.node.id]?.sample
+            let rate = sample?.cpuPoint.flatMap { CPURate.percent(previous: previous?.cpuPoint, current: $0) }
+            let network = sample?.networkPoint.map { NetworkRates.calculate(previous: previous?.networkPoint, current: $0) } ?? [:]
+            readings[id] = NodeReading(id: id, sample: sample, receivedAt: sample == nil ? readings[id]?.receivedAt : received, cpuPercent: rate, networkRates: network, error: failure)
+            do {
+                let point = try ResourcePoint.capture(node: lease.node, sample: sample, previous: previous, receivedAt: received.timeIntervalSince1970)
+                queueResourceHistory([point])
+            } catch { resourceHistoryError = "本机资源历史未能保存：" + error.localizedDescription }
         } catch { message = error.localizedDescription }
     }
 }

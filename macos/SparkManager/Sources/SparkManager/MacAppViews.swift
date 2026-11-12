@@ -1,0 +1,129 @@
+import SwiftUI
+import AppKit
+import SparkCore
+
+enum AppPage: String, CaseIterable, Identifiable {
+    case overview = "运行总览", resources = "设备资源", models = "模型资产", services = "服务目录"
+    case modes = "运行模式", tasks = "任务中心", usage = "API用量", connections = "连接设置"
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .overview: return "square.grid.2x2"
+        case .resources: return "desktopcomputer"
+        case .models: return "cube.transparent"
+        case .services: return "square.stack.3d.up"
+        case .modes: return "rectangle.3.group"
+        case .tasks: return "checklist"
+        case .usage: return "chart.bar.xaxis"
+        case .connections: return "network"
+        }
+    }
+    var key: KeyEquivalent { KeyEquivalent(Character(String((Self.allCases.firstIndex(of: self) ?? 0)+1))) }
+}
+
+enum AppAppearance: String, CaseIterable {
+    case system, light, dark
+    var title: String { self == .system ? "跟随系统" : self == .light ? "浅色" : "深色" }
+    var scheme: ColorScheme? { self == .system ? nil : self == .light ? .light : .dark }
+}
+
+@MainActor
+final class SparkApplicationDelegate: NSObject, NSApplicationDelegate {
+    weak var store: AppStore?
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationWillTerminate(_ notification: Notification) { store?.stopMonitoring() }
+}
+
+struct SparkCommands: Commands {
+    @ObservedObject var store: AppStore
+    @Environment(\.openWindow) private var openWindow
+    var body: some Commands {
+        CommandMenu("前往") {
+            ForEach(AppPage.allCases) { page in
+                Button(page.rawValue) { show(page) }.keyboardShortcut(page.key, modifiers: .command)
+            }
+            Divider()
+            Button("刷新设备与管理状态") { Task { await store.refresh(force: true); await store.refreshControl() } }
+                .keyboardShortcut("r", modifiers: .command).disabled(store.refreshing || store.controlRefreshing)
+        }
+    }
+    private func show(_ page: AppPage) {
+        store.page = page.rawValue; openWindow(id: "management")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+struct SparkMenuBarView: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 10)) { context in
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Spark 管理中心").font(.headline)
+                Text("采样新鲜 \(fresh(at: context.date))/\(store.config.nodes.count)").font(.title3.monospacedDigit())
+                Text("仅反映资源采样；服务与业务可用性请在管理窗口核对。").font(.caption).foregroundStyle(.secondary)
+                if store.config.nodes.isEmpty { Text("尚未登记设备").foregroundStyle(.secondary) }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(store.config.nodes) { node in
+                            HStack(alignment: .top) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(node.label).font(.subheadline).lineLimit(1).help(node.label)
+                                    if let date = store.readings[node.id]?.receivedAt { Text("收到采样 " + date.formatted(date: .omitted, time: .standard)).font(.caption).foregroundStyle(.secondary) }
+                                }
+                                Spacer()
+                                Text(store.readings[node.id]?.health(at: context.date).rawValue ?? "等待采样")
+                                    .foregroundStyle(store.readings[node.id]?.health(at: context.date) == .fresh ? .primary : .secondary)
+                            }
+                        }
+                    }
+                }.frame(height: min(320, CGFloat(store.config.nodes.count)*52))
+                Divider()
+                HStack { Button("设备资源") { show(.resources) }; Button("任务中心") { show(.tasks) }; Button("连接设置") { show(.connections) } }
+                HStack {
+                    Button("立即刷新") { Task { await store.refresh(force: true); await store.refreshControl() } }.disabled(store.refreshing || store.controlRefreshing)
+                    SettingsLink { Text("设置…") }
+                    Spacer()
+                    Button("退出") { store.stopMonitoring(); NSApp.terminate(nil) }
+                }
+            }.padding(18).frame(width: 380)
+        }
+    }
+    private func fresh(at date: Date) -> Int { store.config.nodes.filter { store.readings[$0.id]?.health(at: date) == .fresh }.count }
+    private func show(_ page: AppPage) {
+        store.page = page.rawValue; openWindow(id: "management")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+struct SparkMenuBarLabel: View {
+    @EnvironmentObject var store: AppStore
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 10)) { context in
+            let fresh = store.config.nodes.filter { store.readings[$0.id]?.health(at: context.date) == .fresh }.count
+            Label("Spark \(fresh)/\(store.config.nodes.count)", systemImage: "server.rack")
+                .accessibilityLabel("Spark资源采样新鲜\(fresh)台，共登记\(store.config.nodes.count)台")
+        }
+    }
+}
+
+struct SparkSettingsView: View {
+    @AppStorage("appearance") private var appearance = AppAppearance.system.rawValue
+    @AppStorage("menuBarEnabled") private var menuBarEnabled = true
+    var body: some View {
+        Form {
+            Section("外观与入口") {
+                Picker("应用外观", selection: $appearance) { ForEach(AppAppearance.allCases, id: \.rawValue) { option in Text(option.title).tag(option.rawValue) } }
+                Toggle("显示菜单栏摘要", isOn: $menuBarEnabled)
+            }
+            Section("窗口与监控") {
+                Text("关闭管理窗口后，应用继续运行并采样，可从菜单栏重新打开。退出应用停止本机监控，已受理的远端任务继续由协调服务处理。")
+                Text("快捷键：⌘R刷新，⌘1至⌘8切换页面，⌘,打开设置，⌘Q退出。").font(.caption).foregroundStyle(.secondary)
+            }
+            Section("应用信息") {
+                Text("版本 " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知") + " · 构建 " + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "未知"))
+            }
+        }.formStyle(.grouped).padding(16).frame(width: 520, height: 360)
+            .preferredColorScheme(AppAppearance(rawValue: appearance)?.scheme)
+    }
+}

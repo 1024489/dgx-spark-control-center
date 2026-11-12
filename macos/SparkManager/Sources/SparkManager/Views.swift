@@ -15,26 +15,18 @@ private func gib(_ value: Double?) -> String { number(value.map { $0 / 1_073_741
 
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
-    @ViewState private var page = "运行总览"
+    private var page: String { store.page }
     @ViewState private var showEditor = false
     @ViewState private var editingNode: NodeConnection?
     @ViewState private var removingNode: NodeConnection?
     @ViewState private var showSSHImport = false
     @ViewState private var inspectingNode: NodeConnection?
     @ViewState private var deviceGroup = DeviceGroupFilter.all
-    let timer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $page) {
-                Label("运行总览", systemImage: "square.grid.2x2").tag("运行总览")
-                Label("设备资源", systemImage: "desktopcomputer").tag("设备资源")
-                Label("模型资产", systemImage: "cube.transparent").tag("模型资产")
-                Label("服务目录", systemImage: "square.stack.3d.up").tag("服务目录")
-                Label("运行模式", systemImage: "rectangle.3.group").tag("运行模式")
-                Label("任务中心", systemImage: "checklist").tag("任务中心")
-                Label("API用量", systemImage: "chart.bar.xaxis").tag("API用量")
-                Label("连接设置", systemImage: "network").tag("连接设置")
+            List(selection: $store.page) {
+                ForEach(AppPage.allCases) { item in Label(item.rawValue, systemImage: item.symbol).tag(item.rawValue) }
                 Section("开发进度") { Label("完整管控模块开发中", systemImage: "hammer").foregroundStyle(.secondary) }
             }
             .navigationTitle("Spark 管理中心")
@@ -46,7 +38,7 @@ struct ContentView: View {
                         VStack(alignment: .leading) { Text(page).font(.largeTitle.bold()); Text("设备状态来自 SSH 实时采样；未接入的管控能力持续开发。").foregroundStyle(.secondary) }
                         Spacer()
                         if store.refreshing { ProgressView().controlSize(.small) }
-                        Button { Task { await store.refresh(); await store.refreshControl(); if page == "模型资产" { await store.refreshInventory() } } } label: { Label("刷新", systemImage: "arrow.clockwise") }.disabled(store.refreshing || store.controlRefreshing || store.inventoryRefreshing)
+                        Button { Task { await store.refresh(force: true); await store.refreshControl(); if page == "模型资产" { await store.refreshInventory() } } } label: { Label("刷新", systemImage: "arrow.clockwise") }.disabled(store.refreshing || store.controlRefreshing || store.inventoryRefreshing)
                     }
                     if let message = store.message { Text(message).foregroundStyle(.orange).textSelection(.enabled) }
                     SubmissionRecoveryView().environmentObject(store)
@@ -78,22 +70,20 @@ struct ContentView: View {
         } message: { node in
             Text("仅移除这台Mac保存的“" + node.label + "”连接；设备上的模型和服务继续运行。若移除的是当前协调节点，需要重新选择协调连接。")
         }
-        .task { await store.refresh(); await store.refreshControl() }
-        .onReceive(timer) { _ in Task { await store.refresh(); await store.refreshControl() } }
     }
 
     var overview: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 16) {
                 summary("登记设备", "\(store.config.nodes.count)", "server.rack")
-                summary("本轮采样成功", "\(store.readings.values.filter { $0.error == nil && $0.sample != nil }.count)", "waveform.path.ecg")
+                summary("采样新鲜", "\(store.config.nodes.filter { store.readings[$0.id]?.health(at: Date()) == .fresh }.count)", "waveform.path.ecg")
                 summary("管理服务", store.capabilities == nil ? "未连接" : "配置与诊断", "lock.shield")
             }
             if store.config.nodes.isEmpty {
                 ContentUnavailableView { Label("添加你的 Spark", systemImage: "network") } description: { Text("导入现有只读连接配置，或添加设备。连接密钥继续由系统 SSH 管理。") } actions: { Button("导入连接配置") { store.importConfig() } }
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 350), spacing: 18)], spacing: 18) {
-                ForEach(store.config.nodes) { node in NodeCard(node: node, reading: store.readings[node.id]) }
+                ForEach(store.config.nodes) { node in NodeCard(node: node, reading: store.readings[node.id], sampling: store.samplingStates[node.id]) }
             }
         }
     }
@@ -145,12 +135,21 @@ struct ContentView: View {
 struct NodeCard: View {
     let node: NodeConnection
     let reading: NodeReading?
-    var health: SampleHealth { SampleHealth.classify(online: reading?.sample?.online == true && reading?.error == nil, sampledAt: reading?.receivedAt?.timeIntervalSince1970, now: Date().timeIntervalSince1970) }
+    var sampling: SamplingState?
+    var health: SampleHealth { reading?.health(at: Date()) ?? .unknown }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack { Label(node.label, systemImage: "desktopcomputer").font(.title3.bold()); Spacer(); Text(reading == nil ? "等待采样" : health.rawValue).font(.caption.bold()).foregroundStyle(health == .fresh ? .green : .orange) }
             if let group = node.group { Text(group).font(.caption).foregroundStyle(.secondary) }
-            if let error = reading?.error { Text(error).font(.callout).foregroundStyle(.orange) }
+            if let error = reading?.error { Text("上次采样：" + error).font(.callout).foregroundStyle(.orange) }
+            if sampling?.inFlight == true { Text("正在进行只读采样…").font(.caption).foregroundStyle(.secondary) }
+            else if let sampling, sampling.failures > 0 {
+                let next = Date().addingTimeInterval(max(0, sampling.nextAttemptUptime-ProcessInfo.processInfo.systemUptime))
+                Text("连续失败\(sampling.failures)次 · 最早重试 " + next.formatted(date: .omitted, time: .standard)).font(.caption).foregroundStyle(.secondary)
+            }
+            if reading?.error == nil, health == .stale || health == .unknown, reading != nil {
+                Text("采样时间缺失、过期或与本机时钟不一致；以下为上次收到的数据。").font(.caption).foregroundStyle(.orange)
+            }
             if let s = reading?.sample {
                 Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 15) {
                     GridRow { metric("CPU", number(reading?.cpuPercent, suffix: "%")); metric("GPU", number(s.resources.gpu?.utilizationPercent, suffix: "%")) }
@@ -184,7 +183,7 @@ struct NodeCard: View {
                 }
                 ForEach(s.resources.errors.keys.sorted(), id: \.self) { key in Text(s.resources.errors[key] ?? "").font(.caption).foregroundStyle(.orange) }
             }
-            if let time = reading?.receivedAt { Text("最后成功采样 \(time.formatted(date: .omitted, time: .standard))").font(.caption).foregroundStyle(.secondary) }
+            if let time = reading?.receivedAt { Text("最后收到采样 \(time.formatted(date: .omitted, time: .standard))").font(.caption).foregroundStyle(.secondary) }
             else { Text("尚无成功采样").font(.caption).foregroundStyle(.secondary) }
         }
         .frame(maxWidth: .infinity, alignment: .leading).padding(22)

@@ -172,15 +172,15 @@ struct HostFingerprintView: View {
 
     @MainActor private func load() async {
         guard !loading, current else { return }
-        let request = session; loading = true; report = nil; receivedAt = nil; error = nil
+        let request = session, target = node; loading = true; report = nil; receivedAt = nil; error = nil
         defer { loading = false }
         do {
             let value = try await Task.detached(priority: .userInitiated) {
                 let home = FileManager.default.homeDirectoryForCurrentUser
-                let source = self.node.sshConfigFile.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? home.appendingPathComponent(".ssh/config")
-                let system = self.node.sshConfigFile == nil ? URL(fileURLWithPath: "/etc/ssh/ssh_config") : nil
+                let source = target.sshConfigFile.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? home.appendingPathComponent(".ssh/config")
+                let system = target.sshConfigFile == nil ? URL(fileURLWithPath: "/etc/ssh/ssh_config") : nil
                 let config = try SSHConfiguration.read(source, systemDefaults: system)
-                let result = try KnownHostInspector.inspect(config.hostKeyLookup(for: self.node))
+                let result = try KnownHostInspector.inspect(config.hostKeyLookup(for: target))
                 try config.validateUnchanged()
                 return result
             }.value
