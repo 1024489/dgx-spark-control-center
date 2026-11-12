@@ -462,6 +462,13 @@ if CommandLine.arguments.contains("--inventory-live") || CommandLine.arguments.c
     dispatchMain()
 }
 
+if CommandLine.arguments.contains("--usage-fixture") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count >= 4 else { fatalError("请指定独立查询JSON、CSV及私有输出目录") }
+    try verifyNativeUsageFixture(jsonURL: URL(fileURLWithPath: paths[1]), csvURL: URL(fileURLWithPath: paths[2]), destination: URL(fileURLWithPath: paths[3]))
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--weights-live") || CommandLine.arguments.contains("--weight-submit-live") || CommandLine.arguments.contains("--weight-recover-live") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count >= 2 else { fatalError("请指定连接 JSON 路径") }

@@ -17,6 +17,8 @@ struct APIUsageView: View {
     @UsageViewState private var records: [UsageRecord] = []
     @UsageViewState private var nextOffset: Int?
     @UsageViewState private var actor: String?
+    @UsageViewState private var origin: NodeConnection?
+    @UsageViewState private var originGeneration: UUID?
     @UsageViewState private var receivedAt: Date?
     @UsageViewState private var loading = false
     @UsageViewState private var error: String?
@@ -92,6 +94,10 @@ struct APIUsageView: View {
                 if let scope = value.source.scope { Text(scope).font(.caption).foregroundStyle(.secondary) }
                 if let note = value.source.retentionNote { Text(note).font(.caption).foregroundStyle(.secondary) }
                 if let warning = value.source.collectionWarning { Text(warning).font(.caption).foregroundStyle(.orange) }
+                if let collector = value.source.collector {
+                    Text("Token采集：" + (collector.alive == true ? "在线" : collector.alive == false ? "未运行" : "未知") + " · 排队 " + count(collector.queued) + " · 已报告丢弃 " + count(collector.dropped))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 ForEach(value.source.errors ?? [], id: \.self) { Text($0).font(.caption).foregroundStyle(.orange) }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -141,7 +147,7 @@ struct APIUsageView: View {
         }.frame(height: 320)
     }
 
-    private func clear() { snapshot = nil; records = []; nextOffset = nil; actor = nil; receivedAt = nil; error = nil; exportedURL = nil }
+    private func clear() { snapshot = nil; records = []; nextOffset = nil; actor = nil; origin = nil; originGeneration = nil; receivedAt = nil; error = nil; exportedURL = nil }
     private func count(_ value: Int?) -> String { value.map { $0.formatted() } ?? "未知" }
     private func milliseconds(_ value: Double?) -> String { value.map { $0.formatted(.number.precision(.fractionLength(1))) + " ms" } ?? "未知" }
     private func sourceLabel(_ value: String) -> String { ["ok": "可读取", "partial": "部分可读取", "unavailable": "不可达或未通过核对", "not_configured": "未登记"][value] ?? "未知" }
@@ -151,6 +157,7 @@ struct APIUsageView: View {
         guard generation == store.controlGeneration, try store.management().node == node else { throw ValidationError("管理连接已变化，请重新查询") }
     }
     private func capabilities(_ client: ManagementClient, generation: UUID, identity: String? = nil) async throws -> String {
+        try context(generation, client.node)
         let value: ControllerCapabilities = try await client.call("system.capabilities")
         try context(generation, client.node)
         guard value.usageQuery == true, identity == nil || identity == value.identity else { throw ValidationError("用量能力或认证身份变化，请重新查询") }
@@ -166,15 +173,14 @@ struct APIUsageView: View {
             let value: UsageSnapshot = try await client.call("usage.query", requested.parameters)
             try context(generation, client.node); guard requested == filter else { throw ValidationError("筛选已变化") }
             try value.validate(expected: requested)
-            snapshot = value; records = value.recent; nextOffset = value.nextOffset; actor = identity; receivedAt = Date()
+            snapshot = value; records = value.recent; nextOffset = value.nextOffset; actor = identity; origin = client.node; originGeneration = generation; receivedAt = Date()
         } catch { if generation == store.controlGeneration { self.error = error.localizedDescription } }
     }
     private func more(_ snapshot: UsageSnapshot) async {
-        guard !loading, fresh, let offset = nextOffset, let actor else { return }
-        let generation = store.controlGeneration
+        guard !loading, fresh, let offset = nextOffset, let actor, let origin, let generation = originGeneration else { return }
         loading = true; defer { loading = false }
         do {
-            let client = try store.management(); _ = try await capabilities(client, generation: generation, identity: actor)
+            let client = ManagementClient(node: origin); _ = try await capabilities(client, generation: generation, identity: actor)
             let page: UsagePage = try await client.call("usage.page", ["query_id": .string(snapshot.queryId), "offset": .int(offset), "limit": .int(100)])
             try context(generation, client.node); guard self.snapshot?.queryId == snapshot.queryId else { throw ValidationError("统计快照已变化") }
             try page.validate(snapshot: snapshot, offset: offset, existingIDs: Set(records.map(\.id)))
@@ -182,14 +188,13 @@ struct APIUsageView: View {
         } catch { if generation == store.controlGeneration { self.error = error.localizedDescription } }
     }
     private func export(_ snapshot: UsageSnapshot) async {
-        guard !loading, fresh, snapshot.canExport, let actor else { return }
+        guard !loading, fresh, snapshot.canExport, let actor, let origin, let generation = originGeneration else { return }
         let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
         panel.prompt = "选择导出位置"; panel.message = "将生成新文件夹，包含 requests.csv 与 coverage.json 覆盖说明。"
         guard panel.runModal() == .OK, let directory = panel.url else { return }
-        let generation = store.controlGeneration
         loading = true; defer { loading = false }
         do {
-            let client = try store.management(); _ = try await capabilities(client, generation: generation, identity: actor)
+            let client = ManagementClient(node: origin); _ = try await capabilities(client, generation: generation, identity: actor)
             var result = try UsageExport(snapshot: snapshot)
             repeat {
                 let page: UsageCSVPage = try await client.call("usage.csv", ["query_id": .string(snapshot.queryId), "offset": .int(result.rowCount), "limit": .int(100)])
