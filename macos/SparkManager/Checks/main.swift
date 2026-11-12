@@ -394,7 +394,7 @@ if CommandLine.arguments.contains("--live") {
             do {
                 let s = try await ReadOnlySampler.sample(node: node, program: program)
                 expect(s.online && (s.memory.total ?? 0) > 0, "真实设备内存采样")
-                print("\(node.label)：资源采样通过；\(s.services.filter(\.healthy).count)/\(s.services.count) 个已配置 GET 探针通过")
+                print(node.label + "：" + ConnectionDiagnostic(sample: s, probes: node.probes).message)
             } catch { failures += 1; print("\(node.label)：\(error.localizedDescription)") }
         }
         exit(failures == 0 ? 0 : 1)

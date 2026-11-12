@@ -90,6 +90,43 @@ public struct SubmissionJournal {
         try submission.validate(); return submission
     }
 
+    private var connectionURL: URL { directory.appendingPathComponent("connections.local.json") }
+
+    private func loadConnectionsUnlocked() throws -> ConnectionConfig? {
+        var info = stat()
+        if lstat(connectionURL.path, &info) != 0 {
+            if errno == ENOENT { return nil }
+            throw ValidationError("连接配置无法读取")
+        }
+        guard (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+              info.st_nlink == 1, info.st_size > 0, info.st_size <= 1_048_576 else { throw ValidationError("连接配置身份、权限或大小无效") }
+        return try ConnectionConfig.decode(Data(contentsOf: connectionURL))
+    }
+
+    public func loadConnections() throws -> ConnectionConfig? { try withLock { try loadConnectionsUnlocked() } }
+
+    public func updateConnections(_ proposed: ConnectionConfig, replacing expected: ConnectionConfig) throws {
+        let encoded = try proposed.encoded()
+        guard encoded.count <= 1_048_576 else { throw ValidationError("连接配置超过大小上限") }
+        try withLock {
+            let pending = try loadUnlocked()
+            try proposed.validate(preserving: pending?.controller)
+            let actual = try loadConnectionsUnlocked()
+            if actual == proposed {
+                try syncFile(connectionURL); try syncDirectory()
+                return
+            }
+            guard (actual ?? ConnectionConfig()) == expected else { throw ValidationError("本机连接登记已被其他窗口修改，请重新载入后再编辑") }
+            let temporary = directory.appendingPathComponent("connections-" + UUID().uuidString + ".tmp")
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try encoded.write(to: temporary, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+            try syncFile(temporary)
+            guard rename(temporary.path, connectionURL.path) == 0 else { throw ValidationError("连接配置原子保存未确认") }
+            try syncDirectory()
+        }
+    }
+
     private func syncDirectory() throws {
         let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY)
         guard descriptor >= 0 else { throw ValidationError("提交记录目录无法同步") }
@@ -139,6 +176,7 @@ public struct SubmissionJournal {
                 try syncFile(fileURL); try syncDirectory()
                 return
             }
+            if let config = try loadConnectionsUnlocked() { try config.validate(preserving: submission.controller) }
             let temporary = directory.appendingPathComponent("pending-mode-" + UUID().uuidString + ".tmp")
             defer { try? FileManager.default.removeItem(at: temporary) }
             try encoded.write(to: temporary, options: .atomic)

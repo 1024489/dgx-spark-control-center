@@ -47,7 +47,7 @@ public struct NodeConnection: Codable, Hashable, Identifiable {
     }
 }
 
-public struct ConnectionConfig: Codable {
+public struct ConnectionConfig: Codable, Equatable {
     public var version: Int
     public var nodes: [NodeConnection]
     public var controllerNodeId: String?
@@ -113,6 +113,35 @@ public struct ConnectionConfig: Codable {
         if updated.controllerNodeId == id { updated.controllerNodeId = nil }
         updated.version = 2
         return updated
+    }
+}
+
+public struct ConnectionDiagnostic {
+    public let sshConfirmed: Bool
+    public let resourceErrors: [String: String]
+    public let healthyProbeCount: Int
+    public let requestedProbeCount: Int
+    public let probeReportMatches: Bool
+    public var hasWarnings: Bool { !sshConfirmed || !resourceErrors.isEmpty || !probeReportMatches || healthyProbeCount != requestedProbeCount }
+
+    public init(sample: DeviceSample, probes: [Probe]) {
+        sshConfirmed = sample.online
+        resourceErrors = sample.resources.errors
+        requestedProbeCount = probes.count
+        probeReportMatches = sample.services.map(\.name) == probes.map(\.name)
+        healthyProbeCount = probeReportMatches ? sample.services.filter(\.healthy).count : 0
+    }
+
+    public var message: String {
+        var parts = [sshConfirmed ? "SSH主机校验与只读探针响应通过。" : "只读响应未确认设备在线。"]
+        if !resourceErrors.isEmpty {
+            let names = ["system": "CPU/内存", "disk": "磁盘", "gpu": "GPU", "network": "网络"]
+            parts.append("部分采样未完成：" + resourceErrors.keys.sorted().map { (names[$0] ?? $0) + "：" + resourceErrors[$0]! }.joined(separator: "；") + "。")
+        }
+        if !probeReportMatches { parts.append("业务探针回报与当前配置不一致，请重新核对。") }
+        else if requestedProbeCount == 0 { parts.append("未配置业务探针。") }
+        else { parts.append("业务探针通过 \(healthyProbeCount)/\(requestedProbeCount)。") }
+        return parts.joined()
     }
 }
 
