@@ -27,12 +27,13 @@ class ReleaseBundleTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command,0,'{}','')
             with patch('sys.argv',['deploy','--config',str(config),'--node','head']),patch.object(deploy.subprocess,'run',side_effect=run),contextlib.redirect_stdout(io.StringIO()):
                 deploy.main()
-            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.13.1')
+            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.14.0')
             self.assertIn('controller/file_checks.py',bundle['files'])
             self.assertIn('controller/usage_source.py',bundle['files']); self.assertIn('core/usage.py',bundle['files'])
             self.assertIn('controller/recipe_assessments.py',bundle['files']); self.assertIn('core/recipe_platform.py',bundle['files'])
+            self.assertIn('controller/recipe_runtime.py',bundle['files']); self.assertIn('controller/runtime_transport.py',bundle['files'])
             encoded=json.dumps(bundle['files'],ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
             self.assertEqual(bundle['digest'],hashlib.sha256(encoded).hexdigest())
 
     def test_development_fallback_version_matches_release(self):
-        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.13.1')
+        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.14.0')
