@@ -141,8 +141,10 @@ def asset(item, expected, registration):
     image = config.get('Image')
     if not isinstance(image, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./:-]{0,511}(?:@sha256:[0-9a-f]{64})?', image): image = None
     running = item['State'].get('Running'); restarts = item.get('RestartCount')
+    verified = matches(item, expected)
     return {'registration': registration, 'exists': True, 'state': 'running' if running is True else 'stopped' if running is False else 'unknown',
-        'identity_matches': matches(item, expected), 'container_id': item['Id'], 'image_id': item['Image'], 'image_ref': image,
+        'identity_matches': verified, 'container_id': item['Id'], 'image_id': item['Image'], 'image_ref': image,
+        'container_config_sha256': expected.get('config_sha256') if verified else None,
         'parameters': values, 'source_model_path': selected[2] if selected else None, 'model_mount': selected[1] if selected else None,
         'restart_count': restarts if type(restarts) is int and restarts >= 0 else None, 'error': None}
 
