@@ -227,7 +227,7 @@ def transition_writers(config, control, legacy_root, expected_owner, owner, invo
             raise ValueError('协调端实际控制配置未关闭或身份不匹配')
         return status
     with legacy_switch_lock(legacy_root) as legacy_sources:
-        current = mac_guard.verify(legacy_root, control['generation'])
+        current = mac_guard.resume_owner_update(legacy_root, control['generation'], ('handoff', owner))
         if current['owner'] not in (expected_owner, owner, 'handoff'): raise ValueError('Mac入口与本次交接阶段不匹配')
         # 节点交接或回执失败后仍保留禁写，只有全部确认归还才解除。
         mac_guard.set_owner(legacy_root, control['generation'], 'handoff')

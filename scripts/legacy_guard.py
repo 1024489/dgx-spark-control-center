@@ -150,6 +150,19 @@ def set_owner(root, generation, owner):
     return verify(root, generation)
 
 
+def resume_owner_update(root, generation, allowed_targets):
+    """调用方持有旧切换锁；只完成本阶段已保存的归属意图。"""
+    root = Path(root); ensure_quiet(root); verify(root, generation, owner_update=True)
+    path = root / INTENT; temporary = path.with_name(path.name + '.next')
+    candidate = temporary if temporary.exists() or temporary.is_symlink() else path
+    if candidate.exists() or candidate.is_symlink():
+        value = load_intent(candidate, generation)
+        if candidate == temporary or value['phase'] == 'changing':
+            if value['after']['owner'] not in allowed_targets: raise ValueError('请先继续原Mac归属更新阶段')
+            return set_owner(root, generation, value['after']['owner'])
+    return verify(root, generation)
+
+
 def guarded_source(source, name):
     tree = ast.parse(source); lines = source.splitlines(keepends=True)
     if 'spark_manager_guard' in source: raise ValueError('已有未知Mac保护入口')
