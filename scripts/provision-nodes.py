@@ -1,14 +1,25 @@
 """通过 Mac 已认证的 SSH 连接引导受限节点；控制安装保持关闭，不复制现有私钥。"""
 import argparse
+import ast
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shlex
 import subprocess
+import stat
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CONTROL_FILES = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')
+
+
+def control_source():
+    files = {name: (ROOT / name).read_text() for name in CONTROL_FILES}
+    return files, hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
 def ssh_arguments(node):
@@ -122,8 +133,7 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
             raise ValueError('控制发现的身份、角色或关闭状态未通过')
         discovered[node['id']] = value
     if discover_only: return {'stage': 'discovered', 'control_enabled': False, 'discoveries': discovered, 'preflight': before}
-    files = {name: (ROOT / name).read_text() for name in ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')}
-    digest = hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    files, digest = control_source()
     installed = {}
     for node in nodes:
         bundle = {'version': '0.5.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
@@ -145,13 +155,67 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
             'installed': installed, 'authorizations': authorizations, 'control': control, 'before': before, 'after': after}
 
 
+@contextmanager
+def legacy_switch_lock(root):
+    root = Path(root)
+    if root.is_symlink(): raise ValueError('旧工具目录不能为符号链接')
+    root = root.resolve(); runtime = root / 'runtime'; sources = {}
+    for name in ('spark_modes.py', 'fleet_control.py'):
+        path = root / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.geteuid(): raise ValueError('旧控制器源码身份未通过')
+        sources[name] = path.read_bytes()
+    try: tree = ast.parse(sources['spark_modes.py'])
+    except SyntaxError as exc: raise ValueError('旧控制器源码无法识别') from exc
+    assignments = {node.targets[0].id: node.value for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)}
+    for name, expression in (('ROOT', 'Path(__file__).resolve().parent'), ('RUNTIME', "ROOT / 'runtime'"), ('LOCK', "RUNTIME / 'switch.lock'")):
+        if name not in assignments or ast.dump(assignments[name]) != ast.dump(ast.parse(expression, mode='eval').body): raise ValueError('旧控制器锁布局不受支持')
+    if runtime.is_symlink() or runtime.stat().st_uid != os.geteuid() or runtime.stat().st_mode & 0o077: raise ValueError('旧运行目录必须私有且归当前账号所有')
+    path = runtime / 'switch.lock'; descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1: raise ValueError('旧切换锁身份无效')
+        try: fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc: raise ValueError('旧驾驶舱仍有模式或维护操作，拒绝保护准备') from exc
+        state = runtime / 'state.json'
+        if state.exists():
+            if state.is_symlink(): raise ValueError('旧操作记录不能为符号链接')
+            value = json.loads(state.read_text()); pending = value.get('power_pending_until', 0)
+            if value.get('status') not in ('completed', 'paused', 'rolled_back') or type(pending) not in (int, float) or not 0 <= pending <= time.time(): raise ValueError('旧操作未完成、待核查或仍有电源安排')
+        yield {name: hashlib.sha256(source).hexdigest() for name, source in sources.items()}
+        current = path.lstat()
+        if path.is_symlink() or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino): raise ValueError('旧切换锁发生外部替换')
+    finally: os.close(descriptor)
+
+
+def prepare_writers(config, control, legacy_root, invoke=remote, restore=False):
+    with legacy_switch_lock(legacy_root) as legacy_sources:
+        before = provision_controls(config, control, invoke, discover_only=True)
+        _, digest = control_source(); receipts = {}
+        for node in config['nodes']:
+            if node['id'] not in control['roles'].values(): continue
+            action = 'restore_writer' if restore else 'prepare_writer'
+            request = {'action': action, 'node_id': node['id'], 'generation': control['generation']}
+            if not restore: request['component_digest'] = digest
+            receipt = invoke(node, request)
+            if receipt.get('node_id') != node['id'] or receipt.get('generation') != control['generation'] or receipt.get('restored' if restore else 'prepared') is not True or (not restore and receipt.get('owner') != 'legacy'):
+                raise ValueError('旧入口保护准备或撤销结果未确认：' + node['id'])
+            receipts[node['id']] = receipt
+        after = provision_controls(config, control, invoke, discover_only=True)
+    return {'stage': 'writers-restored' if restore else 'writers-prepared', 'nodes': list(receipts), 'control_enabled': False,
+            'owner': 'legacy', 'legacy_sources': legacy_sources, 'receipts': receipts, 'before': before, 'discoveries': after['discoveries']}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--receipt', type=Path, required=True)
     parser.add_argument('--discover-only', action='store_true')
     parser.add_argument('--control-config', type=Path, help='显式安装关闭状态的独立控制组件；不启用模型管控')
+    parser.add_argument('--writer-operation', choices=('prepare', 'restore'), help='在旧工具切换锁内准备或撤销固定入口保护，不交接控制权')
+    parser.add_argument('--legacy-root', type=Path, help='原Mac运行模式工具目录')
     args = parser.parse_args()
+    if args.writer_operation and (not args.control_config or not args.legacy_root or args.discover_only): raise ValueError('保护准备/撤销需要控制配置和旧工具目录，且不能同时只读发现')
+    if args.legacy_root and not args.writer_operation: raise ValueError('旧工具目录仅用于保护准备/撤销')
     if args.config.is_symlink() or args.config.stat().st_uid != os.geteuid() or args.config.stat().st_mode & 0o077:
         raise ValueError('引导配置须归当前账号所有且权限为 0600')
     if args.receipt.is_symlink(): raise ValueError('回执路径不能为符号链接')
@@ -159,14 +223,15 @@ def main():
     if args.control_config:
         if args.control_config.is_symlink() or args.control_config.stat().st_uid != os.geteuid() or args.control_config.stat().st_mode & 0o077:
             raise ValueError('控制引导配置须归当前账号所有且权限为 0600')
-        receipt = provision_controls(config, json.loads(args.control_config.read_text()), discover_only=args.discover_only)
+        control = json.loads(args.control_config.read_text())
+        receipt = prepare_writers(config, control, args.legacy_root, restore=args.writer_operation == 'restore') if args.writer_operation else provision_controls(config, control, discover_only=args.discover_only)
     else:
         receipt = provision(config, discover_only=args.discover_only)
     args.receipt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(args.receipt, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
         json.dump(receipt, stream, ensure_ascii=False, indent=2)
     args.receipt.chmod(0o600)
-    stage = 'discovered' if args.discover_only else ('controls-provisioned-disabled' if args.control_config else 'provisioned')
+    stage = receipt.get('stage', 'discovered' if args.discover_only else ('controls-provisioned-disabled' if args.control_config else 'provisioned'))
     print(json.dumps({'stage': stage, 'nodes': len(receipt['discoveries']), 'receipt': str(args.receipt)}, ensure_ascii=False))
 
 
