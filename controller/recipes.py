@@ -6,6 +6,7 @@ import time
 import uuid
 
 from core.database import canonical
+from core.runtime_requirements import dependency_requirements
 from .store import TaskStore
 
 SCHEMA = '''
@@ -41,13 +42,16 @@ def validate_document(document, source, policy):
     overrides = document['overrides']
     if not isinstance(overrides, dict) or not set(overrides) <= set(source['members']): raise ValueError('配方覆盖参数包含未登记参与节点')
     for values in overrides.values():
-        fields(values, (), ('max_model_len', 'gpu_memory_utilization'))
+        fields(values, (), ('max_model_len', 'gpu_memory_utilization', 'distributed_executor_backend'))
+        if 'distributed_executor_backend' in values and values['distributed_executor_backend'] not in ('uni','mp','ray'):
+            raise ValueError('配方执行后端无效')
         if 'max_model_len' in values and (type(values['max_model_len']) is not int or not 1 <= values['max_model_len'] <= 100000000):
             raise ValueError('配方上下文参数无效')
         if 'gpu_memory_utilization' in values:
             value = values['gpu_memory_utilization']
             if type(value) not in (int, float) or not 0 < value <= 1 or not math.isfinite(value): raise ValueError('配方内存比例无效')
     if policy['protected'] and any(overrides.values()): raise ValueError('受保护服务不能通过配方覆盖运行参数')
+    dependency_requirements({node:dict(member['parameters'],**overrides.get(node,{})) for node,member in source['members'].items()})
 
 
 class RecipeStore(TaskStore):
