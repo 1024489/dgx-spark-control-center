@@ -32,6 +32,16 @@ func registryChecks() throws {
         return try RegistryDraft(snapshot: snapshot(value))
     }
     rejects("不能精确表示的大整数预算不可由表单静默取整") { _ = try changedNode(["reserved_memory_gib": .int(9_007_199_254_740_993)]) }
+    let oversizedJSON = String(decoding: encoded, as: UTF8.self).replacingOccurrences(of: "\"reserved_memory_gib\":4", with: "\"reserved_memory_gib\":9223372036854775809")
+    rejects("真实JSON超Int范围整数不能经Double回退后静默保存") {
+        let value: RegistrySnapshot = try RPCCodec.decode(Data(oversizedJSON.utf8), requestID: "r")
+        _ = try RegistryDraft(snapshot: value)
+    }
+    let decimal = try RegistryDraft.parseBudget("0.60")
+    expect(decimal == 0.6, "预算表单保留等价小数输入")
+    for text in ["9007199254740993", "1e30", "nan", "-1"] {
+        rejects("预算表单不接受会取整或超出可表示范围的输入") { _ = try RegistryDraft.parseBudget(text) }
+    }
     for fields in [["future": RPCValue.bool(true)], ["role": .string("other")], ["reserved_memory_gib": .int(-1)]] {
         rejects("目录节点未知字段角色或非法预留不能静默保存") { _ = try changedNode(fields) }
     }
