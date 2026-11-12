@@ -18,7 +18,7 @@ class ModeExecutor:
             initial = self.adapter.snapshot()
             plan = plan_mode(target, initial)
         except Exception as exc:
-            self.tasks.transition(task_id, 'failed', '变更前检查未通过：' + str(exc))
+            self.tasks.fail_if_queued(task_id, '变更前检查未通过：' + str(exc))
             return self.tasks.get(task_id)
         # 当前使用全局入口锁；具体业务入口完成登记后可按实际依赖细化。
         self.tasks.claim(task_id, plan['lock_resources'] + ['entry:managed'])
@@ -36,7 +36,10 @@ class ModeExecutor:
             self.tasks.transition(task_id, 'waiting_drain', '检查通过，暂停新增请求并等待排空')
             gate_attempted = True
             self.adapter.drain(locked_plan)
-            self.tasks.transition(task_id, 'running', '任务已排空，按依赖执行变更')
+            if not self.tasks.begin_running(task_id):
+                self.adapter.reopen()
+                self.tasks.finish_cancel(task_id)
+                return self.tasks.get(task_id)
             for step in locked_plan['steps']:
                 self.adapter.apply(step)
             self.tasks.transition(task_id, 'verifying', '核对目标服务实际状态')
@@ -65,6 +68,8 @@ class ModeExecutor:
             restore['desired'] = original
             # 回执丢失不能证明动作没执行，重新采样后只补偿实际差异。
             plan = plan_mode(restore, self.adapter.snapshot())
+            # reopen 可能部分放行后失败；补偿前重新关闭入口并确认排空。
+            self.adapter.drain(plan)
             for step in plan['steps']:
                 self.adapter.apply(step)
             if not self.adapter.verify(original):

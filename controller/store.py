@@ -14,11 +14,12 @@ CREATE TABLE IF NOT EXISTS task_events(task_id TEXT NOT NULL REFERENCES tasks(id
 CREATE TABLE IF NOT EXISTS resource_locks(resource TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id));
 CREATE TABLE IF NOT EXISTS task_checkpoints(task_id TEXT NOT NULL REFERENCES tasks(id),name TEXT NOT NULL,
  payload TEXT NOT NULL,PRIMARY KEY(task_id,name));
+CREATE TABLE IF NOT EXISTS cancel_requests(task_id TEXT PRIMARY KEY REFERENCES tasks(id),at REAL NOT NULL);
 '''
 TRANSITIONS = {
     'queued': {'cancelled', 'failed'},
     'checking': {'running', 'waiting_drain', 'cancelled', 'failed', 'needs_attention'},
-    'waiting_drain': {'running', 'cancelled', 'failed', 'needs_attention'},
+    'waiting_drain': {'running', 'failed', 'needs_attention'},
     'running': {'verifying', 'rolling_back', 'needs_attention'},
     'verifying': {'succeeded', 'rolling_back', 'needs_attention'},
     'rolling_back': {'rolled_back', 'needs_attention'},
@@ -113,3 +114,45 @@ class TaskStore(Database):
         with self.connect() as db:
             return {row['name']: json.loads(row['payload']) for row in
                     db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?', (task_id,))}
+
+    def fail_if_queued(self, task_id, message):
+        with self.connect(write=True) as db:
+            if db.execute("UPDATE tasks SET status='failed' WHERE id=? AND status='queued'", (task_id,)).rowcount:
+                self._event(db, task_id, 'failed', message)
+                return True
+            return False
+
+    def request_cancel(self, task_id):
+        with self.connect(write=True) as db:
+            row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None or row['status'] not in ('queued', 'checking', 'waiting_drain'):
+                raise ValueError('当前阶段不能取消')
+            if row['status'] == 'queued':
+                db.execute("UPDATE tasks SET status='cancelled' WHERE id=?", (task_id,))
+                self._event(db, task_id, 'cancelled', '执行前取消')
+            else:
+                db.execute('INSERT OR IGNORE INTO cancel_requests VALUES (?,?)', (task_id, time.time()))
+                self._event(db, task_id, row['status'], '已请求取消，等待入口恢复后完成')
+
+    def begin_running(self, task_id):
+        with self.connect(write=True) as db:
+            row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None or row['status'] != 'waiting_drain':
+                raise ValueError('任务不在排空阶段')
+            if db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?', (task_id,)).fetchone():
+                return False
+            db.execute("UPDATE tasks SET status='running' WHERE id=?", (task_id,))
+            self._event(db, task_id, 'running', '任务已排空，按依赖执行变更')
+            return True
+
+    def finish_cancel(self, task_id):
+        """仅由持锁执行器在入口恢复成功的安全点调用。"""
+        with self.connect(write=True) as db:
+            row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None or row['status'] not in ('checking', 'waiting_drain'):
+                raise ValueError('任务不能完成取消')
+            if not db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?', (task_id,)).fetchone():
+                raise ValueError('任务没有取消请求')
+            db.execute("UPDATE tasks SET status='cancelled' WHERE id=?", (task_id,))
+            db.execute('DELETE FROM resource_locks WHERE task_id=?', (task_id,))
+            self._event(db, task_id, 'cancelled', '入口已恢复，任务安全取消')
