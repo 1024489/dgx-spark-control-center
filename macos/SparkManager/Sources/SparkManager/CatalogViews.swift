@@ -1,12 +1,25 @@
 import SwiftUI
 import SparkCore
+private typealias CatalogState<Value> = SwiftUI.State<Value>
 
 struct ServiceCatalogView: View {
     @EnvironmentObject var store: AppStore
+    @CatalogState private var editor: RegistryEditorContext?
+    @CatalogState private var editorError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("模式从服务目录选择运行目标，资源预算按每台设备分别检查。").foregroundStyle(.secondary)
+            HStack {
+                Text("登记目录定义节点角色及受管服务；保存目录不启停服务。").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("编辑登记目录") {
+                    do { editor = RegistryEditorContext(controller: try store.management().node, generation: store.controlGeneration) }
+                    catch { editorError = error.localizedDescription }
+                }.disabled(store.capabilities?.allowsConfiguration(.registrySave) != true)
+            }
+            if let editorError { Text(editorError).foregroundStyle(.orange) }
+            if store.capabilities?.allowsConfiguration(.registrySave) != true { Text("当前服务或身份没有持久目录编辑能力，目录保持只读。").font(.caption).foregroundStyle(.secondary) }
             if let error = store.controlError { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
             if let catalog = store.serviceCatalog, let revision = catalog.registryRevision {
                 Text("目录修订 \(revision) · \(catalog.nodes.count) 个节点 · \(catalog.services.count) 项服务").font(.callout)
@@ -46,7 +59,7 @@ struct ServiceCatalogView: View {
             } else {
                 ContentUnavailableView("尚无服务目录", systemImage: "square.stack.3d.up", description: Text("现有服务完成登记后，将在这里展示设备分工、依赖和运行状态，并可用于创建模式。"))
             }
-        }
+        }.sheet(item: $editor) { context in RegistryEditorView(context: context).environmentObject(store) }
     }
 
     private func budget(_ value: Double?) -> String {

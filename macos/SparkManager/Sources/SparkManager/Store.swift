@@ -231,6 +231,21 @@ final class AppStore: ObservableObject {
         return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
+    func saveRegistry(_ draft: RegistryDraft, controller: NodeConnection, generation: UUID) async -> Bool {
+        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+        do {
+            guard generation == controlGeneration, pendingSubmission == nil, submissionStorageError == nil,
+                  let capabilities, capabilities.allowsConfiguration(.registrySave), try management().node == controller else { throw ValidationError("原连接、编辑能力或待确认状态已变化") }
+            let snapshot: RegistrySnapshot = try await ManagementClient(node: controller).call("registry.get")
+            let current = try RegistryDraft(snapshot: snapshot)
+            guard generation == controlGeneration, current.revision == draft.revision else { throw ValidationError("登记目录已变化，请重新读取后编辑") }
+            let operation = try OperationSubmission(action: .registrySave, payload: draft.parameters(), identity: capabilities.identity, controller: controller)
+            try operation.validateCatalogRevision(current.revision == 0 ? nil : current.revision)
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送目录配置：" + error.localizedDescription; return false }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
     func inspectController() async {
         let generation = controlGeneration
         do {
@@ -365,6 +380,11 @@ final class AppStore: ObservableObject {
             let outcome = try ModeConfigurationOutcome(task: task, checkpoints: values)
             configurationNotice = outcome.archived ? "模式配置已归档，运行服务未变" : "模式配置修订\(outcome.revision)已保存，设备运行未变"
         }
+        if case .operation(let operation) = submission, operation.action == .registrySave {
+            let values: [String: RPCValue] = try await ManagementClient(node: submission.controller).call("tasks.result", ["task_id": .string(task.id)])
+            let outcome = try RegistryConfigurationOutcome(task: task, checkpoints: values)
+            configurationNotice = "目录修订\(outcome.after.revision)已保存；引用旧目录的模式和配方需重新核对，设备运行未变"
+        }
         let cleanup = clearResolvedSubmission(submission)
         submissionNotice = (configurationNotice ?? "协调节点已受理任务，可在任务中心查看进度") + cleanup
         if session == controlGeneration { await refreshControl(); await refreshRecipes() }
@@ -457,8 +477,13 @@ final class AppStore: ObservableObject {
                 throw ValidationError("当前身份、能力或连接不允许重试；请先查询原任务")
             }
             try submission.validateForRetry(identity: current.identity)
-            try submission.validateCatalogRevision(serviceCatalog?.registryRevision)
             guard case .operation(let operation) = submission else { throw ValidationError("旧格式记录仅可查询原任务") }
+            if operation.action == .registrySave {
+                let snapshot: RegistrySnapshot = try await client.call("registry.get")
+                let registry = try RegistryDraft(snapshot: snapshot)
+                guard session == controlGeneration else { throw ValidationError("目录复核期间连接已变化") }
+                try submission.validateCatalogRevision(registry.revision == 0 ? nil : registry.revision)
+            } else { try submission.validateCatalogRevision(serviceCatalog?.registryRevision) }
             if operation.action == .verifyRecipeRuntime {
                 let preview: RecipeRuntimePlan = try await client.call("recipes.runtime.preview", operation.payload.filter { ["recipe_id", "revision", "assessment_task_id"].contains($0.key) })
                 try operation.validateRuntimePreview(preview)

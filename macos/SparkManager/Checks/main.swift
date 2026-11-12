@@ -440,6 +440,15 @@ if CommandLine.arguments.contains("--ssh-cancellation-live") {
     }
     dispatchMain()
 }
+if CommandLine.arguments.contains("--registry-readonly") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }; guard paths.count == 2 else { fatalError("请指定原连接JSON") }
+    Task { @MainActor in do { try await registryReadOnlyChecks(configurationURL: URL(fileURLWithPath: paths[1])); exit(0) } catch { print("目录只读未完成："+error.localizedDescription); exit(1) } }; dispatchMain()
+}
+if CommandLine.arguments.contains("--registry-prepare") || CommandLine.arguments.contains("--registry-resume") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }; guard paths.count == 4 else { fatalError("请指定独立目录、候选源码和Python") }
+    do { try registryFixtureChecks(directory: URL(fileURLWithPath: paths[1]), repository: URL(fileURLWithPath: paths[2]), python: URL(fileURLWithPath: paths[3]), preparing: CommandLine.arguments.contains("--registry-prepare")); exit(0) }
+    catch { print("原生目录候选联调未完成："+error.localizedDescription); exit(1) }
+}
 if CommandLine.arguments.contains("--mode-configuration-readonly") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count == 2 else { fatalError("请指定原连接JSON") }
