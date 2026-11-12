@@ -168,20 +168,20 @@ public struct RecipeAssessmentTaskResult: Decodable {
     public let plan: RecipeAssessmentPlan
     public let result: RecipeAssessmentResult?
     public let confirmations: [String: RecipeAssessmentConfirmation]
-    private struct Key: CodingKey {
-        let stringValue: String
-        var intValue: Int? { nil }
-        init(_ value: String) { stringValue = value }
-        init?(stringValue: String) { self.stringValue = stringValue }
-        init?(intValue: Int) { return nil }
-    }
     public init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: Key.self)
-        plan = try values.decode(RecipeAssessmentPlan.self, forKey: Key("assessment-plan"))
-        result = try values.decodeIfPresent(RecipeAssessmentResult.self, forKey: Key("assessment-result"))
+        // checkpoint名称包含原节点ID；字典键必须绕过蛇形字段名转换。
+        let values = try [String: RPCValue](from: decoder)
+        func read<T: Decodable>(_ key: String, as type: T.Type) throws -> T {
+            guard let value = values[key] else { throw ValidationError("平台检查缺少固定回执：" + key) }
+            let data = try JSONEncoder().encode(value)
+            let typed = JSONDecoder(); typed.keyDecodingStrategy = .convertFromSnakeCase
+            return try typed.decode(type, from: data)
+        }
+        plan = try read("assessment-plan", as: RecipeAssessmentPlan.self)
+        result = values["assessment-result"] == nil || values["assessment-result"] == .null ? nil : try read("assessment-result", as: RecipeAssessmentResult.self)
         var confirmed: [String: RecipeAssessmentConfirmation] = [:]
-        for key in values.allKeys where key.stringValue.hasPrefix("assessment-confirmed:") {
-            confirmed[String(key.stringValue.dropFirst("assessment-confirmed:".count))] = try values.decode(RecipeAssessmentConfirmation.self, forKey: key)
+        for key in values.keys where key.hasPrefix("assessment-confirmed:") {
+            confirmed[String(key.dropFirst("assessment-confirmed:".count))] = try read(key, as: RecipeAssessmentConfirmation.self)
         }
         confirmations = confirmed
     }
