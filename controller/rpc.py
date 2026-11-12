@@ -14,6 +14,7 @@ from .store import TaskStore
 from .fleet import FleetReader
 from .recipes import RecipeStore
 from .file_checks import FileCheckStore, ModelFileChecks, check_payload
+from .usage import UsageQueries
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,7 @@ def inspect_local():
 
 class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'modes.list', 'modes.get', 'modes.preflight',
-             'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result'}
+             'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -59,6 +60,7 @@ class RPCService:
         self.registry = RegistryStore(root / 'control.sqlite')
         self.recipes = RecipeStore(root / 'control.sqlite')
         self.file_check_store = FileCheckStore(root / 'control.sqlite')
+        self.usage_queries = UsageQueries(root=root)
         self.fleet = FleetReader(root)
         self.snapshot = snapshot or self.registered_snapshot
         self.inspector = inspector or inspect_local
@@ -148,6 +150,12 @@ class RPCService:
         return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': code, 'message': message}}
 
     def dispatch(self, method, p, principal):
+        if method == 'usage.query':
+            return self.usage_queries.query(principal.identity,p)
+        if method in ('usage.page','usage.csv'):
+            fields(p, ('query_id','offset','limit'))
+            operation=self.usage_queries.page if method=='usage.page' else self.usage_queries.csv_page
+            return operation(principal.identity,p['query_id'],p['offset'],p['limit'])
         if method == 'system.capabilities':
             fields(p)
             return {'protocol_version': 1, 'server_version': self.server_version, 'identity': principal.identity,
