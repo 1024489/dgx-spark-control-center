@@ -12,9 +12,11 @@ CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,actor TEXT NOT NULL,idem_ke
 CREATE TABLE IF NOT EXISTS task_events(task_id TEXT NOT NULL REFERENCES tasks(id),seq INTEGER NOT NULL,
  status TEXT NOT NULL,message TEXT NOT NULL,at REAL NOT NULL,PRIMARY KEY(task_id,seq));
 CREATE TABLE IF NOT EXISTS resource_locks(resource TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id));
+CREATE TABLE IF NOT EXISTS task_checkpoints(task_id TEXT NOT NULL REFERENCES tasks(id),name TEXT NOT NULL,
+ payload TEXT NOT NULL,PRIMARY KEY(task_id,name));
 '''
 TRANSITIONS = {
-    'queued': {'cancelled'},
+    'queued': {'cancelled', 'failed'},
     'checking': {'running', 'waiting_drain', 'cancelled', 'failed', 'needs_attention'},
     'waiting_drain': {'running', 'cancelled', 'failed', 'needs_attention'},
     'running': {'verifying', 'rolling_back', 'needs_attention'},
@@ -102,3 +104,12 @@ class TaskStore(Database):
                 db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?", (row['id'],))
                 self._event(db, row['id'], 'needs_attention', '协调服务中断，需要核对实际状态；未重新执行')
             return [row['id'] for row in rows]
+
+    def checkpoint(self, task_id, name, payload):
+        with self.connect(write=True) as db:
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)', (task_id, name, canonical(payload)))
+
+    def checkpoints(self, task_id):
+        with self.connect() as db:
+            return {row['name']: json.loads(row['payload']) for row in
+                    db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?', (task_id,))}

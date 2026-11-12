@@ -1,0 +1,75 @@
+"""通用模式执行；设备操作由经过验证的服务适配器提供。"""
+from core.modes import plan_mode
+from .store import TERMINAL
+
+
+class ModeExecutor:
+    def __init__(self, tasks, modes, adapter):
+        self.tasks, self.modes, self.adapter = tasks, modes, adapter
+
+    def run(self, task_id):
+        task = self.tasks.get(task_id)
+        if task['status'] in TERMINAL:
+            return task
+        if task['status'] != 'queued' or task['action'] != 'apply_mode':
+            raise ValueError('任务不可自动执行，需要核对类型和实际状态')
+        target = self.modes.get(task['payload']['mode_id'], task['payload']['revision'])
+        try:
+            initial = self.adapter.snapshot()
+            plan = plan_mode(target, initial)
+        except Exception as exc:
+            self.tasks.transition(task_id, 'failed', '变更前检查未通过：' + str(exc))
+            return self.tasks.get(task_id)
+        # 当前使用全局入口锁；具体业务入口完成登记后可按实际依赖细化。
+        self.tasks.claim(task_id, plan['lock_resources'] + ['entry:managed'])
+        gate_attempted = False
+        try:
+            locked_catalog = self.adapter.snapshot()
+            locked_plan = plan_mode(target, locked_catalog)
+            if not set(locked_plan['lock_resources']).issubset(plan['lock_resources']):
+                raise ValueError('检查期间服务依赖发生变化，需重新提交')
+            original = {key: locked_catalog['services'][key]['state'] for key in target['desired']}
+            self.tasks.checkpoint(task_id, 'before_apply', {
+                'mode_id': target['id'], 'mode_revision': target['revision'],
+                'original': original, 'plan': locked_plan,
+            })
+            self.tasks.transition(task_id, 'waiting_drain', '检查通过，暂停新增请求并等待排空')
+            gate_attempted = True
+            self.adapter.drain(locked_plan)
+            self.tasks.transition(task_id, 'running', '任务已排空，按依赖执行变更')
+            for step in locked_plan['steps']:
+                self.adapter.apply(step)
+            self.tasks.transition(task_id, 'verifying', '核对目标服务实际状态')
+            if not self.adapter.verify(target['desired']):
+                raise RuntimeError('目标服务验证未通过')
+            self.adapter.reopen()
+            self.tasks.transition(task_id, 'succeeded', '目标配置与服务验证通过')
+        except Exception as exc:
+            status = self.tasks.get(task_id)['status']
+            if status in ('checking', 'waiting_drain'):
+                try:
+                    if gate_attempted:
+                        self.adapter.reopen()
+                    self.tasks.transition(task_id, 'failed', '执行前停止：' + str(exc))
+                except Exception as restore:
+                    self.tasks.transition(task_id, 'needs_attention', '入口恢复未确认：' + str(restore))
+            else:
+                self._rollback(task_id, target, str(exc))
+        return self.tasks.get(task_id)
+
+    def _rollback(self, task_id, target, reason):
+        self.tasks.transition(task_id, 'rolling_back', '变更失败，按实际状态核对恢复：' + reason)
+        try:
+            original = self.tasks.checkpoints(task_id)['before_apply']['original']
+            restore = {key: target[key] for key in ('name', 'description', 'scope')}
+            restore['desired'] = original
+            # 回执丢失不能证明动作没执行，重新采样后只补偿实际差异。
+            plan = plan_mode(restore, self.adapter.snapshot())
+            for step in plan['steps']:
+                self.adapter.apply(step)
+            if not self.adapter.verify(original):
+                raise RuntimeError('原服务状态验证未通过')
+            self.adapter.reopen()
+            self.tasks.transition(task_id, 'rolled_back', '已验证原服务状态并恢复入口')
+        except Exception as exc:
+            self.tasks.transition(task_id, 'needs_attention', '恢复未确认，保留锁和检查点：' + str(exc))
