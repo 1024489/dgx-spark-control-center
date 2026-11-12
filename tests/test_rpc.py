@@ -1,11 +1,13 @@
 """固定 RPC、服务端角色和观察模式的行为合约。"""
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from controller.rpc import Principal, RPCService
 from test_modes import mode, catalog
 from test_registry import document
+from test_model_sources import source_nodes
 
 
 class RPCServiceTests(unittest.TestCase):
@@ -36,6 +38,42 @@ class RPCServiceTests(unittest.TestCase):
         self.assertEqual(calls,[list(saved['nodes'])]); self.assertEqual(self.service.tasks.list(),[])
         self.assertFalse(self.call('inventory.get',{'nodes':['outside']})['ok'])
         self.assertTrue(self.call('system.capabilities')['result']['model_inventory'])
+
+    def test_model_source_preview_is_readonly_and_uses_only_server_registered_participants(self):
+        saved = self.service.registry.save(document(), 0); calls = []
+        class Reader:
+            def inventory(self, nodes):
+                calls.append(list(nodes)); values = source_nodes()
+                for value in values.values(): value['observed_at'] = time.time()
+                return values
+        self.service.fleet = Reader(); self.service.read_only = True
+        result = self.call('models.source', {'service_id': 'chat1', 'catalog_revision': saved['revision']}, self.viewer)
+        self.assertTrue(result['ok'], result); self.assertEqual(calls, [['n1']])
+        self.assertFalse(result['result']['deployable']); self.assertEqual(self.service.tasks.list(), [])
+        self.assertTrue(self.call('system.capabilities')['result']['model_source_preview'])
+        self.assertFalse(self.call('models.source', {'service_id': 'chat1', 'catalog_revision': 1, 'path': '/outside'})['ok'])
+        self.assertEqual(calls, [['n1']])
+
+    def test_model_source_preview_rejects_stale_or_unknown_registration_before_sampling(self):
+        self.service.registry.save(document(), 0)
+        class Reader:
+            def inventory(self, nodes): raise AssertionError('无效目录不能读取节点')
+        self.service.fleet = Reader()
+        for params in ({'service_id': 'outside', 'catalog_revision': 1}, {'service_id': 'chat1', 'catalog_revision': 2},
+                       {'service_id': 'chat1', 'catalog_revision': True}):
+            self.assertFalse(self.call('models.source', params)['ok'])
+
+    def test_model_source_preview_rechecks_registry_after_sampling(self):
+        self.service.registry.save(document(), 0); registry = self.service.registry
+        class Reader:
+            def inventory(self, nodes):
+                registry.save(document(), 1); values = source_nodes()
+                for value in values.values(): value['observed_at'] = time.time()
+                return values
+        self.service.fleet = Reader()
+        result = self.call('models.source', {'service_id': 'pair', 'catalog_revision': 1})
+        self.assertFalse(result['ok']); self.assertIn('目录', result['error']['message'])
+        self.assertEqual(self.service.tasks.list(), [])
 
     def test_arbitrary_method_and_client_identity_are_rejected(self):
         self.assertEqual(self.call('shell.exec', {'command': 'touch forbidden'})['error']['code'], 'invalid_request')
