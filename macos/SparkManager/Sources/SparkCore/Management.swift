@@ -69,6 +69,7 @@ public struct ServiceCatalog: Decodable {
         public let protected: Bool
         public let actions: [String]
         public let dependsOn: [String]
+        public let driver: String?
     }
     public let registryRevision: Int?
     public let nodes: [String: Node]
