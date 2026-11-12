@@ -15,6 +15,11 @@ func runLiveRuntimeReadback(node: NodeConnection) async throws {
         let recipe: ModelRecipe = try await client.call("recipes.get", ["recipe_id": .string(value.plan.recipeId), "revision": .int(value.plan.revision)])
         try value.plan.validateHistory(recipe: recipe)
         guard let result = try value.validatedResult(for: task) else { throw ValidationError("原运行时任务缺少完成报告") }
+        if caps.runtimeRecoveryRequests == true {
+            let params: [String: RPCValue] = ["task_id": .string(task.id), "control_generation": .string(value.plan.controlGeneration), "key": .string("native-read-" + UUID().uuidString)]
+            let lookup: RuntimeRecoveryLookup = try await client.call("recipes.runtime.recovery.find", params)
+            guard lookup.recovery == nil, !lookup.withdrawn else { throw ValidationError("未使用查询编号意外关联了另一恢复请求") }
+        }
         versions.insert(result.version)
         reports[task.id] = .object(["version": .int(result.version), "revision": .int(result.revision), "outcome": .string(result.outcome), "status": .string(task.status),
             "raw_failed_nodes": .array(result.nodes.filter { $0.value.value?.status == "failed" }.keys.sorted().map(RPCValue.string)),
@@ -27,7 +32,7 @@ func runLiveRuntimeReadback(node: NodeConnection) async throws {
     guard fresh.identity == caps.identity, fresh.serverVersion == caps.serverVersion, fresh.verifyRecipeRuntime == false, !fresh.executeModes, fresh.deployModels == false,
           Set(after.map(\.id)) == Set(tasks.map(\.id)) else { throw ValidationError("只读验收期间身份、能力或任务目录变化") }
     let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SparkManager")
-    let proof: [String: RPCValue] = ["scope": .string("native_readonly_runtime_contracts"), "gui": .bool(false), "submitted": .bool(false), "server_version": .string(caps.serverVersion), "reports": .object(reports)]
+    let proof: [String: RPCValue] = ["scope": .string("native_readonly_runtime_contracts"), "gui": .bool(false), "submitted": .bool(false), "server_version": .string(caps.serverVersion), "recovery_lookup_available": .bool(caps.runtimeRecoveryRequests == true), "reports": .object(reports)]
     let path = directory.appendingPathComponent("native-runtime-readback-" + UUID().uuidString + ".local.json")
     let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     try encoder.encode(proof).write(to: path, options: .atomic)
