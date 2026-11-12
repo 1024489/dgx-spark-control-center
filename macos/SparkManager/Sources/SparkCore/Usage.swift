@@ -154,7 +154,9 @@ public struct UsageSnapshot: Decodable {
             guard source.status == "ok", source.retentionVerified == true, let coverage = source.coverageStartMs, coverage <= start,
                   let asOf = source.asOfMs, asOf >= end else { throw ValidationError("来源证据不足以声明完整覆盖") }
         }
-        if ["unavailable", "not_configured"].contains(source.status), summary.requests != nil { throw ValidationError("不可用来源不能显示已知调用量") }
+        if ["unavailable", "not_configured"].contains(source.status) {
+            guard summary.requests == nil, (hourly + daily + callers + models).allSatisfy({ $0.summary.requests == nil }) else { throw ValidationError("不可用来源不能显示已知调用量或零统计") }
+        }
         for (index, stat) in hourly.enumerated() {
             try stat.summary.validate()
             guard stat.timestampMs == start + index*3_600_000 else { throw ValidationError("小时趋势存在缺失或重复时段") }
