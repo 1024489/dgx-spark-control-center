@@ -183,18 +183,50 @@ class RuntimeStore(AssessmentStore):
         return dict(result,task_id=task_id,expired=time.time()>result['expires_at'])
 
     def request_recovery(self,task_id,actor,key,generation):
-        text(actor,200); text(key,200)
+        payload=self.recovery_payload(task_id,actor,key,generation)
         with self.connect(write=True) as db:
             prior=db.execute('SELECT * FROM runtime_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone()
             if prior is not None:
                 if prior['task_id']!=task_id or prior['generation']!=generation: raise ValueError('恢复编号已被不同请求使用')
                 return dict(prior)
+            if db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():
+                raise ValueError('原恢复请求已撤销或编号已被其他请求占用')
             task=db.execute('SELECT action,status,payload FROM tasks WHERE id=?',(task_id,)).fetchone()
             if task is None or task['action']!='verify_recipe_runtime' or task['status']!='needs_attention' or json.loads(task['payload'])['control_generation']!=generation: raise ValueError('原隔离任务或控制权不在可恢复阶段')
             if db.execute("SELECT 1 FROM runtime_recovery_requests WHERE task_id=? AND status IN ('queued','running')",(task_id,)).fetchone(): raise ValueError('原隔离任务已有恢复请求')
             db.execute('INSERT INTO runtime_recovery_requests VALUES (?,?,?,?,?,?)',(actor,key,task_id,generation,'queued',time.time()))
             self._event(db,task_id,'needs_attention','管理员 '+actor+' 已请求恢复原隔离清理 · '+key)
             return dict(db.execute('SELECT * FROM runtime_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone())
+
+    @staticmethod
+    def recovery_payload(task_id,actor,key,generation):
+        text(actor,200); text(key,200)
+        if not identifier(task_id) or not identifier(generation): raise ValueError('恢复原任务或控制权版本无效')
+        return {'task_id':task_id,'control_generation':generation}
+
+    @staticmethod
+    def _recovery_lookup(db,task_id,actor,key,generation,payload):
+        prior=db.execute('SELECT * FROM runtime_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+        if prior is not None:
+            if prior['task_id']!=task_id or prior['generation']!=generation: raise ValueError('恢复编号已被不同请求使用')
+            return {'recovery':dict(prior),'withdrawn':False}
+        withdrawn=db.execute('SELECT action,payload FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone()
+        if withdrawn is not None and (withdrawn['action']!='recover_recipe_runtime' or withdrawn['payload']!=canonical(payload)):
+            raise ValueError('恢复编号已被不同请求使用')
+        return {'recovery':None,'withdrawn':withdrawn is not None}
+
+    def find_recovery(self,task_id,actor,key,generation):
+        payload=self.recovery_payload(task_id,actor,key,generation)
+        with self.connect() as db: return self._recovery_lookup(db,task_id,actor,key,generation,payload)
+
+    def withdraw_recovery(self,task_id,actor,key,generation):
+        payload=self.recovery_payload(task_id,actor,key,generation)
+        with self.connect(write=True) as db:
+            result=self._recovery_lookup(db,task_id,actor,key,generation,payload)
+            if result['recovery'] is not None or result['withdrawn']: return result
+            # 与迟到的request_recovery使用同一写事务；已受理的请求不被取消。
+            db.execute('INSERT INTO submission_withdrawals VALUES (?,?,?,?,?)',(actor,key,'recover_recipe_runtime',canonical(payload),time.time()))
+            return {'recovery':None,'withdrawn':True}
 
     def complete_recovery(self,attempt):
         with self.connect(write=True) as db:
