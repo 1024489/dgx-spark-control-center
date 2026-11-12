@@ -88,3 +88,11 @@ class ProvisionControlTests(unittest.TestCase):
         bundles = [request['bundle'] for _, request in self.calls if request['action'] == 'install_control']
         required = {'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py'}
         self.assertTrue(all(bundle['version'] == '0.7.0' and required <= set(bundle['files']) for bundle in bundles))
+
+    def test_model_profile_bootstrap_requires_explicit_closed_boolean(self):
+        provision.validate_control(self.config,dict(self.control,model_probes=False))
+        for value in (True,0,None,'false'):
+            with self.subTest(value=value),self.assertRaises(ValueError):provision.validate_control(self.config,dict(self.control,model_probes=value))
+        self.bad_preflight={'verify_recipe_model':True}
+        with self.assertRaises(ValueError):provision.provision_controls(self.config,self.control,self.invoke)
+        self.assertEqual([request['action'] for _,request in self.calls],['control_preflight'])

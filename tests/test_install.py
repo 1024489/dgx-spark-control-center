@@ -161,6 +161,21 @@ class InstallTests(unittest.TestCase):
                            'verify_recipe_runtime': True, 'worker': {'alive': True}}}), '')
         with self.assertRaises(ValueError): installer.verify_started(release, bundle, active)
 
+    def test_model_profile_must_be_closed_before_replacing_service(self):
+        self.idle_database();path=self.home/'.local/state/sparkmanager/control.json'
+        for value in (True,0,None,'false'):
+            path.write_text(json.dumps({'enabled':False,'runtime_probes':False,'model_probes':value}))
+            with self.subTest(value=value),self.assertRaises(ValueError):installer.confirm_control_closed(self.home)
+        path.write_text(json.dumps({'enabled':False,'model_probes':False}));installer.confirm_control_closed(self.home)
+
+    def test_started_service_cannot_advertise_active_model_verification(self):
+        bundle=payload();release=self.home/'release';release.mkdir()
+        def active(command,**kwargs):
+            return subprocess.CompletedProcess(command,0,json.dumps({'version':1,'id':'installation-check','ok':True,
+                'result':{'component_digest':bundle['digest'],'server_version':bundle['version'],'execute_modes':False,
+                          'verify_recipe_model':True,'worker':{'alive':True}}}),'')
+        with self.assertRaises(ValueError):installer.verify_started(release,bundle,active)
+
     def test_submit_cannot_overtake_idle_check_and_confirmed_stop(self):
         store = self.idle_database()
         attempting, accepted = threading.Event(), threading.Event()

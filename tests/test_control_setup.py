@@ -102,6 +102,12 @@ class ControlSetupTests(unittest.TestCase):
                 path.write_text(json.dumps(dict(base, runtime_probes=invalid)))
                 with self.assertRaises(ValueError): setup.ownership_preflight(self.home, base)
 
+    def test_closed_model_profile_is_normalized_without_granting_execution(self):
+        base={'version':1,'enabled':False,'generation':'owner-one','roles':{'head':'head','worker':'worker','business':'business'}}
+        self.assertEqual(setup.closed_control(base),setup.closed_control(dict(base,model_probes=False)))
+        for value in (True,0,None,'false'):
+            with self.subTest(value=value),self.assertRaises(ValueError):setup.closed_control(dict(base,model_probes=value))
+
     def test_configure_preserves_closed_profile_and_refuses_active_or_invalid_profile(self):
         state = self.home / '.local/state/sparkmanager'; state.mkdir(mode=0o700, parents=True)
         fleet = {'version': 1, 'local_node': 'head', 'peers': {'worker': {}, 'business': {}}}
