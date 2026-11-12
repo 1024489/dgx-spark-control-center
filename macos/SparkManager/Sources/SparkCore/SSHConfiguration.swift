@@ -33,13 +33,17 @@ public struct SSHConfiguration {
     let home: URL
     private let directives: [SSHDirective]
     private let sources: [String: (resolved: String, digest: String)]
+    private let includeSets: [String: [String]]
 
     public static func read(_ file: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser, systemDefaults: URL? = nil) throws -> SSHConfiguration {
         var sources: [String: (resolved: String, digest: String)] = [:]
         var notices: [String] = []
         var aliases: [String] = []
-        var total = 0
+        var total = 0, expansions = 0, parsedLines = 0
+        var includeSets: [String: [String]] = [:]
         func readFile(_ url: URL, system: Bool, stack: [String]) throws -> [SSHDirective] {
+            expansions += 1
+            guard expansions <= 512 else { throw ValidationError("SSH Include累计展开超过读取上限") }
             let path = url.standardizedFileURL.path
             let resolved = url.resolvingSymlinksInPath().path
             guard stack.count < 16, !stack.contains(resolved), sources.count < 64 || sources[path] != nil else { throw ValidationError("SSH Include存在循环或超过读取上限") }
@@ -50,6 +54,8 @@ public struct SSHConfiguration {
             guard let text = String(data: data, encoding: .utf8), !text.utf8.contains(0) else { throw ValidationError("SSH配置须为有效文本") }
             var result: [SSHDirective] = []
             for line in text.components(separatedBy: .newlines) {
+                parsedLines += 1
+                guard parsedLines <= 16_384 else { throw ValidationError("SSH配置累计指令超过读取上限") }
                 let stripped = line.trimmingCharacters(in: .whitespaces)
                 if stripped.isEmpty || stripped.hasPrefix("#") { continue }
                 let boundary = stripped.firstIndex { $0 == " " || $0 == "\t" || $0 == "=" } ?? stripped.endIndex
@@ -59,22 +65,23 @@ public struct SSHConfiguration {
                 if rest.hasPrefix("=") { rest.removeFirst() }
                 let values = try tokens(rest)
                 guard !values.isEmpty else { throw ValidationError("SSH配置指令缺少参数") }
+                if ["hostname", "user", "port", "identityfile", "hostkeyalias", "canonicalizehostname"].contains(key), values.count != 1 { throw ValidationError("SSH单值指令包含多余参数") }
                 if key == "match" { throw ValidationError("SSH配置包含动态Match条件，当前不能自动导入；请手工核对连接") }
                 if key == "include" {
                     var children: [[SSHDirective]] = []
                     for value in values {
                         let pattern = try includePath(value, home: home, system: system)
-                        var found = glob_t()
-                        let status = Darwin.glob(pattern, 0, nil, &found)
-                        defer { globfree(&found) }
-                        if status == GLOB_NOMATCH { notices.append("部分Include未匹配到配置文件，请核对导入来源。"); continue }
-                        guard status == 0 else { throw ValidationError("SSH Include路径无法读取") }
-                        let paths = (0..<Int(found.gl_pathc)).map { String(cString: found.gl_pathv[$0]!) }.sorted()
+                        let paths = try includeMatches(pattern)
+                        if let previous = includeSets[pattern], previous != paths { throw ValidationError("SSH Include在读取期间变化，请重新预览") }
+                        includeSets[pattern] = paths
+                        guard includeSets.count <= 512 else { throw ValidationError("SSH Include模式超过读取上限") }
+                        if paths.isEmpty { notices.append("部分Include未匹配到配置文件，请核对导入来源。") }
                         for child in paths { children.append(try readFile(URL(fileURLWithPath: child), system: system, stack: stack + [resolved])) }
                     }
                     result.append(.include(children))
                 } else {
                     if key == "host" {
+                        guard values.count <= 256, values.allSatisfy({ $0.count <= 512 }) else { throw ValidationError("SSH Host模式超过读取上限") }
                         for value in values where concreteAlias(value) && !aliases.contains(value) { aliases.append(value) }
                         guard aliases.count <= 256 else { throw ValidationError("SSH Host条目超过预览上限") }
                     }
@@ -89,10 +96,13 @@ public struct SSHConfiguration {
         if let systemDefaults, FileManager.default.fileExists(atPath: systemDefaults.path) {
             roots.append(try readFile(systemDefaults, system: true, stack: []))
         }
-        return SSHConfiguration(aliases: aliases, notices: Array(Set(notices)).sorted(), file: file, home: home, directives: [.include(roots)], sources: sources)
+        return SSHConfiguration(aliases: aliases, notices: Array(Set(notices)).sorted(), file: file, home: home, directives: [.include(roots)], sources: sources, includeSets: includeSets)
     }
 
     public func validateUnchanged() throws {
+        for (pattern, previous) in includeSets {
+            guard try Self.includeMatches(pattern) == previous else { throw ValidationError("SSH Include匹配集合已变化，请重新读取") }
+        }
         for (path, source) in sources {
             let url = URL(fileURLWithPath: path)
             guard url.resolvingSymlinksInPath().path == source.resolved, Self.digest(try Self.sourceData(url)) == source.digest else {
@@ -223,24 +233,38 @@ public struct SSHConfiguration {
         return value
     }
 
+    private static func includeMatches(_ pattern: String) throws -> [String] {
+        var found = glob_t()
+        let status = Darwin.glob(pattern, 0, nil, &found)
+        defer { globfree(&found) }
+        if status == GLOB_NOMATCH { return [] }
+        guard status == 0, found.gl_pathc <= 512 else { throw ValidationError("SSH Include路径无法读取或超过匹配上限") }
+        return (0..<Int(found.gl_pathc)).map { String(cString: found.gl_pathv[$0]!) }.sorted()
+    }
+
     private static func tokens(_ text: String) throws -> [String] {
-        var values: [String] = [], value = ""
-        var quote: Character?, escaped = false, started = false
-        for character in text {
-            if escaped { value.append(character); escaped = false; started = true; continue }
-            if character == "\\" { escaped = true; continue }
-            if let current = quote {
-                if character == current { quote = nil } else { value.append(character) }
-                continue
+        let input = Array(text)
+        var values: [String] = [], index = 0
+        while index < input.count {
+            if input[index] == " " || input[index] == "\t" || input[index] == "\r" { index += 1; continue }
+            if input[index] == "#" { break }
+            var value = ""
+            var quote: Character?
+            while index < input.count {
+                let character = input[index]
+                if character == "\\", index + 1 < input.count,
+                   [Character("\\"), "\"", "'"].contains(input[index + 1]) || (quote == nil && input[index + 1] == " ") {
+                    value.append(input[index + 1]); index += 2; continue
+                }
+                if quote == nil && (character == " " || character == "\t" || character == "\r") { break }
+                if let current = quote, character == current { quote = nil }
+                else if quote == nil && (character == "\"" || character == "'") { quote = character }
+                else { value.append(character) }
+                index += 1
             }
-            if character == "\"" || character == "'" { quote = character; started = true }
-            else if character == "#" { break }
-            else if character == " " || character == "\t" || character == "\r" {
-                if started { values.append(value); value = ""; started = false }
-            } else { value.append(character); started = true }
+            guard quote == nil else { throw ValidationError("SSH配置的引号未闭合") }
+            values.append(value)
         }
-        guard quote == nil, !escaped else { throw ValidationError("SSH配置的引号或转义未闭合") }
-        if started { values.append(value) }
         return values
     }
 }
