@@ -152,6 +152,12 @@ class RuntimeSandboxTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed'); self.assertTrue(result['cleanup_confirmed'])
         self.assertNotIn('packages', result)
 
+    def test_missing_ray_does_not_report_four_package_import_success(self):
+        value = imports(); value['packages']['ray'] = {'imported': False, 'version': None, 'module_file': None, 'error': 'ModuleNotFoundError'}
+        self.api.output = frame(PREFIX + json.dumps(value))
+        result = self.run_probe()
+        self.assertEqual(result['status'], 'failed'); self.assertEqual(result['reason'], 'imports_incomplete')
+
     def test_lost_create_ack_can_only_find_and_clean_exact_original_object(self):
         self.api.lost_create = True
         result = self.run_probe()
