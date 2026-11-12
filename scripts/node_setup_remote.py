@@ -515,7 +515,7 @@ def transition_writer(home, node_id, generation, component_digest, expected_owne
 
         before, after = snapshot(expected_owner), snapshot(owner)
         # 每次最多改变两个文件；中断后只接受这条固定转换已知的中间状态。
-        middle = dict(before, control_policy=after['control_policy']) if owner == 'handoff' else dict(after, control_policy=before['control_policy'])
+        middle = dict(before, writer=after['writer']) if owner == 'handoff' else dict(before, control_policy=after['control_policy'])
         allowed = (before, middle, after); actual = writer_snapshot(paths)
         if actual not in allowed: raise ValueError('控制权、保护文件或策略有外部变化，拒绝交接')
         for name in ('writer', 'control_policy'):
@@ -539,7 +539,8 @@ def transition_writer(home, node_id, generation, component_digest, expected_owne
         if caps.get('writer') != {'prepared': True, 'owner': current_owner, 'generation': generation} or active_legacy_writers(paths['entry']):
             raise ValueError('保护能力未通过或仍有固定写进程')
         for path in pending: path.unlink()
-        order = ('control_policy', 'writer') if owner == 'handoff' else ('writer', 'control_policy')
+        # 已加载旧启用策略的进程也必须被writer阻止；所有中间态保持handoff。
+        order = ('writer', 'control_policy') if owner == 'handoff' else ('control_policy', 'writer')
         for name in order: write_durable_private(paths[name], after[name])
         if writer_snapshot(paths) != after: raise RuntimeError('交接文件写入未确认，请保持协调执行关闭')
         caps = control_caps(home, node_id, generation, component_digest, run, enabled=owner == 'manager')
