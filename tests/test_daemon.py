@@ -93,6 +93,27 @@ class DaemonTests(unittest.TestCase):
         task = self.call('tasks.submit', {'key': 'independent', 'action': 'inspect', 'payload': {}})['result']
         self.assertEqual(self.wait_task(task['id'])['status'], 'succeeded')
 
+    def test_each_mode_task_has_fresh_adapter_after_legitimate_reboot(self):
+        from test_legacy import Reader, Client, registry
+        from controller.legacy import LegacyModeAdapter
+        reader = Reader(); client = Client(reader); created = []; elapsed = [0]
+        def factory(task_id):
+            adapter = LegacyModeAdapter(registry(), reader, client, {'head': 'head', 'worker': 'worker', 'business': 'business'},
+                sleep=lambda duration: elapsed.__setitem__(0, elapsed[0] + duration), clock=lambda: elapsed[0], poll_interval=.01,
+                cancelled=lambda: self.service.tasks.cancel_requested(task_id))
+            created.append(adapter); return adapter
+        self.service.mode_adapter_factory = factory
+        desired = {key: 'running' if key in ('vector', 'chat', 'video') else 'stopped' for key in registry()['services']}
+        item = self.service.modes.save({'name': '跨任务核对', 'description': '', 'scope': ['head', 'worker'], 'desired': desired}, catalog_revision=1)
+        for key in ('first', 'after-reboot'):
+            response = self.call('tasks.submit', {'key': key, 'action': 'apply_mode', 'payload': {'mode_id': item['id'], 'revision': 1}})
+            self.assertTrue(response['ok'], response)
+            self.assertEqual(self.wait_task(response['result']['id'])['status'], 'succeeded')
+            reader.values['head']['resources']['boot_id'] = 'later-boot'
+        self.assertEqual(len(created), 2)
+        self.assertIsNot(created[0], created[1])
+        self.assertFalse(reader.values['business']['guard']['blocked'])
+
     def test_failed_result_persistence_is_cleaned_after_database_recovers(self):
         import sqlite3
         trigger, locked, released = threading.Event(), threading.Event(), threading.Event()

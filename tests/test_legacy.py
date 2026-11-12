@@ -45,11 +45,18 @@ class Reader:
 
 
 class Client:
-    def __init__(self, reader): self.reader = reader; self.calls = []; self.fail = None; self.start_barrier = None
-    def call(self, node, operation, target=''):
+    def __init__(self, reader): self.reader = reader; self.calls = []; self.preconditions = []; self.fail = None; self.start_barrier = None
+    def call(self, node, operation, target='', **preconditions):
         self.calls.append((node, operation, target))
+        self.preconditions.append((node, operation, target, preconditions))
         if self.fail == (node, operation, target): self.fail = None; raise RuntimeError('注入固定操作失败')
         sample = self.reader.values[node]
+        if preconditions:
+            boot = sample.get('resources', {}).get('boot_id') or sample['guard'].get('boot_id')
+            if boot != preconditions.get('expected_boot'): raise ValueError('远端启动身份变化')
+            if preconditions.get('require_blocked'):
+                blocked = all(v == 'blocked' for v in sample['guard']['gates'].values()) if node == 'head' else (sample['guard']['video']['blocked'] if node == 'worker' else sample['guard']['blocked'])
+                if blocked is not True: raise ValueError('远端入口保护未通过')
         if operation in ('block', 'open'):
             blocked = operation == 'block'
             if node == 'head':
@@ -156,3 +163,37 @@ class LegacyTests(unittest.TestCase):
         for service in ('missing', 'vector'):
             with self.assertRaises(ValueError): self.adapter.apply({'service': service, 'node': 'head', 'action': 'stop'})
         self.assertEqual(self.client.calls, [])
+
+    def test_protection_ack_without_effect_is_not_a_valid_drain(self):
+        plan = self.plan(); call = self.client.call
+        def no_effect(node, operation, target='', **kwargs):
+            if node == 'head' and operation == 'block': return {'ok': True}
+            return call(node, operation, target, **kwargs)
+        self.client.call = no_effect
+        with self.assertRaises(ValueError): self.adapter.drain(plan)
+        self.assertFalse(self.adapter.drained)
+
+    def test_reboot_or_reopened_gate_after_drain_stops_before_write(self):
+        for defect in ('boot', 'gate', 'queue'):
+            with self.subTest(defect=defect):
+                self.setUp(); self.adapter.drain(self.plan())
+                if defect == 'boot': self.reader.values['head']['resources']['boot_id'] = 'rebooted'
+                elif defect == 'gate': self.reader.values['head']['guard']['gates']['qwen'] = 'open'
+                else: self.reader.values['head']['services']['qwen']['num_requests_running'] = 1
+                with self.assertRaises(ValueError): self.adapter.apply({'service': 'chat', 'node': 'head', 'action': 'stop'})
+                self.assertNotIn(('head', 'stop', 'qwen'), self.client.calls)
+
+    def test_failed_provider_probe_never_restores_open_business(self):
+        before = self.adapter.snapshot()['entries']; self.adapter.drain(self.plan()); call = self.client.call
+        def failed_probe(node, operation, target='', **kwargs):
+            if operation.startswith('probe-'): return {'passed': False}
+            return call(node, operation, target, **kwargs)
+        self.client.call = failed_probe
+        with self.assertRaises(ValueError): self.adapter.restore_entries(before)
+        self.assertTrue(self.reader.values['business']['guard']['blocked'])
+
+    def test_model_action_carries_remote_boot_and_entry_preconditions(self):
+        self.adapter.drain(self.plan())
+        self.adapter.apply({'service': 'chat', 'node': 'head', 'action': 'stop'})
+        entry = next(value for value in self.client.preconditions if value[:3] == ('head', 'stop', 'qwen'))
+        self.assertEqual(entry[3], {'expected_boot': 'head-boot', 'require_blocked': True})
