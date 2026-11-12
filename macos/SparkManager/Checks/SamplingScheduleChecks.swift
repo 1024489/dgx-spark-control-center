@@ -81,4 +81,14 @@ func samplingScheduleChecks() throws {
     _ = try readded.finish(running, succeeded: true, now: 3)
     let nextTarget = try readded.start(now: 3)
     expect(nextTarget.count == 1 && nextTarget[0].node.id == newID.id, "原连接退出后新登记目标可以采样")
+    var cancelled = SamplingSchedule(); try cancelled.synchronize([nodes[0]])
+    let failedLease = try cancelled.start(now: 0)[0]
+    _ = try cancelled.finish(failedLease, succeeded: false, now: 1)
+    let cancelledLease = try cancelled.start(now: 11)[0]
+    let released = try cancelled.cancel(cancelledLease, now: 12)
+    expect(released && cancelled.activeCount == 0 && cancelled.states[nodes[0].id]?.failures == 1, "用户取消释放租约但不伪造设备失败或清零旧故障")
+    let resumed = try cancelled.start(now: 12)
+    expect(resumed.count == 1, "恢复监控后已取消目标可以重新检查")
+    let oldCancel = try cancelled.cancel(cancelledLease, now: 13)
+    expect(!oldCancel && cancelled.activeCount == 1, "重复旧取消不能释放新采样租约")
 }
