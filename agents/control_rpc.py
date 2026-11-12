@@ -70,11 +70,24 @@ class ControlNode:
     def legacy_state(self):
         raw = self.invoke('state' if self.policy['role'] == 'business' else 'status')
         if self.policy['role'] == 'business': return {'boot_id': raw.get('boot_id'), 'blocked': raw.get('blocked')}
-        if self.policy['role'] == 'worker': blocked = raw.get('video', {}).get('blocked')
+        resources = raw.get('resources')
+        if not isinstance(resources, dict): raise ValueError('节点资源状态结构无效')
+        if self.policy['role'] == 'worker':
+            video = raw.get('video')
+            if not isinstance(video, dict): raise ValueError('视频入口状态结构无效')
+            blocked = video.get('blocked')
         else:
             gates = raw.get('gates')
-            blocked = isinstance(gates, dict) and set(gates) == {'qwen', 'deepseek'} and all(value == 'blocked' for value in gates.values())
-        return {'boot_id': raw.get('resources', {}).get('boot_id'), 'blocked': blocked}
+            if not isinstance(gates, dict) or set(gates) != {'qwen', 'deepseek'} or any(value not in ('open', 'blocked') for value in gates.values()):
+                raise ValueError('模型入口状态结构无效')
+            blocked = all(value == 'blocked' for value in gates.values())
+        return {'boot_id': resources.get('boot_id'), 'blocked': blocked, 'route': raw.get('route')}
+
+    def current_state(self):
+        value = self.state_reader()
+        if not isinstance(value, dict) or not isinstance(value.get('boot_id'), str) or not value['boot_id'] or type(value.get('blocked')) is not bool:
+            raise ValueError('节点启动身份或入口状态无效')
+        return value
 
     def validate_params(self, params, receipt=False):
         required = {'node_id', 'generation', 'task_id', 'action_id'}
@@ -97,8 +110,8 @@ class ControlNode:
             if value.get('passed') is not True: raise ValueError('提供商验证未通过')
             return {'passed': True}
         if operation == 'route':
-            if value.get('verified') is not True or value.get('mode') != target: raise ValueError('路由实际状态未确认')
-            return {'ok': True, 'verified': True, 'mode': target}
+            if value.get('ok') is not True or value.get('mode') != target or value.get('old_connections_drained') is not True: raise ValueError('路由重载或旧连接排空未确认')
+            return {'ok': True, 'mode': target, 'old_connections_drained': True}
         if self.policy['role'] == 'business' and operation in ('block', 'open'):
             if value.get('blocked') is not (operation == 'block'): raise ValueError('业务保护未确认')
         elif value.get('ok') is not True: raise ValueError('固定动作未通过')
@@ -108,12 +121,30 @@ class ControlNode:
         operation, target = params['operation'], params['target']
         expected = params['expected_boot']
         if expected is not None or params['require_blocked']:
-            before = self.state_reader()
+            before = self.current_state()
             if expected is not None and before.get('boot_id') != expected: raise ValueError('节点启动身份变化，未执行动作')
             if params['require_blocked'] and before.get('blocked') is not True: raise ValueError('节点入口未保持暂停，未执行动作')
         value = self.normalise(operation, target, self.invoke(operation, target))
-        if expected is not None and self.state_reader().get('boot_id') != expected: raise ValueError('动作后的启动身份未确认')
+        if expected is not None:
+            after = self.current_state()
+            if after['boot_id'] != expected: raise ValueError('动作后的启动身份未确认')
+            if operation == 'route':
+                route = after.get('route')
+                if not isinstance(route, dict) or route.get('verified') is not True or route.get('mode') != target:
+                    raise ValueError('路由状态回读未通过')
+                value['verified'] = True
         return value
+
+    def close_after_uncertain(self, operation):
+        if operation != 'open': return None
+        try:
+            self.check_pins()
+            target = '' if self.policy['role'] == 'business' else 'all'
+            self.normalise('block', target, self.invoke('block', target))
+            return self.current_state()['blocked'] is True
+        except Exception:
+            # 明确返回未确认，交给协调器保留锁并核查，不能伪装入口已经关闭。
+            return False
 
     def action(self, params):
         self.validate_params(params)
@@ -133,17 +164,15 @@ class ControlNode:
                 db.execute('INSERT INTO node_actions VALUES (?,?,?,?)', (params['action_id'], canonical(params), 'running', None))
             try:
                 result = {'ok': True, 'result': self.perform(params)}; status = 'succeeded'
-            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-                closed = None
-                if params['operation'] == 'open':
-                    try:
-                        self.check_pins()
-                        self.normalise('block', 'all', self.invoke('block', '' if self.policy['role'] == 'business' else 'all'))
-                        closed = self.state_reader().get('blocked') is True
-                    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError): closed = False
+            except Exception:
+                closed = self.close_after_uncertain(params['operation'])
                 result = {'ok': False, 'error': {'code': 'operation_unconfirmed', 'message': '固定动作未确认，需要重新采样；未重复执行'}, 'entry_close_confirmed': closed}; status = 'unconfirmed'
-            with store.connect(write=True) as db:
-                db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?', (status, canonical(result), params['action_id']))
+            try:
+                with store.connect(write=True) as db:
+                    db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?', (status, canonical(result), params['action_id']))
+            except Exception:
+                closed = self.close_after_uncertain(params['operation'])
+                return {'ok': False, 'error': {'code': 'receipt_unconfirmed', 'message': '动作回执保存未确认，保留未完成记录且不重复执行'}, 'entry_close_confirmed': closed}
             return result
         finally: os.close(descriptor)
 
