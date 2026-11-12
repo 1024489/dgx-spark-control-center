@@ -90,6 +90,7 @@ extension OperationSubmission {
         guard (0...120).contains(now.timeIntervalSince(receivedAt)) else { throw ValidationError("运行时确认已过期，请重新预览") }
         self.key = UUID().uuidString; self.action = .verifyRecipeRuntime; self.payload = runtime.payload
         self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = catalogRevision; self.runtimePlanVersion = runtime.version
+        self.modelPlanVersion = nil
         try validate()
     }
     public func validateRuntimePreview(_ plan: RecipeRuntimePlan, now: Date = Date()) throws {

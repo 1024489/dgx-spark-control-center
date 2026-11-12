@@ -9,6 +9,12 @@ public enum ManagedOperation: String, Codable {
     case assessRecipe = "assess_recipe"
     case verifyRecipeRuntime = "verify_recipe_runtime"
     case recoverRecipeRuntime = "recover_recipe_runtime"
+    case verifyRecipeModel = "verify_recipe_model"
+    case recoverRecipeModel = "recover_recipe_model"
+
+    public var recoveryNamespace: String? {
+        switch self { case .recoverRecipeRuntime: return "recipes.runtime"; case .recoverRecipeModel: return "recipes.model"; default: return nil }
+    }
 
     public var displayName: String {
         switch self {
@@ -20,6 +26,8 @@ public enum ManagedOperation: String, Codable {
         case .assessRecipe: return "检查配方平台"
         case .verifyRecipeRuntime: return "验证运行时依赖"
         case .recoverRecipeRuntime: return "申请原隔离清理恢复"
+        case .verifyRecipeModel: return "验证GPU模型与最小推理"
+        case .recoverRecipeModel: return "申请原GPU清理与入口恢复"
         }
     }
 }
@@ -39,13 +47,15 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public let createdAt: Date
     public let catalogRevision: Int?
     public let runtimePlanVersion: Int?
+    public let modelPlanVersion: Int?
 
     public init(action: ManagedOperation, payload: [String: RPCValue], identity: String, controller: NodeConnection, now: Date = Date()) throws {
-        guard ![.applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
+        guard ![.applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime, .verifyRecipeModel, .recoverRecipeModel].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
         self.key = UUID().uuidString; self.action = action
         // 固定与落盘、网络传输及服务端回执一致的数值表示。
         self.payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(payload))
         self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = nil; self.runtimePlanVersion = nil
+        self.modelPlanVersion = nil
         try validate()
     }
 
@@ -53,6 +63,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         try mode.validate()
         self.key = mode.key; self.action = .applyMode; self.payload = mode.payload; self.identity = identity
         self.controller = mode.controller; self.createdAt = mode.createdAt; self.catalogRevision = nil; self.runtimePlanVersion = nil
+        self.modelPlanVersion = nil
         try validate()
     }
 
@@ -63,11 +74,12 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         var payload: [String: RPCValue] = ["recipe_id": .string(weights.recipeId), "revision": .int(weights.revision), "plan_sha256": .string(weights.planSha256)]
         if let baselineTaskID { payload["baseline_task_id"] = .string(baselineTaskID) }
         self.payload = payload; self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = catalogRevision; self.runtimePlanVersion = nil
+        self.modelPlanVersion = nil
         try validate()
     }
 
     public var parameters: [String: RPCValue] {
-        if action == .recoverRecipeRuntime { return payload.merging(["key": .string(key)]) { _, new in new } }
+        if action.recoveryNamespace != nil { return payload.merging(["key": .string(key)]) { _, new in new } }
         return ["key": .string(key), "action": .string(action.rawValue), "payload": .object(payload)]
     }
     public func matchesController(_ current: NodeConnection) -> Bool { sameController(controller, current) }
@@ -81,6 +93,8 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         if action == .assessRecipe { return capabilities.assessRecipes == true && capabilities.role == "admin" }
         if action == .verifyRecipeRuntime { return capabilities.runtimeVerifications == true && capabilities.verifyRecipeRuntime == true && capabilities.role == "admin" && runtimePlanVersion.map { capabilities.runtimePlanVersions?.contains($0) == true } == true }
         if action == .recoverRecipeRuntime { return capabilities.runtimeRecoveryRequests == true && capabilities.recoverRecipeRuntime == true && capabilities.role == "admin" }
+        if action == .verifyRecipeModel { return capabilities.modelVerifications == true && capabilities.verifyRecipeModel == true && capabilities.role == "admin" && payload["control_generation"] == capabilities.controlGeneration.map(RPCValue.string) }
+        if action == .recoverRecipeModel { return capabilities.modelRecoveryRequests == true && capabilities.recoverRecipeModel == true && capabilities.role == "admin" && payload["control_generation"] == capabilities.controlGeneration.map(RPCValue.string) }
         if action == .recipeSave {
             guard case .object(let document)? = payload["document"], case .object(let overrides)? = document["overrides"] else { return false }
             for value in overrides.values {
@@ -99,11 +113,13 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         if action == .assessRecipe { return capabilities.assessRecipes == true && capabilities.role == "admin" }
         if action == .verifyRecipeRuntime { return capabilities.runtimeVerifications == true && capabilities.role == "admin" }
         if action == .recoverRecipeRuntime { return capabilities.runtimeRecoveryRequests == true && capabilities.role == "admin" }
+        if action == .verifyRecipeModel { return capabilities.modelVerifications == true && capabilities.role == "admin" }
+        if action == .recoverRecipeModel { return capabilities.modelRecoveryRequests == true && capabilities.role == "admin" }
         return action == .applyMode ? capabilities.inspect && ["admin", "operator"].contains(capabilities.role) : capabilities.authorRecipes == true && capabilities.role == "admin"
     }
 
     public func validateCatalogRevision(_ current: Int?) throws {
-        if [.verifyModelFiles, .assessRecipe, .verifyRecipeRuntime].contains(action) {
+        if [.verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .verifyRecipeModel].contains(action) {
             guard let current, catalogRevision == current else { throw ValidationError("登记目录已变化或未知，请重新预览文件校验") }
         }
         if action == .recipeSave {
@@ -131,11 +147,17 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         try identifier(.string(key)); _ = try text(.string(identity), maximum: 200)
         guard createdAt.timeIntervalSince1970.isFinite, createdAt.timeIntervalSince1970 >= 0 else { throw ValidationError("提交记录时间无效") }
         guard action == .verifyRecipeRuntime ? runtimePlanVersion.map({ [1, 2].contains($0) }) == true : runtimePlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带运行时计划版本") }
+        guard action == .verifyRecipeModel ? modelPlanVersion == 1 : modelPlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带GPU计划版本") }
         switch action {
-        case .recoverRecipeRuntime:
+        case .recoverRecipeRuntime, .recoverRecipeModel:
             try fields(payload, required: ["task_id", "control_generation"])
             try identifier(payload["task_id"]); try identifier(payload["control_generation"])
             guard catalogRevision == nil else { throw ValidationError("原隔离清理不能绑定新目录修订") }
+        case .verifyRecipeModel:
+            try fields(payload, required: ["recipe_id", "revision", "runtime_task_id", "control_generation", "plan_sha256"])
+            try identifier(payload["recipe_id"]); try revision(payload["revision"]); try identifier(payload["runtime_task_id"]); try identifier(payload["control_generation"])
+            let fingerprint = try text(payload["plan_sha256"], maximum: 64)
+            guard fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil, let catalogRevision, catalogRevision > 0 else { throw ValidationError("GPU预览指纹或目录修订无效") }
         case .verifyRecipeRuntime:
             try fields(payload, required: ["recipe_id", "revision", "assessment_task_id", "control_generation", "plan_sha256"])
             try identifier(payload["recipe_id"]); try revision(payload["revision"]); try identifier(payload["assessment_task_id"]); try identifier(payload["control_generation"])

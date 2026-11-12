@@ -125,11 +125,12 @@ public struct ManagedTask: Decodable, Identifiable {
         case "verify_model_files": return "校验模型文件"
         case "assess_recipe": return "检查配方平台"
         case "verify_recipe_runtime": return "验证运行时依赖"
+        case "verify_recipe_model": return "验证GPU模型与最小推理"
         default: return "管理操作"
         }
     }
     public var canRequestCancel: Bool {
-        ["queued", "checking", "waiting_drain"].contains(status) || (["verify_model_files", "assess_recipe", "verify_recipe_runtime"].contains(action) && ["running", "verifying", "needs_attention"].contains(status))
+        ["queued", "checking", "waiting_drain"].contains(status) || (["verify_model_files", "assess_recipe", "verify_recipe_runtime", "verify_recipe_model"].contains(action) && ["running", "verifying", "needs_attention"].contains(status))
     }
 }
 

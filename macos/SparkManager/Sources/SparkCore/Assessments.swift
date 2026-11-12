@@ -78,6 +78,7 @@ extension OperationSubmission {
         try assessment.validate(recipe: recipe, catalogRevision: catalogRevision, baselineTaskID: baselineTaskID)
         guard (0...120).contains(now.timeIntervalSince(receivedAt)) else { throw ValidationError("平台检查确认已过期，请重新预览") }
         self.key = UUID().uuidString; self.action = .assessRecipe; self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = catalogRevision; self.runtimePlanVersion = nil
+        self.modelPlanVersion = nil
         self.payload = ["recipe_id": .string(assessment.recipeId), "revision": .int(assessment.revision), "baseline_task_id": .string(assessment.baselineTaskId), "plan_sha256": .string(assessment.planSha256)]
         try validate()
     }
