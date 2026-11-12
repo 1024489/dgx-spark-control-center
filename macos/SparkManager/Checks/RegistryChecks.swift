@@ -41,6 +41,11 @@ func registryChecks() throws {
         value["services"] = .object(["chat_service": .object(s)])
         return try RegistryDraft(snapshot: snapshot(value))
     }
+    for suffix in ["\n", "\r", "\r\n"] {
+        rejects("资源声明标识符须整串匹配，不能带尾随换行") { _ = try changedService(["claims": .object(["head.gpu": .string("qwen"+suffix)])]) }
+        rejects("节点绑定不能带尾随换行") { _ = try changedService(["members": .object(["head_node": .string("engine"+suffix)])]) }
+        rejects("模式草稿设备标识符不能带尾随换行") { _ = try ModeDraft(name: "x", description: "", scope: ["head"+suffix], desired: ["vector":"running"]).parameters(editing: nil, catalog: nil) }
+    }
     for fields in [["command": RPCValue.string("not allowed")], ["protected": .int(1)], ["driver": .string("future")],
                    ["members": .object(["outside": .string("engine")])], ["actions": .array([.string("reload")])],
                    ["allocations": .object(["head_node": .object(["fraction": .number(1.1)])])],
