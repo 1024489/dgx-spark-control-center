@@ -1,9 +1,11 @@
 """安装本应用自有用户服务；不操作模型、容器、网络或系统权限。"""
 import hashlib
+import fcntl
 import json
 import os
 import re
 import subprocess
+import sqlite3
 import sys
 from pathlib import Path, PurePosixPath
 
@@ -38,6 +40,38 @@ def write_private(path, content):
     path.chmod(0o600)
 
 
+def confirm_stopped(home):
+    data = home / '.local/state/sparkmanager'
+    lock = data / 'daemon.lock'
+    if lock.is_symlink():
+        raise ValueError('管理服务锁状态无效')
+    if lock.exists():
+        with lock.open('r') as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError('管理服务仍在运行，拒绝替换组件') from exc
+    database = data / 'control.sqlite'
+    if database.exists():
+        if database.is_symlink():
+            raise ValueError('管理数据库状态无效')
+        try:
+            with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=1) as db:
+                count = db.execute("SELECT COUNT(*) FROM tasks WHERE status NOT IN ('succeeded','failed','cancelled','rolled_back')").fetchone()[0]
+            if count:
+                raise ValueError('仍有待执行或待核查任务，拒绝更换组件')
+        except sqlite3.Error as exc:
+            raise ValueError('无法核对任务数据库状态，拒绝升级') from exc
+
+
+def switch_current(base, target):
+    temporary = base / 'current.next'
+    if temporary.exists() or temporary.is_symlink():
+        raise ValueError('存在未完成安装入口，请先核对')
+    temporary.symlink_to(target)
+    os.replace(temporary, base / 'current')
+
+
 def install_bundle(bundle, home, run=subprocess.run):
     validate_bundle(bundle)
     home = Path(home)
@@ -48,9 +82,11 @@ def install_bundle(bundle, home, run=subprocess.run):
     if unit.exists():
         if not unit.read_text().startswith(MARKER + '\n'):
             raise ValueError('已有服务不是本应用自有服务，拒绝覆盖')
-        status = run(['systemctl', '--user', 'is-active', '--quiet', 'spark-manager.service'], capture_output=True, text=True)
-        if status.returncode == 0:
-            raise ValueError('管理服务仍在运行，请先核对在途任务并停止自有服务后升级')
+        status = run(['systemctl', '--user', 'show', 'spark-manager.service', '--property=ActiveState,MainPID'], capture_output=True, text=True, timeout=10)
+        values = dict(line.split('=', 1) for line in status.stdout.splitlines() if '=' in line)
+        if status.returncode or values.get('ActiveState') not in ('inactive', 'failed') or values.get('MainPID') != '0':
+            raise ValueError('管理服务仍在运行或状态未确认，拒绝更换组件')
+    confirm_stopped(home)
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     if base.stat().st_uid != os.geteuid() or base.stat().st_mode & 0o077:
         raise ValueError('组件目录必须归当前账号所有且权限为 0700')
@@ -59,25 +95,31 @@ def install_bundle(bundle, home, run=subprocess.run):
         raise ValueError('组件版本目录不能为符号链接')
     releases.mkdir(mode=0o700, exist_ok=True)
     release = releases / (bundle['version'] + '-' + bundle['digest'][:16])
-    if release.exists():
-        raise ValueError('该组件版本已存在，请先核对，安装器不覆盖已有版本')
-    release.mkdir(mode=0o700)
-    for name, content in bundle['files'].items():
-        path = release / name
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        write_private(path, content)
-    write_private(release / 'spark_rpc.py', 'from controller.client import main\nmain()\n')
-    write_private(release / 'release.json', json.dumps({'version': bundle['version'], 'digest': bundle['digest']}, indent=2))
+    expected = dict(bundle['files'])
+    expected['spark_rpc.py'] = 'from controller.client import main\nmain()\n'
+    expected['release.json'] = json.dumps({'version': bundle['version'], 'digest': bundle['digest']}, indent=2)
+    if release.exists() or release.is_symlink():
+        if release.is_symlink() or any(path.is_symlink() for path in release.rglob('*')):
+            raise ValueError('已有组件版本包含符号链接')
+        for name, content in expected.items():
+            path = release / name
+            if not path.is_file() or path.read_text() != content:
+                raise ValueError('已有组件版本完整性不符，拒绝重用')
+    else:
+        release.mkdir(mode=0o700)
+        for name, content in expected.items():
+            path = release / name
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            write_private(path, content)
     current = base / 'current'
     if current.exists() and not current.is_symlink():
         raise ValueError('当前组件入口不是本应用符号链接，拒绝覆盖')
-    temporary = base / 'current.next'
-    if temporary.exists() or temporary.is_symlink():
-        raise ValueError('存在未完成安装入口，请先核对')
-    temporary.symlink_to(release.relative_to(base))
-    os.replace(temporary, current)
+    previous = current.readlink() if current.is_symlink() else None
+    if previous is not None and not current.resolve().is_relative_to(releases.resolve()):
+        raise ValueError('原组件入口超出本应用版本目录')
+    previous_unit = unit.read_text() if unit.exists() else None
     unit.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private(unit, MARKER + '''
+    unit_content = MARKER + '''
 [Unit]
 Description=Spark Manager local control service
 After=default.target
@@ -95,9 +137,36 @@ NoNewPrivileges=true
 
 [Install]
 WantedBy=default.target
-''')
-    run(['systemctl', '--user', 'daemon-reload'], check=True, capture_output=True, text=True)
-    run(['systemctl', '--user', 'enable', '--now', 'spark-manager.service'], check=True, capture_output=True, text=True)
+'''
+    # 只有本应用自身文件参与回退，管理数据库和现有模型配置不覆盖。
+    switch_current(base, release.relative_to(base))
+    try:
+        write_private(unit, unit_content)
+        run(['systemctl', '--user', 'daemon-reload'], check=True, capture_output=True, text=True, timeout=10)
+        run(['systemctl', '--user', 'enable', '--now', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
+    except Exception as exc:
+        recovery_errors = []
+        try:
+            run(['systemctl', '--user', 'stop', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
+        except subprocess.SubprocessError:
+            recovery_errors.append('未确认新管理服务已停止')
+        if previous is None:
+            current.unlink(missing_ok=True)
+        else:
+            switch_current(base, previous)
+        if previous_unit is None:
+            try:
+                run(['systemctl', '--user', 'disable', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
+            except subprocess.SubprocessError:
+                recovery_errors.append('未确认新服务自启动已禁用')
+            unit.unlink(missing_ok=True)
+        else:
+            write_private(unit, previous_unit)
+        try:
+            run(['systemctl', '--user', 'daemon-reload'], check=True, capture_output=True, text=True, timeout=10)
+        except subprocess.SubprocessError:
+            recovery_errors.append('恢复后的用户服务配置未确认重载')
+        raise RuntimeError('安装未完成，已恢复原组件入口与服务文件；' + '；'.join(recovery_errors)) from exc
     return {'version': bundle['version'], 'digest': bundle['digest'], 'production_execution': False}
 
 
