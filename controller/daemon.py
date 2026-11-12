@@ -133,7 +133,9 @@ class ControllerServer:
                 # 这里只重试已结束只读调用的落库清理，不重新执行采样或核对其他活动操作。
                 for task_id in list(self.pending_inspection_cleanup):
                     task = self.service.tasks.get(task_id)
-                    if task['status'] not in ('failed', 'cancelled', 'succeeded'):
+                    if task['status'] == 'queued' and task['action'] == 'assess_recipe':
+                        self.service.tasks.fail_if_queued(task_id,'配方平台检查未能开始，没有发布验证结论')
+                    elif task['status'] not in ('failed', 'cancelled', 'succeeded'):
                         self.service.tasks.fail_inspection(task_id)
                     self.pending_inspection_cleanup.discard(task_id)
                 batch = self.service.tasks.list(status='queued', after=cursor)
@@ -153,6 +155,8 @@ class ControllerServer:
                         self.inspect(task['id'])
                     elif task['action'] == 'verify_model_files':
                         self.service.file_checks.run(task['id'])
+                    elif task['action'] == 'assess_recipe':
+                        self.service.recipe_assessments.run(task['id'])
                     elif task['action'] == 'apply_mode' and self.service.execute_modes:
                         try:
                             adapter = self.service.mode_adapter_factory(task['id'])
@@ -164,11 +168,13 @@ class ControllerServer:
                         self.service.tasks.fail_if_queued(task['id'], '该任务能力未接管，未执行')
                 except ValueError:
                     if task['action'] == 'verify_model_files': self.pending_file_attention.add(task['id'])
+                    if task['action'] == 'assess_recipe': self.pending_inspection_cleanup.add(task['id'])
                     # 排他冲突或取消竞态交给下一轮重新核对。
                     continue
                 except Exception:
                     if task['action'] == 'apply_mode': self.pending_write_attention.add(task['id'])
                     if task['action'] == 'verify_model_files': self.pending_file_attention.add(task['id'])
+                    if task['action'] == 'assess_recipe': self.pending_inspection_cleanup.add(task['id'])
                     print('后台任务发生异常，请按任务记录核对', file=sys.stderr, flush=True)
             self.stopping.wait(.2)
 

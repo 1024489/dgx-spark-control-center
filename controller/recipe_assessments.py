@@ -112,6 +112,27 @@ class AssessmentStore(FileCheckStore):
             db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id)); db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
             self._event(db,task_id,status,message)
 
+    def assessment(self,task_id):
+        text(task_id,128)
+        with self.connect() as db:
+            row=db.execute("SELECT c.payload FROM recipe_assessment_refs r JOIN tasks t ON t.id=r.task_id JOIN task_checkpoints c ON c.task_id=r.task_id AND c.name='assessment-result' WHERE r.task_id=? AND t.status='succeeded'",(task_id,)).fetchone()
+            if row is None: raise ValueError('已完成的配方平台检查不存在')
+            result=json.loads(row['payload'])
+            return dict(result,task_id=task_id,expired=time.time()>result['expires_at'])
+
+    def assessments(self,recipe_id,revision):
+        with self.connect() as db:
+            RecipeStore._read(db,text(recipe_id,128),positive(revision))
+            rows=db.execute("SELECT t.id,t.status,t.created_at,r.baseline_task_id,c.payload FROM recipe_assessment_refs r JOIN tasks t ON t.id=r.task_id LEFT JOIN task_checkpoints c ON c.task_id=r.task_id AND c.name='assessment-result' WHERE r.recipe_id=? AND r.recipe_revision=? ORDER BY t.created_at DESC,t.id DESC LIMIT 50",(recipe_id,revision)).fetchall()
+            result=[]; now=time.time()
+            for row in rows:
+                payload=json.loads(row['payload']) if row['payload'] is not None else None
+                result.append({'task_id':row['id'],'recipe_id':recipe_id,'revision':revision,'baseline_task_id':row['baseline_task_id'],
+                               'status':row['status'],'created_at':row['created_at'],'outcome':payload['report']['outcome'] if payload else None,
+                               'checked_at':payload['checked_at'] if payload else None,'expires_at':payload['expires_at'] if payload else None,
+                               'expired':now>payload['expires_at'] if payload else None})
+            return result
+
 
 class RecipeAssessments:
     def __init__(self,store,file_checks):
