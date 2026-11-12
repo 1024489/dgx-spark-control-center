@@ -252,7 +252,7 @@ class RecipeRuntimes:
             with self.store.connect(write=True) as db:
                 task=db.execute('SELECT status FROM tasks WHERE id=?',(task_id,)).fetchone()
                 if task is None or task['status']!='needs_attention': continue
-                db.execute("UPDATE runtime_recovery_requests SET status='running' WHERE actor=? AND request_key=? AND status='queued'",(attempt['actor'],attempt['request_key']))
+                if db.execute("UPDATE runtime_recovery_requests SET status='running' WHERE actor=? AND request_key=? AND status='queued'",(attempt['actor'],attempt['request_key'])).rowcount!=1: continue
                 db.execute("UPDATE tasks SET status='verifying' WHERE id=?",(task_id,)); self.store._event(db,task_id,'verifying','显式恢复原隔离清理，不启动新容器')
             try:
                 checkpoints=self.store.checkpoints(task_id); plan=checkpoints['runtime-plan']
