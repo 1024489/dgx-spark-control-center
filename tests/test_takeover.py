@@ -100,3 +100,37 @@ class TakeoverTests(unittest.TestCase):
         result = self.runner([sys.executable, '-B', str(program)], input=json.dumps(request), capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({path: path.read_bytes() for path in self.before}, self.before)
+
+    def test_known_pending_files_and_phase_record_can_be_restored_after_crash(self):
+        self.prepare(); transaction = self.state / 'takeover.json'; record = json.loads(transaction.read_text())
+        record['phase'] = 'preparing'; transaction.write_text(json.dumps(record))
+        self.entry.write_bytes(self.before[self.entry]); pending = self.entry.with_name(self.entry.name + '.next')
+        pending.write_text(record['after']['entry']); pending.chmod(0o600)
+        phase_pending = transaction.with_name('takeover.json.next')
+        phase_pending.write_text(json.dumps(dict(record, phase='prepared'))); phase_pending.chmod(0o600)
+        setup.restore_writer(self.home, 'head', 'owner-one')
+        self.assertEqual({path: path.read_bytes() for path in self.before}, self.before)
+        self.assertFalse(pending.exists()); self.assertFalse(phase_pending.exists())
+
+    def test_initial_intent_pending_without_committed_record_can_restore(self):
+        self.prepare(); transaction = self.state / 'takeover.json'; record = json.loads(transaction.read_text())
+        setup.restore_writer(self.home, 'head', 'owner-one'); transaction.unlink()
+        pending = transaction.with_name('takeover.json.next'); pending.write_text(json.dumps(dict(record, phase='preparing'))); pending.chmod(0o600)
+        setup.restore_writer(self.home, 'head', 'owner-one')
+        self.assertFalse(pending.exists()); self.assertEqual(json.loads(transaction.read_text())['phase'], 'restored')
+
+    def test_unknown_pending_content_is_never_deleted_or_overwritten(self):
+        self.prepare(); pending = self.entry.with_name(self.entry.name + '.next'); pending.write_text('external-content'); pending.chmod(0o600)
+        with self.assertRaises(ValueError): setup.restore_writer(self.home, 'head', 'owner-one')
+        self.assertEqual(pending.read_text(), 'external-content')
+
+    def test_component_install_cannot_replace_prepared_policy_and_lose_recovery(self):
+        self.prepare(); current = self.home / '.local/share/sparkmanager-control/current'
+        names = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')
+        files = {name: (current / name).read_text() for name in names}
+        path = self.state / 'policy.json'; before = path.read_bytes(); policy = json.loads(before)
+        policy['files'].pop('spark_legacy_remote.py')
+        with self.assertRaises(ValueError):
+            setup.install_control({'version': '0.5.0', 'files': files, 'digest': self.digest, 'policy': policy}, self.home, self.runner)
+        self.assertEqual(path.read_bytes(), before)
+        setup.restore_writer(self.home, 'head', 'owner-one')
