@@ -7,6 +7,7 @@ import uuid
 
 from core.database import canonical
 from core.modes import identifier
+from core.runtime_requirements import dependency_requirements
 from .recipe_assessments import AssessmentStore
 from .file_checks import sha
 from .recipes import fields, text, positive
@@ -59,6 +60,18 @@ def validate_node_result(value,params):
     return value
 
 
+def dependency_check(value,requirements):
+    result={'status':'not_confirmed','probe_status':value['status'] if value else None,'required_unavailable':None,'optional_unavailable':None}
+    if value is None or 'packages' not in value: return result
+    unavailable={name for name,item in value['packages'].items() if not (item['imported'] and item['version'] and item['module_file'])}
+    required=[name for name in requirements['required_packages'] if name in unavailable]
+    optional=[name for name in requirements['optional_packages'] if name in unavailable]
+    result.update(required_unavailable=required,optional_unavailable=optional)
+    confirmed=value['container_id'] is not None and value['torch_cuda'] is not None and (value['status']=='succeeded' or value['reason']=='imports_incomplete' and bool(unavailable))
+    if confirmed: result['status']='failed' if required else 'passed'
+    return result
+
+
 class RuntimeStore(AssessmentStore):
     def __init__(self,path):
         super().__init__(path)
@@ -68,8 +81,8 @@ class RuntimeStore(AssessmentStore):
     @staticmethod
     def validate_plan(db,payload,plan,fresh=True):
         check_payload(payload)
-        fields(plan,('version','recipe_id','revision','recipe_sha256','assessment_task_id','assessment_sha256','assessment_plan','source_id','control_generation','nodes','expires_at','plan_sha256'))
-        if type(plan['version']) is not int or plan['version']!=1 or plan['plan_sha256']!=sha({key:value for key,value in plan.items() if key!='plan_sha256'}) or any(plan[key]!=value for key,value in payload.items()): raise ValueError('隔离计划与原提交不符')
+        fields(plan,('version','recipe_id','revision','recipe_sha256','assessment_task_id','assessment_sha256','assessment_plan','source_id','control_generation','nodes','expires_at','plan_sha256'),('requirements',))
+        if type(plan['version']) is not int or plan['version'] not in (1,2) or plan['plan_sha256']!=sha({key:value for key,value in plan.items() if key!='plan_sha256'}) or any(plan[key]!=value for key,value in payload.items()): raise ValueError('隔离计划与原提交不符')
         task=db.execute("SELECT action,status,payload FROM tasks WHERE id=?",(plan['assessment_task_id'],)).fetchone()
         if task is None or task['action']!='assess_recipe' or task['status']!='succeeded': raise ValueError('缺少成功完成的平台检查')
         saved={row['name']:json.loads(row['payload']) for row in db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?',(plan['assessment_task_id'],))}
@@ -77,6 +90,9 @@ class RuntimeStore(AssessmentStore):
         if canonical(original)!=canonical(plan['assessment_plan']) or sha(assessment)!=plan['assessment_sha256'] or plan['expires_at']!=assessment['expires_at'] or assessment['report']['rules_version']!=2 or assessment['report']['outcome']!='requires_validation': raise ValueError('平台报告已变化、存在阻塞或使用旧规则')
         if fresh and (not math.isfinite(assessment['expires_at']) or time.time()>assessment['expires_at']): raise ValueError('平台证据已过期，请重新检查')
         recipe=AssessmentStore._validate_plan(db,json.loads(task['payload']),original)
+        requirements=dependency_requirements(recipe['parameters'])
+        if plan['version']!=(2 if requirements is not None else 1) or (plan['version']==1 and 'requirements' in plan) or (plan['version']==2 and canonical(plan.get('requirements'))!=canonical(requirements)):
+            raise ValueError('隔离依赖规则与配方明确执行后端不符')
         if recipe['id']!=plan['recipe_id'] or recipe['revision']!=plan['revision'] or sha(recipe)!=plan['recipe_sha256'] or recipe['source_id']!=plan['source_id'] or set(plan['nodes'])!=set(original['file_plan']['nodes']): raise ValueError('隔离计划与原配方或参与节点不符')
         for node,spec in plan['nodes'].items():
             fields(spec,('source','expected_boot','transport_pin','component_digest'))
@@ -143,16 +159,20 @@ class RuntimeStore(AssessmentStore):
                     elif record['kind']!='rejected': raise UnconfirmedNodeAction('原隔离节点未确认清理')
                     results[node]=record
             cancelled=db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone() is not None
-            passed=reason is None and len(results)==len(plan['nodes']) and all(record['kind']=='result' and record['value']['status']=='succeeded' for record in results.values())
+            checks=None
+            if plan['version']==2:
+                checks={node:dependency_check(results[node]['value'] if node in results and results[node]['kind']=='result' else None,spec) for node,spec in plan['requirements']['nodes'].items()}
+            passed=reason is None and len(results)==len(plan['nodes']) and (all(value['status']=='passed' for value in checks.values()) if checks is not None else all(record['kind']=='result' and record['value']['status']=='succeeded' for record in results.values()))
             if passed:
                 try: self.validate_plan(db,{key:plan[key] for key in ('recipe_id','revision','assessment_task_id','control_generation','plan_sha256')},plan)
                 except ValueError: passed=False; reason='原平台或来源证据已过期或变化'
             status='cancelled' if cancelled else 'succeeded' if passed else 'failed'
             started=[checkpoints['runtime-intent:'+node]['started_at'] for node in results]
             checked=min(started) if started else time.time()
-            report={'version':1,'plan_sha256':plan['plan_sha256'],'recipe_id':plan['recipe_id'],'revision':plan['revision'],
-                    'assessment_task_id':plan['assessment_task_id'],'outcome':'imports_confirmed' if passed and not cancelled else 'cancelled' if cancelled else 'not_confirmed',
+            report={'version':plan['version'],'plan_sha256':plan['plan_sha256'],'recipe_id':plan['recipe_id'],'revision':plan['revision'],
+                    'assessment_task_id':plan['assessment_task_id'],'outcome':('required_imports_confirmed' if checks is not None else 'imports_confirmed') if passed and not cancelled else 'cancelled' if cancelled else 'not_confirmed',
                     'reason':reason,'checked_at':checked,'expires_at':min(checked+600,plan['expires_at']),'nodes':results,'model_loaded':False,'deployment_verified':False,'deployable':False}
+            if checks is not None: report.update(requirements=plan['requirements'],dependency_checks=checks)
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'runtime-result',canonical(report)))
             db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id)); db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
             self._event(db,task_id,status,'隔离导入及原容器清理已确认；模型加载、推理及部署仍未验证')
@@ -197,6 +217,8 @@ class RecipeRuntimes:
         nodes={node:dict(context['nodes'][node],source={key:member[key] for key in ('container_id','image_id','container_config_sha256')},expected_boot=result['runtimes'][node]['host']['boot_id']) for node,member in recipe['source']['members'].items()}
         plan={'version':1,'recipe_id':recipe_id,'revision':revision,'recipe_sha256':sha(recipe),'assessment_task_id':assessment_task_id,
               'assessment_sha256':sha(result),'assessment_plan':original,'source_id':recipe['source_id'],'control_generation':context['generation'],'nodes':nodes,'expires_at':result['expires_at']}
+        requirements=dependency_requirements(recipe['parameters'])
+        if requirements is not None: plan.update(version=2,requirements=requirements)
         plan['plan_sha256']=sha(plan)
         with self.store.connect() as db: self.store.validate_plan(db,{key:plan[key] for key in ('recipe_id','revision','assessment_task_id','control_generation','plan_sha256')},plan)
         return plan
