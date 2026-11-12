@@ -69,18 +69,19 @@ def provision(config, invoke=remote, discover_only=False):
         if receipt.get('node_id') != node['id'] or receipt.get('readonly') is not True or receipt.get('digest') != digest:
             raise ValueError('节点安装身份与只读能力未通过')
     public = invoke(head, {'action': 'reader_key'})['public_key']
-    fleet = {'version': 1, 'local_node': head['id'], 'peers': {}}; host_lines = []
+    fleet = {'version': 1, 'local_node': head['id'], 'peers': {}}; host_lines = []; authorizations = {}
     for node in nodes:
         if node['id'] == head['id']: continue
         authorization = invoke(node, {'action': 'authorize', 'public_key': public})
         if authorization.get('restricted') is not True: raise ValueError('只读公钥授权未通过')
+        authorizations[node['id']] = authorization
         port = node.get('ssh_port', 22)
         fleet['peers'][node['id']] = {'host': node['host'], 'user': node['user'], 'port': port}
         host = node['host'] if port == 22 else '[' + node['host'] + ']:' + str(port)
         host_lines.append(host + ' ' + discovered[node['id']]['host_key'])
     result = invoke(head, {'action': 'configure', 'fleet': fleet, 'host_lines': host_lines})
     if result.get('configured') is not True: raise ValueError('协调节点只读连接配置未完成')
-    return {'nodes': [node['id'] for node in nodes], 'digest': digest, 'readonly': True, 'discoveries': discovered}
+    return {'nodes': [node['id'] for node in nodes], 'digest': digest, 'readonly': True, 'discoveries': discovered, 'authorizations': authorizations}
 
 
 def main():

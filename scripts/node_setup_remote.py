@@ -130,7 +130,12 @@ def public_parts(public):
 
 def authorize_reader(public, home):
     public = public_parts(public)
-    home = Path(home).resolve(); ssh = home / '.ssh'; private_dir(ssh)
+    home = Path(home).resolve(); ssh = home / '.ssh'
+    if any(path.is_symlink() for path in (ssh, *ssh.parents)): raise ValueError('SSH 目录不能经过符号链接')
+    ssh.mkdir(mode=0o700, exist_ok=True)
+    if ssh.stat().st_uid != os.geteuid(): raise ValueError('SSH 目录须归当前账号所有')
+    previous_mode = ssh.stat().st_mode & 0o777
+    ssh.chmod(0o700)
     keys = ssh / 'authorized_keys'
     if keys.is_symlink() or (keys.exists() and not keys.is_file()): raise ValueError('拒绝改写非普通授权文件')
     command = shlex.join([sys.executable, '-B', str(home / '.local/share/sparkmanager-node/current/spark_node.py')])
@@ -159,7 +164,7 @@ def authorize_reader(public, home):
         if matching(actual) != [line] or keys.is_symlink() or (path_stat.st_dev, path_stat.st_ino) != (identity.st_dev, identity.st_ino):
             raise ValueError('授权文件发生并发替换或公钥范围未确认')
     finally: os.close(descriptor)
-    return {'restricted': True, 'authorized_keys': str(keys)}
+    return {'restricted': True, 'authorized_keys': str(keys), 'directory_mode_before': previous_mode}
 
 
 def prepare_reader(home, run=subprocess.run):
