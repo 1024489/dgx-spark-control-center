@@ -133,6 +133,9 @@ expect(inventory.nodes["head"]?.assets?["missing"]?.state == "unknown" && invent
 expect(inventory.nodes["worker"]?.online == false && inventory.nodes["worker"]?.assets == nil, "离线资产不是空清单")
 expect(inventory.nodes["dify"]?.supported == false && inventory.nodes["dify"]?.assets?.isEmpty == true, "业务节点不支持资产扫描与扫描失败分开")
 expect(inventory.nodes["head"]?.assets?["model-one"]?.sourceModelPath == nil, "未识别模型路径不从名称猜测")
+expect(inventory.inspectedAssetCount == 1 && inventory.unresolvedAssetCount == 1, "真实元数据与未知占位条目分别计数")
+let unresolvedInventory: ModelInventorySnapshot = try RPCCodec.decode(Data(String(decoding: inventoryData, as: UTF8.self).replacingOccurrences(of: #""exists":true"#, with: #""exists":null"#).utf8), requestID: "inventory")
+expect(unresolvedInventory.inspectedAssetCount == 0 && unresolvedInventory.unresolvedAssetCount == 2, "全部检查失败不能因占位条目而判定有真实资产")
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
