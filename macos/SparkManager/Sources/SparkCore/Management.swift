@@ -44,6 +44,8 @@ public struct ControllerCapabilities: Decodable {
     public let usageQuery: Bool?
     public let modelAssessments: Bool?
     public let assessRecipes: Bool?
+    public let recipeExecutionBackends: [String]?
+    public let runtimePlanVersions: [Int]?
 }
 
 public struct ModeRevision: Decodable, Identifiable {

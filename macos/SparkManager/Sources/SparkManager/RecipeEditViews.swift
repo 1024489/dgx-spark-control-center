@@ -22,6 +22,7 @@ struct RecipeEditorView: View {
     @RecipeEditState private var receivedAt: Date?
     @RecipeEditState private var contexts: [String: String] = [:]
     @RecipeEditState private var fractions: [String: String] = [:]
+    @RecipeEditState private var backend = ""
     @RecipeEditState private var loading = false
     @RecipeEditState private var saving = false
     @RecipeEditState private var error: String?
@@ -33,7 +34,8 @@ struct RecipeEditorView: View {
         source?.serviceId == selectedService && receivedAt.map { (0...120).contains(Date().timeIntervalSince($0)) } == true &&
         source?.registryRevision == store.serviceCatalog?.registryRevision &&
         context.session == store.controlGeneration && store.capabilities?.authorRecipes == true &&
-        store.pendingSubmission == nil && store.submissionStorageError == nil && !store.submissionInFlight && !loading && !saving
+        store.pendingSubmission == nil && store.submissionStorageError == nil && !store.submissionInFlight && !loading && !saving &&
+        (backend.isEmpty || store.capabilities?.recipeExecutionBackends?.contains(backend) == true)
     }
 
     var body: some View {
@@ -57,6 +59,7 @@ struct RecipeEditorView: View {
                     ForEach(overrides.keys.sorted(), id: \.self) { node in
                         Text((context.catalog.nodes[node]?.label ?? node) + "：上下文 " + scalar(overrides[node]?["max_model_len"]) + "，内存比例 " + scalar(overrides[node]?["gpu_memory_utilization"]))
                             .font(.caption).foregroundStyle(.secondary)
+                        if let value = overrides[node]?["distributed_executor_backend"] { Text("执行后端：" + scalar(value)).font(.caption).foregroundStyle(.secondary) }
                     }
                     Button("清除原配方的全部覆盖，重新核对来源") {
                         clearOverrides(); Task { await loadSource() }
@@ -69,10 +72,18 @@ struct RecipeEditorView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         if source.protected {
                             Label("受保护来源，只能保留原参数", systemImage: "lock.shield").foregroundStyle(.secondary)
-                            if contexts.values.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) || fractions.values.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+                            if !backend.isEmpty || contexts.values.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) || fractions.values.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
                                 Button("清除覆盖，沿用当前部署") { clearOverrides() }.disabled(loading || saving)
                             }
                         }
+                        Picker("目标执行后端", selection: $backend) {
+                            Text("沿用来源，不新增后端覆盖").tag("")
+                            ForEach((store.capabilities?.recipeExecutionBackends ?? []).filter { ["uni", "mp", "ray"].contains($0) && (source.members.count == 1 || $0 == "ray") }, id: \.self) { value in
+                                Text(["uni": "单进程（uni）", "mp": "单机多进程（mp）", "ray": "Ray"] [value] ?? value).tag(value)
+                            }
+                            if !backend.isEmpty, store.capabilities?.recipeExecutionBackends?.contains(backend) != true { Text("原后端需管理服务支持：" + backend).tag(backend) }
+                        }.disabled(source.protected || loading || saving || store.capabilities?.recipeExecutionBackends == nil)
+                        Text("执行后端用于确定目标配方的依赖条件；保存后仍需验证实际运行。").font(.caption).foregroundStyle(.secondary)
                         ForEach(source.members.keys.sorted(), id: \.self) { node in
                             VStack(alignment: .leading, spacing: 7) {
                                 Text(catalog.nodes[node]?.label ?? node).font(.headline)
@@ -101,17 +112,17 @@ struct RecipeEditorView: View {
         .onAppear {
             name = context.editing?.name ?? ""; detail = context.editing?.description ?? ""; selectedService = context.editing?.serviceId ?? ""
         }
-        .onChange(of: selectedService) { _, _ in source = nil; receivedAt = nil; contexts = [:]; fractions = [:]; error = nil; originalOverridesCleared = false }
+        .onChange(of: selectedService) { _, _ in source = nil; receivedAt = nil; contexts = [:]; fractions = [:]; backend = ""; error = nil; originalOverridesCleared = false }
     }
 
-    private func clearOverrides() { originalOverridesCleared = true; contexts = [:]; fractions = [:] }
+    private func clearOverrides() { originalOverridesCleared = true; contexts = [:]; fractions = [:]; backend = "" }
 
     private func binding(_ values: Binding<[String: String]>, _ node: String) -> Binding<String> {
         Binding(get: { values.wrappedValue[node] ?? "" }, set: { values.wrappedValue[node] = $0 })
     }
 
     private func scalar(_ value: RPCValue?) -> String {
-        switch value { case .int(let value): return String(value); case .number(let value): return String(value); default: return "未知" }
+        switch value { case .int(let value): return String(value); case .number(let value): return String(value); case .string(let value): return value; default: return "未知" }
     }
 
     private func loadSource() async {
@@ -125,11 +136,13 @@ struct RecipeEditorView: View {
                 throw ValidationError("选择或连接已变化，请重新核对来源")
             }
             let overrides = originalOverridesCleared ? [:] : context.editing?.overrides ?? [:]
+            let originalBackend = try RecipeDraft.editorBackend(original: overrides, source: value)
             let parameterNodes = hadSource ? Set(contexts.filter { !$0.value.trimmingCharacters(in: .whitespaces).isEmpty }.keys).union(fractions.filter { !$0.value.trimmingCharacters(in: .whitespaces).isEmpty }.keys) : Set(overrides.keys)
             guard parameterNodes.isSubset(of: Set(value.members.keys)) else { throw ValidationError("参与设备已变化，请明确核对并清除不再参与设备的覆盖参数，再重新核对来源") }
             if !hadSource {
                 contexts = overrides.compactMapValues { value in value["max_model_len"].map { scalar($0) } }
                 fractions = overrides.compactMapValues { value in value["gpu_memory_utilization"].map { scalar($0) } }
+                backend = originalBackend
             }
             source = value; receivedAt = Date(); error = nil
         } catch { receivedAt = nil; self.error = error.localizedDescription }
@@ -139,21 +152,8 @@ struct RecipeEditorView: View {
         guard let source, let receivedAt else { return }
         saving = true; defer { saving = false }
         do {
-            var overrides: [String: [String: RPCValue]] = [:]
-            for node in source.members.keys {
-                var values: [String: RPCValue] = [:]
-                let contextValue = (contexts[node] ?? "").trimmingCharacters(in: .whitespaces)
-                if !contextValue.isEmpty {
-                    guard let value = Int(contextValue), (1...100_000_000).contains(value) else { throw ValidationError("上下文长度须为1到100000000的整数") }
-                    values["max_model_len"] = .int(value)
-                }
-                let fraction = (fractions[node] ?? "").trimmingCharacters(in: .whitespaces)
-                if !fraction.isEmpty {
-                    guard let value = Double(fraction), value.isFinite && value > 0 && value <= 1 else { throw ValidationError("引擎内存比例须大于0且不超过1") }
-                    values["gpu_memory_utilization"] = .number(value)
-                }
-                if !values.isEmpty { overrides[node] = values }
-            }
+            let original = originalOverridesCleared ? [:] : context.editing?.overrides ?? [:]
+            let overrides = try RecipeDraft.editorOverrides(source: source, original: original, contexts: contexts, fractions: fractions, backend: backend)
             let payload = try RecipeDraft(name: name, description: detail, overrides: overrides).payload(source: source, editing: context.editing)
             let accepted = await store.submitRecipeOperation(.recipeSave, payload: payload, controller: context.controller, receivedAt: receivedAt, connectionGeneration: context.session)
             if accepted { dismiss() } else { error = store.submissionNotice }
