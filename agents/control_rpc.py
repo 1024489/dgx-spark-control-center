@@ -1,0 +1,184 @@
+"""独立的固定控制入口，默认关闭；只读入口不能调用本模块。"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+from core.database import Database, canonical
+
+SCHEMA = '''CREATE TABLE IF NOT EXISTS node_actions(
+action_id TEXT PRIMARY KEY,request TEXT NOT NULL,status TEXT NOT NULL,result TEXT);'''
+
+
+def identity(value):
+    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value) is not None
+
+
+class ControlNode:
+    def __init__(self, policy, state_dir, runner=subprocess.run, state_reader=None):
+        expected = {'version', 'node_id', 'role', 'legacy_root', 'files', 'manifest_sha256', 'generation', 'enabled'}
+        if not isinstance(policy, dict) or set(policy) != expected or type(policy['version']) is not int or policy['version'] != 1:
+            raise ValueError('控制策略字段或版本无效')
+        if not identity(policy['node_id']) or not identity(policy['generation']) or policy['role'] not in ('head', 'worker', 'business') or type(policy['enabled']) is not bool:
+            raise ValueError('控制策略身份、角色或开关无效')
+        if not isinstance(policy['legacy_root'], str) or not Path(policy['legacy_root']).is_absolute() or any(ord(c) < 32 for c in policy['legacy_root']):
+            raise ValueError('固定控制目录无效')
+        required = {'dify_agent.py'} if policy['role'] == 'business' else {'remote_agent.py', 'resources.py', 'production_routes.py', 'power_control.py'}
+        files = policy['files']
+        if not isinstance(files, dict) or not required <= set(files) or not all(isinstance(name, str) and re.fullmatch(r'[a-z_]+\.py', name) and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) for name, digest in files.items()) or not isinstance(policy['manifest_sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', policy['manifest_sha256']):
+            raise ValueError('固定控制源码或部署清单身份无效')
+        self.policy = dict(policy); self.root = Path(policy['legacy_root']); self.state_dir = Path(state_dir)
+        self.runner = runner; self.state_reader = state_reader or self.legacy_state
+
+    def journal(self):
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stat = self.state_dir.stat()
+        if self.state_dir.is_symlink() or stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
+            raise ValueError('节点动作记录目录必须私有且归当前账号所有')
+        return Database(self.state_dir / 'actions.sqlite', SCHEMA)
+
+    def check_pins(self):
+        for name, digest in dict(self.policy['files'], **{'manifest.json': self.policy['manifest_sha256']}).items():
+            path = self.root / name
+            if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise ValueError('既有源码或部署清单有变化，拒绝控制')
+
+    def allowed(self, operation, target):
+        role = self.policy['role']
+        if role == 'business': return operation in ('block', 'open', 'probe-qwen', 'probe-deepseek') and target == ''
+        if operation in ('block', 'open'): return target in (('qwen', 'deepseek', 'all') if role == 'head' else ('all',))
+        if operation == 'route': return role == 'head' and target in ('head', 'production')
+        if operation in ('start', 'stop'): return target in (('qwen', 'deepseek') if role == 'head' else ('qwen', 'deepseek', 'embedding', 'video'))
+        if operation == 'probe': return target in (('qwen', 'deepseek') if role == 'head' else ('qwen', 'embedding'))
+        return False
+
+    def invoke(self, operation, target=''):
+        script = 'dify_agent.py' if self.policy['role'] == 'business' else 'remote_agent.py'
+        timeout = 3700 if operation == 'route' else (300 if operation.startswith('probe-') else (180 if operation == 'probe' else (120 if operation in ('start', 'stop') else 30)))
+        command = [sys.executable, '-B', str(self.root / script), operation] + ([target] if target else [])
+        result = self.runner(command, capture_output=True, text=True, timeout=timeout)
+        if result.returncode or len(result.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('固定操作未确认')
+        value = json.loads(result.stdout)
+        if not isinstance(value, dict) or 'error' in value: raise ValueError('固定操作返回无效')
+        return value
+
+    def legacy_state(self):
+        raw = self.invoke('state' if self.policy['role'] == 'business' else 'status')
+        if self.policy['role'] == 'business': return {'boot_id': raw.get('boot_id'), 'blocked': raw.get('blocked')}
+        if self.policy['role'] == 'worker': blocked = raw.get('video', {}).get('blocked')
+        else:
+            gates = raw.get('gates')
+            blocked = isinstance(gates, dict) and set(gates) == {'qwen', 'deepseek'} and all(value == 'blocked' for value in gates.values())
+        return {'boot_id': raw.get('resources', {}).get('boot_id'), 'blocked': blocked}
+
+    def validate_params(self, params, receipt=False):
+        required = {'node_id', 'generation', 'task_id', 'action_id'}
+        if not receipt: required |= {'operation', 'target', 'expected_boot', 'require_blocked'}
+        if not isinstance(params, dict) or set(params) != required or any(not identity(params.get(key)) for key in ('node_id', 'generation', 'task_id', 'action_id')):
+            raise ValueError('节点动作字段无效')
+        if params['node_id'] != self.policy['node_id'] or params['generation'] != self.policy['generation']:
+            raise ValueError('节点身份或控制权版本不匹配')
+        if receipt: return
+        operation, target = params['operation'], params['target']
+        if not isinstance(operation, str) or not isinstance(target, str) or not self.allowed(operation, target): raise ValueError('该角色没有此固定操作能力')
+        if type(params['require_blocked']) is not bool: raise ValueError('入口前置条件无效')
+        if operation != 'block' and (not isinstance(params['expected_boot'], str) or not params['expected_boot'] or len(params['expected_boot']) > 128):
+            raise ValueError('该动作必须绑定预期启动身份')
+        if operation not in ('block', 'open') and params['require_blocked'] is not True:
+            raise ValueError('服务动作必须要求入口保持暂停')
+
+    def normalise(self, operation, target, value):
+        if operation.startswith('probe-'):
+            if value.get('passed') is not True: raise ValueError('提供商验证未通过')
+            return {'passed': True}
+        if operation == 'route':
+            if value.get('verified') is not True or value.get('mode') != target: raise ValueError('路由实际状态未确认')
+            return {'ok': True, 'verified': True, 'mode': target}
+        if self.policy['role'] == 'business' and operation in ('block', 'open'):
+            if value.get('blocked') is not (operation == 'block'): raise ValueError('业务保护未确认')
+        elif value.get('ok') is not True: raise ValueError('固定动作未通过')
+        return {'ok': True}
+
+    def perform(self, params):
+        operation, target = params['operation'], params['target']
+        expected = params['expected_boot']
+        if expected is not None or params['require_blocked']:
+            before = self.state_reader()
+            if expected is not None and before.get('boot_id') != expected: raise ValueError('节点启动身份变化，未执行动作')
+            if params['require_blocked'] and before.get('blocked') is not True: raise ValueError('节点入口未保持暂停，未执行动作')
+        value = self.normalise(operation, target, self.invoke(operation, target))
+        if expected is not None and self.state_reader().get('boot_id') != expected: raise ValueError('动作后的启动身份未确认')
+        return value
+
+    def action(self, params):
+        self.validate_params(params)
+        if self.policy['enabled'] is not True: raise ValueError('节点控制能力尚未启用')
+        self.check_pins(); store = self.journal(); lock_path = self.state_dir / 'operation.lock'
+        if lock_path.is_symlink(): raise ValueError('节点动作锁无效')
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            try: fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc: raise ValueError('节点已有动作尚未结束') from exc
+            with store.connect(write=True) as db:
+                row = db.execute('SELECT * FROM node_actions WHERE action_id=?', (params['action_id'],)).fetchone()
+                if row:
+                    if row['request'] != canonical(params): raise ValueError('节点动作幂等键已被其他参数使用')
+                    if row['result'] is None: return {'ok': False, 'error': {'code': 'needs_attention', 'message': '上次动作中断或回执未落库，未重复执行'}}
+                    return json.loads(row['result'])
+                db.execute('INSERT INTO node_actions VALUES (?,?,?,?)', (params['action_id'], canonical(params), 'running', None))
+            try:
+                result = {'ok': True, 'result': self.perform(params)}; status = 'succeeded'
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                closed = None
+                if params['operation'] == 'open':
+                    try:
+                        self.check_pins()
+                        self.normalise('block', 'all', self.invoke('block', '' if self.policy['role'] == 'business' else 'all'))
+                        closed = self.state_reader().get('blocked') is True
+                    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError): closed = False
+                result = {'ok': False, 'error': {'code': 'operation_unconfirmed', 'message': '固定动作未确认，需要重新采样；未重复执行'}, 'entry_close_confirmed': closed}; status = 'unconfirmed'
+            with store.connect(write=True) as db:
+                db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?', (status, canonical(result), params['action_id']))
+            return result
+        finally: os.close(descriptor)
+
+    def receipt(self, params):
+        self.validate_params(params, receipt=True)
+        with self.journal().connect() as db:
+            row = db.execute('SELECT * FROM node_actions WHERE action_id=?', (params['action_id'],)).fetchone()
+            if row is None or json.loads(row['request'])['task_id'] != params['task_id']: raise ValueError('节点动作回执不存在或任务不匹配')
+            return {'action_id': params['action_id'], 'status': row['status'], 'response': json.loads(row['result']) if row['result'] else None}
+
+    def handle(self, request):
+        request_id = request.get('id') if isinstance(request, dict) else None
+        try:
+            if not isinstance(request, dict) or set(request) != {'version', 'id', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or not isinstance(request_id, str) or not 1 <= len(request_id) <= 100:
+                raise ValueError('节点控制协议无效')
+            if request['method'] == 'capabilities' and request['params'] == {}:
+                self.check_pins()
+                result = {'ok': True, 'result': {'node_id': self.policy['node_id'], 'role': self.policy['role'], 'enabled': self.policy['enabled'], 'generation': self.policy['generation']}}
+            elif request['method'] == 'action': result = self.action(request['params'])
+            elif request['method'] == 'receipt': result = {'ok': True, 'result': self.receipt(request['params'])}
+            else: raise ValueError('不支持的固定节点操作')
+            return dict(result, version=1, id=request_id)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': 'control_rejected', 'message': '固定控制请求、能力、身份或策略未通过'}}
+
+
+def main():
+    try:
+        root = Path.home() / '.local/state/sparkmanager-control'; path = root / 'policy.json'
+        if path.is_symlink() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o077: raise ValueError('控制策略权限无效')
+        raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+        if not raw or len(raw) > 1024 * 1024: raise ValueError('节点请求超限')
+        result = ControlNode(json.loads(path.read_text()), root).handle(json.loads(raw))
+    except (OSError, ValueError, TypeError):
+        result = {'version': 1, 'id': None, 'ok': False, 'error': {'code': 'unavailable', 'message': '独立节点控制入口未配置或请求无效'}}
+    print(canonical(result))
+
+
+if __name__ == '__main__': main()
