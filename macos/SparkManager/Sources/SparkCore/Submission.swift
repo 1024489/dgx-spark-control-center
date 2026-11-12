@@ -99,6 +99,8 @@ public struct SubmissionJournal {
 
     public func save(_ submission: ModeSubmission) throws {
         try submission.validate()
+        let encoded = try JSONEncoder().encode(submission)
+        guard encoded.count <= 65_536 else { throw ValidationError("提交记录超过可恢复大小，未保存或发送请求") }
         try withLock {
             if let existing = try loadUnlocked() {
                 guard existing == submission else { throw ValidationError("已有模式提交待确认，不能创建新的提交") }
@@ -106,7 +108,7 @@ public struct SubmissionJournal {
             }
             let temporary = directory.appendingPathComponent("pending-mode-" + UUID().uuidString + ".tmp")
             defer { try? FileManager.default.removeItem(at: temporary) }
-            try JSONEncoder().encode(submission).write(to: temporary, options: .atomic)
+            try encoded.write(to: temporary, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
             let handle = try FileHandle(forWritingTo: temporary)
             do { try handle.synchronize(); try handle.close() } catch { try? handle.close(); throw error }
