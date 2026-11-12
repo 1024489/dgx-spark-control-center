@@ -14,7 +14,8 @@ struct ModelInventoryView: View {
                 if store.inventoryRefreshing { ProgressView("正在读取已登记资产…") }
                 if let error = store.inventoryError { Text("本次扫描未完成：" + error).foregroundStyle(.orange) }
                 if let snapshot = store.modelInventory {
-                    Text("已读取元数据 \(snapshot.inspectedAssetCount) 项 · 检查未完成 \(snapshot.unresolvedAssetCount) 项").font(.callout).foregroundStyle(.secondary)
+                    Text("容器元数据已读取 \(snapshot.inspectedAssetCount) 项 · 容器检查未完成 \(snapshot.unresolvedAssetCount) 项").font(.callout).foregroundStyle(.secondary)
+                    Text("模型配置已读取 \(snapshot.configurationReadCount) 组 · 未提供或未读取 \(snapshot.configurationUnavailableCount) 组").font(.callout).foregroundStyle(.secondary)
                     ForEach(snapshot.nodes.keys.sorted(), id: \.self) { id in
                         if let node = snapshot.nodes[id] { nodeSection(id, node) }
                     }
@@ -73,6 +74,7 @@ struct ModelInventoryView: View {
                 ForEach((asset.parameters ?? [:]).keys.filter { $0 != "model" }.sorted(), id: \.self) { key in
                     if let value = asset.parameters?[key], let display = scalar(value) { LabeledContent(parameterName(key), value: display) }
                 }
+                if asset.modelIdentifier != nil { modelConfiguration(asset.modelFiles) }
             }
         }.padding(14).overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
     }
@@ -80,6 +82,46 @@ struct ModelInventoryView: View {
     private func parameterName(_ key: String) -> String {
         ["max_model_len": "上下文长度", "gpu_memory_utilization": "引擎内存比例", "tensor_parallel_size": "张量并行数",
          "pipeline_parallel_size": "流水并行数", "dtype": "数据类型", "quantization": "量化方式", "revision": "请求的模型修订", "served_model_name": "服务模型名"][key] ?? key
+    }
+
+    @ViewBuilder
+    private func modelConfiguration(_ files: ModelFileMetadata?) -> some View {
+        Divider()
+        Text("主机模型配置").font(.subheadline.bold())
+        if let files, files.configurationRead {
+            let architecture = (files.architectures ?? []).joined(separator: "、")
+            LabeledContent("模型类型", value: files.modelType ?? "未知")
+            LabeledContent("架构", value: architecture.isEmpty ? "未知" : architecture)
+            LabeledContent("配置数据类型", value: files.dtype ?? "未知")
+            LabeledContent("配置上下文上限", value: files.maxPositionEmbeddings.map(String.init) ?? "未知")
+            LabeledContent("配置声明修订", value: files.declaredRevision ?? "未声明")
+            if let quantization = files.quantization, !quantization.isEmpty {
+                ForEach(quantization.keys.sorted(), id: \.self) { key in
+                    if let value = quantization[key], let display = scalar(value) { LabeledContent("量化 · " + quantizationName(key), value: display) }
+                }
+            } else { LabeledContent("配置量化方式", value: "未知") }
+            if let hash = files.configSha256 { Text("配置 SHA-256 " + hash).font(.caption.monospaced()).foregroundStyle(.secondary) }
+            Text("当前核对的是主机配置；权重内容尚未校验。").font(.caption).foregroundStyle(.secondary)
+        } else if let files {
+            Text(configurationReason(files.reason)).font(.callout).foregroundStyle(.orange)
+        } else {
+            Text("采集组件尚未提供模型文件信息。").font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    private func quantizationName(_ key: String) -> String {
+        ["method": "方法", "algorithm": "算法", "bits": "位数", "group_size": "分组大小"][key] ?? key
+    }
+
+    private func configurationReason(_ reason: String?) -> String {
+        switch reason {
+        case "deployment_identity_unverified": return "部署身份待核对，未读取模型配置。"
+        case "model_path_unknown": return "模型路径尚未识别。"
+        case "outside_model_mount", "unregistered_model_mount": return "模型配置不在登记挂载范围内。"
+        case "config_changed_during_read": return "读取期间配置发生变化，请重新扫描。"
+        case "deadline_exceeded": return "本次配置扫描已超时。"
+        default: return "模型配置尚未读取，请核对文件或重新扫描。"
+        }
     }
 
     private func scalar(_ value: RPCValue) -> String? {

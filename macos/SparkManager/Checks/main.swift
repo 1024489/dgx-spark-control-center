@@ -225,7 +225,7 @@ if CommandLine.arguments.contains("--rpc-live") {
     dispatchMain()
 }
 
-if CommandLine.arguments.contains("--inventory-live") {
+if CommandLine.arguments.contains("--inventory-live") || CommandLine.arguments.contains("--model-files-live") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count >= 2 else { fatalError("请指定连接 JSON 路径") }
     let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
@@ -241,11 +241,18 @@ if CommandLine.arguments.contains("--inventory-live") {
             expect(inventory.nodes.values.allSatisfy { $0.online }, "实际节点资产通道可读")
             let count = inventory.inspectedAssetCount
             expect(count > 0, "存在已实际读取身份的容器资产，未知占位不计入")
+            let filesCheck = CommandLine.arguments.contains("--model-files-live")
+            if filesCheck {
+                expect(inventory.configurationReadCount > 0, "存在已读取实际文件身份的模型配置")
+                let assets = inventory.nodes.values.flatMap { $0.assets.map { Array($0.values) } ?? [] }.filter { $0.modelIdentifier != nil }
+                expect(assets.allSatisfy { $0.modelFiles?.origin == "host_model_config" && $0.modelFiles?.weightsVerified == false }, "模型配置来源明确，未把配置摘要声明为权重校验")
+            }
             let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let output = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SparkManager/inventory-verification.local.json")
+            let output = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(filesCheck ? "SparkManager/model-files-verification.local.json" : "SparkManager/inventory-verification.local.json")
             try encoder.encode(inventory).write(to: output, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
             print("真实模型资产查询通过：\(inventory.nodes.count) 个登记节点，成功读取 \(count) 项，未完成 \(inventory.unresolvedAssetCount) 项；仅查询。")
+            if filesCheck { print("主机模型配置：已读取 \(inventory.configurationReadCount) 组，未提供或未读取 \(inventory.configurationUnavailableCount) 组；权重尚未校验。") }
             exit(0)
         } catch { print("真实模型资产查询未通过：" + error.localizedDescription); exit(1) }
     }
