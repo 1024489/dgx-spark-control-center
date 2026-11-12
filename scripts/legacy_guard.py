@@ -29,7 +29,9 @@ def private_json(path):
 
 
 def record(root, generation):
-    value = private_json(root / RECORD)
+    path = root / RECORD
+    if not path.exists() and not path.is_symlink(): path = path.with_name(path.name + '.next')
+    value = private_json(path)
     if value.get('version') != 1 or value.get('generation') != generation or value.get('phase') not in ('preparing', 'prepared', 'restored'):
         raise ValueError('Mac保护记录身份或阶段不匹配')
     for key in ('before', 'after'):
@@ -96,7 +98,11 @@ def prepare(root, generation):
     if not isinstance(generation, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', generation): raise ValueError('Mac控制权版本无效')
     runtime = root / 'runtime'; info = runtime.stat()
     if runtime.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('Mac运行目录必须私有')
-    if (root / RECORD).exists(): return verify(root, generation)
+    if (root / RECORD).exists():
+        previous = record(root, generation)
+        if previous['phase'] != 'restored': return verify(root, generation)
+        if any((root / name).is_symlink() or ((root / name).read_text() if (root / name).exists() else None) != previous['before'][name] for name in FILES):
+            raise ValueError('撤销后Mac源码有外部变化，拒绝重新准备')
     before = {}; modes = {}
     for name in FILES:
         path = root / name
@@ -137,6 +143,12 @@ def restore(root, generation):
     root = Path(root); value = record(root, generation); pending = []
     marker = root / 'runtime/manager-writer.json'
     if marker.exists() and owner_state(root, generation)['owner'] != 'legacy': raise ValueError('尚未归还旧入口写入权，拒绝卸除保护')
+    phase_pending = (root / RECORD).with_name(Path(RECORD).name + '.next')
+    if phase_pending.exists() or phase_pending.is_symlink():
+        candidate = private_json(phase_pending)
+        if not isinstance(candidate, dict) or candidate.get('phase') not in ('preparing', 'prepared', 'restored') or dict(candidate, phase=value['phase']) != value:
+            raise ValueError('Mac保护阶段暂存记录未知，拒绝恢复')
+        pending.append(phase_pending)
     for name in FILES:
         path = root / name
         if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_uid != os.geteuid())): raise ValueError('Mac保护文件身份已变化')
