@@ -136,7 +136,11 @@ class ControllerServer:
                     if task['action'] == 'inspect':
                         self.inspect(task['id'])
                     elif task['action'] == 'apply_mode' and self.service.execute_modes:
-                        adapter = self.service.mode_adapter_factory(task['id'])
+                        try:
+                            adapter = self.service.mode_adapter_factory(task['id'])
+                        except (ValueError, NotImplementedError) as exc:
+                            self.service.tasks.fail_if_queued(task['id'], '执行适配器配置未通过：' + str(exc))
+                            continue
                         ModeExecutor(self.service.tasks, self.service.modes, adapter).run(task['id'])
                     else:
                         self.service.tasks.fail_if_queued(task['id'], '该任务能力未接管，未执行')

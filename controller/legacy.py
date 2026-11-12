@@ -67,7 +67,7 @@ class LegacyModeAdapter:
         return catalog
 
     def _call(self, node, operation, target='', guarded=False):
-        preconditions = {'expected_boot': self.origin[node]['boot_id'], 'require_blocked': True} if guarded else {}
+        preconditions = {'expected_boot': self.origin[node]['boot_id'], 'require_blocked': guarded} if guarded or operation == 'open' else {}
         value = self.client.call(node, operation, target, **preconditions)
         valid = isinstance(value, dict) and (value.get('passed') is True if operation.startswith('probe-') else value.get('ok') is True)
         if operation == 'route': valid = valid and value.get('verified') is True and value.get('mode') == target
