@@ -35,9 +35,20 @@ class ModelControlTransport(RuntimeControlTransport):
             validate_model_validation_profile(params['profile'])
             if params['profile']['node_id']!=node or any(canonical(params[key])!=canonical(spec[key]) for key in ('source','expected_boot','manifest_sha256','profile')):
                 raise ValueError('模型传输与原计划的来源、目标或启动身份不符')
+        return self._send(client,node,request,spec,1800 if method=='model.probe' else 240 if method=='model.recover' else 30,method!='receipt')
+
+    def entry(self,node,request,spec):
+        fields(request,('version','id','method','params'));params=request['params'];client=self.client()
+        fields(params,('node_id','generation','task_id','action_id','expected_boot','operation','target','require_blocked'))
+        if type(request['version']) is not int or request['version']!=1 or request['method']!='action' or any(not identifier(params[key]) for key in ('node_id','generation','task_id','action_id')) or not re.fullmatch(r'[0-9a-f]{32}',params['action_id']):raise ValueError('模型入口意图协议无效')
+        validate_model_validation_profile(spec['profile'])
+        if params['node_id']!=node or spec['profile']['node_id']!=node or params['generation']!=client.control['generation'] or params['expected_boot']!=spec['expected_boot'] or params['operation'] not in ('block','open') or params['target']!='all' or params['require_blocked'] is not (params['operation']=='open'):raise ValueError('模型任务只允许暂停及恢复原工作节点入口')
+        return self._send(client,node,request,spec,240,True)
+
+    def _send(self,client,node,request,spec,timeout,write):
         if self.pin(client,node)!=spec['transport_pin']:raise ValueError('模型验证的控制连接或密钥身份已变化')
-        caps=self.capabilities(client,node,method!='receipt')
+        caps=self.capabilities(client,node,write)
         if caps['component_digest']!=spec['component_digest']:raise ValueError('模型验证节点组件摘要已变化')
-        response=client.exchange(node,request,1800 if method=='model.probe' else 240 if method=='model.recover' else 30)
+        response=client.exchange(node,request,timeout)
         if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('模型回执读取期间控制连接已变化')
         return response
