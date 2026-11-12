@@ -1,5 +1,6 @@
 """协调隔离导入绑定原证据；未知动作保留锁，恢复只清理原编号。"""
 import copy
+import sqlite3
 import time
 import unittest
 from contextlib import contextmanager
@@ -160,3 +161,31 @@ class RecipeRuntimeTests(unittest.TestCase):
                 triggered[0]=True; other.reconcile()
         with patch.object(self.store,'connect',stale_snapshot): self.checks.reconcile()
         self.assertEqual(sum(request['method']=='runtime.recover' for _,request in self.transport.calls),1)
+
+    def test_runtime_report_does_not_extend_parent_platform_expiry(self):
+        expiry=self.store.checkpoints(self.assessment_id)['assessment-result']['expires_at']
+        with patch('controller.recipe_runtime.time.time',return_value=expiry-1):
+            task=self.submit(); self.checks.run(task['id'])
+        report=self.store.runtime(task['id']); self.assertLessEqual(report['expires_at'],expiry)
+        with patch('controller.recipe_runtime.time.time',return_value=expiry+1): self.assertTrue(self.store.runtime(task['id'])['expired'])
+
+    def test_recovery_final_state_write_failure_is_repaired_without_repeating_remote(self):
+        task=self.submit(); self.transport.unknown=True; self.checks.run(task['id']); self.transport.recover_unknown=True
+        self.store.request_recovery(task['id'],self.admin.identity,'cleanup','owner-one')
+        original=self.store.connect; exchange=self.transport.exchange; failed=[False]; after_remote=[False]
+        def remote(node,request,spec):
+            try: return exchange(node,request,spec)
+            finally:
+                if request['method']=='runtime.recover': after_remote[0]=True
+        @contextmanager
+        def fail_write(write=False):
+            if write and after_remote[0] and not failed[0]:
+                failed[0]=True; raise sqlite3.OperationalError('模拟恢复结束的首次写入失败')
+            with original(write) as db: yield db
+        with patch.object(self.transport,'exchange',remote),patch.object(self.store,'connect',fail_write):
+            with self.assertRaises(sqlite3.OperationalError): self.checks.reconcile()
+        calls=len(self.transport.calls)
+        RecipeRuntimes(self.store,self.service.recipe_assessments,self.transport).reconcile()
+        self.assertTrue(failed[0]); self.assertEqual(len(self.transport.calls),calls)
+        self.assertEqual(self.store.get(task['id'])['status'],'needs_attention')
+        self.store.request_recovery(task['id'],self.admin.identity,'new-cleanup','owner-one')
