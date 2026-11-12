@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -117,7 +118,7 @@ class RuntimeImageProbe:
         descriptor = os.open(self.root/'runtime.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             info = os.fstat(descriptor)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1: raise ValueError('隔离动作锁权限无效')
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1: raise ValueError('隔离动作锁权限无效')
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             yield Database(self.root/'runtime.sqlite', SCHEMA)
         finally: os.close(descriptor)
@@ -130,7 +131,7 @@ class RuntimeImageProbe:
         body = {'Image': image, 'Entrypoint': ['python3'], 'Cmd': ['-I', '-B', '-c', PROBE], 'User': '65534:65534', 'Tty': False,
                 'WorkingDir': '/tmp', 'Healthcheck': {'Test': ['NONE']}, 'Labels': {'local.sparkmanager.action': action_id},
                 'Env': ['NVIDIA_VISIBLE_DEVICES=void', 'HF_HUB_OFFLINE=1', 'TRANSFORMERS_OFFLINE=1', 'HF_HOME=/tmp/hf', 'HOME=/tmp'],
-                'HostConfig': {'NetworkMode': 'none', 'Runtime': 'runc', 'ReadonlyRootfs': True, 'CapDrop': ['ALL'],
+                'HostConfig': {'NetworkMode': 'none', 'Runtime': 'runc', 'IpcMode': 'private', 'PidMode': '', 'UTSMode': '', 'CgroupnsMode': 'private', 'ReadonlyRootfs': True, 'CapDrop': ['ALL'],
                     'SecurityOpt': ['no-new-privileges:true'], 'Privileged': False, 'Memory': 4*1024**3, 'MemorySwap': 4*1024**3,
                     'NanoCpus': 2_000_000_000, 'PidsLimit': 256, 'Devices': [], 'DeviceRequests': [], 'Binds': [], 'Mounts': [],
                     'Tmpfs': {'/tmp': 'rw,nosuid,nodev,size=536870912,mode=1777'}, 'RestartPolicy': {'Name': 'no'}, 'AutoRemove': False,
@@ -209,6 +210,7 @@ class RuntimeImageProbe:
                     response = self.api.request('POST', '/containers/create?name='+name, body)
                     if not isinstance(response, dict) or not _matches(r'[0-9a-f]{64}', response.get('Id')): raise ValueError('隔离容器创建身份未确认')
                     container_id = response['Id']; self._save(store, action_id, 'container_id', container_id)
+                    if response.get('Warnings') not in (None, []): raise ValueError('Docker未确认隔离资源条件，拒绝启动')
                     self._owned(self.api.request('GET', '/containers/'+container_id+'/json'), body, name, container_id)
                     self._check(expected_boot); self.api.request('POST', '/containers/'+container_id+'/start')
                     stopped = self.api.request('POST', '/containers/'+container_id+'/wait?condition=not-running', timeout=200)
