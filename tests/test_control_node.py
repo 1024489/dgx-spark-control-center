@@ -3,6 +3,7 @@ import hashlib
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from agents.control_rpc import ControlNode
@@ -89,3 +90,47 @@ class ControlNodeTests(unittest.TestCase):
         self.enable(); self.state['blocked'] = False
         self.assertFalse(self.call(params=dict(self.params(), operation='open', expected_boot=None, require_blocked=False))['ok'])
         self.assertTrue(self.call(params=dict(self.params(), operation='open', expected_boot='boot-one', require_blocked=False))['ok'])
+
+    def test_source_drift_during_precondition_check_never_runs_changed_code(self):
+        self.enable()
+        def drift():
+            (Path(self.policy['legacy_root']) / 'manifest.json').write_text('{"changed":true}')
+            return dict(self.state)
+        self.node.state_reader = drift
+        self.assertFalse(self.call()['ok']); self.assertEqual(self.calls, [])
+
+    def test_receipt_cannot_cross_control_generation(self):
+        self.enable(); self.assertTrue(self.call()['ok'])
+        self.policy['generation'] = 'owner-two'
+        self.node = ControlNode(self.policy, self.root / 'state', runner=self.runner, state_reader=lambda: dict(self.state))
+        params = {key: self.params()[key] for key in ('node_id', 'generation', 'task_id', 'action_id')}; params['generation'] = 'owner-two'
+        self.assertFalse(self.call('receipt', params)['ok'])
+
+    def test_concurrent_action_is_rejected_and_running_receipt_remains_readable(self):
+        self.enable(); entered = threading.Event(); release = threading.Event(); responses = []
+        def blocking(command, **kwargs):
+            entered.set(); release.wait(timeout=3)
+            return self.runner(command, **kwargs)
+        self.node.runner = blocking
+        thread = threading.Thread(target=lambda: responses.append(self.call())); thread.start()
+        try:
+            self.assertTrue(entered.wait(timeout=2))
+            self.assertFalse(self.call(params=dict(self.params(), action_id='second-action'))['ok'])
+            receipt = self.call('receipt', {key: self.params()[key] for key in ('node_id', 'generation', 'task_id', 'action_id')})
+            self.assertEqual(receipt['result']['status'], 'running')
+        finally:
+            release.set(); thread.join(timeout=3)
+        self.assertTrue(responses[0]['ok']); self.assertEqual(len(self.calls), 1)
+
+    def test_post_open_boot_change_attempts_to_close_entry_and_preserves_uncertainty(self):
+        self.enable(); reads = [0]
+        def changed_boot():
+            reads[0] += 1
+            return {'boot_id': 'boot-one' if reads[0] == 1 else 'new-boot', 'blocked': self.state['blocked']}
+        def gate_action(command, **kwargs):
+            operation = command[-2] if command[-1] in ('qwen', 'all') else command[-1]
+            self.state['blocked'] = operation == 'block'
+            return self.runner(command, **kwargs)
+        self.node.state_reader = changed_boot; self.node.runner = gate_action
+        result = self.call(params=dict(self.params(), operation='open', require_blocked=False))
+        self.assertFalse(result['ok']); self.assertTrue(result['entry_close_confirmed']); self.assertTrue(self.state['blocked'])
