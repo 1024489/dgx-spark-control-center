@@ -6,11 +6,60 @@ import os
 import re
 import subprocess
 import sqlite3
+import stat
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 MARKER = '# Spark 管理中心自有服务'
+
+@contextmanager
+def installation_lock(home):
+    state = Path(home) / '.local/state/sparkmanager'
+    if state.is_symlink(): raise ValueError('安装状态目录不能为符号链接')
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = state.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('安装状态目录必须为当前账号私有')
+    descriptor = os.open(state / 'installation.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise ValueError('安装锁文件身份无效')
+        try: fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc: raise ValueError('另一安装或恢复流程尚未结束') from exc
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def stopped_idle_service(home, run=subprocess.run):
+    home = Path(home); state = home / '.local/state/sparkmanager'; database = state / 'control.sqlite'
+    unit = home / '.config/systemd/user/spark-manager.service'
+    with installation_lock(home):
+        for path in (unit, database, state / 'control.json'):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+                raise ValueError('停机所需文件身份或权限无效')
+        if not unit.read_text().startswith(MARKER + '\n') or json.loads((state / 'control.json').read_text()).get('enabled') is not False:
+            raise ValueError('必须确认本应用自有服务且设备控制已关闭')
+        db = sqlite3.connect(database, timeout=5, isolation_level=None)
+        try:
+            # 提交和任务领取均需写事务；屏障保留至服务确认停止。
+            db.execute('BEGIN IMMEDIATE')
+            count = db.execute("SELECT COUNT(*) FROM tasks WHERE status NOT IN ('succeeded','failed','cancelled','rolled_back')").fetchone()[0]
+            locks = db.execute('SELECT COUNT(*) FROM resource_locks').fetchone()[0]
+            if count or locks: raise ValueError('仍有未完成任务或资源锁，拒绝停止管理服务')
+            run(['systemctl', '--user', 'stop', 'spark-manager.service'], check=True, capture_output=True, timeout=20)
+            result = run(['systemctl', '--user', 'show', 'spark-manager.service', '--property=ActiveState,MainPID'], check=True, capture_output=True, text=True, timeout=10)
+            values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+            if values.get('ActiveState') != 'inactive' or values.get('MainPID') != '0':
+                raise ValueError('管理服务尚未确认停止')
+        finally:
+            if db.in_transaction: db.rollback()
+            db.close()
+        yield database
 
 
 def validate_bundle(bundle):
@@ -196,7 +245,9 @@ def main():
     raw = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
     if len(raw) > 4 * 1024 * 1024:
         raise ValueError('组件包超限')
-    result = install_bundle(json.loads(raw), Path.home())
+    bundle = json.loads(raw); validate_bundle(bundle)
+    with installation_lock(Path.home()):
+        result = install_bundle(bundle, Path.home())
     print(json.dumps(result))
 
 
