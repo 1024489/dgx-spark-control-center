@@ -170,7 +170,7 @@ public struct RecipeAssessmentTaskResult: Decodable {
     public let confirmations: [String: RecipeAssessmentConfirmation]
     public init(from decoder: Decoder) throws {
         // checkpoint名称包含原节点ID；字典键必须绕过蛇形字段名转换。
-        let values = try [String: RPCValue](from: decoder)
+        let values = try decoder.singleValueContainer().decode([String: RPCValue].self)
         func read<T: Decodable>(_ key: String, as type: T.Type) throws -> T {
             guard let value = values[key] else { throw ValidationError("平台检查缺少固定回执：" + key) }
             let data = try JSONEncoder().encode(value)

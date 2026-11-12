@@ -71,6 +71,7 @@ func checkAssessmentContracts() throws {
     let underscoreJSON = String(decoding: try JSONSerialization.data(withJSONObject: checkpointDocument), as: UTF8.self).replacingOccurrences(of: "head", with: "head_node")
     let underscoreDocument = try JSONSerialization.jsonObject(with: Data(underscoreJSON.utf8)) as! [String: Any]
     let underscoreResult: RecipeAssessmentTaskResult = try decode(underscoreDocument, as: RecipeAssessmentTaskResult.self)
+    expect(Set(underscoreResult.confirmations.keys) == ["head_node"], "节点确认字典保留原下划线ID")
     let underscoreValidated = try underscoreResult.validatedResult(for: task)
     expect(underscoreValidated?.runtimes["head_node"] != nil, "含下划线的节点确认键不被蛇形字段转换改名")
     let result: RecipeAssessmentTaskResult = try decode(checkpointDocument, as: RecipeAssessmentTaskResult.self)
