@@ -73,6 +73,40 @@ class FleetReader:
     def inventory(self, node_ids):
         return self.collect(node_ids, method='inventory')
 
+    def command(self, node, config):
+        if node == config['local_node']:
+            return [sys.executable, '-B', str(self.home / '.local/share/sparkmanager-node/current/spark_node.py')]
+        if node not in config['peers']: raise ValueError('未配置该节点连接')
+        return ssh_base(config['peers'][node], self.root/'ssh/readonly_ed25519', self.root/'ssh/known_hosts') + ['python3 -B .local/share/sparkmanager-node/current/spark_node.py']
+
+    def weight_manifest(self, node, binding, expected):
+        return self.weight_query(node, 'weights.manifest', {'binding': binding, 'expected': expected}, 'manifest', 15)
+
+    def weight_hash(self, node, binding, expected, manifest_sha256, file_index):
+        return self.weight_query(node, 'weights.hash_file', {'binding': binding, 'expected': expected, 'manifest_sha256': manifest_sha256, 'file_index': file_index}, 'hash', 210)
+
+    def weight_busy(self, node):
+        return self.weight_query(node, 'weights.busy', {}, 'busy', 10)
+
+    def weight_query(self, node, method, params, field, timeout):
+        try:
+            path = self.root/'fleet.json'; private_file(path)
+            config = json.loads(path.read_text()); validate_fleet(config)
+            request = json.dumps({'version': 1, 'method': method, 'params': params}, allow_nan=False)
+            response = self.runner(self.command(node, config), input=request, capture_output=True, text=True, timeout=timeout)
+            if response.returncode or len(response.stdout.encode()) > 4*1024*1024: raise ValueError('权重请求未完成')
+            envelope = json.loads(response.stdout)
+            if not isinstance(envelope, dict) or type(envelope.get('version')) is not int or envelope['version'] != 1 or envelope.get('ok') is not True:
+                raise ValueError('节点权重协议未通过')
+            value = envelope.get('result')
+            if not isinstance(value, dict) or set(value) != {'node_id', 'online', 'observed_at', field} or value['node_id'] != node or value['online'] is not True or type(value['observed_at']) not in (int, float) or not math.isfinite(value['observed_at']) or value['observed_at'] < 0:
+                raise ValueError('节点权重响应身份或结构无效')
+            if (field == 'busy' and type(value[field]) is not bool) or (field != 'busy' and not isinstance(value[field], dict)):
+                raise ValueError('节点权重结果类型无效')
+            return value[field]
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise ValueError('节点权重查询未确认，不将未知视为空闲或校验成功') from error
+
     def collect(self, node_ids, *, method='status'):
         if method not in ('status', 'inventory'): raise ValueError('不支持的固定只读查询')
         node_ids = list(node_ids)
@@ -87,13 +121,7 @@ class FleetReader:
 
     def read(self, node, config, *, method='status'):
         try:
-            if node == config['local_node']:
-                command = [sys.executable, '-B', str(self.home / '.local/share/sparkmanager-node/current/spark_node.py')]
-            else:
-                if node not in config['peers']: raise ValueError('未配置该节点连接')
-                peer = config['peers'][node]
-                key = self.root / 'ssh/readonly_ed25519'; hosts = self.root / 'ssh/known_hosts'
-                command = ssh_base(peer, key, hosts) + ['python3 -B .local/share/sparkmanager-node/current/spark_node.py']
+            command = self.command(node, config)
             request = REQUEST if method == 'status' else json.dumps({'version': 1, 'method': 'inventory', 'params': {}})
             response = self.runner(command, input=request, capture_output=True, text=True, timeout=10)
             if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024:
