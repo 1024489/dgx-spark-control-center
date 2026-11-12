@@ -11,7 +11,7 @@ public enum SafePipeWriter {
     }
 }
 
-private final class ProcessOutput {
+final class ProcessOutput {
     private let lock = NSLock()
     private var storage = Data()
     private var exceeded = false

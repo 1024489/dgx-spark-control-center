@@ -34,7 +34,7 @@ public struct SSHConfiguration {
     private let directives: [SSHDirective]
     private let sources: [String: (resolved: String, digest: String)]
 
-    public static func read(_ file: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser, includeSystemDefaults: Bool = false) throws -> SSHConfiguration {
+    public static func read(_ file: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser, systemDefaults: URL? = nil) throws -> SSHConfiguration {
         var sources: [String: (resolved: String, digest: String)] = [:]
         var notices: [String] = []
         var aliases: [String] = []
@@ -83,14 +83,13 @@ public struct SSHConfiguration {
             }
             return result
         }
-        var rules: [SSHDirective] = []
-        if FileManager.default.fileExists(atPath: file.path) { rules += try readFile(file, system: false, stack: []) }
-        else if !includeSystemDefaults { throw ValidationError("所选SSH配置不存在") }
-        if includeSystemDefaults {
-            let system = URL(fileURLWithPath: "/etc/ssh/ssh_config")
-            if FileManager.default.fileExists(atPath: system.path) { rules += [.include([try readFile(system, system: true, stack: [])])] }
+        var roots: [[SSHDirective]] = []
+        if FileManager.default.fileExists(atPath: file.path) { roots.append(try readFile(file, system: false, stack: [])) }
+        else if systemDefaults == nil { throw ValidationError("所选SSH配置不存在") }
+        if let systemDefaults, FileManager.default.fileExists(atPath: systemDefaults.path) {
+            roots.append(try readFile(systemDefaults, system: true, stack: []))
         }
-        return SSHConfiguration(aliases: aliases, notices: Array(Set(notices)).sorted(), file: file, home: home, directives: rules, sources: sources)
+        return SSHConfiguration(aliases: aliases, notices: Array(Set(notices)).sorted(), file: file, home: home, directives: [.include(roots)], sources: sources)
     }
 
     public func validateUnchanged() throws {
@@ -113,6 +112,52 @@ public struct SSHConfiguration {
         guard ["no", "false"].contains(canonical) else { throw ValidationError("动态主机名规范化需要手工核对，未自动导入") }
         try NodeConnection(id: "preview", label: alias, host: host, user: user, sshPort: port).validate()
         return SSHImportProfile(alias: alias, host: host, user: user, port: port, identityFiles: options["identityfile"] ?? [], declared: declared, configurationFile: file.path, options: options)
+    }
+
+    public func hostKeyLookup(for node: NodeConnection) throws -> KnownHostLookup {
+        try node.validate()
+        let alias = node.sshAlias.isEmpty ? node.host : node.sshAlias
+        let (options, _) = evaluated(alias)
+        guard ["no", "false"].contains(options["canonicalizehostname"]?.first?.lowercased() ?? "no") else { throw ValidationError("动态主机名规范化的指纹来源需要手工核对") }
+        let target: String
+        if let keyAlias = options["hostkeyalias"]?.first {
+            guard Self.concreteAlias(keyAlias) else { throw ValidationError("此主机密钥别名需要手工核对") }
+            target = keyAlias
+        } else { target = node.sshPort == 22 ? node.host.lowercased() : "[" + node.host.lowercased() + "]:\(node.sshPort)" }
+        var files: [String] = []
+        for (key, defaults) in [("userknownhostsfile", ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"]), ("globalknownhostsfile", ["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"])] {
+            let values = options[key] ?? defaults
+            if values == ["none"] { continue }
+            for value in values {
+                let expanded = try hostFilePath(value, node: node, alias: alias)
+                if !files.contains(expanded) { files.append(expanded) }
+            }
+        }
+        guard files.count <= 32 else { throw ValidationError("主机指纹库超过读取上限") }
+        var warnings = notices
+        if let command = options["knownhostscommand"], command != ["none"] { warnings.append("SSH另有主机密钥查询来源；此处只展示文件记录，未运行额外查询命令。") }
+        if let dns = options["verifyhostkeydns"]?.first, dns != "no" { warnings.append("SSH另启用了DNS主机密钥验证；此处未查询DNS记录。") }
+        return KnownHostLookup(target: target, files: files, notices: warnings)
+    }
+
+    private func hostFilePath(_ text: String, node: NodeConnection, alias: String) throws -> String {
+        let text = text.replacingOccurrences(of: "${HOME}", with: home.path)
+        let values = Array(text)
+        let replacements = [Character("d"): home.path, "h": node.host, "n": alias, "p": String(node.sshPort), "r": node.user, "u": NSUserName(), "%": "%"]
+        var expanded = "", index = 0
+        while index < values.count {
+            if values[index] == "%" {
+                index += 1
+                guard index < values.count, let value = replacements[values[index]] else { throw ValidationError("指纹库路径包含未支持的变量，请手工核对") }
+                expanded += value
+            } else { expanded.append(values[index]) }
+            index += 1
+        }
+        guard !expanded.contains("$"), !expanded.unicodeScalars.contains(where: { $0.value < 32 }), expanded.count <= 4096 else { throw ValidationError("指纹库路径无效或使用了动态变量") }
+        if expanded.hasPrefix("~/") { expanded = home.appendingPathComponent(String(expanded.dropFirst(2))).path }
+        guard !expanded.hasPrefix("~") else { throw ValidationError("指纹库使用了其他用户目录，请手工核对") }
+        if !expanded.hasPrefix("/") { expanded = FileManager.default.currentDirectoryPath + "/" + expanded }
+        return expanded
     }
 
     func evaluated(_ alias: String) -> ([String: [String]], Bool) {
