@@ -137,6 +137,16 @@ class TaskStore(Database):
         with self.connect(write=True) as db:
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)', (task_id, name, canonical(payload)))
 
+    def record_node_intent(self, task_id, action_id, request):
+        with self.connect(write=True) as db:
+            task = db.execute('SELECT action,status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            lock = db.execute('SELECT task_id FROM resource_locks WHERE resource=?', ('entry:managed',)).fetchone()
+            if task is None or task['action'] != 'apply_mode' or task['status'] not in ('waiting_drain', 'running', 'verifying', 'rolling_back') or lock is None or lock['task_id'] != task_id:
+                raise ValueError('节点动作必须属于持有入口锁的活动模式任务')
+            if request.get('params', {}).get('task_id') != task_id or request['params'].get('action_id') != action_id:
+                raise ValueError('节点动作意图与任务不匹配')
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)', (task_id, 'node-intent:' + action_id, canonical(request)))
+
     def checkpoints(self, task_id):
         with self.connect() as db:
             return {row['name']: json.loads(row['payload']) for row in

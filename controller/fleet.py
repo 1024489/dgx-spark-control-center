@@ -13,7 +13,7 @@ from core.modes import identifier
 REQUEST = json.dumps({'version': 1, 'method': 'status', 'params': {}})
 
 
-def run_probe(command, **kwargs):
+def run_isolated(command, **kwargs):
     timeout = kwargs.pop('timeout')
     payload = kwargs.pop('input')
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -21,7 +21,7 @@ def run_probe(command, **kwargs):
         try:
             stdout, stderr = process.communicate(payload, timeout=timeout)
         except subprocess.TimeoutExpired:
-            # 仅结束本次创建的只读进程组，包含本机代理尚未结束的只读子进程。
+            # 仅结束本次创建的调用进程组；写操作的结果由动作回执另行核对。
             try: os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError: pass
             process.communicate()
@@ -33,6 +33,15 @@ def private_file(path):
     stat = path.stat()
     if path.is_symlink() or not path.is_file() or stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
         raise ValueError('节点连接文件身份或权限无效')
+
+
+def ssh_base(peer, key, hosts):
+    private_file(key); private_file(hosts)
+    return ['ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+            '-o', 'IdentitiesOnly=yes', '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes',
+            '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=1',
+            '-o', 'UserKnownHostsFile=' + str(hosts), '-o', 'GlobalKnownHostsFile=/dev/null',
+            '-i', str(key), '-p', str(peer['port']), '-l', peer['user'], peer['host']]
 
 
 def validate_fleet(data):
@@ -55,7 +64,7 @@ def validate_fleet(data):
 
 
 class FleetReader:
-    def __init__(self, root, home=None, runner=run_probe):
+    def __init__(self, root, home=None, runner=run_isolated):
         self.root = Path(root)
         self.home = Path.home() if home is None else Path(home)
         self.runner = runner
@@ -79,13 +88,7 @@ class FleetReader:
                 if node not in config['peers']: raise ValueError('未配置该节点连接')
                 peer = config['peers'][node]
                 key = self.root / 'ssh/readonly_ed25519'; hosts = self.root / 'ssh/known_hosts'
-                private_file(key); private_file(hosts)
-                command = ['ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-                           '-o', 'IdentitiesOnly=yes', '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes',
-                           '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=1',
-                           '-o', 'UserKnownHostsFile=' + str(hosts), '-o', 'GlobalKnownHostsFile=/dev/null',
-                           '-i', str(key), '-p', str(peer['port']), '-l', peer['user'], peer['host'],
-                           'python3 -B .local/share/sparkmanager-node/current/spark_node.py']
+                command = ssh_base(peer, key, hosts) + ['python3 -B .local/share/sparkmanager-node/current/spark_node.py']
             response = self.runner(command, input=REQUEST, capture_output=True, text=True, timeout=10)
             if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024:
                 raise ValueError('节点采样失败或响应超限')
