@@ -1,6 +1,6 @@
 import Foundation
 
-public enum SampleHealth: String {
+public enum SampleHealth: String, Codable {
     case fresh = "在线", unreachable = "不可达", unknown = "未知", stale = "采样过期"
     public static func classify(online: Bool, sampledAt: Double?, now: Double) -> Self {
         guard online else { return .unreachable }
