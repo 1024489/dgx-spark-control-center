@@ -122,3 +122,13 @@ class RegistryTests(unittest.TestCase):
         item = self.store.save(document(), expected_revision=0)
         observed = samples()
         self.assertIsNone(build_catalog(item, observed)['nodes']['n1']['sampled_at'])
+
+    def test_unknown_external_holder_of_related_resource_is_not_free(self):
+        env = catalog(); env['services']['chat1']['state'] = 'stopped'
+        env['services']['chat1']['claims'] = {'shared.accelerator': 'qwen'}
+        env['services']['chat2']['claims'] = {'shared.accelerator': 'video'}
+        env['nodes']['n2']['online'] = False
+        item = {'name': '独立启动', 'description': '', 'scope': ['n1'], 'desired': {'chat1': 'running'}}
+        for state in ['unknown', 'stopped']:
+            env['services']['chat2']['state'] = state
+            with self.assertRaises(ValueError): plan_mode(item, env)
