@@ -62,18 +62,19 @@ def validate_node_result(value,params):
 class RuntimeStore(AssessmentStore):
     def __init__(self,path):
         super().__init__(path)
+        self.pending_recovery_completions={}
         with self.connect() as db: db.executescript(SCHEMA)
 
     @staticmethod
     def validate_plan(db,payload,plan,fresh=True):
         check_payload(payload)
-        fields(plan,('version','recipe_id','revision','recipe_sha256','assessment_task_id','assessment_sha256','assessment_plan','source_id','control_generation','nodes','plan_sha256'))
+        fields(plan,('version','recipe_id','revision','recipe_sha256','assessment_task_id','assessment_sha256','assessment_plan','source_id','control_generation','nodes','expires_at','plan_sha256'))
         if type(plan['version']) is not int or plan['version']!=1 or plan['plan_sha256']!=sha({key:value for key,value in plan.items() if key!='plan_sha256'}) or any(plan[key]!=value for key,value in payload.items()): raise ValueError('隔离计划与原提交不符')
         task=db.execute("SELECT action,status,payload FROM tasks WHERE id=?",(plan['assessment_task_id'],)).fetchone()
         if task is None or task['action']!='assess_recipe' or task['status']!='succeeded': raise ValueError('缺少成功完成的平台检查')
         saved={row['name']:json.loads(row['payload']) for row in db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?',(plan['assessment_task_id'],))}
         assessment=saved['assessment-result']; original=saved['assessment-plan']
-        if canonical(original)!=canonical(plan['assessment_plan']) or sha(assessment)!=plan['assessment_sha256'] or assessment['report']['rules_version']!=2 or assessment['report']['outcome']!='requires_validation': raise ValueError('平台报告已变化、存在阻塞或使用旧规则')
+        if canonical(original)!=canonical(plan['assessment_plan']) or sha(assessment)!=plan['assessment_sha256'] or plan['expires_at']!=assessment['expires_at'] or assessment['report']['rules_version']!=2 or assessment['report']['outcome']!='requires_validation': raise ValueError('平台报告已变化、存在阻塞或使用旧规则')
         if fresh and (not math.isfinite(assessment['expires_at']) or time.time()>assessment['expires_at']): raise ValueError('平台证据已过期，请重新检查')
         recipe=AssessmentStore._validate_plan(db,json.loads(task['payload']),original)
         if recipe['id']!=plan['recipe_id'] or recipe['revision']!=plan['revision'] or sha(recipe)!=plan['recipe_sha256'] or recipe['source_id']!=plan['source_id'] or set(plan['nodes'])!=set(original['file_plan']['nodes']): raise ValueError('隔离计划与原配方或参与节点不符')
@@ -151,7 +152,7 @@ class RuntimeStore(AssessmentStore):
             checked=min(started) if started else time.time()
             report={'version':1,'plan_sha256':plan['plan_sha256'],'recipe_id':plan['recipe_id'],'revision':plan['revision'],
                     'assessment_task_id':plan['assessment_task_id'],'outcome':'imports_confirmed' if passed and not cancelled else 'cancelled' if cancelled else 'not_confirmed',
-                    'reason':reason,'checked_at':checked,'expires_at':checked+600,'nodes':results,'model_loaded':False,'deployment_verified':False,'deployable':False}
+                    'reason':reason,'checked_at':checked,'expires_at':min(checked+600,plan['expires_at']),'nodes':results,'model_loaded':False,'deployment_verified':False,'deployable':False}
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'runtime-result',canonical(report)))
             db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id)); db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
             self._event(db,task_id,status,'隔离导入及原容器清理已确认；模型加载、推理及部署仍未验证')
@@ -175,6 +176,14 @@ class RuntimeStore(AssessmentStore):
             self._event(db,task_id,'needs_attention','管理员 '+actor+' 已请求恢复原隔离清理 · '+key)
             return dict(db.execute('SELECT * FROM runtime_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone())
 
+    def complete_recovery(self,attempt):
+        with self.connect(write=True) as db:
+            task=db.execute('SELECT status FROM tasks WHERE id=?',(attempt['task_id'],)).fetchone()
+            if task is not None and task['status']=='verifying':
+                db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(attempt['task_id'],))
+                self._event(db,attempt['task_id'],'needs_attention','原隔离恢复未确认，保留资源锁；仅补记状态，不重发远端清理')
+            db.execute("UPDATE runtime_recovery_requests SET status='completed' WHERE actor=? AND request_key=?",(attempt['actor'],attempt['request_key']))
+
 
 class RecipeRuntimes:
     def __init__(self,store,assessments,transport): self.store,self.assessments,self.transport=store,assessments,transport
@@ -187,7 +196,7 @@ class RecipeRuntimes:
         context=self.transport.context(original['file_plan']['nodes'])
         nodes={node:dict(context['nodes'][node],source={key:member[key] for key in ('container_id','image_id','container_config_sha256')},expected_boot=result['runtimes'][node]['host']['boot_id']) for node,member in recipe['source']['members'].items()}
         plan={'version':1,'recipe_id':recipe_id,'revision':revision,'recipe_sha256':sha(recipe),'assessment_task_id':assessment_task_id,
-              'assessment_sha256':sha(result),'assessment_plan':original,'source_id':recipe['source_id'],'control_generation':context['generation'],'nodes':nodes}
+              'assessment_sha256':sha(result),'assessment_plan':original,'source_id':recipe['source_id'],'control_generation':context['generation'],'nodes':nodes,'expires_at':result['expires_at']}
         plan['plan_sha256']=sha(plan)
         with self.store.connect() as db: self.store.validate_plan(db,{key:plan[key] for key in ('recipe_id','revision','assessment_task_id','control_generation','plan_sha256')},plan)
         return plan
@@ -244,6 +253,9 @@ class RecipeRuntimes:
             except Exception: self.store.attention(task_id)
 
     def reconcile(self):
+        for key,attempt in list(self.store.pending_recovery_completions.items()):
+            self.store.complete_recovery(attempt)
+            self.store.pending_recovery_completions.pop(key,None)
         with self.store.connect(write=True) as db:
             db.execute("UPDATE runtime_recovery_requests SET status='completed' WHERE status='running' AND task_id IN (SELECT id FROM tasks WHERE status!='verifying')")
             queued=[dict(row) for row in db.execute("SELECT * FROM runtime_recovery_requests WHERE status='queued' ORDER BY at LIMIT 100")]
@@ -267,6 +279,9 @@ class RecipeRuntimes:
                         value=response['result']
                     self.node_result(task_id,node,intent,value)
                 self.store.finish(task_id,'原隔离任务中断后清理已确认')
-            except Exception: self.store.attention(task_id)
+            except Exception: pass
             finally:
-                with self.store.connect(write=True) as db: db.execute("UPDATE runtime_recovery_requests SET status='completed' WHERE actor=? AND request_key=?",(attempt['actor'],attempt['request_key']))
+                key=(attempt['actor'],attempt['request_key'])
+                self.store.pending_recovery_completions[key]=attempt
+                self.store.complete_recovery(attempt)
+                self.store.pending_recovery_completions.pop(key,None)
