@@ -499,6 +499,18 @@ if CommandLine.arguments.contains("--assessment-prepare-live") || CommandLine.ar
     dispatchMain()
 }
 
+if CommandLine.arguments.contains("--runtimes-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 2 else { fatalError("请指定连接JSON路径") }
+    let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
+    guard let node = config.nodes.first(where: { $0.id == config.controllerNodeId }) else { fatalError("未选择协调节点") }
+    Task { @MainActor in
+        do { try await runLiveRuntimeReadback(node: node); exit(0) }
+        catch { print("原生运行时历史实连读取未完成：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
+
 if CommandLine.arguments.contains("--assessments-live") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count >= 2 else { fatalError("请指定连接 JSON 路径") }

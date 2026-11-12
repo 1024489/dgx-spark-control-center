@@ -37,6 +37,10 @@ func checkRuntimeContracts() throws {
         var caps: [String: Any] = ["protocol_version": 1, "server_version": "0.15", "identity": task.actor, "role": "admin", "author_modes": false, "execute_modes": false, "inspect": true, "author_recipes": false, "runtime_verifications": true, "verify_recipe_runtime": true, "runtime_plan_versions": [1, 2]]
         let allowed: ControllerCapabilities = try decode(caps, as: ControllerCapabilities.self)
         expect(operation.permitsSubmit(allowed), "运行时提交不依赖模式执行或配方编辑权限")
+        caps["runtime_plan_versions"] = [name == "uni" ? 1 : 2]
+        let narrowed: ControllerCapabilities = try decode(caps, as: ControllerCapabilities.self)
+        expect(!operation.permitsSubmit(narrowed), "服务收缩计划版本后禁止重发原规则")
+        caps["runtime_plan_versions"] = [1, 2]
         caps["verify_recipe_runtime"] = false
         let closed: ControllerCapabilities = try decode(caps, as: ControllerCapabilities.self)
         expect(!operation.permitsSubmit(closed) && operation.permitsWithdrawal(closed), "运行时关闭禁止新发但保留原提交撤销")
