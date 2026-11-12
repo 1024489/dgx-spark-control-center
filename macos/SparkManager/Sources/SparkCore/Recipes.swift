@@ -2,12 +2,17 @@ import Foundation
 
 public struct ModelSourceSnapshot: Codable {
     public struct Member: Codable {
+        public struct ModelIdentity: Codable {
+            public let configSha256: String
+            public let fileIdentity: [String: Int]
+        }
         public let binding: String
         public let container: String
         public let containerId: String
         public let imageId: String
         public let containerConfigSha256: String
         public let parameters: [String: RPCValue]
+        public let model: ModelIdentity?
     }
     public let registryRevision: Int
     public let serviceId: String

@@ -6,6 +6,7 @@ public enum ManagedOperation: String, Codable {
     case recipeClone = "recipe_clone"
     case recipeArchive = "recipe_archive"
     case verifyModelFiles = "verify_model_files"
+    case assessRecipe = "assess_recipe"
 
     public var displayName: String {
         switch self {
@@ -14,6 +15,7 @@ public enum ManagedOperation: String, Codable {
         case .recipeClone: return "复制模型配方"
         case .recipeArchive: return "归档模型配方"
         case .verifyModelFiles: return "校验模型文件"
+        case .assessRecipe: return "检查配方平台"
         }
     }
 }
@@ -34,7 +36,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public let catalogRevision: Int?
 
     public init(action: ManagedOperation, payload: [String: RPCValue], identity: String, controller: NodeConnection, now: Date = Date()) throws {
-        guard action != .applyMode && action != .verifyModelFiles else { throw ValidationError("运行模式或文件校验须从已核对的预览创建") }
+        guard ![.applyMode, .verifyModelFiles, .assessRecipe].contains(action) else { throw ValidationError("运行模式、文件或平台检查须从已核对的预览创建") }
         self.key = UUID().uuidString; self.action = action
         // 固定与落盘、网络传输及服务端回执一致的数值表示。
         self.payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(payload))
@@ -68,17 +70,19 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
             return capabilities.executeModes && payload["control_generation"] == capabilities.controlGeneration.map(RPCValue.string)
         }
         if action == .verifyModelFiles { return capabilities.verifyModelFiles == true && capabilities.role == "admin" }
+        if action == .assessRecipe { return capabilities.assessRecipes == true && capabilities.role == "admin" }
         return capabilities.authorRecipes == true && capabilities.role == "admin"
     }
 
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
         if action == .verifyModelFiles { return capabilities.verifyModelFiles == true && capabilities.role == "admin" }
+        if action == .assessRecipe { return capabilities.assessRecipes == true && capabilities.role == "admin" }
         return action == .applyMode ? capabilities.inspect && ["admin", "operator"].contains(capabilities.role) : capabilities.authorRecipes == true && capabilities.role == "admin"
     }
 
     public func validateCatalogRevision(_ current: Int?) throws {
-        if action == .verifyModelFiles {
+        if action == .verifyModelFiles || action == .assessRecipe {
             guard let current, catalogRevision == current else { throw ValidationError("登记目录已变化或未知，请重新预览文件校验") }
         }
         if action == .recipeSave {
@@ -106,6 +110,11 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         try identifier(.string(key)); _ = try text(.string(identity), maximum: 200)
         guard createdAt.timeIntervalSince1970.isFinite, createdAt.timeIntervalSince1970 >= 0 else { throw ValidationError("提交记录时间无效") }
         switch action {
+        case .assessRecipe:
+            try fields(payload, required: ["recipe_id", "revision", "baseline_task_id", "plan_sha256"])
+            try identifier(payload["recipe_id"]); try revision(payload["revision"]); try identifier(payload["baseline_task_id"])
+            let fingerprint = try text(payload["plan_sha256"], maximum: 64)
+            guard fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil, let catalogRevision, catalogRevision > 0 else { throw ValidationError("平台检查指纹或目录修订无效") }
         case .verifyModelFiles:
             try fields(payload, required: ["recipe_id", "revision", "plan_sha256"], optional: ["baseline_task_id"])
             try identifier(payload["recipe_id"]); try revision(payload["revision"])
