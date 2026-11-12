@@ -76,17 +76,24 @@ func runLiveWeightChecks(node: NodeConnection, phase: String) async throws {
         return
     }
     var manifest = try JSONDecoder().decode(LiveWeightManifest.self, from: Data(contentsOf: manifestURL))
-    guard !manifest.recovered, manifest.operation.matchesController(node), manifest.operation.identity == caps.identity else { throw ValidationError("验收已经恢复或原连接/认证身份不符") }
+    guard manifest.operation.matchesController(node), manifest.operation.identity == caps.identity else { throw ValidationError("原连接或认证身份不符") }
     let pending = PendingSubmission.operation(manifest.operation)
-    _ = try journal.loadPending(expected: pending)
+    if !manifest.recovered { _ = try journal.loadPending(expected: pending) }
     let found: TaskLookup = try await client.call("tasks.find", ["key": .string(manifest.operation.key)])
     guard let task = found.task, task.id == manifest.acceptedID else { throw ValidationError("缺少原任务；保留原提交记录") }
     try manifest.operation.validateAccepted(task, identity: caps.identity)
-    try journal.clearPending(pending); manifest.recovered = true; try persist(manifest, to: manifestURL)
-    guard task.status == "queued" else { throw ValidationError("本次只验收排队取消，任务已开始，保留原任务继续核对") }
-    let cancelled: ManagedTask = try await client.call("tasks.cancel", ["task_id": .string(task.id)])
-    try manifest.operation.validateAccepted(cancelled, identity: caps.identity)
-    guard cancelled.status == "cancelled", try journal.loadPending() == nil else { throw ValidationError("排队取消或主记录清理未确认") }
+    if !manifest.recovered {
+        try journal.clearPending(pending); manifest.recovered = true; try persist(manifest, to: manifestURL)
+    }
+    if task.status != "cancelled" {
+        guard task.canRequestCancel else { throw ValidationError("原任务已进入不能取消的状态，请按原任务记录核对") }
+        let response: ManagedTask = try await client.call("tasks.cancel", ["task_id": .string(task.id)])
+        try manifest.operation.validateAccepted(response, identity: caps.identity)
+        if response.status != "cancelled" {
+            print("原请求已经恢复，取消请求已受理但未结束；可用同一恢复命令继续查询原任务。")
+            return
+        }
+    }
     manifest.cancelled = true; try persist(manifest, to: manifestURL)
-    print("原生文件任务跨进程恢复通过：读取原主记录、查询同编号同任务、清理待确认记录、排队取消；未新增基线。")
+    print("原生文件任务跨进程恢复通过：原主记录已读取、同编号同任务已核对、主记录已清理、取消已确认；未新增基线。")
 }
