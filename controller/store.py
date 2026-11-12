@@ -173,7 +173,9 @@ class TaskStore(Database):
     def mark_unfinished_write(self, task_id):
         with self.connect(write=True) as db:
             row = db.execute('SELECT action,status FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row is not None and row['action'] == 'apply_mode' and row['status'] in ('checking', 'waiting_drain', 'running', 'verifying', 'rolling_back'):
+            if row is not None and row['action']=='verify_recipe_runtime' and row['status']=='queued':
+                db.execute("UPDATE tasks SET status='failed' WHERE id=?",(task_id,)); self._event(db,task_id,'failed','隔离工作线程未能开始，未发送节点动作')
+            elif row is not None and row['action'] in ('apply_mode','verify_recipe_runtime') and row['status'] in ('checking', 'waiting_drain', 'running', 'verifying', 'rolling_back'):
                 db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?", (task_id,))
                 self._event(db, task_id, 'needs_attention', '写入工作线程异常停止，保留锁和回执，需要核对实际状态；未重新执行')
 

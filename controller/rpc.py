@@ -16,6 +16,7 @@ from .recipes import RecipeStore
 from .file_checks import FileCheckStore, ModelFileChecks, check_payload
 from .usage import UsageQueries
 from .recipe_assessments import AssessmentStore, RecipeAssessments, check_payload as assessment_payload
+from .recipe_runtime import RuntimeStore, RecipeRuntimes, check_payload as runtime_payload
 
 
 @dataclass(frozen=True)
@@ -48,8 +49,8 @@ def inspect_local():
 
 class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'recipes.assessment.preview', 'recipes.assessment.get', 'recipes.assessments', 'modes.list', 'modes.get', 'modes.preflight',
-             'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv'}
-    WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel'}
+             'recipes.runtime.preview', 'recipes.runtime.get', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv'}
+    WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -62,6 +63,8 @@ class RPCService:
         self.recipes = RecipeStore(root / 'control.sqlite')
         self.file_check_store = FileCheckStore(root / 'control.sqlite')
         self.assessment_store = AssessmentStore(root / 'control.sqlite')
+        self.runtime_store = RuntimeStore(root / 'control.sqlite')
+        self.runtime_transport = None
         self.usage_queries = UsageQueries(root=root)
         self.fleet = FleetReader(root)
         self.snapshot = snapshot or self.registered_snapshot
@@ -97,6 +100,14 @@ class RPCService:
     @property
     def recipe_assessments(self):
         return RecipeAssessments(self.assessment_store,self.file_checks)
+
+    @property
+    def recipe_runtimes(self):
+        return RecipeRuntimes(self.runtime_store,self.recipe_assessments,self.runtime_transport)
+
+    @property
+    def verify_recipe_runtime(self):
+        return not self.read_only and self.runtime_transport is not None and self.runtime_transport.ready()
 
     @staticmethod
     def recipe_payload(action, payload):
@@ -139,8 +150,10 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '观察身份或只读服务禁止写操作')
             if method.startswith(('modes.', 'registry.')) and method in self.WRITES and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '模式或登记配置变更需要管理员权限')
-            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in (*self.RECIPE_ACTIONS, 'verify_model_files', 'assess_recipe') and principal.role != 'admin':
+            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in (*self.RECIPE_ACTIONS, 'verify_model_files', 'assess_recipe', 'verify_recipe_runtime') and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '配方配置及完整文件读取需要管理员权限')
+            if method == 'recipes.runtime.recover' and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
             return {'version': 1, 'id': request_id, 'ok': True, 'result': result}
         except NotImplementedError:
@@ -173,6 +186,7 @@ class RPCService:
                     'model_recipes': True, 'author_recipes': principal.role == 'admin' and not self.read_only, 'deploy_models': False,
                     'verify_model_files': principal.role == 'admin' and not self.read_only,
                     'model_assessments': True, 'assess_recipes': principal.role == 'admin' and not self.read_only,
+                    'runtime_verifications': True, 'verify_recipe_runtime': principal.role == 'admin' and self.verify_recipe_runtime,
                     'usage_query': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
@@ -206,6 +220,15 @@ class RPCService:
         if method == 'recipes.assessment.get':
             fields(p, ('task_id',))
             return self.assessment_store.assessment(text(p['task_id'],'检查任务 ID',128))
+        if method == 'recipes.runtime.preview':
+            fields(p, ('recipe_id','revision','assessment_task_id'))
+            return self.recipe_runtimes.preview(text(p['recipe_id'],'配方 ID',128),positive(p['revision'],'修订'),text(p['assessment_task_id'],'平台任务 ID',128))
+        if method == 'recipes.runtime.get':
+            fields(p, ('task_id',))
+            return self.runtime_store.runtime(text(p['task_id'],'隔离任务 ID',128))
+        if method == 'recipes.runtime.recover':
+            fields(p, ('task_id','key','control_generation'))
+            return self.runtime_store.request_recovery(text(p['task_id'],'隔离任务 ID',128),principal.identity,text(p['key'],'恢复请求编号'),text(p['control_generation'],'控制权版本',128))
         if method == 'recipes.assessments':
             fields(p, ('recipe_id','revision'))
             return self.assessment_store.assessments(text(p['recipe_id'],'配方 ID',128),positive(p['revision'],'修订'))
@@ -259,6 +282,8 @@ class RPCService:
                 check_payload(p['payload'])
             elif action == 'assess_recipe':
                 assessment_payload(p['payload'])
+            elif action == 'verify_recipe_runtime':
+                runtime_payload(p['payload'])
             elif action == 'apply_mode':
                 fields(p['payload'], ('mode_id', 'revision'), ('control_generation',))
                 text(p['payload']['mode_id'], '模式 ID'); positive(p['payload']['revision'], '修订')
@@ -283,6 +308,10 @@ class RPCService:
             if action == 'assess_recipe':
                 payload=p['payload']; plan=self.recipe_assessments.preview(payload['recipe_id'],payload['revision'],payload['baseline_task_id'])
                 return self.assessment_store.submit_assessment(principal.identity,key,payload,plan)
+            if action == 'verify_recipe_runtime':
+                if not self.verify_recipe_runtime: raise NotImplementedError()
+                payload=p['payload']; plan=self.recipe_runtimes.preview(payload['recipe_id'],payload['revision'],payload['assessment_task_id'])
+                return self.runtime_store.submit_runtime(principal.identity,key,payload,plan)
             if action == 'apply_mode':
                 if not self.execute_modes: raise NotImplementedError()
                 if self.control_generation is not None:
@@ -292,6 +321,9 @@ class RPCService:
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
             fields(p, ('key', 'action', 'payload'))
+            if p['action'] == 'verify_recipe_runtime':
+                runtime_payload(p['payload'])
+                return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p['action'] == 'assess_recipe':
                 assessment_payload(p['payload'])
                 return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
@@ -323,7 +355,7 @@ class RPCService:
             if method == 'tasks.cancel':
                 if task['actor'] != principal.identity and principal.role != 'admin':
                     return self._forbidden_cancel()
-                self.tasks.request_cancel(task_id)
+                (self.runtime_store if task['action']=='verify_recipe_runtime' else self.tasks).request_cancel(task_id)
                 return self.tasks.get(task_id)
             after = p.get('after', 0)
             if type(after) is not int or not 0 <= after <= 2 ** 31 - 1:
