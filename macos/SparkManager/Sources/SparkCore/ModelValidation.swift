@@ -122,8 +122,15 @@ public struct ModelValidationHistory {
                 if record["kind"] == .string("result") {
                     let raw = try modelObject(record["value"]); probe = try Self.validateNode(raw, params: params)
                 } else { guard Set(record.keys) == ["kind"], record["kind"] == .string("rejected") else { throw ValidationError("GPU节点回执状态未确认") } }
-            } else { guard record == ["kind": .string("accepted"), "value": .object(["ok": .bool(true)])] else { throw ValidationError("原入口动作未确认") } }
+            } else {
+                guard record == ["kind": .string("accepted"), "value": .object(["ok": .bool(true)])] || phase == "block" && record == ["kind": .string("rejected")] else { throw ValidationError("原入口动作未确认") }
+            }
             records[phase] = value
+        }
+        if intents["probe"] != nil {
+            let before = try modelObject(checkpoints["model-entry-before"])
+            let block = try records["block"].map { try modelObject($0) }
+            guard before["boot_id"] == .string(plan.spec.expectedBoot), before["blocked"] == .bool(true) || before["blocked"] == .bool(false) && block?["kind"] == .string("accepted") else { throw ValidationError("GPU原意图缺少已暂停入口证明") }
         }
         let result = try checkpoints["model-result"].map { try modelDecode($0, as: ModelValidationReport.self) }
         if let result {
@@ -138,7 +145,8 @@ public struct ModelValidationHistory {
             if let before = checkpoints["model-entry-before"] {
                 let entry = try modelObject(before)
                 guard case let .bool(blocked)? = entry["blocked"], entry["boot_id"] == .string(plan.spec.expectedBoot) else { throw ValidationError("GPU原入口身份未知") }
-                if blocked || records["block"] != nil {
+                let block = try records["block"].map { try modelObject($0) }
+                if blocked || block?["kind"] == .string("accepted") {
                     guard checkpoints["model-entry-restored"] == .object(["blocked": .bool(blocked), "boot_id": .string(plan.spec.expectedBoot)]), blocked || records["open"] != nil else { throw ValidationError("GPU原入口没有恢复证据") }
                 }
             } else {
