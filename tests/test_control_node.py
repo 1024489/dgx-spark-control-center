@@ -184,3 +184,32 @@ class ControlNodeTests(unittest.TestCase):
         retry = self.call(params=dict(self.params(), operation='open', require_blocked=False))
         self.assertEqual(retry['error']['code'], 'needs_attention')
         self.assertEqual(len(self.calls), 2)
+
+    def test_business_legacy_state_and_provider_shapes_are_normalised_without_private_fields(self):
+        legacy = Path(self.policy['legacy_root']); path = legacy / 'dify_agent.py'; path.write_text('# 固定业务入口\n')
+        self.policy.update(node_id='business', role='business', enabled=True, files={'dify_agent.py': hashlib.sha256(path.read_bytes()).hexdigest()})
+        def business(command, **kwargs):
+            self.calls.append((command, kwargs)); operation = command[-1]
+            if operation == 'open': self.state['blocked'] = False
+            elif operation == 'block': self.state['blocked'] = True
+            value = {'passed': True, 'private_token': 'must-not-return'} if operation.startswith('probe-') else dict(self.state, db_running=0, active_workflows=0)
+            return subprocess.CompletedProcess(command, 0, json.dumps(value), '')
+        self.node = ControlNode(self.policy, self.root / 'state', runner=business)
+        params = dict(self.params(), node_id='business', operation='probe-qwen', target='')
+        result = self.call(params=params)
+        self.assertTrue(result['ok'], result); self.assertEqual(result['result'], {'passed': True})
+        result = self.call(params=dict(params, action_id='open-business', operation='open', require_blocked=False))
+        self.assertTrue(result['ok'], result); self.assertFalse(self.state['blocked']); self.assertNotIn('must-not-return', str(result))
+
+    def test_worker_uses_video_protection_and_cannot_probe_distributed_rank(self):
+        self.policy.update(node_id='worker', role='worker', enabled=True)
+        def worker(command, **kwargs):
+            self.calls.append((command, kwargs))
+            value = {'resources': {'boot_id': 'boot-one'}, 'video': {'blocked': self.state['blocked']}} if command[-1] == 'status' else {'ok': True}
+            return subprocess.CompletedProcess(command, 0, json.dumps(value), '')
+        self.node = ControlNode(self.policy, self.root / 'state', runner=worker)
+        params = dict(self.params(), node_id='worker', target='embedding')
+        result = self.call(params=params); self.assertTrue(result['ok'], result)
+        before = len(self.calls)
+        self.assertFalse(self.call(params=dict(params, action_id='bad-probe', operation='probe', target='deepseek'))['ok'])
+        self.assertEqual(len(self.calls), before)
