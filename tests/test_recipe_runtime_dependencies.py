@@ -75,9 +75,24 @@ class RuntimeDependencyTests(unittest.TestCase):
                 self.assertEqual(self.store.get(task['id'])['status'],'failed')
                 self.assertEqual(self.store.runtime(task['id'])['outcome'],'not_confirmed')
 
-    def test_partial_metadata_or_unknown_cleanup_retains_original_locks(self):
+    def test_partial_metadata_retains_original_locks(self):
         plan=self.declare('uni'); self.observations(partial=True); task=self.submit(plan); self.checks.run(task['id'])
         self.assertEqual(self.store.get(task['id'])['status'],'needs_attention'); self.assertGreater(self.locks(),0)
+
+    def test_optional_package_rule_cannot_bypass_unknown_cleanup(self):
+        plan=self.declare('uni'); self.observations(cleanup=False); task=self.submit(plan); self.checks.run(task['id'])
+        self.assertEqual(self.store.get(task['id'])['status'],'needs_attention'); self.assertGreater(self.locks(),0)
+        self.checks.run(task['id'])
+        self.assertEqual([request['method'] for _,request in self.transport.calls],['runtime.probe','receipt'])
+
+    def test_inconsistent_failed_probe_with_no_missing_packages_is_not_promoted(self):
+        plan=self.declare('uni'); original=self.transport.result
+        def inconsistent(params):
+            value=original(params); value.update(status='failed',reason='imports_incomplete'); return value
+        self.transport.result=inconsistent
+        task=self.submit(plan); self.checks.run(task['id'])
+        self.assertEqual(self.store.get(task['id'])['status'],'failed')
+        self.assertEqual(self.store.runtime(task['id'])['dependency_checks']['n1']['status'],'not_confirmed')
 
     def test_legacy_failure_remains_unchanged_after_new_rule_success(self):
         old_plan=self.checks.preview(self.recipe['id'],1,self.assessment_id); self.observations()
