@@ -1,6 +1,119 @@
 import Foundation
 import SparkCore
 
+private struct LiveRecipeManifest: Codable {
+    let controller: NodeConnection
+    let identity: String
+    var operations: [String: OperationSubmission] = [:]
+    var accepted: [String: String] = [:]
+    var finished = false
+}
+
+private struct LiveRecipeResult: Decodable { let recipe: ModelRecipe }
+
+@MainActor
+private final class LiveRecipeJourney {
+    let client: ManagementClient
+    let journal: SubmissionJournal
+    let receiptURL: URL
+    var manifest: LiveRecipeManifest
+
+    init(node: NodeConnection, identity: String, creating: Bool) throws {
+        client = ManagementClient(node: node)
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SparkManager")
+        journal = SubmissionJournal(directory: directory)
+        receiptURL = directory.appendingPathComponent("unified-recipe-acceptance.local.json")
+        if creating {
+            guard !FileManager.default.fileExists(atPath: receiptURL.path), try journal.loadPending() == nil else { throw ValidationError("已有验收或待确认记录，请先处理原记录") }
+            manifest = LiveRecipeManifest(controller: node, identity: identity)
+        } else {
+            manifest = try JSONDecoder().decode(LiveRecipeManifest.self, from: Data(contentsOf: receiptURL))
+            guard manifest.controller == node, manifest.identity == identity else { throw ValidationError("验收连接或认证身份已变化") }
+        }
+    }
+
+    func persist() throws {
+        try JSONEncoder().encode(manifest).write(to: receiptURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: receiptURL.path)
+        let file = try FileHandle(forWritingTo: receiptURL); try file.synchronize(); try file.close()
+    }
+
+    func perform(_ label: String, action: ManagedOperation, payload: [String: RPCValue], leavePending: Bool = false) async throws -> ManagedTask {
+        let operation: OperationSubmission
+        if let existing = manifest.operations[label] {
+            guard existing.action == action, existing.payload == payload else { throw ValidationError("验收步骤与原请求不一致，保留原记录") }
+            operation = existing
+        } else {
+            operation = try OperationSubmission(action: action, payload: payload, identity: manifest.identity, controller: manifest.controller)
+            manifest.operations[label] = operation; try persist()
+        }
+        let pending = PendingSubmission.operation(operation)
+        let caps: ControllerCapabilities = try await client.call("system.capabilities")
+        guard caps.identity == manifest.identity, caps.deployModels == false, !caps.executeModes else { throw ValidationError("实机验收要求原身份且设备执行关闭") }
+        let task: ManagedTask
+        if let acceptedID = manifest.accepted[label] {
+            task = try await client.call("tasks.get", ["task_id": .string(acceptedID)])
+        } else {
+            try journal.saveOperation(operation)
+            let found: TaskLookup = try await client.call("tasks.find", ["key": .string(operation.key)])
+            if let found = found.task { task = found }
+            else {
+                guard operation.permitsSubmit(caps) else { throw ValidationError("当前身份或能力不允许配置写入") }
+                try operation.validateForRetry(identity: caps.identity)
+                try journal.saveOperation(operation)
+                task = try await client.call("tasks.submit", operation.parameters)
+            }
+        }
+        try operation.validateAccepted(task, identity: caps.identity)
+        guard task.status == "succeeded" else { throw ValidationError("配置任务尚未完成") }
+        manifest.accepted[label] = task.id; try persist()
+        if !leavePending, let current = try journal.loadPending(), current == pending {
+            try journal.clearPending(pending)
+        }
+        return task
+    }
+
+    func recipe(_ task: ManagedTask) async throws -> ModelRecipe {
+        let result: LiveRecipeResult = try await client.call("tasks.result", ["task_id": .string(task.id)])
+        return result.recipe
+    }
+
+    func create() async throws {
+        let catalog: ServiceCatalog = try await client.call("catalog.get")
+        guard let revision = catalog.registryRevision else { throw ValidationError("没有登记目录") }
+        let source: ModelSourceSnapshot = try await client.call("models.source", ["service_id": .string("head.qwen"), "catalog_revision": .int(revision)])
+        let payload = try RecipeDraft(name: "原生提交验收临时草稿 · 待归档", description: "仅验收持久提交和进程重启恢复，不部署。", overrides: [:]).payload(source: source)
+        _ = try await perform("create", action: .recipeSave, payload: payload, leavePending: true)
+        guard try journal.loadPending()?.key == manifest.operations["create"]?.key else { throw ValidationError("原生提交记录未保留") }
+        print("临时配方已保存；原请求记录保留，等待另一个原生进程查询同一任务。")
+    }
+
+    func recover() async throws {
+        guard let original = manifest.operations["create"] else { throw ValidationError("缺少原验收请求") }
+        let firstTask = try await perform("create", action: .recipeSave, payload: original.payload)
+        let first = try await recipe(firstTask)
+        let source: ModelSourceSnapshot = try await client.call("models.source", ["service_id": .string(first.serviceId), "catalog_revision": .int(first.source.registryRevision)])
+        guard let node = source.members.keys.sorted().first, case let .int(context) = source.members[node]?.parameters["max_model_len"], context > 1 else { throw ValidationError("缺少实际上下文参数") }
+        let payload = try RecipeDraft(name: "原生提交验收临时草稿 · 修订二", description: "仅修改草稿参数，不应用到设备。", overrides: [node: ["max_model_len": .int(context / 2)]]).payload(source: source, editing: first)
+        let edited = try await perform("edit", action: .recipeSave, payload: payload)
+        let second = try await recipe(edited)
+        guard second.revision == 2 else { throw ValidationError("原生修订结果不符") }
+        let old: ModelRecipe = try await client.call("recipes.get", ["recipe_id": .string(first.id), "revision": .int(1)])
+        guard old.parameters[node]?["max_model_len"] == .int(context) else { throw ValidationError("旧修订参数变化") }
+        let diff: RPCValue = try await client.call("recipes.diff", ["recipe_id": .string(first.id), "before_revision": .int(1), "after_revision": .int(2)])
+        guard case let .object(result) = diff, case let .array(changes) = result["changes"], changes.contains(.object(["field": .string("parameters."+node+".max_model_len"), "before": .int(context), "after": .int(context/2)])) else { throw ValidationError("原生参数差异不符") }
+        let clonedTask = try await perform("clone", action: .recipeClone, payload: ["recipe_id": .string(second.id), "revision": .int(2), "name": .string("原生复制验收临时草稿 · 待归档")])
+        let cloned = try await recipe(clonedTask)
+        guard cloned.parameters == second.parameters, cloned.sourceId == second.sourceId, cloned.sourceRevision == second.sourceRevision else { throw ValidationError("副本未保留指定来源与参数") }
+        _ = try await perform("archive-clone", action: .recipeArchive, payload: ["recipe_id": .string(cloned.id), "expected_revision": .int(cloned.revision)])
+        _ = try await perform("archive-original", action: .recipeArchive, payload: ["recipe_id": .string(second.id), "expected_revision": .int(second.revision)])
+        let active: [ModelRecipe] = try await client.call("recipes.list")
+        guard !active.contains(where: { $0.id == first.id || $0.id == cloned.id }), try journal.loadPending() == nil else { throw ValidationError("临时草稿或待确认记录尚未归档清理") }
+        manifest.finished = true; try persist()
+        print("原生跨进程提交验收通过：同编号恢复、参数修订及差异、复制、归档5项任务；临时草稿已归档，未部署模型。")
+    }
+}
+
 var checks = 0
 func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
     checks += 1
@@ -230,6 +343,10 @@ rejects("配方表单不能扩大参与设备") { _ = try unknownNodeDraft.paylo
 var protectedSourcePayload = recipeSource; protectedSourcePayload["protected"] = true
 let protectedSource: ModelSourceSnapshot = try RPCCodec.decode(JSONSerialization.data(withJSONObject: ["version": 1, "id": "r", "ok": true, "result": protectedSourcePayload]), requestID: "r")
 rejects("受保护来源在表单阶段即拒绝参数覆盖") { _ = try recipeDraft.payload(source: protectedSource) }
+try operation.validateCatalogRevision(4)
+rejects("已知目录变化时配方保存不得落盘或重发") { try operation.validateCatalogRevision(5) }
+rejects("当前目录未知时不得创建配方保存意图") { try operation.validateCatalogRevision(nil) }
+try wrongOperation.validateCatalogRevision(nil)
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
@@ -358,6 +475,24 @@ if CommandLine.arguments.contains("--recipes-live") {
             print("真实模型配方查询通过：\(recipes.count) 项，含单机与双机；仅查询，均未部署。")
             exit(0)
         } catch { print("真实模型配方查询未通过：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
+
+if CommandLine.arguments.contains("--recipe-submit-live") || CommandLine.arguments.contains("--recipe-recover-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count >= 2 else { fatalError("请指定连接 JSON 路径") }
+    let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
+    guard let node = config.nodes.first(where: { $0.id == config.controllerNodeId }) else { fatalError("未选择协调节点") }
+    Task { @MainActor in
+        do {
+            let caps: ControllerCapabilities = try await ManagementClient(node: node).call("system.capabilities")
+            guard caps.authorRecipes == true, caps.deployModels == false, !caps.executeModes else { throw ValidationError("验收只在配置管理开放、设备执行关闭时运行") }
+            let creating = CommandLine.arguments.contains("--recipe-submit-live")
+            let journey = try LiveRecipeJourney(node: node, identity: caps.identity, creating: creating)
+            if creating { try await journey.create() } else { try await journey.recover() }
+            exit(0)
+        } catch { print("原生持久提交实机验收未完成，保留意图与回执：" + error.localizedDescription); exit(1) }
     }
     dispatchMain()
 }
