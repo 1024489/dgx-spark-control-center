@@ -93,6 +93,12 @@ class FleetReader:
     def weight_busy(self, node):
         return self.weight_query(node, 'weights.busy', {}, 'busy', 10)
 
+    def model_runtime(self, node, binding, expected, *, transport_pin=None):
+        value=self.weight_query(node,'model.runtime',{'binding':binding,'expected':expected},'runtime',30,transport_pin)
+        if value.get('source') != expected or type(value.get('complete')) is not bool or value.get('deployment_verified') is not False:
+            raise ValueError('节点运行时来源或元数据边界未确认')
+        return value
+
     def weight_identity(self, node, config=None):
         if config is None:
             path = self.root/'fleet.json'; private_file(path)
@@ -112,23 +118,23 @@ class FleetReader:
             path = self.root/'fleet.json'; private_file(path)
             config = json.loads(path.read_text()); validate_fleet(config)
             if transport_pin is not None and self.weight_identity(node,config) != transport_pin:
-                raise ValueError('权重任务连接已变化，不能在替换节点核对原请求')
+                raise ValueError('只读查询连接已变化，不能在替换节点核对原请求')
             request = json.dumps({'version': 1, 'method': method, 'params': params}, allow_nan=False)
             response = self.runner(self.command(node, config), input=request, capture_output=True, text=True, timeout=timeout)
-            if response.returncode or len(response.stdout.encode()) > 4*1024*1024: raise ValueError('权重请求未完成')
+            if response.returncode or len(response.stdout.encode()) > 4*1024*1024: raise ValueError('节点只读请求未完成')
             envelope = json.loads(response.stdout)
             if not isinstance(envelope, dict) or type(envelope.get('version')) is not int or envelope['version'] != 1 or envelope.get('ok') is not True:
-                raise ValueError('节点权重协议未通过')
+                raise ValueError('节点只读协议未通过')
             value = envelope.get('result')
             if not isinstance(value, dict) or set(value) != {'node_id', 'online', 'observed_at', field} or value['node_id'] != node or value['online'] is not True or type(value['observed_at']) not in (int, float) or not math.isfinite(value['observed_at']) or value['observed_at'] < 0:
-                raise ValueError('节点权重响应身份或结构无效')
+                raise ValueError('节点只读响应身份或结构无效')
             if (field == 'busy' and type(value[field]) is not bool) or (field != 'busy' and not isinstance(value[field], dict)):
-                raise ValueError('节点权重结果类型无效')
+                raise ValueError('节点只读结果类型无效')
             if transport_pin is not None and self.weight_identity(node) != transport_pin:
-                raise ValueError('权重请求期间连接身份发生变化')
+                raise ValueError('只读请求期间连接身份发生变化')
             return value[field]
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            raise ValueError('节点权重查询未确认，不将未知视为空闲或校验成功') from error
+            raise ValueError('节点只读查询未确认，不将未知视为空闲或校验成功') from error
 
     def collect(self, node_ids, *, method='status'):
         if method not in ('status', 'inventory'): raise ValueError('不支持的固定只读查询')

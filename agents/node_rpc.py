@@ -1,5 +1,6 @@
 """SSH 强制命令使用的只读节点入口，不提供任何服务写操作。"""
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import time
 from pathlib import Path
 from .readonly_probe import service_probe
 from .model_inventory import collect as collect_inventory
+from .model_runtime import collect as collect_runtime, read_docker_json
 from .weight_files import anchor, build_manifest, canonical, hash_busy, _hash_weight_file as hash_weight_file, reader_lease, hash_request, settle_request
 
 
@@ -66,14 +68,29 @@ class ReadOnlyNode:
         self.check_pins()
         return collect_inventory(self.policy, runner=self.runner)
 
-    def weight_asset(self, params):
+    def weight_asset(self, params, *, runner=None):
         binding = params['binding']
         if not isinstance(binding, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}', binding): raise ValueError('权重服务绑定无效')
-        value = collect_inventory(self.policy, runner=self.runner, binding=binding)
+        value = collect_inventory(self.policy, runner=self.runner if runner is None else runner, binding=binding)
         if len(value['assets']) != 1: raise ValueError('节点未提供登记模型来源')
         asset = next(iter(value['assets'].values()))
         if canonical(anchor(asset)[2]) != canonical(params['expected']): raise ValueError('模型来源身份已变化')
         return asset
+
+    def runtime(self, params):
+        if self.policy['kind'] != 'spark' or set(params) != {'binding', 'expected'}:
+            raise ValueError('运行时查询只允许登记Spark模型来源')
+        deadline=time.monotonic()+24
+        def inspect(args, **kwargs):
+            if len(args) != 3 or args[:2] != ['docker', 'inspect']: raise ValueError('运行时只允许固定本机容器检查')
+            value=read_docker_json('container',args[2],deadline=min(deadline,time.monotonic()+kwargs['timeout']))
+            return subprocess.CompletedProcess(args,0,json.dumps([value]),'')
+        with reader_lease(Path.home()):
+            self.check_pins(); asset=self.weight_asset(params,runner=inspect)
+            evidence=collect_runtime(asset)
+            self.check_pins(); self.weight_asset(params,runner=inspect)
+            if canonical(evidence['source']) != canonical(params['expected']): raise ValueError('运行时证据与登记来源不符')
+            return {'node_id':self.policy['node_id'],'online':True,'observed_at':time.time(),'runtime':evidence}
 
     def weights(self, method, params):
         state = Path.home()/'.local/state/sparkmanager-node'
@@ -160,13 +177,15 @@ class ReadOnlyNode:
 
     def handle(self, request):
         try:
-            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory', 'weights.manifest', 'weights.hash_file', 'weights.busy', 'weights.settle') or not isinstance(request['params'], dict):
+            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory', 'model.runtime', 'weights.manifest', 'weights.hash_file', 'weights.busy', 'weights.settle') or not isinstance(request['params'], dict):
                 raise ValueError('此固定入口只允许已定义的只读查询')
+            if request['method'] == 'model.runtime':
+                return {'version':1,'ok':True,'result':self.runtime(request['params'])}
             if request['method'].startswith('weights.'):
                 return {'version': 1, 'ok': True, 'result': self.weights(request['method'], request['params'])}
             if request['params'] != {}: raise ValueError('固定状态查询不接受参数')
             return {'version': 1, 'ok': True, 'result': self.inventory() if request['method'] == 'inventory' else self.status()}
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, http.client.HTTPException):
             return {'version': 1, 'ok': False, 'error': {'code': 'readonly_status_failed', 'message': '只读请求、源码身份或节点状态未通过校验'}}
 
 
