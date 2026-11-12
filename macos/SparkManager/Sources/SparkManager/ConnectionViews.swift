@@ -27,6 +27,7 @@ struct ConnectionEditor: View {
     @ConnectionViewState private var draft: NodeConnection
     @ConnectionViewState private var port: String
     @ConnectionViewState private var probes: [ProbeInput]
+    @ConnectionViewState private var groupName: String
     @ConnectionViewState private var error: String?
     @ConnectionViewState private var testing = false
     @ConnectionViewState private var testResult: ConnectionTestResult?
@@ -38,12 +39,15 @@ struct ConnectionEditor: View {
         _draft = ConnectionViewState(initialValue: value)
         _port = ConnectionViewState(initialValue: String(value.sshPort))
         _probes = ConnectionViewState(initialValue: value.probes.map(ProbeInput.init))
+        _groupName = ConnectionViewState(initialValue: value.group ?? "")
     }
 
     private func connection() throws -> NodeConnection {
         var value = draft
         value.sshPort = Int(port) ?? 0
         value.probes = probes.map { Probe(name: $0.name, port: Int($0.port) ?? 0, path: $0.path) }
+        let group = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+        value.group = group.isEmpty ? nil : group
         try value.validate()
         return value
     }
@@ -56,10 +60,19 @@ struct ConnectionEditor: View {
                 Form {
                     Section("SSH连接") {
                         TextField("显示名称", text: $draft.label)
+                        HStack {
+                            TextField("设备分组（可选）", text: $groupName)
+                            Menu("已有分组") {
+                                Button("不分组") { groupName = "" }
+                                ForEach(store.config.groups, id: \.self) { group in Button(group) { groupName = group } }
+                            }.fixedSize()
+                        }
                         TextField("IP或主机名", text: $draft.host)
                         TextField("SSH用户", text: $draft.user)
                         TextField("SSH别名（可选）", text: $draft.sshAlias)
                         TextField("SSH端口", text: $port)
+                        TextField("SSH配置文件（可选）", text: Binding(get: { draft.sshConfigFile ?? "" }, set: { draft.sshConfigFile = $0.isEmpty ? nil : $0 }))
+                        Text("指定文件时沿用该文件的SSH设置；留空使用系统和用户默认配置。").font(.caption).foregroundStyle(.secondary)
                         HStack {
                             TextField("私钥文件位置（可选）", text: $draft.identityFile)
                             Button("选择文件…") { selectIdentity() }

@@ -5,6 +5,8 @@ import SparkCore
 // 通过类型别名选择属性包装器，兼容未附带 SwiftUI 宏插件的命令行 SDK。
 private typealias ViewState<Value> = SwiftUI.State<Value>
 
+private enum DeviceGroupFilter: Hashable { case all, ungrouped, named(String) }
+
 private func number(_ value: Double?, suffix: String = "", digits: Int = 1) -> String {
     guard let value, value.isFinite else { return "未知" }
     return value.formatted(.number.precision(.fractionLength(digits))) + suffix
@@ -17,6 +19,9 @@ struct ContentView: View {
     @ViewState private var showEditor = false
     @ViewState private var editingNode: NodeConnection?
     @ViewState private var removingNode: NodeConnection?
+    @ViewState private var showSSHImport = false
+    @ViewState private var inspectingNode: NodeConnection?
+    @ViewState private var deviceGroup = DeviceGroupFilter.all
     let timer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -60,6 +65,8 @@ struct ContentView: View {
         .frame(minWidth: 900, minHeight: 650)
         .sheet(isPresented: $showEditor) { ConnectionEditor().environmentObject(store) }
         .sheet(item: $editingNode) { node in ConnectionEditor(editing: node).environmentObject(store) }
+        .sheet(isPresented: $showSSHImport) { SSHImportView().environmentObject(store) }
+        .sheet(item: $inspectingNode) { node in HostFingerprintView(node: node).environmentObject(store) }
         .confirmationDialog("移除设备登记", isPresented: Binding(get: { removingNode != nil }, set: { if !$0 { removingNode = nil } }), presenting: removingNode) { node in
             Button("移除“" + node.label + "”的登记", role: .destructive) {
                 do { try store.save(store.config.removingNode(node)) }
@@ -97,7 +104,12 @@ struct ContentView: View {
     }
     var connections: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack { Button("导入现有 JSON 配置") { store.importConfig() }; Button("添加设备") { showEditor = true }; Button("重新载入登记") { store.reloadConnections() } }
+            HStack { Button("导入现有 JSON 配置") { store.importConfig() }; Button("从SSH配置导入…") { showSSHImport = true }; Button("添加设备") { showEditor = true }; Button("重新载入登记") { store.reloadConnections() } }
+            Picker("设备分组", selection: $deviceGroup) {
+                Text("全部设备").tag(DeviceGroupFilter.all)
+                Text("未分组").tag(DeviceGroupFilter.ungrouped)
+                ForEach(store.config.groups, id: \.self) { group in Text(group).tag(DeviceGroupFilter.named(group)) }
+            }.frame(maxWidth: 440)
             Picker("管理协调节点", selection: Binding(get: { store.config.controllerNodeId ?? "" }, set: { selected in
                 var proposed = store.config; proposed.controllerNodeId = selected.isEmpty ? nil : selected
                 do { try store.save(proposed) } catch { store.message = error.localizedDescription }
@@ -108,14 +120,23 @@ struct ContentView: View {
             if let caps = store.capabilities { Text("管理服务 \(caps.serverVersion) · \(caps.role) · \(caps.identity)").font(.callout) }
             if let error = store.controlError { Text(error).foregroundStyle(.orange) }
             Text("仅保存连接参数和密钥文件引用，不复制私钥。初次连接的主机指纹需要事先核对；移除登记不会卸载设备上的服务。").foregroundStyle(.secondary)
-            ForEach(store.config.nodes) { node in
+            ForEach(filteredConnections) { node in
                 HStack {
-                    VStack(alignment: .leading) { Text(node.label).font(.headline); Text("\(node.user)@\(node.host):\(node.sshPort) · \(node.probes.count) 个 GET 探针").font(.caption).foregroundStyle(.secondary) }
+                    VStack(alignment: .leading) { Text(node.label).font(.headline); Text("\(node.user)@\(node.host):\(node.sshPort) · \(node.group ?? "未分组") · \(node.probes.count) 个 GET 探针").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
+                    Button("主机指纹") { inspectingNode = node }
                     Button("编辑") { editingNode = node }
                     Button("移除登记", role: .destructive) { removingNode = node }
                 }.padding().background(.background, in: RoundedRectangle(cornerRadius: 12))
             }
+        }
+        .onChange(of: store.config.groups) { _, groups in
+            if case .named(let group) = deviceGroup, !groups.contains(group) { deviceGroup = .all }
+        }
+    }
+    private var filteredConnections: [NodeConnection] {
+        store.config.nodes.filter { node in
+            switch deviceGroup { case .all: return true; case .ungrouped: return node.group == nil; case .named(let group): return node.group == group }
         }
     }
 }
@@ -127,6 +148,7 @@ struct NodeCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack { Label(node.label, systemImage: "desktopcomputer").font(.title3.bold()); Spacer(); Text(reading == nil ? "等待采样" : health.rawValue).font(.caption.bold()).foregroundStyle(health == .fresh ? .green : .orange) }
+            if let group = node.group { Text(group).font(.caption).foregroundStyle(.secondary) }
             if let error = reading?.error { Text(error).font(.callout).foregroundStyle(.orange) }
             if let s = reading?.sample {
                 Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 15) {
