@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -19,7 +20,7 @@ class TakeoverTests(unittest.TestCase):
         self.home = Path(self.tmp.name).resolve(); self.root = self.home / 'spark-mode'; self.root.mkdir()
         self.state = self.home / '.local/state/sparkmanager-control'
         self.entry = self.root / 'remote_agent.py'
-        self.entry.write_text("import hashlib,json,sys\nfrom pathlib import Path\nr=Path(__file__).parent\nm=json.loads((r/'manifest.json').read_text())\nassert all(hashlib.sha256(Path(p).read_bytes()).hexdigest()==h for p,h in m['files'].items())\nif sys.argv[1]!='status': (r/'effect').write_text('effect')\nprint(json.dumps({'ok':True}))\n")
+        self.entry.write_text("import hashlib,json,sys,time\nfrom pathlib import Path\nr=Path(__file__).parent\nm=json.loads((r/'manifest.json').read_text())\nassert all(hashlib.sha256(Path(p).read_bytes()).hexdigest()==h for p,h in m['files'].items())\nif sys.argv[1]=='hold':\n    (r/'started').touch()\n    while not (r/'release').exists(): time.sleep(.02)\nif sys.argv[1]!='status': (r/'effect').write_text('effect')\nprint(json.dumps({'ok':True}))\n")
         for name in ('resources.py', 'production_routes.py', 'power_control.py'): (self.root / name).write_text('# 固定既有组件\n')
         files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.root.glob('*.py')}
         self.manifest = self.root / 'manifest.json'; self.manifest.write_text(json.dumps({'role': 'head', 'files': {str(self.root / name): digest for name, digest in files.items()}}))
@@ -134,3 +135,17 @@ class TakeoverTests(unittest.TestCase):
             setup.install_control({'version': '0.5.0', 'files': files, 'digest': self.digest, 'policy': policy}, self.home, self.runner)
         self.assertEqual(path.read_bytes(), before)
         setup.restore_writer(self.home, 'head', 'owner-one')
+
+    def test_original_writer_already_running_prevents_preparation_success(self):
+        with subprocess.Popen([sys.executable, '-B', str(self.entry), 'hold'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              env=dict(os.environ, HOME=str(self.home))) as process:
+            try:
+                deadline = time.monotonic() + 3
+                while not (self.root / 'started').exists() and time.monotonic() < deadline: time.sleep(.02)
+                self.assertIsNone(process.poll()); self.assertTrue((self.root / 'started').exists())
+                with self.assertRaises(RuntimeError): self.prepare()
+                self.assertEqual({path: path.read_bytes() for path in self.before}, self.before)
+                self.assertIsNone(process.poll())
+            finally:
+                (self.root / 'release').touch()
+                process.communicate(timeout=3)
