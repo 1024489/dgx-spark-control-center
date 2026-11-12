@@ -59,4 +59,25 @@ func checkModelValidationContracts() throws {
     report["node"] = record; report["model_loaded"] = false; report["inference_confirmed"] = false; report["outcome"] = "not_confirmed"; report["reason"] = "model_error"
     checkpoints["model-result"] = report; changed["checkpoints"] = checkpoints
     rejects("运算失败也必须检查已有GPU设备声明") { _ = try read(changed) }
+    changed = fixture; checkpoints = fixture["checkpoints"] as! [String: Any]
+    checkpoints.removeValue(forKey: "model-node:block"); changed["checkpoints"] = checkpoints
+    rejects("GPU完成报告不得遗漏原暂停回执") { _ = try read(changed) }
+
+    // 后端在任何入口操作前拒绝准入时，合法失败报告没有入口快照。
+    changed = fixture; task = fixture["task"] as! [String: Any]; task["status"] = "failed"; changed["task"] = task
+    checkpoints = fixture["checkpoints"] as! [String: Any]; report = checkpoints["model-result"] as! [String: Any]
+    report["node"] = NSNull(); report["model_loaded"] = false; report["inference_confirmed"] = false; report["outcome"] = "not_confirmed"; report["reason"] = "准入未通过"
+    changed["checkpoints"] = ["model-plan": checkpoints["model-plan"]!, "model-result": report]
+    let notStarted = try read(changed)
+    expect(notStarted.report?.outcome == "not_confirmed" && !notStarted.hasProbeIntent, "原动作前失败可以没有入口快照")
+
+    var recipeDocument = fixture["recipe"] as! [String: Any], parameters = recipeDocument["parameters"] as! [String: [String: Any]]
+    let nodeID = parameters.keys.first!; parameters[nodeID]!["gpu_memory_utilization"] = 1; recipeDocument["parameters"] = parameters
+    let unitRecipe: ModelRecipe = try decode(recipeDocument, as: ModelRecipe.self)
+    var planDocument = checkpoints["model-plan"] as! [String: Any], spec = planDocument["spec"] as! [String: Any], profile = spec["profile"] as! [String: Any]
+    profile["target_parameters"] = parameters[nodeID]!; var args = profile["engine_args"] as! [String: Any]; args["gpu_memory_utilization"] = 1; profile["engine_args"] = args
+    spec["profile"] = profile; planDocument["spec"] = spec
+    let unitPlan: ModelValidationPlan = try decode(planDocument, as: ModelValidationPlan.self)
+    try unitPlan.validateHistory(recipe: unitRecipe)
+    expect(true, "合法内存比例1历史可读，资源准入仍由后端判断")
 }
