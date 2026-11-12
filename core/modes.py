@@ -41,7 +41,7 @@ class ModeStore(Database):
     def __init__(self, path):
         super().__init__(path, SCHEMA)
 
-    def save(self, data, mode_id=None, expected_revision=None):
+    def save(self, data, mode_id=None, expected_revision=None, catalog_revision=None):
         validate_mode(data)
         with self.connect(write=True) as db:
             if mode_id is None:
@@ -57,6 +57,10 @@ class ModeStore(Database):
                 revision = row['latest'] + 1
                 db.execute('UPDATE modes SET latest=? WHERE id=?', (revision, mode_id))
             payload = dict(data, id=mode_id, revision=revision)
+            if catalog_revision is not None:
+                if type(catalog_revision) is not int or catalog_revision < 1:
+                    raise ValueError('登记目录修订无效')
+                payload['catalog_revision'] = catalog_revision
             db.execute('INSERT INTO mode_revisions VALUES (?,?,?)', (mode_id, revision, canonical(payload)))
         return payload
 
@@ -74,7 +78,7 @@ class ModeStore(Database):
 
     def clone(self, mode_id, revision, name):
         payload = self.get(mode_id, revision)
-        return self.save({**{k: payload[k] for k in ('name', 'description', 'scope', 'desired')}, 'name': name})
+        return self.save({**{k: payload[k] for k in ('name', 'description', 'scope', 'desired')}, 'name': name}, catalog_revision=payload.get('catalog_revision'))
 
     def reference(self, mode_id, revision, kind, ref_id):
         with self.connect(write=True) as db:
@@ -95,7 +99,9 @@ class ModeStore(Database):
 
 
 def plan_mode(data, catalog):
-    validate_mode({k: v for k, v in data.items() if k not in ('id', 'revision')})
+    validate_mode({k: v for k, v in data.items() if k not in ('id', 'revision', 'catalog_revision')})
+    if data.get('catalog_revision') is not None and data['catalog_revision'] != catalog.get('registry_revision'):
+        raise ValueError('登记目录已变化，请创建绑定新目录的模式修订')
     nodes, services = catalog['nodes'], catalog['services']
     scope, desired = data['scope'], data['desired']
 
@@ -108,13 +114,26 @@ def plan_mode(data, catalog):
 
     for node in scope:
         check_node(node)
+    def allocations(service):
+        return service.get('allocations', {service['node']: service.get('memory_gib')})
+
     final = {key: service.get('state') for key, service in services.items()}
     for key, state in desired.items():
-        if key not in services or services[key]['node'] not in scope:
+        if key not in services or not set(allocations(services[key])) <= set(scope):
             raise ValueError('服务未登记或不在设备范围：' + key)
         if state == 'stopped' and services[key].get('protected'):
             raise ValueError('服务受保护，不能停止：' + key)
         final[key] = state
+        action = 'start' if state == 'running' else 'stop'
+        if services[key].get('state') != state and action not in services[key].get('actions', ['start', 'stop']):
+            raise ValueError('服务未登记该操作能力：' + key)
+    claims = {}
+    for key, service in services.items():
+        if final[key] != 'running': continue
+        for resource, value in service.get('claims', {}).items():
+            if resource in claims and claims[resource] != value:
+                raise ValueError('服务资源配置不兼容：' + resource)
+            claims[resource] = value
     ordered, visiting, visited = [], set(), set()
     relevant = set(desired)
     changed = {key for key in desired if services[key].get('state') != desired[key]}
@@ -135,8 +154,7 @@ def plan_mode(data, catalog):
             return
         if key not in services:
             raise ValueError('服务依赖未登记：' + key)
-        node = services[key]['node']
-        check_node(node)
+        for node in allocations(services[key]): check_node(node)
         if services[key].get('state') not in ('running', 'stopped'):
             raise ValueError('依赖或目标服务状态未知：' + key)
         visiting.add(key)
@@ -156,12 +174,12 @@ def plan_mode(data, catalog):
             raise ValueError('节点资源预算未知：' + node)
         required = reserved
         for key, service in services.items():
-            if service['node'] != node:
+            if node not in allocations(service):
                 continue
             if service.get('state') not in ('running', 'stopped'):
                 raise ValueError('服务状态未知或正在加载：' + key)
             if final[key] == 'running':
-                memory = service.get('memory_gib')
+                memory = allocations(service)[node]
                 if type(memory) not in (int, float) or not math.isfinite(memory) or memory < 0:
                     raise ValueError('服务资源估计未知：' + key)
                 required += memory
@@ -171,6 +189,6 @@ def plan_mode(data, catalog):
     stopping = [key for key in reversed(ordered) if key in desired and services[key]['state'] != desired[key] and desired[key] == 'stopped']
     starting = [key for key in ordered if key in desired and services[key]['state'] != desired[key] and desired[key] == 'running']
     steps = [{'service': key, 'node': services[key]['node'], 'action': 'stop' if key in stopping else 'start'} for key in stopping + starting]
-    return {'steps': steps, 'estimated_memory_gib': estimates, 'scope': list(scope),
+    return {'steps': steps, 'estimated_memory_gib': estimates, 'scope': list(scope), 'desired': dict(desired),
             'lock_resources': sorted({'service:' + key for key in visited}
-                                     | {'node:' + services[key]['node'] for key in visited})}
+                                     | {'node:' + node for key in visited for node in allocations(services[key])})}
