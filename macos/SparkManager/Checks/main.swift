@@ -65,6 +65,17 @@ let legacy = try ConnectionConfig.decode(ConnectionConfig(version: 1, nodes: [no
 expect(legacy.version == 2 && legacy.controllerNodeId == "head", "旧配置显式迁移默认协调节点")
 let noSelection = try ConnectionConfig.decode(ConnectionConfig(version: 2, nodes: [node()]).encoded())
 expect(noSelection.controllerNodeId == nil, "新配置不静默选择其他协调节点")
+let catalogData = Data(#"{"version":1,"id":"r","ok":true,"result":{"registry_revision":4,"nodes":{"head":{"label":"主节点","role":"spark","online":true,"memory_gib":120,"sampled_at":123},"worker":{"label":"工作节点","role":"spark","online":false,"memory_gib":null,"sampled_at":null}},"services":{"pair":{"label":"双机模型","node":"head","members":{"head":"engine","worker":"engine"},"allocations":{"head":90,"worker":null},"state":"unknown","protected":false,"actions":["start","stop"],"depends_on":[]},"vector":{"label":"常驻向量","node":"head","members":{"head":"embedding"},"allocations":{"head":12},"state":"running","protected":true,"actions":[],"depends_on":[]}}}}"#.utf8)
+let registered: ServiceCatalog = try RPCCodec.decode(catalogData, requestID: "r")
+expect(registered.registryRevision == 4 && registered.services.count == 2, "目录动态服务数量和修订")
+expect(registered.services["pair"]?.allocations["worker"] == .some(nil), "未知节点预算保持未知")
+rejects("双机服务不能只选一台") { try registered.validateTargets(scope: ["head"], desired: ["pair": "running"]) }
+rejects("模式不能停止受保护服务") { try registered.validateTargets(scope: ["head"], desired: ["vector": "stopped"]) }
+rejects("模式不能引用未登记服务") { try registered.validateTargets(scope: ["head"], desired: ["missing": "running"]) }
+try registered.validateTargets(scope: ["head", "worker"], desired: ["pair": "running", "vector": "running"])
+let boundModeData = Data(#"{"version":1,"id":"r","ok":true,"result":{"id":"m","name":"第四种模式","description":"","scope":["head"],"desired":{"vector":"running"},"revision":2,"catalog_revision":4}}"#.utf8)
+let boundMode: ModeRevision = try RPCCodec.decode(boundModeData, requestID: "r")
+expect(boundMode.catalogRevision == 4, "模式读取绑定目录修订")
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
