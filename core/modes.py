@@ -2,6 +2,7 @@
 import json
 import math
 import re
+import time
 import uuid
 from .database import Database, canonical
 
@@ -97,9 +98,16 @@ def plan_mode(data, catalog):
     validate_mode({k: v for k, v in data.items() if k not in ('id', 'revision')})
     nodes, services = catalog['nodes'], catalog['services']
     scope, desired = data['scope'], data['desired']
-    for node in scope:
+
+    def check_node(node):
         if node not in nodes or nodes[node].get('online') is not True:
             raise ValueError('设备离线或状态未知：' + node)
+        sampled = nodes[node].get('sampled_at')
+        if type(sampled) not in (float, int) or not math.isfinite(sampled) or not -5 <= time.time() - sampled <= 30:
+            raise ValueError('设备采样缺失或过期：' + node)
+
+    for node in scope:
+        check_node(node)
     final = {key: service.get('state') for key, service in services.items()}
     for key, state in desired.items():
         if key not in services or services[key]['node'] not in scope:
@@ -128,8 +136,7 @@ def plan_mode(data, catalog):
         if key not in services:
             raise ValueError('服务依赖未登记：' + key)
         node = services[key]['node']
-        if node not in nodes or nodes[node].get('online') is not True:
-            raise ValueError('依赖或目标设备离线：' + node)
+        check_node(node)
         if services[key].get('state') not in ('running', 'stopped'):
             raise ValueError('依赖或目标服务状态未知：' + key)
         visiting.add(key)
