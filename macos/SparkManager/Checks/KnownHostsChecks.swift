@@ -48,6 +48,7 @@ func knownHostsChecks() throws {
     try Data(("Host fixture\n HostKeyAlias fixture.example\n UserKnownHostsFile \"" + hostfile.path + "\"\n GlobalKnownHostsFile none\n KnownHostsCommand /never/executed\n").utf8).write(to: aliasConfig)
     let aliasReader = try SSHConfiguration.read(aliasConfig, home: home)
     node.host = "different.example"; node.sshPort = 2222
+    node.sshConfigFile = aliasConfig.path
     let aliasLookup = try aliasReader.hostKeyLookup(for: node)
     expect(aliasLookup.target == "fixture.example" && !aliasLookup.notices.isEmpty, "HostKeyAlias覆盖端口定位，额外主机查询来源明确说明且不执行")
 }
