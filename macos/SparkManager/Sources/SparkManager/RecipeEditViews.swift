@@ -30,12 +30,15 @@ struct RecipeEditorView: View {
 
     private var catalog: ServiceCatalog { store.serviceCatalog ?? context.catalog }
     private var services: [String] { catalog.services.keys.filter { catalog.services[$0]?.driver == "legacy_engine" }.sorted() }
+    private var availableBackends: [String] {
+        ["uni", "mp", "ray"].filter { store.capabilities?.recipeExecutionBackends?.contains($0) == true && (source?.members.count == 1 || $0 == "ray") }
+    }
     private var canSave: Bool {
         source?.serviceId == selectedService && receivedAt.map { (0...120).contains(Date().timeIntervalSince($0)) } == true &&
         source?.registryRevision == store.serviceCatalog?.registryRevision &&
         context.session == store.controlGeneration && store.capabilities?.authorRecipes == true &&
         store.pendingSubmission == nil && store.submissionStorageError == nil && !store.submissionInFlight && !loading && !saving &&
-        (backend.isEmpty || store.capabilities?.recipeExecutionBackends?.contains(backend) == true)
+        (backend.isEmpty || availableBackends.contains(backend))
     }
 
     var body: some View {
@@ -78,11 +81,15 @@ struct RecipeEditorView: View {
                         }
                         Picker("目标执行后端", selection: $backend) {
                             Text("沿用来源，不新增后端覆盖").tag("")
-                            ForEach((store.capabilities?.recipeExecutionBackends ?? []).filter { ["uni", "mp", "ray"].contains($0) && (source.members.count == 1 || $0 == "ray") }, id: \.self) { value in
-                                Text(["uni": "单进程（uni）", "mp": "单机多进程（mp）", "ray": "Ray"] [value] ?? value).tag(value)
+                            ForEach(availableBackends, id: \.self) { value in
+                                Text(["uni": "单进程（uni）", "mp": "单机多进程（mp）", "ray": "Ray"][value] ?? value).tag(value)
                             }
-                            if !backend.isEmpty, store.capabilities?.recipeExecutionBackends?.contains(backend) != true { Text("原后端需管理服务支持：" + backend).tag(backend) }
+                            if !backend.isEmpty, !availableBackends.contains(backend) { Text("原后端需重新选择：" + backend).tag(backend) }
                         }.disabled(source.protected || loading || saving || store.capabilities?.recipeExecutionBackends == nil)
+                        if !backend.isEmpty, !availableBackends.contains(backend) {
+                            Text("当前来源或管理服务不支持原目标后端；可升级服务或明确清除目标覆盖。").font(.caption).foregroundStyle(.orange)
+                            Button("清除全部目标覆盖，沿用来源") { clearOverrides() }.disabled(loading || saving)
+                        }
                         Text("执行后端用于确定目标配方的依赖条件；保存后仍需验证实际运行。").font(.caption).foregroundStyle(.secondary)
                         ForEach(source.members.keys.sorted(), id: \.self) { node in
                             VStack(alignment: .leading, spacing: 7) {

@@ -69,7 +69,9 @@ public struct RecipeDraft {
 
     public static func editorOverrides(source: ModelSourceSnapshot, original: [String: [String: RPCValue]], contexts: [String: String], fractions: [String: String], backend: String) throws -> [String: [String: RPCValue]] {
         _ = try editorBackend(original: original, source: source)
-        guard !source.members.isEmpty, Set(contexts.keys).union(fractions.keys).isSubset(of: Set(source.members.keys)) else { throw ValidationError("参数包含来源之外的设备") }
+        let activeNodes = Set(contexts.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.keys)
+            .union(fractions.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.keys)
+        guard !source.members.isEmpty, activeNodes.isSubset(of: Set(source.members.keys)) else { throw ValidationError("参数包含来源之外的设备") }
         let backend = backend.trimmingCharacters(in: .whitespacesAndNewlines)
         guard backend.isEmpty || ["uni", "mp", "ray"].contains(backend) else { throw ValidationError("目标执行后端不受支持") }
         if ["uni", "mp"].contains(backend), source.members.count != 1 { throw ValidationError("当前配方尚未支持多节点uni/mp参数，请选择已支持的后端") }
