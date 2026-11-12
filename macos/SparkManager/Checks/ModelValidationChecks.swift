@@ -45,7 +45,11 @@ func checkModelValidationContracts() throws {
     changed = fixture; checkpoints = fixture["checkpoints"] as! [String: Any]
     checkpoints.removeValue(forKey: "model-entry-before"); changed["checkpoints"] = checkpoints
     rejects("GPU完成报告必须有原入口快照") { _ = try read(changed) }
-    rejectCheckpoint("model-node:probe", { $0["unknown"] = true }, "GPU节点回执不得悄悄接受未知字段")
+    do {
+        var altered = fixture, values = fixture["checkpoints"] as! [String: Any], wrapper = values["model-node:probe"] as! [String: Any], report = values["model-result"] as! [String: Any]
+        wrapper["unknown"] = true; values["model-node:probe"] = wrapper; report["node"] = wrapper; values["model-result"] = report; altered["checkpoints"] = values
+        rejects("GPU两处相同回执仍须拒绝未知字段") { _ = try read(altered) }
+    }
     changed = fixture; checkpoints = fixture["checkpoints"] as! [String: Any]; task = fixture["task"] as! [String: Any]
     task["status"] = "failed"; changed["task"] = task
     var record = checkpoints["model-node:probe"] as! [String: Any], node = record["value"] as! [String: Any], probe = node["probe"] as! [String: Any]
@@ -80,4 +84,16 @@ func checkModelValidationContracts() throws {
     let unitPlan: ModelValidationPlan = try decode(planDocument, as: ModelValidationPlan.self)
     try unitPlan.validateHistory(recipe: unitRecipe)
     expect(true, "合法内存比例1历史可读，资源准入仍由后端判断")
+
+    changed = fixture; task = fixture["task"] as! [String: Any]; task["status"] = "failed"; changed["task"] = task
+    checkpoints = fixture["checkpoints"] as! [String: Any]
+    for key in ["model-intent:probe", "model-intent:open", "model-node:probe", "model-node:open", "model-entry-restored", "model-admitted"] { checkpoints.removeValue(forKey: key) }
+    checkpoints["model-node:block"] = ["kind": "rejected"]
+    report = checkpoints["model-result"] as! [String: Any]
+    report["node"] = NSNull(); report["model_loaded"] = false; report["inference_confirmed"] = false; report["outcome"] = "not_confirmed"; report["reason"] = "entry_pause_rejected"
+    checkpoints["model-result"] = report; changed["checkpoints"] = checkpoints
+    let rejectedPause = try read(changed)
+    expect(rejectedPause.report?.outcome == "not_confirmed" && !rejectedPause.hasProbeIntent, "原入口暂停被拒绝可读取失败报告，无须伪造恢复")
+    changed = fixture; checkpoints = fixture["checkpoints"] as! [String: Any]; checkpoints["model-node:block"] = ["kind": "rejected"]; changed["checkpoints"] = checkpoints
+    rejects("入口暂停被拒绝后不能带GPU加载意图") { _ = try read(changed) }
 }
