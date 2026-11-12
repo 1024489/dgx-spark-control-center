@@ -461,6 +461,19 @@ if CommandLine.arguments.contains("--inventory-live") || CommandLine.arguments.c
     dispatchMain()
 }
 
+if CommandLine.arguments.contains("--weights-live") || CommandLine.arguments.contains("--weight-submit-live") || CommandLine.arguments.contains("--weight-recover-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count >= 2 else { fatalError("请指定连接 JSON 路径") }
+    let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
+    guard let node = config.nodes.first(where: { $0.id == config.controllerNodeId }) else { fatalError("未选择协调节点") }
+    let phase = CommandLine.arguments.contains("--weights-live") ? "read" : CommandLine.arguments.contains("--weight-submit-live") ? "submit" : "recover"
+    Task { @MainActor in
+        do { try await runLiveWeightChecks(node: node, phase: phase); exit(0) }
+        catch { print("原生文件实机检查未完成，保留原始提交记录：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
+
 if CommandLine.arguments.contains("--recipes-live") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count >= 2 else { fatalError("请指定连接 JSON 路径") }
