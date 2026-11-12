@@ -9,6 +9,7 @@ struct NodeReading: Identifiable {
     var sample: DeviceSample?
     var receivedAt: Date?
     var cpuPercent: Double?
+    var networkRates: [String: NetworkRate] = [:]
     var error: String?
 }
 
@@ -17,6 +18,9 @@ final class AppStore: ObservableObject {
     @Published var config = ConnectionConfig()
     @Published var readings: [String: NodeReading] = [:]
     @Published var refreshing = false
+    @Published private(set) var resourceHistoryRevision = 0
+    @Published private(set) var resourceHistoryError: String?
+    @Published private(set) var resourceHistoryNotice: String?
     @Published var message: String?
     @Published var capabilities: ControllerCapabilities?
     @Published var modes: [ModeRevision] = []
@@ -37,6 +41,9 @@ final class AppStore: ObservableObject {
     @Published var submissionNotice: String?
     @Published private(set) var controlGeneration = UUID()
     private let directory: URL
+    private var resourceCache: ResourceHistoryStore?
+    private var resourceWrites = ResourceWriteBuffer()
+    private var resourceWriter: Task<Void, Never>?
     var connectionURL: URL { directory.appendingPathComponent("connections.local.json") }
     private var submissionJournal: SubmissionJournal { SubmissionJournal(directory: directory) }
 
@@ -46,6 +53,8 @@ final class AppStore: ObservableObject {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             config = try submissionJournal.loadConnections() ?? ConnectionConfig()
         } catch { message = "连接配置未能读取：" + error.localizedDescription }
+        do { resourceCache = try ResourceHistoryStore(directory: directory.appendingPathComponent("resource-cache")) }
+        catch { resourceHistoryError = error.localizedDescription }
         reloadPendingSubmission()
     }
 
@@ -455,6 +464,36 @@ final class AppStore: ObservableObject {
         catch { message = "导入失败：" + error.localizedDescription }
     }
 
+    func resourceHistory(node: NodeConnection, from: Date, to: Date) async throws -> [ResourcePoint] {
+        guard let cache = resourceCache else { throw ValidationError("本机资源历史缓存不可用；实时采样继续显示") }
+        let key = try ResourcePoint.connectionKey(node)
+        let points = try await Task.detached(priority: .utility) { try cache.query(node: node, from: from.timeIntervalSince1970, to: to.timeIntervalSince1970) }.value
+        guard let current = config.nodes.first(where: { $0.id == node.id }), try ResourcePoint.connectionKey(current) == key else { throw ValidationError("设备连接已变化，请重新读取资源历史") }
+        return points
+    }
+
+    private func queueResourceHistory(_ points: [ResourcePoint]) {
+        guard let cache = resourceCache else { return }
+        do {
+            if try resourceWrites.enqueue(points, activeNodes: config.nodes) {
+                resourceHistoryNotice = "历史缓存繁忙，待写观察已合并为各设备最新一条；中间缺口未补造。"
+            }
+        } catch { resourceHistoryError = error.localizedDescription; return }
+        guard resourceWriter == nil else { return }
+        resourceWriter = Task { [weak self] in
+            while let self {
+                let batch = self.resourceWrites.drain()
+                if batch.isEmpty { self.resourceWriter = nil; return }
+                do {
+                    try await Task.detached(priority: .utility) {
+                        for point in batch { try cache.append(point, now: Date().timeIntervalSince1970) }
+                    }.value
+                    self.resourceHistoryRevision += 1; self.resourceHistoryError = nil
+                } catch { self.resourceHistoryError = "本机资源历史未能保存：" + error.localizedDescription }
+            }
+        }
+    }
+
     func refresh() async {
         guard !refreshing else { return }
         refreshing = true; defer { refreshing = false }
@@ -462,21 +501,30 @@ final class AppStore: ObservableObject {
         do {
             guard let url = Bundle.main.url(forResource: "readonly_probe", withExtension: "py") else { throw ValidationError("应用缺少只读探针资源，请重新打包") }
             let program = try String(contentsOf: url, encoding: .utf8)
-            await withTaskGroup(of: (String, DeviceSample?, String?).self) { group in
+            var observations: [ResourcePoint] = []
+            await withTaskGroup(of: (String, DeviceSample?, String?, Date).self) { group in
                 for node in nodes {
                     group.addTask {
-                        do { return (node.id, try await ReadOnlySampler.sample(node: node, program: program), nil) }
-                        catch { return (node.id, nil, error.localizedDescription) }
+                        do { let sample = try await ReadOnlySampler.sample(node: node, program: program); return (node.id, sample, nil, Date()) }
+                        catch { return (node.id, nil, error.localizedDescription, Date()) }
                     }
                 }
-                for await (id, sample, error) in group {
+                for await (id, sample, error, received) in group {
                     // 编辑连接期间返回的旧样本不能覆盖新目标。
                     guard config.nodes.first(where: { $0.id == id }) == nodes.first(where: { $0.id == id }) else { continue }
-                    let previous = readings[id]?.sample?.cpuPoint
-                    let rate = sample?.cpuPoint.flatMap { CPURate.percent(previous: previous, current: $0) }
-                    readings[id] = NodeReading(id: id, sample: sample, receivedAt: sample == nil ? readings[id]?.receivedAt : Date(), cpuPercent: rate, error: error)
+                    let previous = readings[id]?.sample
+                    let rate = sample?.cpuPoint.flatMap { CPURate.percent(previous: previous?.cpuPoint, current: $0) }
+                    let network = sample?.networkPoint.map { NetworkRates.calculate(previous: previous?.networkPoint, current: $0) } ?? [:]
+                    readings[id] = NodeReading(id: id, sample: sample, receivedAt: sample == nil ? readings[id]?.receivedAt : received, cpuPercent: rate, networkRates: network, error: error)
+                    if let origin = nodes.first(where: { $0.id == id }) {
+                        do {
+                            let point = try ResourcePoint.capture(node: origin, sample: sample, previous: previous, receivedAt: received.timeIntervalSince1970)
+                            observations.append(point)
+                        } catch { resourceHistoryError = "本机资源历史未能保存：" + error.localizedDescription }
+                    }
                 }
             }
+            queueResourceHistory(observations)
         } catch { message = error.localizedDescription }
     }
 }

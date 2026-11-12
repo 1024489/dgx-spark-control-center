@@ -56,6 +56,7 @@ struct ContentView: View {
                     else if page == "服务目录" { ServiceCatalogView().environmentObject(store) }
                     else if page == "模型资产" { ModelInventoryView().environmentObject(store).id(store.controlGeneration) }
                     else if page == "API用量" { APIUsageView().environmentObject(store).id(store.controlGeneration) }
+                    else if page == "设备资源" { overview; ResourceHistoryView() }
                     else { overview }
                 }.padding(28)
             }
@@ -157,6 +158,19 @@ struct NodeCard: View {
                     GridRow { metric("GPU 温度", number(s.resources.gpu?.temperatureC, suffix: " °C")); metric("GPU 功耗", number(s.resources.gpu?.powerW, suffix: " W")) }
                     GridRow { metric("Swap 使用", gib(s.memory.swapUsed)); metric("磁盘剩余", gib(s.resources.disk?.free)) }
                 }
+                if let interfaces = s.resources.network {
+                    Text("物理网卡 · MiB/s").font(.subheadline)
+                    if interfaces.isEmpty { Text("未发现物理网卡").font(.caption).foregroundStyle(.secondary) }
+                    ForEach(Array(interfaces.keys.sorted().prefix(128)), id: \.self) { name in
+                        let rate = reading?.networkRates[name]
+                        HStack {
+                            Text(name).lineLimit(1)
+                            Spacer()
+                            Text("收 " + number(rate.map { $0.rxBytesPerSecond / 1_048_576 }) + " · 发 " + number(rate.map { $0.txBytesPerSecond / 1_048_576 })).monospacedDigit()
+                            Text(interfaces[name]?.up == true ? "启用" : interfaces[name]?.up == false ? "停用" : "状态未知").foregroundStyle(.secondary)
+                        }.font(.caption)
+                    }
+                } else { Text("物理网卡采样未回报").font(.caption).foregroundStyle(.secondary) }
                 Divider()
                 ForEach(s.services) { service in
                     HStack(alignment: .top) {
