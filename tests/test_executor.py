@@ -209,3 +209,15 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.tasks.get(self.task['id'])['status'], 'needs_attention')
         other = self.tasks.submit('admin', 'other', 'apply_mode', {'mode_id': self.mode['id'], 'revision': 1})
         with self.assertRaises(ValueError): self.tasks.claim(other['id'], ['entry:managed'])
+
+    def test_partial_open_with_unknown_service_closes_entries_before_recovery_check(self):
+        opened = [False]; drain = self.adapter.drain
+        def tracked_drain(plan): opened[0] = False; drain(plan)
+        def partial_open():
+            opened[0] = True
+            self.adapter.catalog['services']['chat2']['state'] = 'unknown'
+            raise RuntimeError('入口部分开放后状态失联')
+        self.adapter.drain = tracked_drain; self.adapter.reopen = partial_open
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'needs_attention')
+        self.assertFalse(opened[0])
