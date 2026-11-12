@@ -462,6 +462,20 @@ if CommandLine.arguments.contains("--inventory-live") || CommandLine.arguments.c
     dispatchMain()
 }
 
+if CommandLine.arguments.contains("--usage-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 5 else { fatalError("请指定连接JSON、独立查询JSON、CSV及私有输出目录") }
+    let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
+    guard let node = config.nodes.first(where: { $0.id == config.controllerNodeId }) else { fatalError("未选择协调节点") }
+    Task { @MainActor in
+        do {
+            try await runLiveUsageChecks(node: node, jsonURL: URL(fileURLWithPath: paths[2]), csvURL: URL(fileURLWithPath: paths[3]), destination: URL(fileURLWithPath: paths[4]))
+            exit(0)
+        } catch { print("正式用量RPC验收未完成：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
+
 if CommandLine.arguments.contains("--usage-fixture") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count >= 4 else { fatalError("请指定独立查询JSON、CSV及私有输出目录") }
