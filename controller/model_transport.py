@@ -17,7 +17,7 @@ class ModelControlTransport(RuntimeControlTransport):
         if node!=client.control['roles']['worker']:raise ValueError('此GPU验证协议仅支持已登记的工作节点')
         if write and client.control.get('model_probes') is not True:raise ValueError('协调GPU模型验证尚未启用')
         caps=client.capabilities(node)
-        if caps.get('component_version')!='0.7.0' or caps.get('model_probe_protocol')!=1 or caps.get('model_validation_bindings')!=['qwen'] or not isinstance(caps.get('component_digest'),str) or not re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']):
+        if caps.get('component_version')!='0.7.0' or type(caps.get('model_probe_protocol')) is not int or caps['model_probe_protocol']!=1 or caps.get('model_validation_bindings')!=['qwen'] or not isinstance(caps.get('component_digest'),str) or not re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']):
             raise ValueError('GPU节点组件、协议或问答绑定不受支持')
         if write and (caps.get('enabled') is not True or caps.get('model_probes') is not True or caps.get('writer')!={'prepared':True,'owner':'manager','generation':client.control['generation']}):
             raise ValueError('GPU节点尚未启用或未交接')
