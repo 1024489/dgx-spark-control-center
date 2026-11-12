@@ -10,7 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agents.runtime_sandbox import PROBE, RuntimeImageProbe, _DockerAPI, decode_probe_output
+from agents.runtime_sandbox import PROBE, SCHEMA, RuntimeImageProbe, _DockerAPI, decode_probe_output, require_settled
+from core.database import Database
 
 IMAGE = 'sha256:' + 'a' * 64
 CONTAINER = 'b' * 64
@@ -73,6 +74,46 @@ class DockerFixture:
 
     def count(self, suffix):
         return sum(suffix in path for method, path, _ in self.calls if method == 'POST')
+
+
+class RuntimeSettlementTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)/'runtime'
+
+    def seed(self,result):
+        self.root.mkdir(mode=0o700,exist_ok=True)
+        store=Database(self.root/'runtime.sqlite',SCHEMA)
+        with store.connect(write=True) as db:
+            db.execute('INSERT OR REPLACE INTO runtime_probes VALUES (?,?,NULL,NULL,?)',(ACTION,'{}',json.dumps(result) if result is not None else None))
+
+    def test_absent_journal_is_not_created_by_readonly_gate(self):
+        require_settled(self.root);self.assertFalse(self.root.exists())
+        self.root.mkdir(mode=0o700);require_settled(self.root);self.assertEqual(list(self.root.iterdir()),[])
+
+    def test_only_confirmed_terminal_cleanup_is_settled(self):
+        for value in (None,{}, {'status':'needs_attention','cleanup_confirmed':True},{'status':'failed','cleanup_confirmed':1}):
+            self.seed(value)
+            with self.subTest(value=value),self.assertRaises(ValueError):require_settled(self.root)
+        for status in ('succeeded','failed'):
+            self.seed({'status':status,'cleanup_confirmed':True});before=(self.root/'runtime.sqlite').read_bytes()
+            require_settled(self.root);self.assertEqual((self.root/'runtime.sqlite').read_bytes(),before)
+
+    def test_corrupt_database_and_public_permissions_are_rejected(self):
+        self.seed({'status':'failed','cleanup_confirmed':True});path=self.root/'runtime.sqlite'
+        for target in (self.root,path):
+            mode=target.stat().st_mode;target.chmod(0o755 if target==self.root else 0o644)
+            with self.assertRaises(ValueError):require_settled(self.root)
+            target.chmod(mode)
+        path.write_bytes(b'not-sqlite')
+        with self.assertRaises(ValueError):require_settled(self.root)
+
+    def test_symlinked_directory_or_database_is_rejected(self):
+        self.seed({'status':'failed','cleanup_confirmed':True});path=self.root/'runtime.sqlite';moved=self.root/'saved.sqlite'
+        path.rename(moved);path.symlink_to(moved)
+        with self.assertRaises(ValueError):require_settled(self.root)
+        target=self.root.with_name('original');self.root.rename(target);self.root.symlink_to(target,target_is_directory=True)
+        with self.assertRaises(ValueError):require_settled(self.root)
 
 
 class RuntimeSandboxTests(unittest.TestCase):
