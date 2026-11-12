@@ -46,6 +46,8 @@ public struct ControllerCapabilities: Decodable {
     public let assessRecipes: Bool?
     public let recipeExecutionBackends: [String]?
     public let runtimePlanVersions: [Int]?
+    public let runtimeVerifications: Bool?
+    public let verifyRecipeRuntime: Bool?
 }
 
 public struct ModeRevision: Decodable, Identifiable {
@@ -116,11 +118,12 @@ public struct ManagedTask: Decodable, Identifiable {
         case "recipe_archive": return "归档模型配方"
         case "verify_model_files": return "校验模型文件"
         case "assess_recipe": return "检查配方平台"
+        case "verify_recipe_runtime": return "验证运行时依赖"
         default: return "管理操作"
         }
     }
     public var canRequestCancel: Bool {
-        ["queued", "checking", "waiting_drain"].contains(status) || (["verify_model_files", "assess_recipe"].contains(action) && ["running", "verifying", "needs_attention"].contains(status))
+        ["queued", "checking", "waiting_drain"].contains(status) || (["verify_model_files", "assess_recipe", "verify_recipe_runtime"].contains(action) && ["running", "verifying", "needs_attention"].contains(status))
     }
 }
 
