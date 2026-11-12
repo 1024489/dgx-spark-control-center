@@ -147,6 +147,7 @@ try resourceEvidenceChecks()
 try samplingScheduleChecks()
 monitoringHealthChecks()
 try sshCancellationChecks()
+try sshForegroundChecks()
 let args = try SSHCommand.readOnly(node())
 expect(args.contains("StrictHostKeyChecking=yes"), "严格主机校验")
 expect(args.contains("BatchMode=yes"), "非交互认证")
@@ -422,6 +423,16 @@ if CommandLine.arguments.contains("--sampling-live") {
     Task { @MainActor in
         do { try await liveSamplingChecks(configurationURL: URL(fileURLWithPath: paths[1]), programURL: URL(fileURLWithPath: paths[2])); exit(0) }
         catch { print("双机调度实连未完成：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
+
+if CommandLine.arguments.contains("--ssh-cancellation-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 3 else { fatalError("请指定原连接JSON与只读探针") }
+    Task { @MainActor in
+        do { try await liveSSHCancellationChecks(configurationURL: URL(fileURLWithPath: paths[1]), programURL: URL(fileURLWithPath: paths[2])); exit(0) }
+        catch { print("SSH真实取消验收未完成："+error.localizedDescription); exit(1) }
     }
     dispatchMain()
 }
