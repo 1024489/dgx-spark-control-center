@@ -28,7 +28,7 @@ def main():
     paths = sorted(list((root / 'core').glob('*.py')) + list((root / 'controller').glob('*.py')) + [root / 'agents/readonly_probe.py'])
     files = {str(path.relative_to(root)): path.read_text() for path in paths}
     encoded = json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
-    payload = {'version': '0.2.0', 'digest': hashlib.sha256(encoded).hexdigest(), 'files': files}
+    payload = {'version': '0.3.0', 'digest': hashlib.sha256(encoded).hexdigest(), 'files': files}
     command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ClearAllForwardings=yes',
                '-o', 'ConnectTimeout=8', '-o', 'Hostname=' + node['host'], '-p', str(port), '-l', node['user']]
     if node.get('identity_file'):

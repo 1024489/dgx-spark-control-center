@@ -55,7 +55,9 @@ class RPCService:
         self.read_only = read_only
         self.mode_adapter = mode_adapter
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
-        self.component_digest = json.loads(manifest.read_text()).get('digest') if manifest.is_file() else None
+        metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
+        self.component_digest = metadata.get('digest')
+        self.server_version = metadata.get('version', '0.3.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -103,7 +105,7 @@ class RPCService:
     def dispatch(self, method, p, principal):
         if method == 'system.capabilities':
             fields(p)
-            return {'protocol_version': 1, 'server_version': '0.2.0', 'identity': principal.identity,
+            return {'protocol_version': 1, 'server_version': self.server_version, 'identity': principal.identity,
                     'role': principal.role, 'author_modes': principal.role == 'admin' and not self.read_only,
                     'execute_modes': self.execute_modes and principal.role in ('admin', 'operator'),
                     'inspect': principal.role != 'viewer' and not self.read_only,
