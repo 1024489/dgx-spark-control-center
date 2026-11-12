@@ -143,7 +143,6 @@ def install_bundle(bundle, home, run=subprocess.run):
     unit_content = MARKER + '''
 [Unit]
 Description=Spark Manager local control service
-After=default.target
 
 [Service]
 Type=simple
@@ -163,6 +162,7 @@ WantedBy=default.target
     switch_current(base, release.relative_to(base))
     try:
         write_private(unit, unit_content)
+        run(['systemd-analyze', '--user', 'verify', str(unit)], check=True, capture_output=True, text=True, timeout=10)
         run(['systemctl', '--user', 'daemon-reload'], check=True, capture_output=True, text=True, timeout=10)
         run(['systemctl', '--user', 'enable', '--now', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
         verify_started(release, bundle, run)
