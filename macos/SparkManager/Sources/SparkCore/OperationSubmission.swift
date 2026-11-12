@@ -5,6 +5,7 @@ public enum ManagedOperation: String, Codable {
     case modeSave = "mode_save"
     case modeClone = "mode_clone"
     case modeArchive = "mode_archive"
+    case registrySave = "registry_save"
     case recipeSave = "recipe_save"
     case recipeClone = "recipe_clone"
     case recipeArchive = "recipe_archive"
@@ -27,6 +28,7 @@ public enum ManagedOperation: String, Codable {
         case .modeSave: return "保存模式配置"
         case .modeClone: return "复制模式配置"
         case .modeArchive: return "归档模式配置"
+        case .registrySave: return "保存登记目录"
         case .recipeSave: return "保存模型配方"
         case .recipeClone: return "复制模型配方"
         case .recipeArchive: return "归档模型配方"
@@ -94,6 +96,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
 
     public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
+        if action == .registrySave { return capabilities.allowsConfiguration(action) }
         if action.isModeConfiguration { return capabilities.allowsModeConfiguration(action) }
         if action == .applyMode {
             return capabilities.executeModes && payload["control_generation"] == capabilities.controlGeneration.map(RPCValue.string)
@@ -119,6 +122,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
 
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
+        if action == .registrySave { return capabilities.allowsConfiguration(action) }
         if action.isModeConfiguration { return capabilities.allowsModeConfiguration(action) }
         if action == .verifyModelFiles { return capabilities.verifyModelFiles == true && capabilities.role == "admin" }
         if action == .assessRecipe { return capabilities.assessRecipes == true && capabilities.role == "admin" }
@@ -130,6 +134,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     }
 
     public func validateCatalogRevision(_ current: Int?) throws {
+        if action == .registrySave { guard payload["expected_revision"] == .int(current ?? 0) else { throw ValidationError("登记目录已变化，请重新读取原目录") } }
         if action == .modeSave {
             guard payload["catalog_revision"] == current.map(RPCValue.int) else { throw ValidationError("登记目录已变化或未知，请重新核对模式配置") }
         }
@@ -163,6 +168,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         guard action == .verifyRecipeRuntime ? runtimePlanVersion.map({ [1, 2].contains($0) }) == true : runtimePlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带运行时计划版本") }
         guard action == .verifyRecipeModel ? modelPlanVersion == 1 : modelPlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带GPU计划版本") }
         switch action {
+        case .registrySave: _ = try RegistryDraft(payload: payload)
         case .modeSave, .modeClone, .modeArchive:
             try checkModeConfigurationPayload(action, payload)
         case .recoverRecipeRuntime, .recoverRecipeModel:

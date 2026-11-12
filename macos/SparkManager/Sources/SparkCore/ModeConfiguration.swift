@@ -1,8 +1,11 @@
 import Foundation
 
 extension ControllerCapabilities {
+    public func allowsConfiguration(_ action: ManagedOperation) -> Bool {
+        (action.isModeConfiguration || action == .registrySave) && authorModes && role == "admin" && configurationTaskActions?.contains(action.rawValue) == true
+    }
     public func allowsModeConfiguration(_ action: ManagedOperation) -> Bool {
-        action.isModeConfiguration && authorModes && role == "admin" && configurationTaskActions?.contains(action.rawValue) == true
+        action.isModeConfiguration && allowsConfiguration(action)
     }
 }
 
