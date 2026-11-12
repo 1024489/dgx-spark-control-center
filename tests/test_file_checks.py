@@ -21,7 +21,7 @@ class FakeWeightFleet:
     def __init__(self, sources):
         self.members = {node: member for source in sources.values() for node, member in source['members'].items()}
         self.data = {node: b'original-weights' for node in self.members}
-        self.busy = False; self.error = False; self.after_hash = lambda: None; self.bad_bytes = False; self.settled=set()
+        self.busy = False; self.error = False; self.after_hash = lambda: None; self.bad_bytes = False; self.settled=set(); self.index_sha=None
 
     def weight_identity(self,node): return '0'*64
 
@@ -30,7 +30,9 @@ class FakeWeightFleet:
         self.assert_expected(member, binding, expected)
         file = {'name': 'model.safetensors', 'size': len(self.data[node]),
                 'identity': {'device':1,'inode':2,'size':len(self.data[node]),'mtime_ns':3,'ctime_ns':4}}
-        result = {'version':1,'format':'safetensors_single','source':expected,'index':None,'files':[file],
+        index=None if self.index_sha is None else {'name':'model.safetensors.index.json','sha256':self.index_sha,'tensor_count':1,
+                                                  'identity':{'device':1,'inode':3,'size':12,'mtime_ns':3,'ctime_ns':4}}
+        result = {'version':1,'format':'safetensors_single' if index is None else 'safetensors_sharded','source':expected,'index':index,'files':[file],
                   'total_bytes':file['size'],'weights_verified':False,'trusted_source':False}
         return dict(result,manifest_sha256=hashlib.sha256(canonical(result).encode()).hexdigest())
 
@@ -176,3 +178,24 @@ class FileCheckTests(unittest.TestCase):
         self.assertEqual(self.store.get(task['id'])['status'],'failed')
         self.assertEqual(len(self.fleet.settled),1)
         node,request_id=next(iter(self.fleet.settled)); self.assertEqual(node,'n1'); self.assertEqual(len(request_id),64)
+
+    def test_changed_index_content_cannot_match_baseline_even_if_weight_bytes_are_equal(self):
+        self.fleet.index_sha='a'*64
+        first=self.submit(); self.checks.run(first['id'])
+        self.fleet.index_sha='b'*64
+        compared=self.submit('changed-index',first['id']); self.checks.run(compared['id'])
+        self.assertEqual(self.store.get(compared['id'])['status'],'failed')
+        self.assertFalse(self.store.checkpoints(compared['id'])['weight-result']['matches_baseline'])
+
+    def test_pair_requires_both_actual_nodes_before_publishing_complete_baseline(self):
+        nodes=source_nodes()
+        for value in nodes.values(): value['observed_at']=time.time()
+        source=resolve_model_source(self.registered,nodes,'pair'); self.sources['pair']=source
+        payload={'service_id':'pair','catalog_revision':1,'source_fingerprint':source['fingerprint'],
+                 'document':{'name':'双机完整文件','description':'','overrides':{}}}
+        saved=self.recipes.save_recipe('uid:501','pair-recipe',payload,source)
+        self.recipe=self.recipes.checkpoints(saved['id'])['recipe']; self.fleet=FakeWeightFleet({'pair':source})
+        self.checks=ModelFileChecks(self.store,self.recipes,self.registry,self.fleet,lambda service,revision:self.sources[service])
+        task=self.submit('pair-check'); self.checks.run(task['id'])
+        result=self.store.baseline(task['id'])
+        self.assertEqual(set(result['nodes']),{'n1','n2'}); self.assertEqual(result['total_bytes'],2*len(b'original-weights'))
