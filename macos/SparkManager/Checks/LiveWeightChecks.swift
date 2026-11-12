@@ -5,6 +5,7 @@ import SparkCore
 private struct LiveWeightManifest: Codable {
     let operation: OperationSubmission
     var acceptedID: String?
+    var verified: Bool?
     var recovered = false
     var cancelled = false
 }
@@ -78,12 +79,20 @@ func runLiveWeightChecks(node: NodeConnection, phase: String) async throws {
     var manifest = try JSONDecoder().decode(LiveWeightManifest.self, from: Data(contentsOf: manifestURL))
     guard manifest.operation.matchesController(node), manifest.operation.identity == caps.identity else { throw ValidationError("原连接或认证身份不符") }
     let pending = PendingSubmission.operation(manifest.operation)
-    if !manifest.recovered { _ = try journal.loadPending(expected: pending) }
+    let verified = manifest.verified == true || manifest.recovered
+    if !verified { _ = try journal.loadPending(expected: pending) }
     let found: TaskLookup = try await client.call("tasks.find", ["key": .string(manifest.operation.key)])
     guard let task = found.task, task.id == manifest.acceptedID else { throw ValidationError("缺少原任务；保留原提交记录") }
     try manifest.operation.validateAccepted(task, identity: caps.identity)
+    if !verified {
+        manifest.verified = true; try persist(manifest, to: manifestURL)
+    }
     if !manifest.recovered {
-        try journal.clearPending(pending); manifest.recovered = true; try persist(manifest, to: manifestURL)
+        if let current = try journal.loadPending() {
+            guard current == pending else { throw ValidationError("已有其他待确认操作，不清理其主记录") }
+            try journal.clearPending(pending)
+        }
+        manifest.recovered = true; try persist(manifest, to: manifestURL)
     }
     if task.status != "cancelled" {
         guard task.canRequestCancel else { throw ValidationError("原任务已进入不能取消的状态，请按原任务记录核对") }
