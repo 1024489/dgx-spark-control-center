@@ -355,6 +355,7 @@ rejects("已知目录变化时配方保存不得落盘或重发") { try operatio
 rejects("当前目录未知时不得创建配方保存意图") { try operation.validateCatalogRevision(nil) }
 try wrongOperation.validateCatalogRevision(nil)
 try checkWeightContracts(recipe: recipe)
+try checkAssessmentContracts()
 try checkUsageContracts()
 try FileManager.default.removeItem(at: journalDirectory)
 try FileManager.default.removeItem(at: unifiedDirectory)
