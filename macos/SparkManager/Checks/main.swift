@@ -133,6 +133,7 @@ func node() -> NodeConnection {
 }
 try connectionEditingChecks()
 try connectionGroupingChecks()
+try connectionVersionChecks()
 try sshConfigurationChecks()
 try knownHostsChecks()
 try sshBoundaryChecks()
@@ -186,7 +187,7 @@ let chosen = ConnectionConfig(version: 2, nodes: [node(), other, third], control
 expect(chosen.removingNode("third").controllerNodeId == other.id, "删除无关节点保留协调选择")
 expect(chosen.removingNode(other.id).controllerNodeId == nil, "删除协调节点需要重新选择")
 let legacy = try ConnectionConfig.decode(ConnectionConfig(version: 1, nodes: [node()]).encoded())
-expect(legacy.version == 2 && legacy.controllerNodeId == "head", "旧配置显式迁移默认协调节点")
+expect(legacy.version == 3 && legacy.controllerNodeId == "head", "旧配置显式迁移默认协调节点")
 let noSelection = try ConnectionConfig.decode(ConnectionConfig(version: 2, nodes: [node()]).encoded())
 expect(noSelection.controllerNodeId == nil, "新配置不静默选择其他协调节点")
 let catalogData = Data(#"{"version":1,"id":"r","ok":true,"result":{"registry_revision":4,"nodes":{"head":{"label":"主节点","role":"spark","online":true,"memory_gib":120,"sampled_at":123},"worker":{"label":"工作节点","role":"spark","online":false,"memory_gib":null,"sampled_at":null}},"services":{"pair":{"label":"双机模型","node":"head","members":{"head":"engine","worker":"engine"},"allocations":{"head":90,"worker":null},"state":"unknown","protected":false,"actions":["start","stop"],"depends_on":[]},"vector":{"label":"常驻向量","node":"head","members":{"head":"embedding"},"allocations":{"head":12},"state":"running","protected":true,"actions":[],"depends_on":[]}}}}"#.utf8)
