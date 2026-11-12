@@ -53,7 +53,8 @@ func checkAssessmentContracts() throws {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: directory) }
     let journal = SubmissionJournal(directory: directory); try journal.saveOperation(operation)
-    expect(try journal.loadPending(expected: .operation(operation)) == .operation(operation), "平台检查从同一主记录恢复原身份及完整请求")
+    let restored = try journal.loadPending(expected: .operation(operation))
+    expect(restored == .operation(operation), "平台检查从同一主记录恢复原身份及完整请求")
     var taskDocument: [String: Any] = ["id": "assessment-task", "actor": "uid:501", "idem_key": operation.key, "action": "assess_recipe", "status": "running", "created_at": 100, "payload": try JSONSerialization.jsonObject(with: JSONEncoder().encode(operation.payload))]
     let task: ManagedTask = try decode(taskDocument, as: ManagedTask.self)
     expect(task.displayName == "检查配方平台" && task.canRequestCancel, "平台检查任务有明确名称及运行中边界取消")
