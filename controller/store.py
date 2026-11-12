@@ -133,6 +133,13 @@ class TaskStore(Database):
             db.execute('DELETE FROM resource_locks WHERE task_id=?', (task_id,))
             self._event(db, task_id, 'failed', '只读诊断未完成，无设备变更，可重新提交')
 
+    def mark_unfinished_write(self, task_id):
+        with self.connect(write=True) as db:
+            row = db.execute('SELECT action,status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is not None and row['action'] == 'apply_mode' and row['status'] in ('checking', 'waiting_drain', 'running', 'verifying', 'rolling_back'):
+                db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?", (task_id,))
+                self._event(db, task_id, 'needs_attention', '写入工作线程异常停止，保留锁和回执，需要核对实际状态；未重新执行')
+
     def checkpoint(self, task_id, name, payload):
         with self.connect(write=True) as db:
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)', (task_id, name, canonical(payload)))
