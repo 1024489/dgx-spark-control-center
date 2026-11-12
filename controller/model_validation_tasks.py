@@ -35,15 +35,18 @@ class ModelValidationStore(RuntimeStore):
         plan=records.get('runtime-plan');result=records.get('runtime-result')
         if not isinstance(plan,dict) or not isinstance(result,dict):raise ValueError('原运行时证据缺失')
         assessment=RuntimeStore.validate_plan(db,json.loads(task['payload']),plan,fresh=fresh)
-        if plan['version']!=2 or result.get('version')!=2 or result.get('outcome')!='required_imports_confirmed' or any(result.get(key) is not False for key in ('model_loaded','deployment_verified','deployable')) or result.get('plan_sha256')!=plan['plan_sha256'] or canonical(result.get('requirements'))!=canonical(plan['requirements']) or set(result.get('nodes',{}))!=set(plan['nodes']):
+        if plan['version']!=2 or type(result.get('version')) is not int or result['version']!=2 or result.get('outcome')!='required_imports_confirmed' or result.get('reason') is not None or any(result.get(key) is not False for key in ('model_loaded','deployment_verified','deployable')) or any(result.get(key)!=plan[key] for key in ('plan_sha256','recipe_id','revision','assessment_task_id')) or canonical(result.get('requirements'))!=canonical(plan['requirements']) or set(result.get('nodes',{}))!=set(plan['nodes']):
             raise ValueError('原报告未明确确认此配方必需依赖')
         checked=[];checks={}
         for node,requirements in plan['requirements']['nodes'].items():
             intent=records.get('runtime-intent:'+node);record=result['nodes'][node]
             if not isinstance(intent,dict) or not isinstance(record,dict) or record.get('kind')!='result':raise ValueError('原运行时节点证据缺失')
+            fields(intent,('request','started_at'));request=intent['request'];fields(request,('version','id','method','params'))
+            params=request['params'];fields(params,('node_id','generation','task_id','action_id','expected_boot','source'))
+            if type(request['version']) is not int or request['version']!=1 or request['method']!='runtime.probe' or params['task_id']!=runtime_task_id or params['node_id']!=node or params['generation']!=plan['control_generation'] or canonical(params['source'])!=canonical(plan['nodes'][node]['source']) or params['expected_boot']!=plan['nodes'][node]['expected_boot'] or canonical(records.get('runtime-node:'+node))!=canonical(record):raise ValueError('原运行时意图或节点记录与父任务不符')
             value=validate_node_result(record['value'],intent['request']['params'])
             checks[node]=dependency_check(value,requirements);checked.append(intent['started_at'])
-        if any(check['status']!='passed' for check in checks.values()) or canonical(checks)!=canonical(result.get('dependency_checks')) or any(type(value) not in (int,float) or not math.isfinite(value) for value in checked) or result.get('checked_at')!=min(checked) or result.get('expires_at')!=min(min(checked)+600,plan['expires_at']):
+        if any(check['status']!='passed' for check in checks.values()) or canonical(checks)!=canonical(result.get('dependency_checks')) or any(type(value) not in (int,float) or not math.isfinite(value) or value>plan['expires_at'] for value in checked) or result.get('checked_at')!=min(checked) or result.get('expires_at')!=min(min(checked)+600,plan['expires_at']):
             raise ValueError('原运行时结论或时间不能从节点证据重建')
         if fresh and not -5<=time.time()-min(checked)<=600:raise ValueError('原依赖证据已过期')
         return plan,result,assessment
