@@ -177,7 +177,7 @@ struct TaskListView: View {
                     }
                     Spacer(); Text(taskStatus(task.status)).font(.callout)
                     Button("查看进度") { selected = task }
-                    if ["queued", "checking", "waiting_drain"].contains(task.status) {
+                    if task.canRequestCancel {
                         Button("请求取消") { Task { await store.cancelTask(task) } }
                     }
                 }.padding(18).background(.background, in: RoundedRectangle(cornerRadius: 12))
@@ -192,6 +192,8 @@ struct TaskDetails: View {
     let task: ManagedTask
     @ControlState private var events: [TaskEvent] = []
     @ControlState private var result: String?
+    @ControlState private var weightResult: WeightCheckResult?
+    @ControlState private var weightResultLoaded = false
     @ControlState private var error: String?
     @ControlState private var session: UUID?
     @ControlState private var loading = false
@@ -209,6 +211,7 @@ struct TaskDetails: View {
                         }
                     }
                     if let result { DisclosureGroup("只读诊断详情") { Text(result).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
+                    if let weightResult { WeightResultView(result: weightResult) }
                 }
             }
             if let error { Text(error).foregroundStyle(.orange) }
@@ -223,6 +226,13 @@ struct TaskDetails: View {
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
             guard session == store.controlGeneration else { return }
             events = items; error = nil
+            if ["succeeded", "failed"].contains(items.last?.status ?? ""), task.action == "verify_model_files", !weightResultLoaded {
+                let value: WeightTaskResult = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                guard session == store.controlGeneration else { return }
+                if let result = try value.validatedResult(for: task) { weightResult = result }
+                else if items.last?.status == "succeeded" { throw ValidationError("任务标为成功但缺少完整文件回执") }
+                weightResultLoaded = true
+            }
             if items.last?.status == "succeeded", task.action == "inspect", result == nil {
                 let value: RPCValue = try await client.call("tasks.result", ["task_id": .string(task.id)])
                 guard session == store.controlGeneration else { return }

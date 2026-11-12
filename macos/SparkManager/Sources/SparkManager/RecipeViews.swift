@@ -5,7 +5,8 @@ private typealias RecipeViewState<Value> = SwiftUI.State<Value>
 private enum RecipeSheet: Identifiable {
     case editor(RecipeEditorContext)
     case action(RecipeActionContext)
-    var id: UUID { switch self { case .editor(let value): value.id; case .action(let value): value.id } }
+    case weights(WeightCheckContext)
+    var id: UUID { switch self { case .editor(let value): value.id; case .action(let value): value.id; case .weights(let value): value.id } }
 }
 
 struct ModelRecipesView: View {
@@ -46,6 +47,7 @@ struct ModelRecipesView: View {
             switch item {
             case .editor(let context): RecipeEditorView(context: context)
             case .action(let context): RecipeActionView(context: context)
+            case .weights(let context): WeightCheckView(context: context)
             }
         }
     }
@@ -76,6 +78,10 @@ struct ModelRecipesView: View {
                 Button("复制") { openAction(.recipeClone, recipe) }
                 Button("归档") { openAction(.recipeArchive, recipe) }
             }.disabled(!canEdit)
+            Button("文件校验与基线") {
+                do { sheet = .weights(WeightCheckContext(recipe: recipe, controller: try store.management().node, session: store.controlGeneration)) }
+                catch { notice = error.localizedDescription }
+            }.disabled(store.capabilities?.verifyModelFiles == nil)
         }.padding(14).overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
     }
 

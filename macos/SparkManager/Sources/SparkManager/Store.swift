@@ -226,6 +226,22 @@ final class AppStore: ObservableObject {
         return controller == current
     }
 
+    func submitWeightCheck(_ plan: WeightCheckPlan, recipe: ModelRecipe, baselineTaskID: String?, controller: NodeConnection, receivedAt: Date, connectionGeneration: UUID) async -> Bool {
+        guard !submissionInFlight else { return false }
+        reloadPendingSubmission()
+        do {
+            guard pendingSubmission == nil, submissionStorageError == nil else { throw ValidationError("请先处理已有待确认提交") }
+            guard connectionGeneration == controlGeneration, sameRecipeController(controller), capabilities?.verifyModelFiles == true,
+                  capabilities?.role == "admin", let identity = capabilities?.identity else { throw ValidationError("连接或文件校验权限已变化") }
+            let operation = try OperationSubmission(weights: plan, recipe: recipe, catalogRevision: serviceCatalog?.registryRevision, baselineTaskID: baselineTaskID, identity: identity, controller: controller, receivedAt: receivedAt)
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch {
+            reloadPendingSubmission(); submissionNotice = "尚未发送文件校验：" + error.localizedDescription
+            return false
+        }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
     private func clearResolvedSubmission(_ submission: PendingSubmission) -> String {
         do { try submissionJournal.clearPending(submission); reloadPendingSubmission(); return "" }
         catch { reloadPendingSubmission(); return "；本地记录清理未确认：" + error.localizedDescription }

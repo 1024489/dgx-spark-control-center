@@ -162,4 +162,11 @@ public struct WeightTaskResult: Decodable {
     public let weightPlan: WeightCheckPlan
     public let weightResult: WeightCheckResult?
     private enum CodingKeys: String, CodingKey { case weightPlan = "weight-plan", weightResult = "weight-result" }
+    public func validatedResult(for task: ManagedTask) throws -> WeightCheckResult? {
+        guard task.action == "verify_model_files", task.payload["recipe_id"] == .string(weightPlan.recipeId),
+              task.payload["revision"] == .int(weightPlan.revision), task.payload["plan_sha256"] == .string(weightPlan.planSha256),
+              task.payload["baseline_task_id"] == weightPlan.baselineTaskId.map(RPCValue.string) else { throw ValidationError("文件结果与所选原任务不符") }
+        if let weightResult { try weightResult.validate(plan: weightPlan) }
+        return weightResult
+    }
 }
