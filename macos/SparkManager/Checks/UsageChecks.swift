@@ -52,6 +52,12 @@ func checkUsageContracts() throws {
     let metadata: [String: Any] = ["selection": selection, "timezone": "Asia/Shanghai", "source": source, "complete": false]
     let chunkDocument: [String: Any] = ["query_id": snapshot.queryId, "csv": csv, "rows": 1, "offset": 0, "next_offset": NSNull(), "metadata": metadata]
     let chunk: UsageCSVPage = try decode(chunkDocument, as: UsageCSVPage.self)
+    var wrongIdentity = chunkDocument; wrongIdentity["csv"] = csv.replacingOccurrences(of: "request-a", with: "another-request")
+    rejects("CSV正文不能换成其他请求而沿用原快照") { var value = try UsageExport(snapshot: snapshot); try value.append(decode(wrongIdentity, as: UsageCSVPage.self)) }
+    var wrongColumns = chunkDocument; wrongColumns["csv"] = csv.replacingOccurrences(of: ",spark,ok,false\r\n", with: ",spark,ok\r\n")
+    rejects("CSV正文缺列不能宣告完整导出") { var value = try UsageExport(snapshot: snapshot); try value.append(decode(wrongColumns, as: UsageCSVPage.self)) }
+    var wrongCaller = chunkDocument; wrongCaller["csv"] = csv.replacingOccurrences(of: "192.0.2.1", with: "192.0.2.2")
+    rejects("CSV正文来源必须与冻结明细对应") { var value = try UsageExport(snapshot: snapshot); try value.append(decode(wrongCaller, as: UsageCSVPage.self)) }
     var truncatedCSV = chunkDocument; truncatedCSV["csv"] = csv.components(separatedBy: "\r\n")[0] + "\r\n"
     rejects("CSV正文行缺失时不能按声明行数发布完整文件") { var value = try UsageExport(snapshot: snapshot); try value.append(decode(truncatedCSV, as: UsageCSVPage.self)) }
     var export = try UsageExport(snapshot: snapshot)
