@@ -288,6 +288,31 @@ final class AppStore: ObservableObject {
         else { submissionNotice = "原协调节点已受理任务，请切回“" + submission.controller.label + "”查看进度" + cleanup }
     }
 
+    func submitRuntimeRecovery(_ review: RuntimeCleanupReview) async -> Bool {
+        guard !submissionInFlight else { return false }
+        reloadPendingSubmission()
+        do {
+            guard pendingSubmission == nil, submissionStorageError == nil, review.session == controlGeneration,
+                  sameRecipeController(review.controller), capabilities?.identity == review.identity else { throw ValidationError("请先处理原提交，或重新核对原连接与认证身份") }
+            let operation = try OperationSubmission(recoveryOf: review.task, plan: review.plan, identity: review.identity, controller: review.controller, receivedAt: review.receivedAt)
+            guard let current = capabilities, operation.permitsSubmit(current) else { throw ValidationError("原隔离恢复执行能力尚未开放") }
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch {
+            reloadPendingSubmission(); submissionNotice = "尚未发送原隔离清理恢复：" + error.localizedDescription
+            return false
+        }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
+    private func acceptedRuntimeRecovery(_ submission: PendingSubmission, receipt: RuntimeRecoveryReceipt, session: UUID) async throws {
+        guard case .operation(let operation) = submission else { throw ValidationError("原恢复提交记录格式不符") }
+        try operation.validateRecoveryReceipt(receipt)
+        let cleanup = clearResolvedSubmission(submission)
+        submissionNotice = "原清理恢复请求已受理；容器清理是否完成仍以原任务和节点回执为准" + cleanup
+        if session == controlGeneration { await refreshControl() }
+        else { submissionNotice = "原协调节点已受理清理恢复请求，请切回原连接核查原任务" + cleanup }
+    }
+
     @discardableResult
     func resolvePendingSubmission(allowSubmit: Bool = false, expected: PendingSubmission? = nil) async -> Bool {
         guard !submissionInFlight else { return false }
@@ -301,6 +326,19 @@ final class AppStore: ObservableObject {
             let client = ManagementClient(node: submission.controller)
             let current: ControllerCapabilities = try await client.call("system.capabilities")
             guard submission.identity == nil || submission.identity == current.identity else { throw ValidationError("认证身份已变化，请切回原身份处理此次提交") }
+            if case .operation(let operation) = submission, operation.action == .recoverRecipeRuntime {
+                let lookup: RuntimeRecoveryLookup = try await client.call("recipes.runtime.recovery.find", operation.parameters)
+                try lookup.validate(operation: operation)
+                if let receipt = lookup.recovery { try await acceptedRuntimeRecovery(submission, receipt: receipt, session: session); return lookup.isAccepted }
+                if lookup.withdrawn { submissionNotice = "原恢复请求已撤销，未取消任何已受理任务" + clearResolvedSubmission(submission); return lookup.isAccepted }
+                guard allowSubmit else { submissionNotice = "尚未找到原恢复请求，已保留原编号。可重试原请求或撤销尚未受理的请求。"; return false }
+                guard session == controlGeneration, operation.permitsSubmit(current) else { throw ValidationError("当前连接或权限不允许重发原恢复请求") }
+                try operation.validateForRetry(identity: current.identity)
+                _ = try submissionJournal.loadPending(expected: submission)
+                let receipt: RuntimeRecoveryReceipt = try await client.call("recipes.runtime.recover", operation.parameters)
+                try await acceptedRuntimeRecovery(submission, receipt: receipt, session: session)
+                return true
+            }
             let found: TaskLookup = try await client.call("tasks.find", ["key": .string(submission.key)])
             if let task = found.task { try await acceptedSubmission(submission, task: task, identity: current.identity, session: session); return true }
             guard allowSubmit else {
@@ -342,6 +380,16 @@ final class AppStore: ObservableObject {
             let client = ManagementClient(node: submission.controller)
             let current: ControllerCapabilities = try await client.call("system.capabilities")
             guard session == controlGeneration, submission.permitsWithdrawal(current) else { throw ValidationError("当前身份或记录不能安全撤销，请先查询原任务") }
+            if case .operation(let operation) = submission, operation.action == .recoverRecipeRuntime {
+                let result: RuntimeRecoveryLookup = try await client.call("recipes.runtime.recovery.withdraw", operation.parameters)
+                try result.validate(operation: operation)
+                if let receipt = result.recovery { try await acceptedRuntimeRecovery(submission, receipt: receipt, session: session) }
+                else {
+                    guard result.withdrawn else { throw ValidationError("原恢复请求撤销未确认") }
+                    submissionNotice = "尚未受理的原恢复请求已撤销；迟到请求不会执行" + clearResolvedSubmission(submission)
+                }
+                return
+            }
             let result: SubmissionWithdrawal = try await client.call("tasks.withdraw", submission.parameters)
             if let task = result.task {
                 guard !result.withdrawn else { throw ValidationError("撤销回执相互矛盾，已保留原请求") }

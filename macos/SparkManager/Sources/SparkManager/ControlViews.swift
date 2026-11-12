@@ -198,6 +198,12 @@ struct TaskDetails: View {
     @ControlState private var assessmentResultLoaded = false
     @ControlState private var runtimeResult: RecipeRuntimeReport?
     @ControlState private var runtimeResultLoaded = false
+    @ControlState private var runtimeTask: ManagedTask?
+    @ControlState private var runtimePlan: RecipeRuntimePlan?
+    @ControlState private var runtimeReadAt: Date?
+    @ControlState private var runtimeController: NodeConnection?
+    @ControlState private var cleanupReview: RuntimeCleanupReview?
+    @ControlState private var recoveryRequested = false
     @ControlState private var error: String?
     @ControlState private var session: UUID?
     @ControlState private var loading = false
@@ -218,11 +224,21 @@ struct TaskDetails: View {
                     if let weightResult { WeightResultView(result: weightResult) }
                     if let assessmentResult { AssessmentResultView(result: assessmentResult) }
                     if let runtimeResult { RuntimeResultView(result: runtimeResult) }
+                    if runtimeTask?.status == "needs_attention" {
+                        Text("原隔离动作或清理尚未确认，资源锁仍保留。").foregroundStyle(.orange)
+                        if recoveryRequested { Text("原恢复请求已受理；请按原任务确认清理结果。结果仍未知时，可关闭后重新核查。").foregroundStyle(.secondary) }
+                        Button("申请恢复原隔离清理") {
+                            guard let task = runtimeTask, let plan = runtimePlan, let receivedAt = runtimeReadAt, let controller = runtimeController,
+                                  let session, let identity = store.capabilities?.identity else { return }
+                            cleanupReview = RuntimeCleanupReview(task: task, plan: plan, controller: controller, session: session, identity: identity, receivedAt: receivedAt)
+                        }.disabled(recoveryRequested || loading || store.capabilities?.recoverRecipeRuntime != true || store.capabilities?.role != "admin" || store.pendingSubmission != nil || store.submissionInFlight || store.submissionStorageError != nil)
+                    }
                 }
             }
             if let error { Text(error).foregroundStyle(.orange) }
         }.padding(24).frame(width: 680, height: 520)
         .task { session = store.controlGeneration; await reload() }.onReceive(timer) { _ in Task { await reload() } }
+        .sheet(item: $cleanupReview) { review in RuntimeCleanupReviewView(review: review) { recoveryRequested = true }.environmentObject(store) }
     }
     func reload() async {
         guard let session, session == store.controlGeneration, !loading else { return }
@@ -232,12 +248,14 @@ struct TaskDetails: View {
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
             guard session == store.controlGeneration else { return }
             events = items; error = nil
-            if ["succeeded", "failed", "cancelled"].contains(items.last?.status ?? ""), task.action == "verify_recipe_runtime", !runtimeResultLoaded {
+            if task.action == "verify_recipe_runtime", !runtimeResultLoaded {
                 let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
                 let value: RecipeRuntimeTaskResult = try await client.call("tasks.result", ["task_id": .string(task.id)])
                 guard session == store.controlGeneration else { return }
                 guard current.id == task.id, current.action == task.action, current.actor == task.actor, current.idemKey == task.idemKey, current.payload == task.payload else { throw ValidationError("运行时原任务身份或参数变化") }
-                runtimeResult = try value.validatedResult(for: current); runtimeResultLoaded = true
+                runtimeResult = try value.validatedResult(for: current)
+                runtimeTask = current; runtimePlan = value.plan; runtimeReadAt = Date(); runtimeController = client.node
+                runtimeResultLoaded = ["succeeded", "failed", "cancelled"].contains(current.status)
             }
             if ["succeeded", "failed", "cancelled"].contains(items.last?.status ?? ""), task.action == "assess_recipe", !assessmentResultLoaded {
                 let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])

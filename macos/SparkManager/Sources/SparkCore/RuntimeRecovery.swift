@@ -12,6 +12,7 @@ public struct RuntimeRecoveryReceipt: Decodable {
 public struct RuntimeRecoveryLookup: Decodable {
     public let recovery: RuntimeRecoveryReceipt?
     public let withdrawn: Bool
+    public var isAccepted: Bool { recovery != nil && !withdrawn }
     public func validate(operation: OperationSubmission) throws {
         guard operation.action == .recoverRecipeRuntime, recovery == nil || !withdrawn else { throw ValidationError("原恢复请求查询或撤销结果相互矛盾") }
         try operation.validate()

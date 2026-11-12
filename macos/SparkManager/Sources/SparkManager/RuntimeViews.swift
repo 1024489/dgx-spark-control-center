@@ -3,6 +3,53 @@ import SparkCore
 
 private typealias RuntimeState<Value> = SwiftUI.State<Value>
 
+struct RuntimeCleanupReview: Identifiable {
+    let id = UUID()
+    let task: ManagedTask
+    let plan: RecipeRuntimePlan
+    let controller: NodeConnection
+    let session: UUID
+    let identity: String
+    let receivedAt: Date
+}
+
+struct RuntimeCleanupReviewView: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    let review: RuntimeCleanupReview
+    let onAccepted: () -> Void
+    @RuntimeState private var submitting = false
+    @RuntimeState private var error: String?
+    private func canSubmit(_ now: Date) -> Bool {
+        review.session == store.controlGeneration && (try? store.management().node) == review.controller && store.capabilities?.identity == review.identity &&
+            store.capabilities?.role == "admin" && store.capabilities?.runtimeRecoveryRequests == true && store.capabilities?.recoverRecipeRuntime == true &&
+            store.pendingSubmission == nil && !store.submissionInFlight && store.submissionStorageError == nil && !submitting && (0...120).contains(now.timeIntervalSince(review.receivedAt))
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("恢复原隔离容器清理").font(.title2.bold())
+            Text("原任务 " + review.task.id).font(.caption.monospaced()).textSelection(.enabled)
+            Text("参与节点：" + review.plan.nodes.keys.sorted().joined(separator: "、"))
+            Text("仅核对并清理原任务留下的隔离容器，不重新创建或启动容器。请求已受理仍需等待原节点回执确认；结果未知时继续保留原资源锁。").foregroundStyle(.secondary)
+            if let error { Text(error).foregroundStyle(.orange) }
+            TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                HStack {
+                    Button("返回") { dismiss() }.keyboardShortcut(.cancelAction).disabled(submitting)
+                    Spacer()
+                    Button("确认申请原清理恢复") {
+                        Task {
+                            guard canSubmit(Date()) else { return }
+                            submitting = true; defer { submitting = false }
+                            if await store.submitRuntimeRecovery(review) { onAccepted(); dismiss() }
+                            else { error = store.submissionNotice }
+                        }
+                    }.buttonStyle(.borderedProminent).disabled(!canSubmit(timeline.date))
+                }
+            }
+        }.padding(24).frame(width: 640)
+    }
+}
+
 struct RecipeRuntimeView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
