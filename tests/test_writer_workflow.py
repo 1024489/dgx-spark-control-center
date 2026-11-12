@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import copy
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('writer_workflow', Path(__file__).resolve().parents[1] / 'scripts/provision-nodes.py')
@@ -25,6 +26,8 @@ class WriterWorkflowTests(unittest.TestCase):
             {'id': 'business', 'host': '192.0.2.13', 'user': 'spark', 'kind': 'dify', 'observers': {}}]}
         self.control = {'version': 1, 'enabled': False, 'generation': 'owner-one', 'roles': {'head': 'head', 'worker': 'worker', 'business': 'business'}}
         self.calls = []
+        self.owners = {node['id']: 'legacy' for node in self.config['nodes']}
+        self.preflight_change = {}; self.lost_ack = False
 
     def invoke(self, node, request):
         self.calls.append((node['id'], request['action']))
@@ -62,4 +65,56 @@ class WriterWorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError): provision.prepare_writers(self.config, self.control, self.root, self.invoke)
         state.unlink(); (self.root / 'spark_modes.py').write_text("LOCK='/tmp/another.lock'\n")
         with self.assertRaises(ValueError): provision.prepare_writers(self.config, self.control, self.root, self.invoke)
+        self.assertEqual(self.calls, [])
+
+    def ownership_invoke(self, node, request):
+        self.calls.append((node['id'], request['action']))
+        with (self.root / 'runtime/switch.lock').open('a') as lock:
+            with self.assertRaises(BlockingIOError): fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if request['action'] == 'ownership_preflight':
+            return dict({'control': self.control, 'execute_modes': False, 'nonterminal_tasks': 0, 'worker_alive': True,
+                'fleet': {'version': 1, 'local_node': 'head', 'peers': {item['id']: {'host': item['host'], 'user': item['user'], 'port': 22}
+                           for item in self.config['nodes'] if item['id'] != 'head'}}}, **self.preflight_change)
+        self.assertEqual(request['action'], 'transition_writer')
+        self.assertIn(self.owners[node['id']], (request['expected_owner'], request['owner']))
+        self.owners[node['id']] = request['owner']
+        if self.lost_ack:
+            self.lost_ack = False; raise TimeoutError('模拟交接回执丢失')
+        return {'node_id': node['id'], 'prepared': True, 'generation': 'owner-one', 'owner': request['owner'],
+                'enabled': request['owner'] == 'manager', 'component_digest': request['component_digest']}
+
+    def change_owners(self, expected, owner):
+        return provision.transition_writers(self.config, self.control, self.root, expected, owner, self.ownership_invoke)
+
+    def test_two_explicit_stages_keep_coordinator_closed_and_legacy_lock_held(self):
+        self.assertEqual(self.change_owners('legacy', 'handoff')['owner'], 'handoff')
+        result = self.change_owners('handoff', 'manager')
+        self.assertEqual(result['owner'], 'manager'); self.assertFalse(result['control_enabled'])
+        self.assertTrue(all(owner == 'manager' for owner in self.owners.values()))
+        self.change_owners('manager', 'handoff'); self.change_owners('handoff', 'legacy')
+        self.assertTrue(all(owner == 'legacy' for owner in self.owners.values()))
+        self.assertTrue(all(action in ('ownership_preflight', 'transition_writer') for _, action in self.calls))
+
+    def test_lost_transition_ack_does_not_reverse_or_enable_and_same_stage_can_resume(self):
+        self.lost_ack = True
+        with self.assertRaises(TimeoutError): self.change_owners('legacy', 'handoff')
+        self.assertEqual(self.owners, {'head': 'handoff', 'worker': 'legacy', 'business': 'legacy'})
+        self.assertFalse(self.control['enabled'])
+        self.change_owners('legacy', 'handoff')
+        self.assertTrue(all(owner == 'handoff' for owner in self.owners.values()))
+
+    def test_wrong_preflight_target_control_or_live_tasks_abort_before_node_changes(self):
+        changed_fleet = {'version': 1, 'local_node': 'head', 'peers': {'worker': {'host': '192.0.2.99', 'user': 'spark', 'port': 22}}}
+        for change in ({'control': dict(self.control, enabled=True)}, {'control': dict(self.control, generation='other')},
+                       {'fleet': changed_fleet}, {'nonterminal_tasks': 1}, {'execute_modes': True}, {'worker_alive': False}):
+            self.calls = []; self.preflight_change = change
+            with self.assertRaises(ValueError): self.change_owners('legacy', 'handoff')
+            self.assertEqual(self.calls, [('head', 'ownership_preflight')])
+        self.preflight_change = {}; self.calls = []
+        with self.assertRaises(ValueError): self.change_owners('legacy', 'manager')
+        self.assertEqual(self.calls, [])
+
+    def test_mismatched_control_roles_are_rejected_before_remote_transition(self):
+        control = copy.deepcopy(self.control); control['roles']['head'] = 'worker'
+        with self.assertRaises(ValueError): provision.transition_writers(self.config, control, self.root, 'legacy', 'handoff', self.ownership_invoke)
         self.assertEqual(self.calls, [])

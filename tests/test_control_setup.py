@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('control_setup', Path(__file__).resolve().parents[1] / 'scripts/node_setup_remote.py')
@@ -74,6 +75,20 @@ class ControlSetupTests(unittest.TestCase):
         response = run([sys.executable, '-B', str(entry)], input=json.dumps(request), capture_output=True, text=True, timeout=10)
         self.assertEqual(json.loads(response.stdout)['error']['code'], 'control_rejected')
         self.assertFalse((self.home / '.local/state/sparkmanager-control/actions.sqlite').exists())
+
+    def test_ownership_preflight_requires_actual_disabled_control_configuration(self):
+        state = self.home / '.local/state/sparkmanager'; state.mkdir(mode=0o700, parents=True)
+        path = state / 'control.json'
+        control = {'version': 1, 'enabled': False, 'generation': 'owner-one', 'roles': {'head': 'head', 'worker': 'worker', 'business': 'business'}}
+        path.write_text(json.dumps(control)); path.chmod(0o600)
+        snapshot = {'execute_modes': False, 'nonterminal_tasks': 0, 'worker_alive': True, 'fleet': {'local_node': 'head', 'peers': {}}}
+        with patch.object(setup, 'control_preflight', return_value=snapshot):
+            self.assertEqual(setup.ownership_preflight(self.home, control)['control'], control)
+            for changed in (dict(control, enabled=True), dict(control, generation='other'), dict(control, roles=dict(control['roles'], head='worker'))):
+                path.write_text(json.dumps(changed))
+                with self.assertRaises(ValueError): setup.ownership_preflight(self.home, control)
+            path.write_text(json.dumps(control)); path.chmod(0o644)
+            with self.assertRaises(ValueError): setup.ownership_preflight(self.home, control)
 
     def test_installs_only_control_component_and_verifies_disabled_capabilities(self):
         result = setup.install_control(self.bundle, self.home, run=self.runner)
