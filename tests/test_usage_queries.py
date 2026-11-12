@@ -70,6 +70,12 @@ class UsageAggregateTests(unittest.TestCase):
         self.assertTrue(aggregate_usage(selection(),source(retention_verified=True))['complete'])
         self.assertFalse(aggregate_usage(selection(),source(retention_verified=True,as_of_ms=day_bounds('2026-11-11')[0]))['complete'])
 
+    def test_empty_interval_starting_before_collection_keeps_unknown_in_partial_bucket(self):
+        start=day_bounds('2026-11-10')[0]
+        value=aggregate_usage(selection(),source(coverage_start_ms=start+10*3600000+30*60000))
+        self.assertIsNone(value['summary']['requests']); self.assertIsNone(value['daily'][0]['requests'])
+        self.assertIsNone(value['hourly'][10]['requests']); self.assertEqual(value['hourly'][11]['requests'],0)
+
     def test_percentile_and_same_label_callers_stay_separate(self):
         rows=[row(str(index),duration_ms=index*100,caller_id='shared:'+str(index%2)) for index in range(1,21)]
         result=aggregate_usage(selection(),source(rows))

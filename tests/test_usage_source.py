@@ -7,8 +7,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import io
+import email.message
+import urllib.request
+import urllib.response
 
-from controller.usage_source import collect_legacy, read_policy, read_source
+from controller.usage_source import collect_health, collect_legacy, read_policy, read_source
 from core.usage import UsageSelection, day_bounds
 
 
@@ -76,3 +80,17 @@ def audit_record(value,route): return value
             with patch('controller.usage_source.os.killpg') as kill:
                 value=read_source(self.root,self.selection)
             self.assertEqual(value['status'],'unavailable'); kill.assert_called_once()
+
+    def test_fixed_collector_probe_refuses_redirect_to_another_destination(self):
+        calls=[]
+        def open_http(request):
+            calls.append(request.full_url); headers=email.message.Message()
+            if len(calls)==1:
+                headers['Location']='http://127.0.0.1:9/other'; code=302; body=b''
+            else: code=200; body=b'{"alive":true,"written":7}'
+            response=urllib.response.addinfourl(io.BytesIO(body),headers,request.full_url,code)
+            response.msg='Found' if code==302 else 'OK'; return response
+        with patch.object(urllib.request.HTTPHandler,'http_open',side_effect=open_http):
+            value,warning=collect_health()
+        self.assertEqual(value,{}); self.assertIsNotNone(warning)
+        self.assertEqual(calls,['http://127.0.0.1:19084/health'])
