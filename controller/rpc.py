@@ -71,7 +71,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.11.0')
+        self.server_version = metadata.get('version', '0.12.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -166,6 +166,7 @@ class RPCService:
                     'registered_catalog': True, 'model_inventory': True, 'model_source_preview': True,
                     'model_recipes': True, 'author_recipes': principal.role == 'admin' and not self.read_only, 'deploy_models': False,
                     'verify_model_files': principal.role == 'admin' and not self.read_only,
+                    'usage_query': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
             fields(p)
