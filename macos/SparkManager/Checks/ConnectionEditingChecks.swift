@@ -29,6 +29,8 @@ func connectionEditingChecks() throws {
     rejects("编辑的无效端口不可保存") { _ = try current.upsertingNode(invalid, replacing: original) }
     invalid = edited; invalid.probes[0].path = "/run-command"
     rejects("编辑探针仍只允许固定GET路径") { _ = try current.upsertingNode(invalid, replacing: original) }
+    invalid = edited; invalid.probes[1].name = invalid.probes[0].name
+    rejects("同节点探针名称不能重复，避免健康列表复用错误") { _ = try current.upsertingNode(invalid, replacing: original) }
     let removed = try current.removingNode(original)
     expect(removed.controllerNodeId == nil, "确认移除协调节点后清空选择")
     rejects("移除确认不能删除确认后已变化的节点") { _ = try concurrent.removingNode(original) }
