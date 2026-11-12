@@ -52,7 +52,7 @@ class AssessmentStore(FileCheckStore):
         if type(plan['version']) is not int or plan['version'] != 1 or type(plan['rules_version']) is not int or plan['rules_version'] != RULES_VERSION or plan['plan_sha256'] != sha({key:value for key,value in plan.items() if key!='plan_sha256'}) or any(payload[key] != plan[key] for key in payload):
             raise ValueError('配方检查与预览计划不符')
         recipe=RecipeStore._read(db,payload['recipe_id'],payload['revision']); file_plan=plan['file_plan']
-        if sha(recipe) != plan['recipe_sha256'] or file_plan['plan_sha256'] != sha({key:value for key,value in file_plan.items() if key!='plan_sha256'}) or file_plan['mode'] != 'compare' or file_plan['baseline_task_id'] != plan['baseline_task_id'] or any(file_plan[key] != recipe[key] for key in ('recipe_id','revision') if key in recipe):
+        if sha(recipe) != plan['recipe_sha256'] or file_plan['plan_sha256'] != sha({key:value for key,value in file_plan.items() if key!='plan_sha256'}) or file_plan['mode'] != 'compare' or file_plan['baseline_task_id'] != plan['baseline_task_id']:
             raise ValueError('配方修订与平台计划不符')
         if file_plan['recipe_id'] != recipe['id'] or file_plan['revision'] != recipe['revision'] or any(file_plan[key] != recipe[key] for key in ('source_id','source_revision','service_id')) or file_plan['source_fingerprint'] != recipe['source']['fingerprint'] or file_plan['catalog_revision'] != recipe['source']['registry_revision']:
             raise ValueError('配方检查与来源修订不符')
@@ -154,6 +154,7 @@ class RecipeAssessments:
                 fresh=self.files.fleet.model_runtime(node,spec['binding'],spec['expected'],transport_pin=spec['transport_pin'])
                 if canonical(fresh) != canonical(runtimes[node]): raise ValueError('读取期间节点启动身份、镜像或包文件证据发生变化')
                 self.store.checkpoint(task_id,'assessment-confirmed:'+node,{'sha256':sha(fresh),'checked_at':time.time()})
+            if self.preview(plan['recipe_id'],plan['revision'],plan['baseline_task_id'])['plan_sha256'] != plan['plan_sha256']: raise ValueError('最终节点核对期间权重来源发生变化')
             now=time.time(); result={key:plan[key] for key in ('plan_sha256','recipe_id','revision','recipe_sha256','baseline_task_id','baseline_sha256')}
             result.update(version=1,checked_at=now,expires_at=now+600,runtimes=runtimes,report=assess_platform(recipe,runtimes),deployable=False,deployment_verified=False)
             if not self.store.complete_assessment(task_id,result): self.stop(task_id,'完成前取消')

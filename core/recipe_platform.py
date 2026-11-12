@@ -45,6 +45,7 @@ def validate_runtime(value, member):
     if maximum is not None and (type(maximum) is not int or not 0 < maximum <= 2**31-1): raise ValueError('模型上下文声明无效')
     components=value['components']; fields(components, ('vllm','torch','transformers','ray'), ('read_error',))
     for name,component in components.items():
+        if not isinstance(component,dict): raise ValueError('包文件声明必须是对象')
         if component.get('status') == 'unavailable':
             fields(component, ('status','reason'))
             if component['reason'] not in ('fixed_runtime_file_not_found','runtime_metadata_not_confirmed'): raise ValueError('包文件未知状态无效')
@@ -85,10 +86,13 @@ def assess_platform(recipe, runtimes):
     if len(members)>1:
         signatures=[]
         for value in runtimes.values():
-            signatures.append((value['image']['id'],*(value['components'][key].get('version') for key in ('vllm','torch','transformers')),value['components']['torch'].get('cuda')))
-        disagreement=any(len({signature[index] for signature in signatures if signature[index] is not None})>1 for index in range(5))
+            signatures.append((value['image']['id'],value['model']['config_sha256'],
+                               *(value['components'][key].get('version') for key in ('vllm','torch','transformers')),
+                               value['components']['torch'].get('cuda'),
+                               *(value['components'][key].get('sha256') for key in ('vllm','torch','transformers'))))
+        disagreement=any(len({signature[index] for signature in signatures if signature[index] is not None})>1 for index in range(len(signatures[0])))
         status='blocked' if disagreement else 'unknown' if any(None in signature for signature in signatures) else 'passed'
-        add('distributed_environment',None,status,'多节点环境声明','参与节点需要相同固定镜像和软件声明；一致仍不证明多机通信与推理通过。')
+        add('distributed_environment',None,status,'多节点环境声明','参与节点需要相同固定镜像、模型配置和包文件声明；一致仍不证明多机通信与推理通过。')
     add('isolated_validation',None,'unknown','指定配方的隔离验证','尚未完成入口实际加载包、量化与算子、资源预算、最小推理及失败恢复验证。')
     return {'rules_version':RULES_VERSION,'outcome':'blocked' if any(check['status']=='blocked' for check in checks) else 'requires_validation',
             'deployable':False,'deployment_verified':False,'checks':checks,'references':[CUDA_REFERENCE]}
