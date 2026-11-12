@@ -1,0 +1,92 @@
+"""控制组件独立安装且保持关闭，不能复用或扩大既有只读公钥。"""
+import hashlib
+import importlib.util
+import json
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location('control_setup', Path(__file__).resolve().parents[1] / 'scripts/node_setup_remote.py')
+setup = importlib.util.module_from_spec(spec); spec.loader.exec_module(setup)
+
+
+class ControlSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.policy = {'node_id': 'worker', 'role': 'worker', 'generation': 'owner-one', 'enabled': False}
+        files = {'agents/__init__.py': '', 'agents/control_rpc.py': '# 固定控制入口\n', 'core/__init__.py': '', 'core/database.py': '# 私有动作记录\n'}
+        digest = hashlib.sha256(json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        self.bundle = {'version': '0.4.0', 'files': files, 'digest': digest, 'policy': self.policy}
+        self.bad_capability = False; self.calls = []
+        self.pub1 = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMTEzQ40H4YTQxKE4sMEXV8RV2RSxowpcGZ1tqrLhGQz readonly'
+        self.pub2 = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMTEzQ40H4YTQxKE4sMEXV8RV2RSxowpcGZ1tqrLhGQy control'
+
+    def runner(self, args, **kwargs):
+        self.calls.append((args, kwargs))
+        release = Path(args[-1]).parent; meta = json.loads((release / 'release.json').read_text())
+        response = {'version': 1, 'id': 'node-installation-check', 'ok': True,
+                    'result': {'node_id': 'worker', 'role': 'worker', 'generation': 'owner-one', 'enabled': self.bad_capability,
+                               'component_digest': meta['digest'], 'component_version': meta['version']}}
+        return subprocess.CompletedProcess(args, 0, json.dumps(response), '')
+
+    def test_installs_only_control_component_and_verifies_disabled_capabilities(self):
+        result = setup.install_control(self.bundle, self.home, run=self.runner)
+        self.assertFalse(result['control_enabled'])
+        self.assertTrue((self.home / '.local/share/sparkmanager-control/current/spark_control.py').is_file())
+        self.assertFalse((self.home / '.local/share/sparkmanager-node/current').exists())
+        self.assertEqual(json.loads(self.calls[0][1]['input'])['method'], 'capabilities')
+        self.assertTrue(all('systemctl' not in command for command, _ in self.calls))
+
+    def test_installer_rejects_enabling_policy_and_unknown_code_paths(self):
+        self.bundle['policy'] = dict(self.policy, enabled=True)
+        with self.assertRaises(ValueError): setup.install_control(self.bundle, self.home, run=self.runner)
+        self.bundle['policy'] = self.policy
+        self.bundle['files']['../outside.py'] = '# 不受管路径'
+        with self.assertRaises(ValueError): setup.install_control(self.bundle, self.home, run=self.runner)
+        self.assertEqual(self.calls, [])
+
+    def test_failure_restores_policy_and_release(self):
+        setup.install_control(self.bundle, self.home, run=self.runner)
+        current = self.home / '.local/share/sparkmanager-control/current'; before = current.readlink()
+        self.bad_capability = True
+        with self.assertRaises(RuntimeError): setup.install_control(dict(self.bundle, version='0.4.1'), self.home, run=self.runner)
+        self.assertEqual(current.readlink(), before)
+        self.assertEqual(json.loads((self.home / '.local/state/sparkmanager-control/policy.json').read_text()), self.policy)
+
+    def test_enabled_policy_or_active_operation_prevents_replacement(self):
+        setup.install_control(self.bundle, self.home, run=self.runner)
+        state = self.home / '.local/state/sparkmanager-control'; policy = state / 'policy.json'
+        policy.write_text(json.dumps(dict(self.policy, enabled=True)))
+        with self.assertRaises(ValueError): setup.install_control(self.bundle, self.home, run=self.runner)
+        policy.write_text(json.dumps(self.policy))
+        with setup.setup_lock(state.resolve(), 'operation.lock'):
+            with self.assertRaises(ValueError): setup.install_control(self.bundle, self.home, run=self.runner)
+
+    def test_interrupted_node_action_prevents_install_even_without_live_lock(self):
+        setup.install_control(self.bundle, self.home, run=self.runner)
+        path = self.home / '.local/state/sparkmanager-control/actions.sqlite'
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE node_actions(status TEXT)'); db.execute("INSERT INTO node_actions VALUES ('running')")
+        with self.assertRaises(ValueError): setup.install_control(self.bundle, self.home, run=self.runner)
+
+    def test_control_authorization_cannot_reuse_readonly_public_key(self):
+        setup.authorize_reader(self.pub1, self.home)
+        keys = self.home / '.ssh/authorized_keys'; before = keys.read_text()
+        with self.assertRaises(ValueError): setup.authorize_control(self.pub1, self.home)
+        self.assertEqual(keys.read_text(), before)
+        setup.authorize_control(self.pub2, self.home)
+        self.assertTrue(keys.read_text().startswith(before)); self.assertIn('sparkmanager-control/current/spark_control.py', keys.read_text())
+        once = keys.read_text(); setup.authorize_control(self.pub2, self.home); self.assertEqual(keys.read_text(), once)
+
+    def test_coordinator_configuration_is_disabled_and_preserves_readonly_identity(self):
+        state = self.home / '.local/state/sparkmanager'; state.mkdir(mode=0o700, parents=True)
+        (state / 'ssh').mkdir(mode=0o700); key = state / 'ssh/readonly_ed25519'; key.write_text('must-stay'); key.chmod(0o600)
+        fleet = {'version': 1, 'local_node': 'head', 'peers': {'worker': {'host': '192.0.2.12', 'user': 'spark', 'port': 22}, 'business': {'host': '192.0.2.13', 'user': 'spark', 'port': 22}}}
+        (state / 'fleet.json').write_text(json.dumps(fleet)); (state / 'fleet.json').chmod(0o600)
+        control = {'version': 1, 'enabled': False, 'generation': 'owner-one', 'roles': {'head': 'head', 'worker': 'worker', 'business': 'business'}}
+        setup.configure_control(control, self.home)
+        self.assertFalse(json.loads((state / 'control.json').read_text())['enabled']); self.assertEqual(key.read_text(), 'must-stay')
+        with self.assertRaises(ValueError): setup.configure_control(dict(control, enabled=True), self.home)
