@@ -65,18 +65,27 @@ public struct SamplingSchedule {
     }
 
     public mutating func finish(_ lease: SamplingLease, succeeded: Bool, now: Double) throws -> Bool {
-        try clock(now)
-        guard now >= lease.startedAt else { throw ValidationError("采样回调的单调时钟回退") }
-        guard active[lease.id] == lease else { return false }
-        active.removeValue(forKey: lease.id)
-        guard var entry = entries[lease.node.id], entry.key == lease.connectionKey, entry.lease == lease.id else { return false }
-        entry.lease = nil
+        guard var entry = try release(lease, now: now) else { return false }
         if succeeded { entry.failures = 0; entry.next = now+10 }
         else {
             entry.failures = min(6, entry.failures+1)
             entry.next = now + [10.0,20,40,80,160,300][entry.failures-1]
         }
         entries[lease.node.id] = entry; return true
+    }
+
+    public mutating func cancel(_ lease: SamplingLease, now: Double) throws -> Bool {
+        guard var entry = try release(lease, now: now) else { return false }
+        entry.next = now; entries[lease.node.id] = entry; return true
+    }
+
+    private mutating func release(_ lease: SamplingLease, now: Double) throws -> Entry? {
+        try clock(now)
+        guard now >= lease.startedAt else { throw ValidationError("采样回调的单调时钟回退") }
+        guard active[lease.id] == lease else { return nil }
+        active.removeValue(forKey: lease.id)
+        guard var entry = entries[lease.node.id], entry.key == lease.connectionKey, entry.lease == lease.id else { return nil }
+        entry.lease = nil; return entry
     }
 
     private func clock(_ now: Double) throws {

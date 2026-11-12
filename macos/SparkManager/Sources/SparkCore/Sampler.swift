@@ -38,40 +38,52 @@ public enum ReadOnlySampler {
         let config = try encoder.encode(ProbeConfig(diskPath: node.diskPath, probes: node.probes))
         let tail = "\nimport base64\nprint(json.dumps(sample(json.loads(base64.b64decode('" + config.base64EncodedString() + "'))),ensure_ascii=False))\n"
         let payload = Data((program + tail).utf8)
-        return try await DeviceSample.decode(SSHTransport.exchange(arguments: arguments, input: payload))
+        let operation = SSHProcessOperation()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let data = try await SSHTransport.exchange(arguments: arguments, input: payload, operation: operation)
+            try Task.checkCancellation()
+            return try DeviceSample.decode(data)
+        } onCancel: { operation.cancel() }
     }
     private struct ProbeConfig: Encodable { let diskPath: String; let probes: [Probe] }
 }
 
 enum SSHTransport {
-    static func exchange(arguments: [String], input payload: Data) async throws -> Data {
+    static func exchange(arguments: [String], input payload: Data, operation: SSHProcessOperation = SSHProcessOperation()) async throws -> Data {
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 do {
-                    let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh"); process.arguments = arguments
-                    let output = Pipe(), errors = Pipe(), input = Pipe()
-                    process.standardOutput = output; process.standardError = errors; process.standardInput = input
-                    let stdout = ProcessOutput(), stderr = ProcessOutput(), readers = DispatchGroup()
-                    try process.run()
-                    readers.enter(); DispatchQueue.global().async { stdout.read(output.fileHandleForReading); readers.leave() }
-                    readers.enter(); DispatchQueue.global().async { stderr.read(errors.fileHandleForReading); readers.leave() }
-                    let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 25, execute: timeout)
-                    var inputError: Error?
-                    do { try SafePipeWriter.write(payload, to: input.fileHandleForWriting) }
-                    catch { inputError = error; if process.isRunning { process.terminate() } }
-                    try? input.fileHandleForWriting.close()
-                    process.waitUntilExit(); timeout.cancel(); readers.wait()
-                    guard process.terminationStatus == 0 else {
-                        let message = String(data: try stderr.result(), encoding: .utf8) ?? ""
-                        if message.contains("Host key verification failed") { throw ValidationError("SSH 主机指纹未信任或有变化，请先核对") }
-                        if message.contains("Permission denied") { throw ValidationError("SSH 认证未通过，请检查用户和密钥授权") }
-                        throw ValidationError("SSH 或远端采样失败，不能据此判断设备关机")
-                    }
-                    if let inputError { throw inputError }
-                    continuation.resume(returning: try stdout.result())
+                    let data = try perform(arguments: arguments, input: payload, operation: operation)
+                    continuation.resume(returning: data)
                 } catch { continuation.resume(throwing: error) }
             }
         }
+    }
+    private static func perform(arguments: [String], input payload: Data, operation: SSHProcessOperation) throws -> Data {
+        let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh"); process.arguments = arguments
+        let output = Pipe(), errors = Pipe(), input = Pipe()
+        process.standardOutput = output; process.standardError = errors; process.standardInput = input
+        let stdout = ProcessOutput(), stderr = ProcessOutput(), readers = DispatchGroup()
+        try SSHProcessPool.shared.launch(process, operation: operation)
+        defer { SSHProcessPool.shared.finished(operation) }
+        readers.enter(); DispatchQueue.global().async { stdout.read(output.fileHandleForReading); readers.leave() }
+        readers.enter(); DispatchQueue.global().async { stderr.read(errors.fileHandleForReading); readers.leave() }
+        let timeout = DispatchWorkItem { operation.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now()+25, execute: timeout)
+        var inputError: Error?
+        do { try SafePipeWriter.write(payload, to: input.fileHandleForWriting) }
+        catch { inputError = error; operation.terminate() }
+        try? input.fileHandleForWriting.close()
+        process.waitUntilExit(); timeout.cancel(); readers.wait()
+        if operation.isCancelled { throw CancellationError() }
+        guard process.terminationStatus == 0 else {
+            let message = String(data: try stderr.result(), encoding: .utf8) ?? ""
+            if message.contains("Host key verification failed") { throw ValidationError("SSH 主机指纹未信任或有变化，请先核对") }
+            if message.contains("Permission denied") { throw ValidationError("SSH 认证未通过，请检查用户和密钥授权") }
+            throw ValidationError("SSH 或远端采样失败，不能据此判断设备关机")
+        }
+        if let inputError { throw inputError }
+        return try stdout.result()
     }
 }
