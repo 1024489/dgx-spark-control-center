@@ -1,5 +1,6 @@
 """模式扩展、修订和变更计划保护的行为合约。"""
 import copy
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,7 @@ from core.modes import ModeStore, plan_mode
 
 
 def catalog():
-    return {'nodes': {'n1': {'online': True, 'memory_gib': 120}, 'n2': {'online': True, 'memory_gib': 120}},
+    return {'nodes': {'n1': {'online': True, 'memory_gib': 120, 'sampled_at': time.time()}, 'n2': {'online': True, 'memory_gib': 120, 'sampled_at': time.time()}},
             'services': {
                 'embed': {'node': 'n1', 'state': 'running', 'memory_gib': 8, 'protected': True, 'depends_on': []},
                 'chat1': {'node': 'n1', 'state': 'running', 'memory_gib': 50, 'depends_on': ['embed']},
@@ -115,3 +116,16 @@ class DependencyBoundaryTests(unittest.TestCase):
         env['services']['chat2']['depends_on'] = ['unregistered-unrelated-service']
         item = mode(); item['scope'] = ['n1']; item['desired'] = {'chat1': 'running'}
         self.assertEqual(plan_mode(item, env)['steps'][0]['service'], 'chat1')
+
+
+class FreshnessTests(unittest.TestCase):
+    def test_stale_or_future_node_sample_is_unknown(self):
+        for offset in [-120, 120]:
+            env = catalog(); env['nodes']['n2']['sampled_at'] = time.time() + offset
+            with self.assertRaisesRegex(ValueError, '采样'):
+                plan_mode(mode(), env)
+
+    def test_missing_sample_time_is_not_live(self):
+        env = catalog(); del env['nodes']['n1']['sampled_at']
+        with self.assertRaisesRegex(ValueError, '采样'):
+            plan_mode(mode(), env)

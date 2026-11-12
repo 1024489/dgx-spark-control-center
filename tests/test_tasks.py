@@ -1,5 +1,6 @@
 """持久任务的受理、互斥与崩溃核对合约。"""
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
 from controller.store import TaskStore
@@ -67,3 +68,11 @@ class TaskTests(unittest.TestCase):
     def test_missing_mode_revision_rejected_before_acceptance(self):
         with self.assertRaisesRegex(ValueError, '修订'):
             self.submit(payload={'mode_id': self.mode['id'], 'revision': 99})
+
+
+    def test_simultaneous_duplicate_acceptance_is_single_task(self):
+        def submit(_): return TaskStore(self.path).submit('admin', 'same', 'apply_mode', {'mode_id': self.mode['id'], 'revision': 1})['id']
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            ids = list(pool.map(submit, range(8)))
+        self.assertEqual(len(set(ids)), 1)
+        self.assertEqual(len(self.store.events(ids[0])), 1)
