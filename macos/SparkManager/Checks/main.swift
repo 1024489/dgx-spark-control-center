@@ -178,6 +178,43 @@ var recipeTaskPayload = acceptedJSON; var recipeTaskResult = recipeTaskPayload["
 recipeTaskResult["action"] = "recipe_save"; recipeTaskPayload["result"] = recipeTaskResult
 let recipeTask: ManagedTask = try RPCCodec.decode(JSONSerialization.data(withJSONObject: recipeTaskPayload), requestID: "r")
 expect(recipeTask.displayName == "保存模型配方", "配方配置任务不误标为运行模式切换")
+let configurationPayload: [String: RPCValue] = ["service_id": .string("chat"), "catalog_revision": .int(4),
+    "source_fingerprint": .string(String(repeating: "a", count: 64)),
+    "document": .object(["name": .string("配方提交"), "description": .string(""), "overrides": .object(["head": .object(["gpu_memory_utilization": .number(1)])])])]
+let operation = try OperationSubmission(action: .recipeSave, payload: configurationPayload, identity: "uid:501", controller: node(), now: Date(timeIntervalSince1970: 101))
+expect(operation.payload["document"] == .object(["name": .string("配方提交"), "description": .string(""), "overrides": .object(["head": .object(["gpu_memory_utilization": .int(1)])])]), "发送和落盘前统一JSON数值表示")
+let unifiedDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("spark-unified-" + UUID().uuidString, isDirectory: true)
+try FileManager.default.createDirectory(at: unifiedDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+defer { try? FileManager.default.removeItem(at: unifiedDirectory) }
+let unifiedJournal = SubmissionJournal(directory: unifiedDirectory)
+try unifiedJournal.saveOperation(operation)
+let unifiedRecovered = try SubmissionJournal(directory: unifiedDirectory).loadPending()
+expect(unifiedRecovered?.key == operation.key && unifiedRecovered?.payload == operation.payload, "重启统一提交记录保留原编号和完整参数")
+rejects("旧模式写入口不能覆盖待确认配方") { try unifiedJournal.save(confirmed) }
+rejects("旧模式读取入口不能把待确认配方当作无记录") { _ = try unifiedJournal.load() }
+rejects("身份变化后不能重发同编号") { try operation.validateForRetry(identity: "uid:502", now: Date(timeIntervalSince1970: 102)) }
+rejects("过期确认只能查询原任务") { try operation.validateForRetry(identity: "uid:501", now: Date(timeIntervalSince1970: 222)) }
+var operationTaskEnvelope = acceptedJSON; var operationTaskResult = operationTaskEnvelope["result"] as! [String: Any]
+operationTaskResult["action"] = "recipe_save"; operationTaskResult["idem_key"] = operation.key
+operationTaskResult["payload"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(RPCValue.object(operation.payload)))
+operationTaskEnvelope["result"] = operationTaskResult
+let operationTask: ManagedTask = try RPCCodec.decode(JSONSerialization.data(withJSONObject: operationTaskEnvelope), requestID: "r")
+try operation.validateAccepted(operationTask, identity: "uid:501")
+expect(operationTask.actor == operation.identity, "统一回执绑定原认证身份")
+rejects("回执身份不匹配不能清除提交") { try operation.validateAccepted(operationTask, identity: "uid:502") }
+let wrongOperation = try OperationSubmission(action: .recipeArchive, payload: ["recipe_id": .string("recipe-one"), "expected_revision": .int(2)], identity: "uid:501", controller: node())
+rejects("其他操作不能清除同一提交槽位") { try unifiedJournal.clearPending(.operation(wrongOperation)) }
+if let unifiedRecovered { try unifiedJournal.clearPending(unifiedRecovered) }
+try unifiedJournal.save(confirmed)
+let legacyPending = try unifiedJournal.loadPending()
+expect(legacyPending?.identity == nil && legacyPending?.key == confirmed.key, "旧格式记录可读取且不编造认证身份")
+rejects("旧格式缺少认证身份时不自动重发") { try legacyPending?.validateForRetry(identity: "uid:501", now: Date(timeIntervalSince1970: 102)) }
+rejects("待确认模式阻止新配方提交") { try unifiedJournal.saveOperation(operation) }
+try unifiedJournal.clear(key: confirmed.key)
+var invalidConfiguration = configurationPayload; invalidConfiguration["path"] = .string("/outside")
+rejects("统一记录不接受任意路径字段") { _ = try OperationSubmission(action: .recipeSave, payload: invalidConfiguration, identity: "uid:501", controller: node()) }
+let authenticatedMode = try OperationSubmission(mode: confirmed, identity: "uid:501")
+expect(authenticatedMode.action == .applyMode && authenticatedMode.payload == confirmed.payload, "模式执行复用统一身份及提交记录")
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
