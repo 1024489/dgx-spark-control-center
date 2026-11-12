@@ -78,17 +78,21 @@ class RegistryStore(Database):
             return json.loads(row['payload'])
 
     def save(self, document, expected_revision):
-        validate_registry(document)
         with self.connect(write=True) as db:
-            latest = db.execute('SELECT COALESCE(MAX(revision),0) FROM registry_revisions').fetchone()[0]
-            if type(expected_revision) is not int or latest != expected_revision:
-                raise ValueError('登记目录修订冲突')
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone():
-                if db.execute("SELECT 1 FROM tasks WHERE status NOT IN ('succeeded','failed','cancelled','rolled_back') LIMIT 1").fetchone():
-                    raise ValueError('存在待执行或待核查任务，不能更改登记目录')
-            payload = dict(document, revision=latest + 1)
-            db.execute('INSERT INTO registry_revisions VALUES (?,?)', (latest + 1, canonical(payload)))
-            return payload
+            return self._save(db, document, expected_revision)
+
+    @staticmethod
+    def _save(db, document, expected_revision):
+        validate_registry(document)
+        latest = db.execute('SELECT COALESCE(MAX(revision),0) FROM registry_revisions').fetchone()[0]
+        if type(expected_revision) is not int or latest != expected_revision:
+            raise ValueError('登记目录修订冲突')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone():
+            if db.execute("SELECT 1 FROM tasks WHERE status NOT IN ('succeeded','failed','cancelled','rolled_back') LIMIT 1").fetchone():
+                raise ValueError('存在待执行或待核查任务，不能更改登记目录')
+        payload = dict(document, revision=latest + 1)
+        db.execute('INSERT INTO registry_revisions VALUES (?,?)', (latest + 1, canonical(payload)))
+        return payload
 
 
 def build_catalog(registry, observed):

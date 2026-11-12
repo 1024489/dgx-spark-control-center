@@ -2,6 +2,7 @@
 import platform
 import json
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from core.registry import RegistryStore, build_catalog
 from core.database import canonical
 from core.model_sources import digest, resolve_model_source
 from .store import TaskStore
+from .configuration_tasks import ACTIONS as CONFIGURATION_ACTIONS, ConfigurationStore, check_payload as configuration_payload
 from .fleet import FleetReader
 from .recipes import RecipeStore
 from .file_checks import FileCheckStore, ModelFileChecks, check_payload
@@ -61,6 +63,7 @@ class RPCService:
         self.tasks = TaskStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
+        self.configurations = ConfigurationStore(root / 'control.sqlite')
         self.recipes = RecipeStore(root / 'control.sqlite')
         self.file_check_store = FileCheckStore(root / 'control.sqlite')
         self.assessment_store = AssessmentStore(root / 'control.sqlite')
@@ -158,7 +161,7 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '观察身份或只读服务禁止写操作')
             if method.startswith(('modes.', 'registry.')) and method in self.WRITES and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '模式或登记配置变更需要管理员权限')
-            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in (*self.RECIPE_ACTIONS, 'verify_model_files', 'assess_recipe', 'verify_recipe_runtime','verify_recipe_model') and principal.role != 'admin':
+            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in (*self.RECIPE_ACTIONS, *CONFIGURATION_ACTIONS, 'verify_model_files', 'assess_recipe', 'verify_recipe_runtime','verify_recipe_model') and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '配方配置及完整文件读取需要管理员权限')
             if method in ('recipes.runtime.recover','recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw') and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
@@ -199,6 +202,7 @@ class RPCService:
                     'model_verifications':True,'verify_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'model_recovery_requests':True,'recover_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
+                    'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
                     'usage_query': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
@@ -276,7 +280,8 @@ class RPCService:
             return self.recipes.diff_recipe(text(p['recipe_id'], '配方 ID', 128), positive(p['before_revision'], '修订'), positive(p['after_revision'], '修订'))
         if method == 'registry.save':
             fields(p, ('document', 'expected_revision'))
-            return self.registry.save(p['document'], p['expected_revision'])
+            task = self.configurations.perform(principal.identity, uuid.uuid4().hex, 'registry_save', p)
+            return self.tasks.checkpoints(task['id'])['configuration']['after']
         if method == 'modes.list':
             fields(p)
             return self.modes.list()
@@ -288,30 +293,24 @@ class RPCService:
                         catalog_revision=document.get('catalog_revision'), control_generation=self.control_generation if self.execute_modes else None,
                         checked_at=time.time())
         if method == 'modes.save':
-            fields(p, ('document',), ('mode_id', 'expected_revision', 'catalog_revision'))
-            if 'mode_id' in p:
-                text(p['mode_id'], '模式 ID'); positive(p.get('expected_revision'), '修订')
-            registry = self.registry.get()
-            revision = p.get('catalog_revision')
-            if registry is not None:
-                if positive(revision, '登记目录修订') != registry['revision']:
-                    raise ValueError('登记目录已变化，请刷新目录后再保存模式修订')
-            elif revision is not None:
-                raise ValueError('登记目录尚未配置')
-            return self.modes.save(p['document'], p.get('mode_id'), p.get('expected_revision'), catalog_revision=revision)
+            task = self.configurations.perform(principal.identity, uuid.uuid4().hex, 'mode_save', p)
+            return self.tasks.checkpoints(task['id'])['configuration']['after']
         if method == 'modes.clone':
-            fields(p, ('mode_id', 'revision', 'name'))
-            return self.modes.clone(text(p['mode_id'], '模式 ID'), positive(p['revision'], '修订'), text(p['name'], '名称', 80))
+            task = self.configurations.perform(principal.identity, uuid.uuid4().hex, 'mode_clone', p)
+            return self.tasks.checkpoints(task['id'])['configuration']['after']
         if method in ('modes.archive', 'modes.delete'):
             fields(p, ('mode_id',))
-            action = self.modes.archive if method == 'modes.archive' else self.modes.delete
-            action(text(p['mode_id'], '模式 ID'))
+            mode_id = text(p['mode_id'], '模式 ID')
+            payload = {'mode_id': mode_id, 'expected_revision': self.configurations.current_revision(mode_id)}
+            self.configurations.perform(principal.identity, uuid.uuid4().hex, 'mode_archive' if method.endswith('.archive') else 'mode_delete', payload)
             return {'saved': True}
         if method == 'tasks.submit':
             fields(p, ('key', 'action', 'payload'))
             action = p['action']
             if action == 'inspect':
                 fields(p['payload'])
+            elif action in CONFIGURATION_ACTIONS:
+                configuration_payload(action, p['payload'])
             elif action in self.RECIPE_ACTIONS:
                 self.recipe_payload(action, p['payload'])
             elif action == 'verify_model_files':
@@ -332,6 +331,8 @@ class RPCService:
             if prior is not None:
                 if prior['action'] != action or canonical(prior['payload']) != canonical(p['payload']): raise ValueError('幂等键已被不同请求使用')
                 return prior
+            if action in CONFIGURATION_ACTIONS:
+                return self.configurations.perform(principal.identity, key, action, p['payload'])
             if action in self.RECIPE_ACTIONS:
                 args = (principal.identity, key, p['payload'])
                 if action == 'recipe_save':
@@ -362,6 +363,9 @@ class RPCService:
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
             fields(p, ('key', 'action', 'payload'))
+            if p['action'] in CONFIGURATION_ACTIONS:
+                configuration_payload(p['action'], p['payload'])
+                return self.tasks.withdraw(principal.identity, text(p['key'], '幂等键'), p['action'], p['payload'])
             if p['action']=='verify_recipe_model':
                 model_payload(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p['action'] == 'verify_recipe_runtime':
