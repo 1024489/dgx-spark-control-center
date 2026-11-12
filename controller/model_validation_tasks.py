@@ -119,6 +119,7 @@ class ModelValidationStore(RuntimeStore):
         with self.connect(write=True) as db:
             task=db.execute('SELECT action,status,payload FROM tasks WHERE id=?',(task_id,)).fetchone()
             if task is None or task['action']!='verify_recipe_model' or task['status'] not in ('checking','waiting_drain','running','verifying','needs_attention') or phase=='probe' and task['status']!='running':raise ValueError('模型任务不在可写入意图阶段')
+            if phase=='probe' and db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone():raise ValueError('原GPU意图受理前已取消，未提交模型加载')
             plan=json.loads(db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='model-plan'",(task_id,)).fetchone()[0]);self.validate_model_plan(db,json.loads(task['payload']),plan,fresh=phase=='probe')
             resources={'entry:managed','node:'+plan['node_id'],'source:'+plan['source_id']}
             actual={row[0] for row in db.execute('SELECT resource FROM resource_locks WHERE task_id=?',(task_id,))}
