@@ -103,6 +103,7 @@ class RuntimeStore(AssessmentStore):
     def submit_runtime(self,actor,key,payload,plan):
         text(actor,200); text(key,200); check_payload(payload); encoded=canonical(payload)
         with self.connect(write=True) as db:
+            self.reject_recovery_key(db,actor,key)
             prior=db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone()
             if prior is not None:
                 if prior['action']!='verify_recipe_runtime' or prior['payload']!=encoded: raise ValueError('幂等键已被不同请求使用')
@@ -185,6 +186,7 @@ class RuntimeStore(AssessmentStore):
     def request_recovery(self,task_id,actor,key,generation):
         self.recovery_payload(task_id,actor,key,generation)
         with self.connect(write=True) as db:
+            self._reject_task_key(db,actor,key)
             prior=db.execute('SELECT * FROM runtime_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone()
             if prior is not None:
                 if prior['task_id']!=task_id or prior['generation']!=generation: raise ValueError('恢复编号已被不同请求使用')
@@ -205,7 +207,12 @@ class RuntimeStore(AssessmentStore):
         return {'task_id':task_id,'control_generation':generation}
 
     @staticmethod
+    def _reject_task_key(db,actor,key):
+        if db.execute('SELECT 1 FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone(): raise ValueError('恢复编号已被普通任务使用')
+
+    @staticmethod
     def _recovery_lookup(db,task_id,actor,key,generation,payload):
+        RuntimeStore._reject_task_key(db,actor,key)
         prior=db.execute('SELECT * FROM runtime_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone()
         if prior is not None:
             if prior['task_id']!=task_id or prior['generation']!=generation: raise ValueError('恢复编号已被不同请求使用')

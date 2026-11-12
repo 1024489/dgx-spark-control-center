@@ -39,11 +39,18 @@ class TaskStore(Database):
         seq = db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM task_events WHERE task_id=?', (task_id,)).fetchone()[0]
         db.execute('INSERT INTO task_events VALUES (?,?,?,?,?)', (task_id, seq, status, message, time.time()))
 
+    @staticmethod
+    def reject_recovery_key(db, actor, key):
+        # 早期独立TaskStore尚未创建运行时表；正式任务写入与恢复共享编号空间。
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_recovery_requests'").fetchone() and db.execute('SELECT 1 FROM runtime_recovery_requests WHERE actor=? AND request_key=?', (actor, key)).fetchone():
+            raise ValueError('幂等键已被原隔离恢复请求使用')
+
     def submit(self, actor, key, action, payload):
         if not all(isinstance(v, str) and 0 < len(v) <= 200 for v in (actor, key, action)):
             raise ValueError('任务身份、幂等键或动作无效')
         encoded = canonical(payload)
         with self.connect(write=True) as db:
+            self.reject_recovery_key(db, actor, key)
             prior = db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?', (actor, key)).fetchone()
             if prior:
                 if prior['action'] != action or prior['payload'] != encoded:
@@ -88,6 +95,7 @@ class TaskStore(Database):
             raise ValueError('请求身份、幂等键或动作无效')
         encoded = canonical(payload)
         with self.connect(write=True) as db:
+            self.reject_recovery_key(db, actor, key)
             task = db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?', (actor, key)).fetchone()
             if task is not None:
                 if task['action'] != action or task['payload'] != encoded: raise ValueError('幂等键已被不同请求使用')

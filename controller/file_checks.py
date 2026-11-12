@@ -83,6 +83,7 @@ class FileCheckStore(TaskStore):
     def submit_check(self, actor, key, payload, plan):
         text(actor, 200); text(key, 200); check_payload(payload); encoded = canonical(payload)
         with self.connect(write=True) as db:
+            self.reject_recovery_key(db, actor, key)
             prior = db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?', (actor, key)).fetchone()
             if prior is not None:
                 if prior['action'] != 'verify_model_files' or prior['payload'] != encoded: raise ValueError('幂等键已被不同请求使用')
