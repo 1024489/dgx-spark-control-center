@@ -17,6 +17,7 @@ from pathlib import Path
 from core.usage import UsageSelection, project_record, text
 
 COLUMNS = ('id','timestamp_ms','kind','route','caller_id','model','outcome','status','duration_ms','input_tokens','output_tokens','total_tokens')
+LIMIT = 100000
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -93,9 +94,9 @@ def collect_legacy(policy,selection):
         db=sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1); db.row_factory=sqlite3.Row
         db.execute('PRAGMA query_only=ON'); deadline=time.monotonic()+5
         db.set_progress_handler(lambda:int(time.monotonic()>deadline),10000)
-        values=db.execute('SELECT '+','.join(COLUMNS)+' FROM requests WHERE timestamp_ms>=? AND timestamp_ms<? LIMIT ?', (first,min(last,now+1),100001)).fetchall()
-        if len(values)>100000: errors.append('所选区间超过十万条查询上限，结果不完整')
-        records={row['id']:dict(row) for row in values[:100000]}
+        values=db.execute('SELECT '+','.join(COLUMNS)+' FROM requests WHERE timestamp_ms>=? AND timestamp_ms<? LIMIT ?', (first,min(last,now+1),LIMIT+1)).fetchall()
+        if len(values)>LIMIT: errors.append('所选区间超过十万条查询上限，结果不完整')
+        records={row['id']:dict(row) for row in values[:LIMIT]}
     except (OSError,ValueError,sqlite3.Error): errors.append('Token请求元数据不可读，无法确认完整统计')
     try:
         for route,container in reader.AUDITS.items():
@@ -104,7 +105,7 @@ def collect_legacy(policy,selection):
                 count=0
                 for value in reader.logs(container,max(first,coverage),min(last,now+1)):
                     count+=1
-                    if count>100000 or len(records)>=100000: raise ValueError('入口日志超过查询上限')
+                    if count>LIMIT or len(records)>=LIMIT: raise ValueError('入口日志超过查询上限')
                     record=reader.audit_record(value,route)
                     if not record or record['id'] in records: continue
                     stored=None
