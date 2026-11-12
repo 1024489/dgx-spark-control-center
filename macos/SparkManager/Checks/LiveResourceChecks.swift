@@ -99,10 +99,11 @@ func reopenResourceChecks(configurationURL: URL, receiptURL: URL) throws {
     }
     let directory = configurationURL.deletingLastPathComponent().appendingPathComponent("resource-cache")
     guard FileManager.default.fileExists(atPath: directory.appendingPathComponent("resource-history.sqlite").path) else { throw ValidationError("原资源缓存不存在，不创建替代缓存") }
-    let store = try ResourceHistoryStore(directory: directory)
+    let store = try ResourceHistoryStore.openReadOnly(directory: directory)
     for expected in receipt.nodes {
         guard let node = config.nodes.first(where: { $0.id == expected.nodeId }), try ResourcePoint.connectionKey(node) == expected.connectionKey,
               expected.points.count == 2, expected.raw.count == 2,
+              expected.points.allSatisfy({ $0.receivedAt.isFinite && (0..<253_402_300_800).contains($0.receivedAt) }),
               expected.points[1].receivedAt > expected.points[0].receivedAt,
               Int64(expected.points[0].receivedAt/10) != Int64(expected.points[1].receivedAt/10),
               zip(expected.points,expected.raw).allSatisfy({ point, raw in
@@ -113,5 +114,5 @@ func reopenResourceChecks(configurationURL: URL, receiptURL: URL) throws {
         guard expected.points.allSatisfy(points.contains) else { throw ValidationError("独立进程未能读取全部原资源观察点") }
     }
     guard try Data(contentsOf: configurationURL) == original else { throw ValidationError("资源回读期间正式连接变化") }
-    print("独立原生进程回读通过：\(receipt.nodes.count)个原登记目标、\(receipt.nodes.count*2)个原观察点；本进程未发起SSH采样或模型请求。")
+    print("原资源记录核对通过：\(receipt.nodes.count)个原登记目标、\(receipt.nodes.count*2)个原观察点；本调用未发起SSH采样或模型请求。")
 }

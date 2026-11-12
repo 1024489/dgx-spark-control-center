@@ -6,10 +6,14 @@ public final class ResourceHistoryStore: @unchecked Sendable {
     public let databaseURL: URL
     private var database: OpaquePointer?
     private let lock = NSLock()
+    private let readOnly: Bool
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    public init(directory: URL) throws {
-        if !FileManager.default.fileExists(atPath: directory.path) {
+    public convenience init(directory: URL) throws { try self.init(directory: directory, readOnly: false) }
+    public static func openReadOnly(directory: URL) throws -> ResourceHistoryStore { try ResourceHistoryStore(directory: directory, readOnly: true) }
+    private init(directory: URL, readOnly: Bool) throws {
+        self.readOnly = readOnly
+        if !readOnly, !FileManager.default.fileExists(atPath: directory.path) {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         var info = stat()
@@ -19,28 +23,34 @@ public final class ResourceHistoryStore: @unchecked Sendable {
         guard let canonical = realpath(directory.path, nil) else { throw ValidationError("资源历史目录无法定位") }
         defer { free(canonical) }
         databaseURL = URL(fileURLWithPath: String(cString: canonical)).appendingPathComponent("resource-history.sqlite")
-        let descriptor = open(databaseURL.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        let descriptor = open(databaseURL.path, (readOnly ? O_RDONLY : O_CREAT | O_RDWR) | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { throw ValidationError("资源历史缓存文件无法安全打开") }
         let valid = fstat(descriptor, &info) == 0 && info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) && info.st_uid == geteuid() && info.st_mode & 0o777 == 0o600 && info.st_nlink == 1
         close(descriptor)
         guard valid else { throw ValidationError("资源历史缓存身份或权限无效") }
-        let opened = sqlite3_open_v2(databaseURL.path, &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil)
+        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        let opened = sqlite3_open_v2(databaseURL.path, &database, access | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil)
         guard opened == SQLITE_OK else { sqlite3_close(database); database = nil; throw failure(opened) }
         do {
             try checked(sqlite3_busy_timeout(database, 2_000))
-            try execute("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")
-            try transaction {
-                let version = try integer("PRAGMA user_version")
-                if version == 0 {
-                    guard try integer("SELECT COUNT(*) FROM sqlite_master WHERE type='table'") == 0 else { throw ValidationError("资源历史缓存版本未知，保留原文件") }
-                    try execute("CREATE TABLE points(connection TEXT NOT NULL,slot INTEGER NOT NULL,received REAL NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(connection,slot)); CREATE INDEX points_received ON points(received); PRAGMA user_version=1;")
-                } else if version != 1 { throw ValidationError("资源历史缓存版本不支持，保留原文件") }
+            if readOnly {
+                guard try integer("PRAGMA user_version") == 1 else { throw ValidationError("原资源历史缓存版本不支持，不改写原文件") }
+            } else {
+                try execute("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")
+                try transaction {
+                    let version = try integer("PRAGMA user_version")
+                    if version == 0 {
+                        guard try integer("SELECT COUNT(*) FROM sqlite_master WHERE type='table'") == 0 else { throw ValidationError("资源历史缓存版本未知，保留原文件") }
+                        try execute("CREATE TABLE points(connection TEXT NOT NULL,slot INTEGER NOT NULL,received REAL NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(connection,slot)); CREATE INDEX points_received ON points(received); PRAGMA user_version=1;")
+                    } else if version != 1 { throw ValidationError("资源历史缓存版本不支持，保留原文件") }
+                }
             }
         } catch { sqlite3_close(database); database = nil; throw error }
     }
     deinit { sqlite3_close(database) }
 
     public func append(_ point: ResourcePoint, now: Double) throws {
+        guard !readOnly else { throw ValidationError("原资源历史缓存以只读方式打开，不能追加") }
         try point.validate()
         guard ResourcePoint.validTime(now), point.receivedAt <= now+5, point.receivedAt >= now-86_400 else { throw ValidationError("资源历史观察已过期或时间超前") }
         let data = try JSONEncoder().encode(point)
