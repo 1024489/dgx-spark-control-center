@@ -40,6 +40,13 @@ expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "a", time: 110, to
 expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "b", time: 110, total: 1200, idle: 600)) == nil, "重启丢弃差分")
 expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "a", time: 200, total: 1200, idle: 600)) == nil, "过期丢弃差分")
 expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "a", time: 110, total: 900, idle: 600)) == nil, "计数回退")
+let closedPipe = Pipe()
+try closedPipe.fileHandleForReading.close()
+rejects("断管写入应抛错而不终止应用") { try SafePipeWriter.write(Data(repeating: 65, count: 8192), to: closedPipe.fileHandleForWriting) }
+try closedPipe.fileHandleForWriting.close()
+var changed = node(); changed.host = "192.0.2.99"
+expect(ConnectionConfig(nodes: [changed]).unchangedNodeIDs(comparedTo: ConnectionConfig(nodes: [node()])).isEmpty, "同 ID 更换主机必须清空读数")
+expect(ConnectionConfig(nodes: [node()]).unchangedNodeIDs(comparedTo: ConnectionConfig(nodes: [node()])) == ["head"], "未变连接保留读数")
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
