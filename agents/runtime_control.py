@@ -85,14 +85,15 @@ def run(node, params, *, recover=False):
         elif recover: raise ValueError('原隔离节点意图不存在，未创建容器')
         api = _DockerAPI()
         guard(node, params, api)
+        probe = RuntimeImageProbe(node.state_dir/'runtime', images=[params['source']['image_id']],
+                                  guard=lambda: guard(node, params, api), api=api, boot_reader=read_boot_id)
         if row is None:
+            if probe.record_exists(action_id): raise ValueError('存在孤立隔离驱动记录，不能重建节点意图或重新绑定任务')
             memory = available_memory()
             if type(memory) is not int or memory < 8*1024**3: raise ValueError('隔离导入至少需要8GiB可用内存，包括4GiB保留量')
             with store.connect(write=True) as db:
                 db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)', (action_id, encoded, 'running'))
         try:
-            probe = RuntimeImageProbe(node.state_dir/'runtime', images=[params['source']['image_id']],
-                                      guard=lambda: guard(node, params, api), api=api, boot_reader=read_boot_id)
             method = probe.recover if recover else probe.run
             value = method(action_id, params['source']['image_id'], params['expected_boot'])
             if value.get('action_id') != action_id or value.get('image_id') != params['source']['image_id'] or value.get('boot_id') != params['expected_boot'] or value.get('origin') != 'isolated_image_imports' or value.get('model_loaded') is not False or value.get('deployment_verified') is not False or value.get('deployable') is not False:

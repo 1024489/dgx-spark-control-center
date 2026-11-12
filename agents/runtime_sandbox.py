@@ -186,6 +186,11 @@ class RuntimeImageProbe:
     def run(self, action_id, image_id, expected_boot):
         return self._run(action_id, image_id, expected_boot, recover_only=False)
 
+    def record_exists(self, action_id):
+        if not _matches(r'[0-9a-f]{32}', action_id): raise ValueError('隔离动作编号无效')
+        with self._locked() as store, store.connect() as db:
+            return db.execute('SELECT 1 FROM runtime_probes WHERE action_id=?', (action_id,)).fetchone() is not None
+
     def recover(self, action_id, image_id, expected_boot):
         return self._run(action_id, image_id, expected_boot, recover_only=True)
 
