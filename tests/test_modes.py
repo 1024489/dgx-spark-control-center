@@ -98,3 +98,20 @@ class ModeTests(unittest.TestCase):
     def test_dependency_cycle_rejected(self):
         env = catalog(); env['services']['embed']['depends_on'] = ['chat1']
         with self.assertRaisesRegex(ValueError, '循环'): plan_mode(mode(), env)
+
+
+class DependencyBoundaryTests(unittest.TestCase):
+    def test_offline_dependency_outside_scope_blocks_start(self):
+        env = catalog()
+        env['services']['chat1']['state'] = 'stopped'
+        env['services']['embed']['node'] = 'n2'
+        env['nodes']['n2']['online'] = False
+        item = mode(); item['scope'] = ['n1']; item['desired'] = {'chat1': 'running'}
+        with self.assertRaisesRegex(ValueError, '离线'):
+            plan_mode(item, env)
+
+    def test_unrelated_broken_dependency_does_not_block_independent_mode(self):
+        env = catalog(); env['services']['chat1']['state'] = 'stopped'
+        env['services']['chat2']['depends_on'] = ['unregistered-unrelated-service']
+        item = mode(); item['scope'] = ['n1']; item['desired'] = {'chat1': 'running'}
+        self.assertEqual(plan_mode(item, env)['steps'][0]['service'], 'chat1')

@@ -3,15 +3,18 @@ import tempfile
 import unittest
 from pathlib import Path
 from controller.store import TaskStore
+from core.modes import ModeStore
+from test_modes import mode
 
 
 class TaskTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / 'control.sqlite'; self.store = TaskStore(self.path)
+        self.modes = ModeStore(self.path); self.mode = self.modes.save(mode())
 
     def submit(self, key='request-1', actor='admin', payload=None):
-        return self.store.submit(actor, key, 'apply_mode', payload or {'mode_id': 'm1', 'revision': 1})
+        return self.store.submit(actor, key, 'apply_mode', payload or {'mode_id': self.mode['id'], 'revision': 1})
 
     def test_idempotency_and_actor_isolation(self):
         task = self.submit()
@@ -54,3 +57,13 @@ class TaskTests(unittest.TestCase):
         task = self.submit(); self.store.claim(task['id'], ['node:n1'])
         for state in ['running', 'verifying', 'succeeded']: self.store.transition(task['id'], state, state)
         self.assertEqual([e['seq'] for e in self.store.events(task['id'])], [1, 2, 3, 4, 5])
+
+
+    def test_accepted_task_atomically_pins_mode_revision(self):
+        self.submit()
+        with self.assertRaisesRegex(ValueError, '引用'):
+            self.modes.delete(self.mode['id'])
+
+    def test_missing_mode_revision_rejected_before_acceptance(self):
+        with self.assertRaisesRegex(ValueError, '修订'):
+            self.submit(payload={'mode_id': self.mode['id'], 'revision': 99})
