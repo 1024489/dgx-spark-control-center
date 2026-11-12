@@ -25,6 +25,8 @@ func checkRecipeBackendContracts(recipe: ModelRecipe) throws {
     rejects("统一主记录拒绝任意执行后端") { _ = try OperationSubmission(action: .recipeSave, payload: badPayload, identity: "uid:501", controller: node()) }
     let cleared = try RecipeDraft.editorOverrides(source: recipe.source, original: original, contexts: [:], fractions: [:], backend: "")
     expect(cleared.isEmpty, "明确选择沿用来源可清除目标后端覆盖")
+    let emptyOldNode = try RecipeDraft.editorOverrides(source: recipe.source, original: [:], contexts: ["removed": "  "], fractions: ["removed": ""], backend: "")
+    expect(emptyOldNode.isEmpty, "来源刷新后已移除节点的空输入不阻止保存")
     rejects("未知原参数不能被旧表单静默丢弃") { _ = try RecipeDraft.editorBackend(original: [nodeID: ["future_parameter": .int(1)]], source: recipe.source) }
     rejects("非字符串后端不能在编辑时消失") { _ = try RecipeDraft.editorBackend(original: [nodeID: ["distributed_executor_backend": .int(1)]], source: recipe.source) }
     rejects("未知后端不构造提交参数") { _ = try RecipeDraft.editorOverrides(source: recipe.source, original: [:], contexts: [:], fractions: [:], backend: "shell") }
