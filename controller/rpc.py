@@ -1,6 +1,7 @@
 """版本化固定 RPC；身份由本机套接字的内核凭据决定。"""
 import platform
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,6 +57,8 @@ class RPCService:
         self.inspector = inspector or inspect_local
         self.read_only = read_only
         self.mode_adapter_factory = mode_adapter_factory
+        self.control_generation = None
+        self.control_message = '模式控制尚未接管'
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
@@ -68,7 +71,8 @@ class RPCService:
 
     @property
     def execute_modes(self):
-        return callable(self.mode_adapter_factory) and not self.read_only
+        factory = self.mode_adapter_factory
+        return callable(factory) and not self.read_only and (not hasattr(factory, 'ready') or factory.ready())
 
     def handle(self, request, principal):
         request_id = request.get('id') if isinstance(request, dict) else None
@@ -110,6 +114,7 @@ class RPCService:
             return {'protocol_version': 1, 'server_version': self.server_version, 'identity': principal.identity,
                     'role': principal.role, 'author_modes': principal.role == 'admin' and not self.read_only,
                     'execute_modes': self.execute_modes and principal.role in ('admin', 'operator'),
+                    'control_generation': self.control_generation if self.execute_modes else None, 'control_message': self.control_message,
                     'inspect': principal.role != 'viewer' and not self.read_only,
                     'registered_catalog': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
@@ -128,7 +133,10 @@ class RPCService:
         if method in ('modes.get', 'modes.preflight'):
             fields(p, ('mode_id', 'revision'))
             document = self.modes.get(text(p['mode_id'], '模式 ID'), positive(p['revision'], '修订'))
-            return document if method == 'modes.get' else plan_mode(document, self.snapshot())
+            if method == 'modes.get': return document
+            return dict(plan_mode(document, self.snapshot()), mode_id=document['id'], mode_revision=document['revision'],
+                        catalog_revision=document.get('catalog_revision'), control_generation=self.control_generation if self.execute_modes else None,
+                        checked_at=time.time())
         if method == 'modes.save':
             fields(p, ('document',), ('mode_id', 'expected_revision', 'catalog_revision'))
             if 'mode_id' in p:
@@ -157,8 +165,12 @@ class RPCService:
             elif action == 'apply_mode':
                 if not self.execute_modes:
                     raise NotImplementedError()
-                fields(p['payload'], ('mode_id', 'revision'))
+                fields(p['payload'], ('mode_id', 'revision'), ('control_generation',))
                 text(p['payload']['mode_id'], '模式 ID'); positive(p['payload']['revision'], '修订')
+                if self.control_generation is not None:
+                    if p['payload'].get('control_generation') != self.control_generation: raise ValueError('提交时控制权版本已变化，请重新检查并确认')
+                    document = self.modes.get(p['payload']['mode_id'], p['payload']['revision'])
+                    plan_mode(document, self.snapshot())
             else:
                 raise ValueError('不支持的任务类型')
             return self.tasks.submit(principal.identity, text(p['key'], '幂等键'), action, p['payload'])

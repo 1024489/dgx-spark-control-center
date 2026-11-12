@@ -111,6 +111,13 @@ class TaskStore(Database):
             if status in TERMINAL:
                 db.execute('DELETE FROM resource_locks WHERE task_id=?', (task_id,))
 
+    def progress(self, task_id, message):
+        with self.connect(write=True) as db:
+            row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None or row['status'] not in ('checking', 'waiting_drain', 'running', 'verifying', 'rolling_back'):
+                raise ValueError('任务不在可记录执行进度的阶段')
+            self._event(db, task_id, row['status'], message)
+
     def reconcile_interrupted(self):
         with self.connect(write=True) as db:
             rows = db.execute("SELECT id,action FROM tasks WHERE status IN ('checking','waiting_drain','running','verifying','rolling_back') OR (action='inspect' AND status='needs_attention')").fetchall()

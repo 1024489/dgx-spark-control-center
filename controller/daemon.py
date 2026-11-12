@@ -17,6 +17,7 @@ from pathlib import Path
 from core.database import canonical
 from .executor import ModeExecutor
 from .rpc import Principal, RPCService
+from .runtime import configure_execution
 
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -192,13 +193,14 @@ def main():
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     service = RPCService(args.data_dir, read_only=args.read_only)
+    configure_execution(service, args.data_dir)
     server = ControllerServer(args.data_dir, service)
     stopped = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopped.set())
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    print('Spark 管理服务已启动；生产模式执行未接管', flush=True)
+    print('Spark 管理服务已启动；' + service.control_message, flush=True)
     try:
         stopped.wait()
     finally:
