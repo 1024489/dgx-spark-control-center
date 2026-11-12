@@ -257,7 +257,7 @@ def collect(asset, runner=run_query, archive_reader=read_archive, clock=time.mon
             for package, suffix in (('torch', 'torch/version.py'), ('transformers', 'transformers/__init__.py'), ('ray', 'ray/_version.py')):
                 raw = archive_reader(container, root+'/'+suffix, deadline=deadline, clock=clock)
                 if raw is not None: components[package] = dict(status='read', path=root+'/'+suffix, sha256=hashlib.sha256(raw).hexdigest(), **version_literals(raw))
-    except (OSError, ValueError, SyntaxError, UnicodeError, http.client.HTTPException):
+    except (OSError, ValueError, SyntaxError, UnicodeError, RecursionError, http.client.HTTPException):
         components['read_error'] = {'status': 'unavailable', 'reason': 'runtime_metadata_not_confirmed'}
     for package in ('vllm', 'torch', 'transformers', 'ray'):
         components.setdefault(package, {'status': 'unavailable', 'reason': 'fixed_runtime_file_not_found'})
