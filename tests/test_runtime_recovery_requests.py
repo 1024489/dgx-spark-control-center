@@ -90,6 +90,42 @@ class RuntimeRecoveryRequestTests(unittest.TestCase):
         result = self.call('tasks.submit', {'key': self.params['key'], 'action': 'inspect', 'payload': {}})
         self.assertEqual(result['error']['code'], 'invalid_request')
 
+    def test_existing_normal_task_key_cannot_be_reused_for_recovery_or_its_withdrawal(self):
+        self.store.submit(self.admin.identity, self.params['key'], 'inspect', {})
+        for method in ('recipes.runtime.recovery.find', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw'):
+            with self.subTest(method=method):
+                response = self.call(method, self.params)
+                self.assertFalse(response['ok'], response)
+                self.assertEqual(response['error']['code'], 'invalid_request')
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM runtime_recovery_requests').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM submission_withdrawals').fetchone()[0], 0)
+
+    def test_accepted_recovery_key_blocks_all_normal_task_writers(self):
+        actor, key = self.admin.identity, self.params['key']
+        file_plan = self.service.file_checks.preview(self.recipe['id'], 1)
+        assessment_plan = self.service.recipe_assessments.preview(self.recipe['id'], 1, self.baseline_id)
+        runtime_plan = self.plan()
+        actions = [
+            lambda: self.store.submit(actor, key, 'inspect', {}),
+            lambda: self.store.withdraw(actor, key, 'inspect', {}),
+            lambda: self.service.recipes.clone_recipe(actor, key, {'recipe_id': self.recipe['id'], 'revision': 1, 'name': '不能产生的副本'}),
+            lambda: self.service.file_check_store.submit_check(actor, key, {field: file_plan[field] for field in ('recipe_id', 'revision', 'plan_sha256')}, file_plan),
+            lambda: self.service.assessment_store.submit_assessment(actor, key, {field: assessment_plan[field] for field in ('recipe_id', 'revision', 'baseline_task_id', 'plan_sha256')}, assessment_plan),
+            lambda: self.store.submit_runtime(actor, key, {field: runtime_plan[field] for field in ('recipe_id', 'revision', 'assessment_task_id', 'control_generation', 'plan_sha256')}, runtime_plan),
+        ]
+        for index, action in enumerate(actions):
+            key = 'occupied-recovery-' + str(index)
+            self.store.request_recovery(self.task['id'], actor, key, 'owner-one')
+            # 已结束但未确认的恢复尝试仍占用原编号，不释放原任务锁。
+            with self.store.connect(write=True) as db:
+                db.execute("UPDATE runtime_recovery_requests SET status='completed' WHERE actor=? AND request_key=?", (actor, key))
+            with self.subTest(writer=index), self.assertRaisesRegex(ValueError, '编号|幂等键'):
+                action()
+            with self.subTest(writer_state=index), self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM tasks WHERE actor=? AND idem_key=?', (actor, key)).fetchone()[0], 0)
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM submission_withdrawals WHERE actor=? AND idem_key=?', (actor, key)).fetchone()[0], 0)
+
 
 if __name__ == '__main__':
     unittest.main()
