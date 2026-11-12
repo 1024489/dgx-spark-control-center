@@ -12,6 +12,7 @@ func checkRecipeBackendContracts(recipe: ModelRecipe) throws {
     expect(payload["expected_revision"] == .int(recipe.revision), "原生后端编辑仍绑定原配方修订")
     let operation = try OperationSubmission(action: .recipeSave, payload: payload, identity: "uid:501", controller: node())
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("spark-backend-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: directory) }
     let journal = SubmissionJournal(directory: directory)
     try journal.saveOperation(operation)
