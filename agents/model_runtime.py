@@ -157,12 +157,14 @@ def version_literals(raw):
         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             bind(item.name)
             expressions = list(item.decorator_list)
+            for child in ast.walk(item):
+                if isinstance(child, ast.Global):
+                    for name in child.names:
+                        if name in writes: writes[name] += 2
+                elif isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id in ('exec', 'eval', 'globals', 'locals', 'vars'):
+                    unsafe = True
             if isinstance(item, ast.ClassDef):
                 expressions += list(item.bases) + [keyword.value for keyword in item.keywords]
-                for child in ast.walk(item):
-                    if isinstance(child, ast.Global):
-                        for name in child.names:
-                            if name in writes: writes[name] += 2
             else:
                 expressions += list(item.args.defaults) + list(item.args.kw_defaults) + [item.returns]
             for expression in expressions:
