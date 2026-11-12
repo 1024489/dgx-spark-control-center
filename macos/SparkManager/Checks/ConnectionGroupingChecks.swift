@@ -21,6 +21,7 @@ func connectionGroupingChecks() throws {
     let index = args.firstIndex(of: "-F")
     expect(index != nil && args[index! + 1] == "/tmp/ssh config", "自定义SSH配置以单独参数引用并保留空格")
     expect(args.contains("StrictHostKeyChecking=yes") && args.contains("ClearAllForwardings=yes"), "配置导入后严格主机校验和转发约束保留")
+    expect(args.contains("UpdateHostKeys=no") && args.contains("CheckHostIP=no"), "只读SSH命令禁止自动改写主机密钥和IP信任记录")
     rejects("待确认请求不能换成另一SSH配置文件") {
         try ConnectionConfig(nodes: [referenced], controllerNodeId: referenced.id).validate(preserving: original)
     }
