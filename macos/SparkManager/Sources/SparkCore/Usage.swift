@@ -1,5 +1,4 @@
 import Foundation
-import Darwin
 
 public struct UsageFilter: Codable, Equatable {
     public let dateFrom: String
@@ -208,7 +207,7 @@ public struct UsageExport {
     }
     public mutating func append(_ page: UsageCSVPage) throws {
         guard !finished, let total = snapshot.totalRows, page.queryId == snapshot.queryId, page.offset == rowCount,
-              page.rows == min(500, total-rowCount), page.metadata.selection == snapshot.selection, page.metadata.timezone == snapshot.timezone,
+              page.rows == min(100, total-rowCount), page.metadata.selection == snapshot.selection, page.metadata.timezone == snapshot.timezone,
               page.metadata.source == snapshot.source, page.metadata.complete == snapshot.complete,
               page.nextOffset == (rowCount+page.rows < total ? rowCount+page.rows : nil), !page.csv.isEmpty,
               bytes.count+page.csv.utf8.count <= 64*1024*1024 else { throw ValidationError("CSV分页与原快照、位置或覆盖说明不符") }
