@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS cancel_requests(task_id TEXT PRIMARY KEY REFERENCES t
 '''
 TRANSITIONS = {
     'queued': {'cancelled', 'failed'},
-    'checking': {'running', 'waiting_drain', 'cancelled', 'failed', 'needs_attention'},
+    'checking': {'running', 'waiting_drain', 'failed', 'needs_attention'},
     'waiting_drain': {'running', 'failed', 'needs_attention'},
     'running': {'verifying', 'rolling_back', 'needs_attention'},
     'verifying': {'succeeded', 'rolling_back', 'needs_attention'},
