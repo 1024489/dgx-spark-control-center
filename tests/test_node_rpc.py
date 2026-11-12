@@ -14,7 +14,7 @@ class NodeRPCTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         for name in ['remote_agent.py', 'resources.py', 'production_routes.py', 'power_control.py']:
             (self.root / name).write_text('# 既有固定入口\n')
-        self.policy = {'version': 1, 'kind': 'spark', 'legacy_root': str(self.root),
+        self.policy = {'version': 1, 'node_id': 'head', 'kind': 'spark', 'legacy_root': str(self.root),
                        'files': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.root.glob('*.py')}, 'observers': {}}
         self.calls = []
         self.data = {'files_match': True, 'containers': {'model': {'identity_matches': True}},
@@ -33,6 +33,7 @@ class NodeRPCTests(unittest.TestCase):
     def test_status_is_fixed_readonly_and_model_metadata_is_filtered(self):
         result = self.call()['result']
         self.assertTrue(result['online'])
+        self.assertEqual(result['node_id'], 'head')
         self.assertEqual(result['services']['qwen']['state'], 'running')
         self.assertEqual(result['services']['qwen']['model']['id'], 'example-model')
         self.assertEqual(self.calls[0][0][-1], 'status')
