@@ -39,6 +39,9 @@ func checkRuntimeRecoveryContracts() throws {
     let unresolved: RuntimeRecoveryLookup = try decode(["recovery": NSNull(), "withdrawn": false], as: RuntimeRecoveryLookup.self)
     try unresolved.validate(operation: operation)
     expect(unresolved.recovery == nil && !unresolved.withdrawn, "未找到恢复请求不视为撤销或清理完成")
+    let withdrawn: RuntimeRecoveryLookup = try decode(["recovery": NSNull(), "withdrawn": true], as: RuntimeRecoveryLookup.self)
+    let acceptedLookup: RuntimeRecoveryLookup = try decode(["recovery": receipt, "withdrawn": false], as: RuntimeRecoveryLookup.self)
+    expect(!withdrawn.isAccepted && !unresolved.isAccepted && acceptedLookup.isAccepted, "撤销已解决与恢复已受理必须分别传给界面")
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: directory) }
