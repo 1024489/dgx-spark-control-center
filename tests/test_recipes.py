@@ -59,6 +59,14 @@ class RecipeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '修订'): self.save('stale', edited)
         self.assertEqual(self.counts(), (2, 1, 2, 1, 1))
 
+    def test_null_edit_identity_never_silently_creates_another_recipe(self):
+        first = self.result(self.save())
+        for recipe_id, revision in ((None, 1), ('', 1), (False, 1), (first['id'], True)):
+            with self.subTest(recipe_id=recipe_id, revision=revision):
+                payload = dict(self.payload, recipe_id=recipe_id, expected_revision=revision)
+                with self.assertRaises(ValueError): self.save('invalid-edit', payload)
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
+
     def test_retry_survives_restart_and_conflicting_key_cannot_write(self):
         task = self.save(); restarted = RecipeStore(self.path)
         repeated = restarted.save_recipe('uid:501', 'one', self.payload, self.source)

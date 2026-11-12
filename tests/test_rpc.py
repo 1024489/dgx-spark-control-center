@@ -75,6 +75,71 @@ class RPCServiceTests(unittest.TestCase):
         self.assertFalse(result['ok']); self.assertIn('目录', result['error']['message'])
         self.assertEqual(self.service.tasks.list(), [])
 
+    def recipe_payload(self):
+        self.service.registry.save(document(), 0)
+        class Reader:
+            def inventory(self, nodes):
+                values = source_nodes()
+                for value in values.values(): value['observed_at'] = time.time()
+                return {node: values[node] for node in nodes}
+        self.service.fleet = Reader()
+        source = self.call('models.source', {'service_id': 'chat1', 'catalog_revision': 1})['result']
+        return {'service_id': 'chat1', 'catalog_revision': 1, 'source_fingerprint': source['fingerprint'],
+                'document': {'name': '测试配方', 'description': '', 'overrides': {}}}
+
+    def test_recipe_read_authoring_permissions_and_server_observer_mode(self):
+        payload = self.recipe_payload()
+        self.assertEqual(self.call('recipes.list', principal=self.viewer)['result'], [])
+        request = {'key': 'recipe', 'action': 'recipe_save', 'payload': payload}
+        for principal in (self.viewer, Principal('uid:503', 'operator')):
+            self.assertEqual(self.call('tasks.submit', request, principal)['error']['code'], 'forbidden')
+            self.assertFalse(self.call('system.capabilities', principal=principal)['result']['author_recipes'])
+        self.service.read_only = True
+        self.assertEqual(self.call('tasks.submit', request)['error']['code'], 'forbidden')
+        self.assertEqual(self.call('tasks.list')['result'], [])
+
+    def test_recipe_write_is_a_durable_task_and_retry_does_not_resample_source(self):
+        payload = self.recipe_payload(); request = {'key': 'recipe', 'action': 'recipe_save', 'payload': payload}
+        response = self.call('tasks.submit', request); self.assertTrue(response['ok'], response)
+        task = response['result']; self.assertEqual(task['status'], 'succeeded'); self.assertEqual(task['actor'], self.admin.identity)
+        recipe = self.call('tasks.result', {'task_id': task['id']})['result']['recipe']
+        self.assertEqual(self.call('recipes.get', {'recipe_id': recipe['id'], 'revision': 1})['result'], recipe)
+        self.assertFalse(recipe['deployable']); self.assertTrue(self.call('system.capabilities')['result']['author_recipes'])
+        class UnavailableReader:
+            def inventory(self, nodes): raise AssertionError('已受理的同编号请求不应重新采集')
+        self.service.fleet = UnavailableReader(); self.service.registry.save(document(), 1)
+        self.assertEqual(self.call('tasks.submit', request)['result']['id'], task['id'])
+        self.assertEqual(len(self.call('recipes.list')['result']), 1)
+        self.assertEqual(len(self.call('tasks.list')['result']), 1)
+        self.assertFalse(self.call('system.capabilities')['result']['deploy_models'])
+
+    def test_recipe_edit_clone_archive_and_diff_use_task_center(self):
+        payload = self.recipe_payload()
+        task = self.call('tasks.submit', {'key': 'save', 'action': 'recipe_save', 'payload': payload})['result']
+        recipe = self.service.tasks.checkpoints(task['id'])['recipe']
+        edited = dict(payload, recipe_id=recipe['id'], expected_revision=1,
+                      document={'name': '修订二', 'description': '', 'overrides': {'n1': {'max_model_len': 32768}}})
+        second = self.call('tasks.submit', {'key': 'edit', 'action': 'recipe_save', 'payload': edited})
+        self.assertTrue(second['ok'], second)
+        diff = self.call('recipes.diff', {'recipe_id': recipe['id'], 'before_revision': 1, 'after_revision': 2})
+        self.assertTrue(diff['ok'], diff); self.assertTrue(diff['result']['changes'])
+        clone = self.call('tasks.submit', {'key': 'clone', 'action': 'recipe_clone', 'payload': {'recipe_id': recipe['id'], 'revision': 1, 'name': '副本'}})
+        self.assertTrue(clone['ok'], clone)
+        clone_recipe = self.service.tasks.checkpoints(clone['result']['id'])['recipe']
+        archived = self.call('tasks.submit', {'key': 'archive', 'action': 'recipe_archive', 'payload': {'recipe_id': clone_recipe['id'], 'expected_revision': 1}})
+        self.assertTrue(archived['ok'], archived); self.assertEqual(len(self.call('recipes.list')['result']), 1)
+        self.assertEqual(len(self.call('tasks.list')['result']), 4)
+        self.assertTrue(all(task['status'] == 'succeeded' for task in self.service.tasks.list()))
+
+    def test_recipe_withdrawal_and_untrusted_source_fields_cannot_create_configuration(self):
+        payload = self.recipe_payload(); request = {'key': 'withdrawn-recipe', 'action': 'recipe_save', 'payload': payload}
+        result = self.call('tasks.withdraw', request); self.assertTrue(result['ok'], result)
+        self.assertTrue(result['result']['withdrawn']); self.assertFalse(self.call('tasks.submit', request)['ok'])
+        for extra in ({'path': '/outside'}, {'actor': 'admin'}, {'source': {'deployable': True}}):
+            bad = dict(request, key='bad', payload=dict(payload, **extra))
+            self.assertFalse(self.call('tasks.submit', bad)['ok'])
+        self.assertEqual(self.call('recipes.list')['result'], []); self.assertEqual(self.service.tasks.list(), [])
+
     def test_arbitrary_method_and_client_identity_are_rejected(self):
         self.assertEqual(self.call('shell.exec', {'command': 'touch forbidden'})['error']['code'], 'invalid_request')
         result = self.service.handle({'version': 1, 'id': 'r', 'method': 'modes.list', 'params': {}, 'role': 'admin'}, self.viewer)
