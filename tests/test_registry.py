@@ -98,3 +98,27 @@ class RegistryTests(unittest.TestCase):
         env = catalog(); env['services']['chat2']['state'] = 'stopped'; env['services']['chat2']['actions'] = []
         item = mode(); item['desired']['chat2'] = 'running'
         with self.assertRaisesRegex(ValueError, '能力'): plan_mode(item, env)
+
+    def test_same_actual_binding_cannot_be_registered_under_protected_alias(self):
+        item = document(); item['services']['alias'] = copy.deepcopy(item['services']['chat1'])
+        item['services']['alias']['protected'] = True
+        with self.assertRaisesRegex(ValueError, '绑定'):
+            self.store.save(item, expected_revision=0)
+
+    def test_editing_mode_without_rebinding_preserves_old_registry_pin(self):
+        modes = ModeStore(self.path); first = modes.save(mode(), catalog_revision=1)
+        edited = modes.save(mode('新名称'), first['id'], expected_revision=1)
+        self.assertEqual(edited['catalog_revision'], 1)
+        with self.assertRaisesRegex(ValueError, '登记'):
+            plan_mode(edited, dict(catalog(), registry_revision=2))
+
+    def test_unrelated_claim_conflict_does_not_block_local_mode(self):
+        env = catalog()
+        env['services']['unrelated1'] = {'node': 'elsewhere', 'state': 'running', 'memory_gib': 1, 'claims': {'other.gpu': 'a'}}
+        env['services']['unrelated2'] = {'node': 'elsewhere', 'state': 'running', 'memory_gib': 1, 'claims': {'other.gpu': 'b'}}
+        self.assertEqual(plan_mode(mode(), env)['steps'][0]['service'], 'chat2')
+
+    def test_missing_sample_time_stays_unknown(self):
+        item = self.store.save(document(), expected_revision=0)
+        observed = samples()
+        self.assertIsNone(build_catalog(item, observed)['nodes']['n1']['sampled_at'])
