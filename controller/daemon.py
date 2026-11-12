@@ -60,6 +60,7 @@ class ControllerServer:
         self._closed = False
         self.pending_inspection_cleanup = set()
         self.pending_write_attention = set()
+        self.pending_file_attention = set()
         self.lock = open(self.root / 'daemon.lock', 'a')
         os.chmod(self.root / 'daemon.lock', 0o600)
         try:
@@ -114,12 +115,21 @@ class ControllerServer:
 
     def work(self):
         cursor = None
+        reconciled_at = 0
         while not self.stopping.is_set():
             try:
                 # 仅补记已停止的写入执行，不重跑节点动作，也不释放其资源锁。
                 for task_id in list(self.pending_write_attention):
                     self.service.tasks.mark_unfinished_write(task_id)
                     self.pending_write_attention.discard(task_id)
+                for task_id in list(self.pending_file_attention):
+                    task = self.service.tasks.get(task_id)
+                    if task['status'] not in ('failed', 'cancelled', 'succeeded', 'needs_attention'):
+                        self.service.file_check_store.finish_check(task_id, 'needs_attention', '文件工作线程中断，等待确认远端读取已结束')
+                    self.pending_file_attention.discard(task_id)
+                if time.monotonic() - reconciled_at >= 3:
+                    self.service.file_checks.reconcile()
+                    reconciled_at = time.monotonic()
                 # 这里只重试已结束只读调用的落库清理，不重新执行采样或核对其他活动操作。
                 for task_id in list(self.pending_inspection_cleanup):
                     task = self.service.tasks.get(task_id)
@@ -141,6 +151,8 @@ class ControllerServer:
                 try:
                     if task['action'] == 'inspect':
                         self.inspect(task['id'])
+                    elif task['action'] == 'verify_model_files':
+                        self.service.file_checks.run(task['id'])
                     elif task['action'] == 'apply_mode' and self.service.execute_modes:
                         try:
                             adapter = self.service.mode_adapter_factory(task['id'])
@@ -151,10 +163,12 @@ class ControllerServer:
                     else:
                         self.service.tasks.fail_if_queued(task['id'], '该任务能力未接管，未执行')
                 except ValueError:
+                    if task['action'] == 'verify_model_files': self.pending_file_attention.add(task['id'])
                     # 排他冲突或取消竞态交给下一轮重新核对。
                     continue
                 except Exception:
                     if task['action'] == 'apply_mode': self.pending_write_attention.add(task['id'])
+                    if task['action'] == 'verify_model_files': self.pending_file_attention.add(task['id'])
                     print('后台任务发生异常，请按任务记录核对', file=sys.stderr, flush=True)
             self.stopping.wait(.2)
 

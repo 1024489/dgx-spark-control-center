@@ -13,6 +13,7 @@ from core.model_sources import digest, resolve_model_source
 from .store import TaskStore
 from .fleet import FleetReader
 from .recipes import RecipeStore
+from .file_checks import FileCheckStore, ModelFileChecks, check_payload
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ def inspect_local():
 
 
 class RPCService:
-    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'recipes.list', 'recipes.get', 'recipes.diff', 'modes.list', 'modes.get', 'modes.preflight',
+    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'recipes.list', 'recipes.get', 'recipes.diff', 'modes.list', 'modes.get', 'modes.preflight',
              'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
@@ -57,6 +58,7 @@ class RPCService:
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
         self.recipes = RecipeStore(root / 'control.sqlite')
+        self.file_check_store = FileCheckStore(root / 'control.sqlite')
         self.fleet = FleetReader(root)
         self.snapshot = snapshot or self.registered_snapshot
         self.inspector = inspector or inspect_local
@@ -83,6 +85,10 @@ class RPCService:
         nodes = self.fleet.inventory(service['members'])
         if self.registry.get()['revision'] != revision: raise ValueError('采集期间登记目录已变化，请重新确认模型来源')
         return resolve_model_source(registry, nodes, service_id)
+
+    @property
+    def file_checks(self):
+        return ModelFileChecks(self.file_check_store, self.recipes, self.registry, self.fleet, self.model_source)
 
     @staticmethod
     def recipe_payload(action, payload):
@@ -125,8 +131,8 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '观察身份或只读服务禁止写操作')
             if method.startswith(('modes.', 'registry.')) and method in self.WRITES and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '模式或登记配置变更需要管理员权限')
-            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in tuple(self.RECIPE_ACTIONS) and principal.role != 'admin':
-                return self.error(request_id, 'forbidden', '配方配置变更需要管理员权限')
+            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in (*self.RECIPE_ACTIONS, 'verify_model_files') and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '配方配置及完整文件读取需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
             return {'version': 1, 'id': request_id, 'ok': True, 'result': result}
         except NotImplementedError:
@@ -151,6 +157,7 @@ class RPCService:
                     'inspect': principal.role != 'viewer' and not self.read_only,
                     'registered_catalog': True, 'model_inventory': True, 'model_source_preview': True,
                     'model_recipes': True, 'author_recipes': principal.role == 'admin' and not self.read_only, 'deploy_models': False,
+                    'verify_model_files': principal.role == 'admin' and not self.read_only,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
             fields(p)
@@ -164,6 +171,13 @@ class RPCService:
         if method == 'models.source':
             fields(p, ('service_id', 'catalog_revision'))
             return self.model_source(p['service_id'], p['catalog_revision'])
+        if method == 'models.weights.preview':
+            fields(p, ('recipe_id', 'revision'), ('baseline_task_id',))
+            return self.file_checks.preview(text(p['recipe_id'], '配方 ID', 128), positive(p['revision'], '修订'),
+                                            text(p['baseline_task_id'], '基线任务 ID', 128) if 'baseline_task_id' in p else None)
+        if method == 'models.weights.baseline':
+            fields(p, ('task_id',))
+            return self.file_check_store.baseline(text(p['task_id'], '基线任务 ID', 128))
         if method == 'recipes.list':
             fields(p)
             return self.recipes.list_recipes()
@@ -213,6 +227,8 @@ class RPCService:
                 fields(p['payload'])
             elif action in self.RECIPE_ACTIONS:
                 self.recipe_payload(action, p['payload'])
+            elif action == 'verify_model_files':
+                check_payload(p['payload'])
             elif action == 'apply_mode':
                 fields(p['payload'], ('mode_id', 'revision'), ('control_generation',))
                 text(p['payload']['mode_id'], '模式 ID'); positive(p['payload']['revision'], '修订')
@@ -230,6 +246,10 @@ class RPCService:
                     source = self.model_source(p['payload']['service_id'], p['payload']['catalog_revision'])
                     return self.recipes.save_recipe(*args, source)
                 return getattr(self.recipes, self.RECIPE_ACTIONS[action])(*args)
+            if action == 'verify_model_files':
+                payload = p['payload']
+                plan = self.file_checks.preview(payload['recipe_id'], payload['revision'], payload.get('baseline_task_id'))
+                return self.file_check_store.submit_check(principal.identity, key, payload, plan)
             if action == 'apply_mode':
                 if not self.execute_modes: raise NotImplementedError()
                 if self.control_generation is not None:
@@ -239,6 +259,9 @@ class RPCService:
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
             fields(p, ('key', 'action', 'payload'))
+            if p['action'] == 'verify_model_files':
+                check_payload(p['payload'])
+                return self.tasks.withdraw(principal.identity, text(p['key'], '幂等键'), p['action'], p['payload'])
             if p['action'] in self.RECIPE_ACTIONS:
                 self.recipe_payload(p['action'], p['payload'])
                 return self.tasks.withdraw(principal.identity, text(p['key'], '幂等键'), p['action'], p['payload'])
