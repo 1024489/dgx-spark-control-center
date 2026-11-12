@@ -50,6 +50,8 @@ def opened(root, model, name):
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 2**63-1: raise ValueError('权重或索引不是有效普通文件')
         yield descriptor, identity(info), candidate
+        if identity(os.fstat(descriptor)) != identity(info) or (model/name).resolve(strict=True) != candidate or identity(candidate.stat()) != identity(info):
+            raise ValueError('权重或索引路径身份发生变化')
     finally: os.close(descriptor)
 
 
