@@ -127,6 +127,7 @@ class RecipeStore(TaskStore):
         def save(db):
             fields(payload, ('service_id', 'catalog_revision', 'source_fingerprint', 'document'), ('recipe_id', 'expected_revision'))
             if ('recipe_id' in payload) != ('expected_revision' in payload): raise ValueError('编辑配方需要明确ID及修订')
+            if 'recipe_id' in payload: text(payload['recipe_id'], 128); positive(payload['expected_revision'])
             row = db.execute('SELECT payload FROM registry_revisions ORDER BY revision DESC LIMIT 1').fetchone()
             if row is None: raise ValueError('登记目录未配置')
             registry = json.loads(row['payload'])
