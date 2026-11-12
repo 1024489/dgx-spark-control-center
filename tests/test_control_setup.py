@@ -40,12 +40,15 @@ class ControlSetupTests(unittest.TestCase):
             db.execute('CREATE TABLE tasks(status TEXT)')
             db.execute("INSERT INTO tasks VALUES ('succeeded')")
         database.chmod(0o600)
+        fleet = {'version': 1, 'local_node': 'head', 'peers': {'worker': {'host': '192.0.2.12', 'user': 'spark', 'port': 22}}}
+        (state / 'fleet.json').write_text(json.dumps(fleet)); (state / 'fleet.json').chmod(0o600)
         caps = {'execute_modes': False, 'worker': {'alive': True}}
         def run(command, **kwargs):
             request = json.loads(kwargs['input'])
             self.assertEqual(request['method'], 'system.capabilities')
             return subprocess.CompletedProcess(command, 0, json.dumps({'version': 1, 'id': request['id'], 'ok': True, 'result': caps}), '')
         self.assertEqual(setup.control_preflight(self.home, run)['nonterminal_tasks'], 0)
+        self.assertEqual(setup.control_preflight(self.home, run)['fleet'], fleet)
         with sqlite3.connect(database) as db:
             db.executemany('INSERT INTO tasks VALUES (?)', [('succeeded',)] * 205)
             db.execute("INSERT INTO tasks VALUES ('needs_attention')")

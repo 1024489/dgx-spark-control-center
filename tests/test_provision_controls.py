@@ -20,7 +20,8 @@ class ProvisionControlTests(unittest.TestCase):
     def invoke(self, node, request):
         self.calls.append((node['id'], copy.deepcopy(request))); action = request['action']
         if action == 'control_preflight':
-            result = {'execute_modes': False, 'nonterminal_tasks': 0, 'worker_alive': True}
+            result = {'execute_modes': False, 'nonterminal_tasks': 0, 'worker_alive': True, 'fleet': {
+                'version': 1, 'local_node': 'head', 'peers': {node['id']: {'host': node['host'], 'user': node['user'], 'port': node.get('ssh_port', 22)} for node in self.config['nodes'] if node['id'] != 'head'}}}
             if self.bad_preflight: result.update(self.bad_preflight)
             return result
         if action == 'discover_control':
@@ -63,6 +64,13 @@ class ProvisionControlTests(unittest.TestCase):
             self.calls = []; self.bad_preflight = value
             with self.assertRaises(ValueError): provision.provision_controls(self.config, self.control, self.invoke)
             self.assertEqual([request['action'] for _, request in self.calls], ['control_preflight'])
+
+    def test_same_node_ids_cannot_hide_different_coordinator_endpoints(self):
+        for field, value in (('host', '192.0.2.99'), ('user', 'another-user'), ('ssh_port', 2222)):
+            with self.subTest(field=field):
+                config = copy.deepcopy(self.config); config['nodes'][1][field] = value; self.calls = []
+                with self.assertRaises(ValueError): provision.provision_controls(config, self.control, self.invoke)
+                self.assertEqual([request['action'] for _, request in self.calls], ['control_preflight'])
 
     def test_wrong_discovery_and_wrong_install_protection_never_authorize(self):
         for stage in ('discovery', 'install'):
