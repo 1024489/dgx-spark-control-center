@@ -68,6 +68,22 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.tasks.get(self.task['id'])['status'], 'rolled_back')
         self.assertIn('start:chat2', self.adapter.calls)
 
+    def test_bound_registry_revision_survives_rollback_and_lost_ack(self):
+        for lost_ack in (False, True):
+            with self.subTest(lost_ack=lost_ack):
+                item = self.modes.save(mode(), catalog_revision=1)
+                task = self.tasks.submit('admin', 'bound-' + str(lost_ack), 'apply_mode', {'mode_id': item['id'], 'revision': 1})
+                adapter = Adapter(); adapter.catalog['registry_revision'] = 1
+                apply = adapter.apply
+                def fail_stop(step):
+                    if lost_ack: apply(step)
+                    if step['action'] == 'stop': raise RuntimeError('注入失败')
+                    if not lost_ack: apply(step)
+                adapter.apply = fail_stop
+                ModeExecutor(self.tasks, self.modes, adapter).run(task['id'])
+                self.assertEqual(self.tasks.get(task['id'])['status'], 'rolled_back')
+                self.assertTrue(adapter.reopened)
+
     def test_unknown_actual_state_requires_attention(self):
         def lost_connection(step):
             self.adapter.catalog['services']['chat2']['state'] = 'unknown'
