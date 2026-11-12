@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from controller.recipe_assessments import AssessmentStore, RecipeAssessments
 from controller.file_checks import FileCheckStore, ModelFileChecks, sha
@@ -149,3 +150,21 @@ class RecipeAssessmentTests(unittest.TestCase):
         self.assertEqual(self.store.get(task['id'])['status'],'succeeded')
         self.assertEqual(self.result(task)['recipe_sha256'],sha(self.recipe))
         self.assertEqual(self.result(task)['report']['outcome'],'requires_validation')
+
+    def test_expired_confirmation_is_not_given_a_new_validity_window(self):
+        task=self.submit(); clock=[1000.0]; calls=[0]
+        def delay():
+            calls[0]+=1
+            if calls[0]==2: clock[0]+=601
+        self.fleet.after_runtime=delay
+        with patch('controller.recipe_assessments.time.time',side_effect=lambda:clock[0]): self.checks.run(task['id'])
+        self.assertEqual(self.store.get(task['id'])['status'],'failed')
+        self.assertNotIn('assessment-result',self.store.checkpoints(task['id']))
+
+    def test_confirmation_expiring_before_atomic_publication_is_rejected(self):
+        task=self.submit(); clock=[1000.0]; original=self.store.complete_assessment
+        def delayed(task_id,result): clock[0]+=601; return original(task_id,result)
+        with patch('controller.recipe_assessments.time.time',side_effect=lambda:clock[0]),patch.object(self.store,'complete_assessment',side_effect=delayed):
+            self.checks.run(task['id'])
+        self.assertEqual(self.store.get(task['id'])['status'],'failed')
+        self.assertNotIn('assessment-result',self.store.checkpoints(task['id']))
