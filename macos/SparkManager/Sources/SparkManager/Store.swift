@@ -22,6 +22,9 @@ final class AppStore: ObservableObject {
     @Published var modes: [ModeRevision] = []
     @Published var tasks: [ManagedTask] = []
     @Published var serviceCatalog: ServiceCatalog?
+    @Published private(set) var modelInventory: ModelInventorySnapshot?
+    @Published private(set) var inventoryRefreshing = false
+    @Published private(set) var inventoryError: String?
     @Published var controlError: String?
     @Published var controlRefreshing = false
     @Published private(set) var pendingMode: ModeSubmission?
@@ -51,6 +54,7 @@ final class AppStore: ObservableObject {
         let nextController = proposed.nodes.first { $0.id == proposed.controllerNodeId }
         if previousController != nextController {
             controlGeneration = UUID(); capabilities = nil; modes = []; tasks = []; serviceCatalog = nil; controlError = nil
+            modelInventory = nil; inventoryRefreshing = false; inventoryError = nil
         }
         config = proposed
         readings = readings.filter { id, _ in unchanged.contains(id) }
@@ -80,6 +84,22 @@ final class AppStore: ObservableObject {
         } catch {
             guard generation == controlGeneration else { return }
             capabilities = nil; serviceCatalog = nil; controlError = error.localizedDescription
+        }
+    }
+
+    func refreshInventory() async {
+        guard !inventoryRefreshing, capabilities?.modelInventory == true else { return }
+        let generation = controlGeneration
+        inventoryRefreshing = true
+        defer { if generation == controlGeneration { inventoryRefreshing = false } }
+        do {
+            let client = try management()
+            let inventory: ModelInventorySnapshot = try await client.call("inventory.get")
+            guard generation == controlGeneration else { return }
+            modelInventory = inventory; inventoryError = nil
+        } catch {
+            guard generation == controlGeneration else { return }
+            inventoryError = error.localizedDescription
         }
     }
 

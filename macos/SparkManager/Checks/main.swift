@@ -202,3 +202,30 @@ if CommandLine.arguments.contains("--rpc-live") {
     }
     dispatchMain()
 }
+
+if CommandLine.arguments.contains("--inventory-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count >= 2 else { fatalError("请指定连接 JSON 路径") }
+    let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
+    guard let node = config.nodes.first(where: { $0.id == config.controllerNodeId }) else { fatalError("未选择协调节点") }
+    let client = ManagementClient(node: node)
+    Task {
+        do {
+            let caps: ControllerCapabilities = try await client.call("system.capabilities")
+            expect(caps.modelInventory == true && !caps.executeModes, "模型资产查询已接入且生产执行关闭")
+            let catalog: ServiceCatalog = try await client.call("catalog.get")
+            let inventory: ModelInventorySnapshot = try await client.call("inventory.get")
+            expect(Set(inventory.nodes.keys) == Set(catalog.nodes.keys), "实际资产查询限定登记节点")
+            expect(inventory.nodes.values.allSatisfy { $0.online }, "实际节点资产通道可读")
+            let count = inventory.nodes.values.reduce(0) { $0 + ($1.assets?.count ?? 0) }
+            expect(count > 0, "已登记真实容器资产非空")
+            let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let output = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SparkManager/inventory-verification.local.json")
+            try encoder.encode(inventory).write(to: output, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
+            print("真实模型资产查询通过：\(inventory.nodes.count) 个登记节点，\(count) 个容器资产；仅查询。")
+            exit(0)
+        } catch { print("真实模型资产查询未通过：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
