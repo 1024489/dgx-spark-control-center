@@ -1,4 +1,4 @@
-"""固定镜像的隔离包导入驱动；尚未接入RPC，调用方必须提供写入权守卫。"""
+"""固定镜像的隔离包导入驱动；调用方须持有共享控制锁并提供写入权守卫。"""
 import fcntl
 import hashlib
 import json
@@ -219,7 +219,7 @@ class RuntimeImageProbe:
                     if not isinstance(stopped, dict) or type(stopped.get('StatusCode')) is not int or stopped['StatusCode'] != 0 or stopped.get('Error') or observed.get('State', {}).get('Running') is not False or type(observed.get('State', {}).get('ExitCode')) is not int or observed['State']['ExitCode'] != 0:
                         raise ValueError('隔离导入进程未成功结束')
                     payload = decode_probe_output(self.api.request('GET', '/containers/'+container_id+'/logs?stdout=1&stderr=0&tail=all'))
-                    complete = all(payload['packages'][key]['imported'] and payload['packages'][key]['version'] and payload['packages'][key]['module_file'] for key in ('vllm', 'torch', 'transformers')) and payload['torch_cuda'] is not None
+                    complete = all(payload['packages'][key]['imported'] and payload['packages'][key]['version'] and payload['packages'][key]['module_file'] for key in PACKAGES) and payload['torch_cuda'] is not None
                     candidate = dict(payload, status='succeeded' if complete else 'failed', reason=None if complete else 'imports_incomplete')
                 except Exception:
                     candidate = {'status': 'failed', 'reason': 'probe_unconfirmed'}
