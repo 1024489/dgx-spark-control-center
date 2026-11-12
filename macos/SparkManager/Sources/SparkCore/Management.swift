@@ -1,6 +1,6 @@
 import Foundation
 
-public enum RPCValue: Codable, Sendable {
+public enum RPCValue: Codable, Sendable, Equatable {
     case string(String), int(Int), number(Double), bool(Bool), object([String: RPCValue]), array([RPCValue]), null
     public init(from decoder: Decoder) throws {
         let value = try decoder.singleValueContainer()
@@ -34,6 +34,8 @@ public struct ControllerCapabilities: Decodable {
     public let authorModes: Bool
     public let executeModes: Bool
     public let inspect: Bool
+    public let controlGeneration: String?
+    public let controlMessage: String?
 }
 
 public struct ModeRevision: Decodable, Identifiable {
@@ -92,7 +94,11 @@ public struct ManagedTask: Decodable, Identifiable {
     public let status: String
     public let createdAt: Double
     public let payload: [String: RPCValue]
+    public let idemKey: String?
 }
+
+public struct TaskLookup: Decodable { public let task: ManagedTask? }
+public struct SubmissionWithdrawal: Decodable { public let withdrawn: Bool; public let task: ManagedTask? }
 
 public struct TaskEvent: Decodable, Identifiable {
     public var id: Int { seq }
@@ -112,6 +118,12 @@ public struct ModePlan: Decodable {
     public let steps: [Step]
     public let estimatedMemoryGib: [String: Double]
     public let scope: [String]
+    public let desired: [String: String]
+    public let modeId: String?
+    public let modeRevision: Int?
+    public let catalogRevision: Int?
+    public let controlGeneration: String?
+    public let checkedAt: Double?
 }
 
 public enum RPCCodec {
