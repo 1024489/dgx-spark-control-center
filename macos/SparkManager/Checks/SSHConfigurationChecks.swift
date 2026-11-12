@@ -43,6 +43,9 @@ func sshConfigurationChecks() throws {
     let syntax = try write(".ssh/syntax", "Host = Equal\n HostName=192.0.2.17 # 注释\n User = \"spaceUser\"\n Port=2201\n")
     let equal = try SSHConfiguration.read(syntax, home: home).resolve("Equal")
     expect(equal.host == "192.0.2.17" && equal.user == "spaceUser" && equal.port == 2201, "SSH等号、引号与行尾注释正确解析")
+    let bracket = try write(".ssh/bracket", "Host Gpu1\n HostName 192.0.2.19\nHost Gpu[12]\n User wrong\nHost *\n User correct\n")
+    let bracketProfile = try SSHConfiguration.read(bracket, home: home).resolve("Gpu1")
+    expect(bracketProfile.user == "correct", "SSH Host仅支持星号和问号通配，方括号不能按文件glob解释")
     let cycle = try write(".ssh/cycle", "Include cycle\n")
     rejects("递归Include环拒绝读取") { _ = try SSHConfiguration.read(cycle, home: home) }
     let match = try write(".ssh/match", "Host a\n HostName 192.0.2.18\nMatch exec \"touch /tmp/never-run\"\n User changed\n")
