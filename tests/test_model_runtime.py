@@ -104,10 +104,12 @@ class ModelRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.version_literals(b"__version__ = __import__('os').getenv('TOKEN')\n"), {})
         self.assertEqual(runtime.version_literals(b"__version__ = '1.0'\n__version__ = build_version()\n"), {})
         self.assertEqual(runtime.version_literals(b"__version__='must-not-return; command'\n"), {})
+        self.assertEqual(runtime.version_literals(b"__version__='1.0'\nversion='2.0'\n"), {})
+        self.assertEqual(runtime.version_literals(b"__version__='1.0'\nfrom other import __version__\n"), {})
 
     def asset(self):
         return {'exists': True, 'identity_matches': True, 'state': 'stopped', 'container_id': CONTAINER, 'image_id': IMAGE,
-                'container_config_sha256': 'b'*64, 'model_files': {'config_sha256': 'd'*64, 'model_type': 'qwen3_5', 'architectures': ['Qwen3_5ForConditionalGeneration'], 'dtype': 'bfloat16', 'private': 'must-not-return'}}
+                'container_config_sha256': 'b'*64, 'model_files': {'config_sha256': 'd'*64, 'file_identity': {'device': 1, 'inode': 2, 'size': 100, 'mtime_ns': 1}, 'model_type': 'qwen3_5', 'architectures': ['Qwen3_5ForConditionalGeneration'], 'dtype': 'bfloat16', 'private': 'must-not-return'}}
 
     def runner(self, args, **kwargs):
         if args[:3] == ['docker', 'image', 'inspect']:
@@ -134,7 +136,7 @@ class ModelRuntimeTests(unittest.TestCase):
         self.assertEqual(value['components']['vllm']['version'], '0.31.0+local')
         self.assertEqual(value['components']['torch']['cuda'], '13.0')
         self.assertEqual(value['image']['architecture'], 'arm64'); self.assertEqual(value['host']['gpus'][0]['compute_capability'], '12.1')
-        self.assertNotIn('must-not-return', json.dumps(value)); self.assertNotIn('9.0', json.dumps(value))
+        self.assertNotIn('must-not-return', json.dumps(value)); self.assertEqual(set(value['image']), {'id', 'architecture', 'os', 'repo_digests'})
         component = value['components']['torch']
         self.assertEqual(component['sha256'], hashlib.sha256(self.files(CONTAINER, component['path'])).hexdigest())
 
