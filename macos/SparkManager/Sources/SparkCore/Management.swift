@@ -48,6 +48,8 @@ public struct ControllerCapabilities: Decodable {
     public let runtimePlanVersions: [Int]?
     public let runtimeVerifications: Bool?
     public let verifyRecipeRuntime: Bool?
+    public let runtimeRecoveryRequests: Bool?
+    public let recoverRecipeRuntime: Bool?
 }
 
 public struct ModeRevision: Decodable, Identifiable {

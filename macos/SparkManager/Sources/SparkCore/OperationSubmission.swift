@@ -8,6 +8,7 @@ public enum ManagedOperation: String, Codable {
     case verifyModelFiles = "verify_model_files"
     case assessRecipe = "assess_recipe"
     case verifyRecipeRuntime = "verify_recipe_runtime"
+    case recoverRecipeRuntime = "recover_recipe_runtime"
 
     public var displayName: String {
         switch self {
@@ -18,6 +19,7 @@ public enum ManagedOperation: String, Codable {
         case .verifyModelFiles: return "校验模型文件"
         case .assessRecipe: return "检查配方平台"
         case .verifyRecipeRuntime: return "验证运行时依赖"
+        case .recoverRecipeRuntime: return "申请原隔离清理恢复"
         }
     }
 }
@@ -39,7 +41,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public let runtimePlanVersion: Int?
 
     public init(action: ManagedOperation, payload: [String: RPCValue], identity: String, controller: NodeConnection, now: Date = Date()) throws {
-        guard ![.applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime].contains(action) else { throw ValidationError("运行模式、文件、平台和运行时检查须从已核对的预览创建") }
+        guard ![.applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
         self.key = UUID().uuidString; self.action = action
         // 固定与落盘、网络传输及服务端回执一致的数值表示。
         self.payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(payload))
@@ -64,7 +66,10 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         try validate()
     }
 
-    public var parameters: [String: RPCValue] { ["key": .string(key), "action": .string(action.rawValue), "payload": .object(payload)] }
+    public var parameters: [String: RPCValue] {
+        if action == .recoverRecipeRuntime { return payload.merging(["key": .string(key)]) { _, new in new } }
+        return ["key": .string(key), "action": .string(action.rawValue), "payload": .object(payload)]
+    }
     public func matchesController(_ current: NodeConnection) -> Bool { sameController(controller, current) }
 
     public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
@@ -75,6 +80,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         if action == .verifyModelFiles { return capabilities.verifyModelFiles == true && capabilities.role == "admin" }
         if action == .assessRecipe { return capabilities.assessRecipes == true && capabilities.role == "admin" }
         if action == .verifyRecipeRuntime { return capabilities.runtimeVerifications == true && capabilities.verifyRecipeRuntime == true && capabilities.role == "admin" && runtimePlanVersion.map { capabilities.runtimePlanVersions?.contains($0) == true } == true }
+        if action == .recoverRecipeRuntime { return capabilities.runtimeRecoveryRequests == true && capabilities.recoverRecipeRuntime == true && capabilities.role == "admin" }
         if action == .recipeSave {
             guard case .object(let document)? = payload["document"], case .object(let overrides)? = document["overrides"] else { return false }
             for value in overrides.values {
@@ -92,6 +98,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         if action == .verifyModelFiles { return capabilities.verifyModelFiles == true && capabilities.role == "admin" }
         if action == .assessRecipe { return capabilities.assessRecipes == true && capabilities.role == "admin" }
         if action == .verifyRecipeRuntime { return capabilities.runtimeVerifications == true && capabilities.role == "admin" }
+        if action == .recoverRecipeRuntime { return capabilities.runtimeRecoveryRequests == true && capabilities.role == "admin" }
         return action == .applyMode ? capabilities.inspect && ["admin", "operator"].contains(capabilities.role) : capabilities.authorRecipes == true && capabilities.role == "admin"
     }
 
@@ -125,6 +132,10 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         guard createdAt.timeIntervalSince1970.isFinite, createdAt.timeIntervalSince1970 >= 0 else { throw ValidationError("提交记录时间无效") }
         guard action == .verifyRecipeRuntime ? runtimePlanVersion.map({ [1, 2].contains($0) }) == true : runtimePlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带运行时计划版本") }
         switch action {
+        case .recoverRecipeRuntime:
+            try fields(payload, required: ["task_id", "control_generation"])
+            try identifier(payload["task_id"]); try identifier(payload["control_generation"])
+            guard catalogRevision == nil else { throw ValidationError("原隔离清理不能绑定新目录修订") }
         case .verifyRecipeRuntime:
             try fields(payload, required: ["recipe_id", "revision", "assessment_task_id", "control_generation", "plan_sha256"])
             try identifier(payload["recipe_id"]); try revision(payload["revision"]); try identifier(payload["assessment_task_id"]); try identifier(payload["control_generation"])
@@ -222,7 +233,7 @@ public enum PendingSubmission: Codable, Equatable {
     public var controller: NodeConnection { switch self { case .operation(let value): value.controller; case .legacyMode(let value): value.controller } }
     public var identity: String? { if case .operation(let value) = self { return value.identity }; return nil }
     public var action: ManagedOperation { if case .operation(let value) = self { return value.action }; return .applyMode }
-    public var parameters: [String: RPCValue] { ["key": .string(key), "action": .string(action.rawValue), "payload": .object(payload)] }
+    public var parameters: [String: RPCValue] { switch self { case .operation(let value): value.parameters; case .legacyMode(let value): value.parameters } }
     public func matchesController(_ current: NodeConnection) -> Bool { sameController(controller, current) }
     public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
         if case .operation(let value) = self { return value.permitsSubmit(capabilities) }; return false
