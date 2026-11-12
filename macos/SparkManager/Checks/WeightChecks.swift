@@ -60,4 +60,20 @@ func checkWeightContracts(recipe: ModelRecipe) throws {
     var otherTaskDocument = taskDocument; otherTaskDocument["payload"] = ["recipe_id": "other", "revision": 2, "plan_sha256": fingerprint]
     let otherTask: ManagedTask = try decode(otherTaskDocument, as: ManagedTask.self)
     rejects("其他任务的结果不能显示为原文件校验成功") { _ = try checkpoints.validatedResult(for: otherTask) }
+    var emptyPlan = document; emptyPlan["nodes"] = [:]; emptyPlan["total_bytes"] = 0
+    var emptyResult = resultDocument; emptyResult["nodes"] = [:]; emptyResult["indexes"] = [:]; emptyResult["total_bytes"] = 0
+    rejects("空计划和空成功回执不能显示为完整基线") {
+        let value: WeightTaskResult = try decode(["weight-plan": emptyPlan, "weight-result": emptyResult], as: WeightTaskResult.self)
+        _ = try value.validatedResult(for: task)
+    }
+    var negativeFile = file; negativeFile["size"] = -100; negativeFile["identity"] = ["device": 1, "inode": 2, "size": -100, "mtime_ns": 3, "ctime_ns": 4]
+    var negativeManifest = manifest; negativeManifest["files"] = [negativeFile]; negativeManifest["total_bytes"] = -100
+    var negativeMember = member; negativeMember["manifest"] = negativeManifest
+    var negativePlan = document; negativePlan["nodes"] = ["head": negativeMember]; negativePlan["total_bytes"] = -100
+    var negativeHash = hash; negativeHash["file"] = negativeFile; negativeHash["bytes_hashed"] = -100
+    var negativeResult = resultDocument; negativeResult["nodes"] = ["head": [negativeHash]]; negativeResult["total_bytes"] = -100
+    rejects("负文件大小的成对计划与回执不能显示完整成功") {
+        let value: WeightTaskResult = try decode(["weight-plan": negativePlan, "weight-result": negativeResult], as: WeightTaskResult.self)
+        _ = try value.validatedResult(for: task)
+    }
 }
