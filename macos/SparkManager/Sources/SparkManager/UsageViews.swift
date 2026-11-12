@@ -118,11 +118,14 @@ struct APIUsageView: View {
     private func trend(_ value: UsageSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("小时趋势 · 已观察调用").font(.headline)
-            Chart(Array(value.hourly.enumerated()), id: \.offset) { _, point in
-                if let time = point.timestampMs, let requests = point.summary.requests {
-                    BarMark(x: .value("北京时间", Date(timeIntervalSince1970: Double(time)/1000)), y: .value("已观察调用", requests))
-                }
-            }.frame(height: 180).chartXAxis { AxisMarks(values: .automatic(desiredCount: 6)) { _ in AxisGridLine(); AxisValueLabel(format: dateStyle) } }
+            if let start = try? UsageFilter.date(value.selection.dateFrom), let last = try? UsageFilter.date(value.selection.dateTo), start <= last {
+                Chart(Array(value.hourly.enumerated()), id: \.offset) { _, point in
+                    if let time = point.timestampMs, let requests = point.summary.requests {
+                        BarMark(x: .value("北京时间", Date(timeIntervalSince1970: Double(time)/1000)), y: .value("已观察调用", requests))
+                    }
+                }.chartXScale(domain: start...last.addingTimeInterval(86_400))
+                    .frame(height: 180).chartXAxis { AxisMarks(values: .automatic(desiredCount: 6)) { _ in AxisGridLine(); AxisValueLabel(format: dateStyle) } }
+            }
             Text("未知或未覆盖时段留空，不填成零调用。").font(.caption).foregroundStyle(.secondary)
         }
     }
