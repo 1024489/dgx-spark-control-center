@@ -17,6 +17,7 @@ from .file_checks import FileCheckStore, ModelFileChecks, check_payload
 from .usage import UsageQueries
 from .recipe_assessments import AssessmentStore, RecipeAssessments, check_payload as assessment_payload
 from .recipe_runtime import RuntimeStore, RecipeRuntimes, check_payload as runtime_payload
+from .model_validation_tasks import ModelValidationStore,ModelValidations,check_payload as model_payload
 
 
 @dataclass(frozen=True)
@@ -49,8 +50,8 @@ def inspect_local():
 
 class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'recipes.assessment.preview', 'recipes.assessment.get', 'recipes.assessments', 'modes.list', 'modes.get', 'modes.preflight',
-             'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv'}
-    WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw'}
+             'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'recipes.model.preview','recipes.model.get','recipes.model.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv'}
+    WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -65,6 +66,7 @@ class RPCService:
         self.assessment_store = AssessmentStore(root / 'control.sqlite')
         self.runtime_store = RuntimeStore(root / 'control.sqlite')
         self.runtime_transport = None
+        self.model_validation_store=ModelValidationStore(root/'control.sqlite');self.model_transport=None
         self.usage_queries = UsageQueries(root=root)
         self.fleet = FleetReader(root)
         self.snapshot = snapshot or self.registered_snapshot
@@ -109,6 +111,12 @@ class RPCService:
     def verify_recipe_runtime(self):
         return not self.read_only and self.runtime_transport is not None and self.runtime_transport.ready()
 
+    @property
+    def model_validations(self):return ModelValidations(self.model_validation_store,self.recipe_runtimes,self.model_transport)
+
+    @property
+    def verify_recipe_model(self):return not self.read_only and self.model_transport is not None and self.model_transport.ready()
+
     @staticmethod
     def recipe_payload(action, payload):
         if action == 'recipe_save':
@@ -150,9 +158,9 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '观察身份或只读服务禁止写操作')
             if method.startswith(('modes.', 'registry.')) and method in self.WRITES and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '模式或登记配置变更需要管理员权限')
-            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in (*self.RECIPE_ACTIONS, 'verify_model_files', 'assess_recipe', 'verify_recipe_runtime') and principal.role != 'admin':
+            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in (*self.RECIPE_ACTIONS, 'verify_model_files', 'assess_recipe', 'verify_recipe_runtime','verify_recipe_model') and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '配方配置及完整文件读取需要管理员权限')
-            if method in ('recipes.runtime.recover','recipes.runtime.recovery.withdraw') and principal.role != 'admin':
+            if method in ('recipes.runtime.recover','recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw') and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
             return {'version': 1, 'id': request_id, 'ok': True, 'result': result}
@@ -188,6 +196,8 @@ class RPCService:
                     'model_assessments': True, 'assess_recipes': principal.role == 'admin' and not self.read_only,
                     'runtime_verifications': True, 'verify_recipe_runtime': principal.role == 'admin' and self.verify_recipe_runtime,
                     'runtime_recovery_requests': True, 'recover_recipe_runtime': principal.role == 'admin' and self.verify_recipe_runtime,
+                    'model_verifications':True,'verify_recipe_model':principal.role=='admin' and self.verify_recipe_model,
+                    'model_recovery_requests':True,'recover_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
                     'usage_query': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
@@ -228,6 +238,21 @@ class RPCService:
         if method == 'recipes.runtime.get':
             fields(p, ('task_id',))
             return self.runtime_store.runtime(text(p['task_id'],'隔离任务 ID',128))
+        if method=='recipes.model.preview':
+            fields(p,('recipe_id','revision','runtime_task_id'))
+            return self.model_validations.preview(text(p['recipe_id'],'配方 ID',128),positive(p['revision'],'修订'),text(p['runtime_task_id'],'原运行时任务 ID',128))
+        if method=='recipes.model.get':
+            fields(p,('task_id',));return self.model_validation_store.model(text(p['task_id'],'模型任务 ID',128))
+        if method in ('recipes.model.recover','recipes.model.recovery.find','recipes.model.recovery.withdraw'):
+            fields(p,('task_id','key','control_generation'))
+            args=(text(p['task_id'],'模型任务 ID',128),principal.identity,text(p['key'],'恢复请求编号'),text(p['control_generation'],'控制权版本',128))
+            if method.endswith('.find'):return self.model_validation_store.find_model_recovery(*args)
+            if method.endswith('.withdraw'):return self.model_validation_store.withdraw_model_recovery(*args)
+            prior=self.model_validation_store.find_model_recovery(*args)
+            if prior['recovery'] is not None:return prior['recovery']
+            if prior['withdrawn']:raise ValueError('原模型恢复请求已撤销')
+            if not self.verify_recipe_model:raise NotImplementedError()
+            return self.model_validation_store.request_model_recovery(*args)
         if method == 'recipes.runtime.recover':
             fields(p, ('task_id','key','control_generation'))
             args=(text(p['task_id'],'隔离任务 ID',128),principal.identity,text(p['key'],'恢复请求编号'),text(p['control_generation'],'控制权版本',128))
@@ -295,6 +320,7 @@ class RPCService:
                 assessment_payload(p['payload'])
             elif action == 'verify_recipe_runtime':
                 runtime_payload(p['payload'])
+            elif action=='verify_recipe_model':model_payload(p['payload'])
             elif action == 'apply_mode':
                 fields(p['payload'], ('mode_id', 'revision'), ('control_generation',))
                 text(p['payload']['mode_id'], '模式 ID'); positive(p['payload']['revision'], '修订')
@@ -323,6 +349,10 @@ class RPCService:
                 if not self.verify_recipe_runtime: raise NotImplementedError()
                 payload=p['payload']; plan=self.recipe_runtimes.preview(payload['recipe_id'],payload['revision'],payload['assessment_task_id'])
                 return self.runtime_store.submit_runtime(principal.identity,key,payload,plan)
+            if action=='verify_recipe_model':
+                if not self.verify_recipe_model:raise NotImplementedError()
+                payload=p['payload'];plan=self.model_validations.preview(payload['recipe_id'],payload['revision'],payload['runtime_task_id'])
+                return self.model_validation_store.submit_model(principal.identity,key,payload,plan)
             if action == 'apply_mode':
                 if not self.execute_modes: raise NotImplementedError()
                 if self.control_generation is not None:
@@ -332,6 +362,8 @@ class RPCService:
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
             fields(p, ('key', 'action', 'payload'))
+            if p['action']=='verify_recipe_model':
+                model_payload(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p['action'] == 'verify_recipe_runtime':
                 runtime_payload(p['payload'])
                 return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
@@ -366,7 +398,7 @@ class RPCService:
             if method == 'tasks.cancel':
                 if task['actor'] != principal.identity and principal.role != 'admin':
                     return self._forbidden_cancel()
-                (self.runtime_store if task['action']=='verify_recipe_runtime' else self.tasks).request_cancel(task_id)
+                (self.runtime_store if task['action']=='verify_recipe_runtime' else self.model_validation_store if task['action']=='verify_recipe_model' else self.tasks).request_cancel(task_id)
                 return self.tasks.get(task_id)
             after = p.get('after', 0)
             if type(after) is not int or not 0 <= after <= 2 ** 31 - 1:

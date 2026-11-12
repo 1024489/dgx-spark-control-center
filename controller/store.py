@@ -42,8 +42,8 @@ class TaskStore(Database):
     @staticmethod
     def reject_recovery_key(db, actor, key):
         # 早期独立TaskStore尚未创建运行时表；正式任务写入与恢复共享编号空间。
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_recovery_requests'").fetchone() and db.execute('SELECT 1 FROM runtime_recovery_requests WHERE actor=? AND request_key=?', (actor, key)).fetchone():
-            raise ValueError('幂等键已被原隔离恢复请求使用')
+        for table in ('runtime_recovery_requests','model_recovery_requests'):
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone() and db.execute('SELECT 1 FROM '+table+' WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('幂等键已被原隔离恢复请求使用')
 
     def submit(self, actor, key, action, payload):
         if not all(isinstance(v, str) and 0 < len(v) <= 200 for v in (actor, key, action)):
@@ -181,9 +181,9 @@ class TaskStore(Database):
     def mark_unfinished_write(self, task_id):
         with self.connect(write=True) as db:
             row = db.execute('SELECT action,status FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row is not None and row['action']=='verify_recipe_runtime' and row['status']=='queued':
+            if row is not None and row['action'] in ('verify_recipe_runtime','verify_recipe_model') and row['status']=='queued':
                 db.execute("UPDATE tasks SET status='failed' WHERE id=?",(task_id,)); self._event(db,task_id,'failed','隔离工作线程未能开始，未发送节点动作')
-            elif row is not None and row['action'] in ('apply_mode','verify_recipe_runtime') and row['status'] in ('checking', 'waiting_drain', 'running', 'verifying', 'rolling_back'):
+            elif row is not None and row['action'] in ('apply_mode','verify_recipe_runtime','verify_recipe_model') and row['status'] in ('checking', 'waiting_drain', 'running', 'verifying', 'rolling_back'):
                 db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?", (task_id,))
                 self._event(db, task_id, 'needs_attention', '写入工作线程异常停止，保留锁和回执，需要核对实际状态；未重新执行')
 

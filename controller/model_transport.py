@@ -1,5 +1,6 @@
 """GPU模型验证只使用独立授权及原固定工作节点，不开启模式或CPU导入。"""
 import re
+from pathlib import Path
 
 from core.database import canonical
 from core.model_validation import validate_model_validation_profile
@@ -52,3 +53,10 @@ class ModelControlTransport(RuntimeControlTransport):
         response=client.exchange(node,request,timeout)
         if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('模型回执读取期间控制连接已变化')
         return response
+
+
+def configure_model_transport(service,root,*,home=None,runner=None):
+    service.model_transport=None
+    if service.read_only or not (Path(root)/'control.json').exists():return
+    try:service.model_transport=ModelControlTransport(root,home=home,**({'runner':runner} if runner is not None else {}))
+    except (OSError,ValueError):return

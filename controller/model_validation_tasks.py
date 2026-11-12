@@ -16,7 +16,10 @@ from .recipe_runtime import RuntimeStore,dependency_check,validate_node_result
 from .recipes import RecipeStore,fields,text,positive
 
 SCHEMA='''CREATE TABLE IF NOT EXISTS model_validation_refs(
- task_id TEXT PRIMARY KEY REFERENCES tasks(id),runtime_task_id TEXT NOT NULL REFERENCES recipe_runtime_refs(task_id));'''
+ task_id TEXT PRIMARY KEY REFERENCES tasks(id),runtime_task_id TEXT NOT NULL REFERENCES recipe_runtime_refs(task_id));
+CREATE TABLE IF NOT EXISTS model_recovery_requests(actor TEXT NOT NULL,request_key TEXT NOT NULL,
+ task_id TEXT NOT NULL REFERENCES model_validation_refs(task_id),generation TEXT NOT NULL,status TEXT NOT NULL,at REAL NOT NULL,
+ PRIMARY KEY(actor,request_key));'''
 PAYLOAD=('recipe_id','revision','runtime_task_id','control_generation','plan_sha256')
 
 
@@ -45,6 +48,7 @@ def check_payload(payload):
 class ModelValidationStore(RuntimeStore):
     def __init__(self,path):
         super().__init__(path)
+        self.pending_model_recovery_completions={}
         with self.connect() as db:db.executescript(SCHEMA)
 
     @staticmethod
@@ -185,6 +189,45 @@ class ModelValidationStore(RuntimeStore):
         if result is None:raise ValueError('模型任务尚无完成报告')
         return dict(result,task_id=task_id,expired=time.time()>result['expires_at'])
 
+    @staticmethod
+    def _model_recovery_lookup(db,task_id,actor,key,generation,payload):
+        if db.execute('SELECT 1 FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone() or db.execute('SELECT 1 FROM runtime_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('恢复编号已被其他任务或CPU恢复占用')
+        prior=db.execute('SELECT * FROM model_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+        if prior is not None:
+            if prior['task_id']!=task_id or prior['generation']!=generation:raise ValueError('模型恢复编号已被不同请求使用')
+            return {'recovery':dict(prior),'withdrawn':False}
+        withdrawn=db.execute('SELECT action,payload FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone()
+        if withdrawn is not None and (withdrawn['action']!='recover_recipe_model' or withdrawn['payload']!=canonical(payload)):raise ValueError('恢复编号已被不同请求使用')
+        return {'recovery':None,'withdrawn':withdrawn is not None}
+
+    def find_model_recovery(self,task_id,actor,key,generation):
+        payload=self.recovery_payload(task_id,actor,key,generation)
+        with self.connect() as db:return self._model_recovery_lookup(db,task_id,actor,key,generation,payload)
+
+    def withdraw_model_recovery(self,task_id,actor,key,generation):
+        payload=self.recovery_payload(task_id,actor,key,generation)
+        with self.connect(write=True) as db:
+            result=self._model_recovery_lookup(db,task_id,actor,key,generation,payload)
+            if result['recovery'] is not None or result['withdrawn']:return result
+            db.execute('INSERT INTO submission_withdrawals VALUES (?,?,?,?,?)',(actor,key,'recover_recipe_model',canonical(payload),time.time()))
+            return {'recovery':None,'withdrawn':True}
+
+    def request_model_recovery(self,task_id,actor,key,generation):
+        payload=self.recovery_payload(task_id,actor,key,generation)
+        with self.connect(write=True) as db:
+            result=self._model_recovery_lookup(db,task_id,actor,key,generation,payload)
+            if result['recovery'] is not None:return result['recovery']
+            if result['withdrawn']:raise ValueError('原模型恢复提交已撤销')
+            task=db.execute('SELECT action,status,payload FROM tasks WHERE id=?',(task_id,)).fetchone()
+            if task is None or task['action']!='verify_recipe_model' or task['status']!='needs_attention' or json.loads(task['payload'])['control_generation']!=generation:raise ValueError('原模型任务或控制权不在可恢复阶段')
+            if db.execute("SELECT 1 FROM model_recovery_requests WHERE task_id=? AND status IN ('queued','running')",(task_id,)).fetchone():raise ValueError('原模型任务已有恢复请求')
+            db.execute('INSERT INTO model_recovery_requests VALUES (?,?,?,?,?,?)',(actor,key,task_id,generation,'queued',time.time()))
+            self._event(db,task_id,'needs_attention','管理员已显式请求原模型清理及入口恢复 · '+key)
+            return dict(db.execute('SELECT * FROM model_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone())
+
+    def complete_model_recovery(self,attempt):
+        with self.connect(write=True) as db:db.execute("UPDATE model_recovery_requests SET status='completed' WHERE actor=? AND request_key=?",(attempt['actor'],attempt['request_key']))
+
 
 class ModelValidations:
     def __init__(self,store,runtimes,transport,*,state_reader=None,clock=time.monotonic,pause=time.sleep,drain_timeout=120):
@@ -321,3 +364,21 @@ class ModelValidations:
                     self.save_response(task_id,'probe',intent,response)
             self.restore(task_id,plan);self.store.finish_model(task_id)
         except Exception:self.store.attention_model(task_id)
+
+    def reconcile(self):
+        # 单协调服务、单执行线程；只补记已经停止或重启前中断的恢复，不重发远端动作。
+        for key,attempt in list(self.store.pending_model_recovery_completions.items()):
+            self.store.complete_model_recovery(attempt);self.store.pending_model_recovery_completions.pop(key,None)
+        with self.store.connect(write=True) as db:
+            db.execute("UPDATE model_recovery_requests SET status='completed' WHERE status='running'")
+            queued=[dict(row) for row in db.execute("SELECT * FROM model_recovery_requests WHERE status='queued' ORDER BY at LIMIT 100")]
+        for attempt in queued:
+            with self.store.connect(write=True) as db:
+                task=db.execute('SELECT status FROM tasks WHERE id=?',(attempt['task_id'],)).fetchone()
+                if task is None or task['status']!='needs_attention':
+                    db.execute("UPDATE model_recovery_requests SET status='completed' WHERE actor=? AND request_key=?",(attempt['actor'],attempt['request_key']));continue
+                if db.execute("UPDATE model_recovery_requests SET status='running' WHERE actor=? AND request_key=? AND status='queued'",(attempt['actor'],attempt['request_key'])).rowcount!=1:continue
+            try:self.recover(attempt['task_id'])
+            finally:
+                key=(attempt['actor'],attempt['request_key']);self.store.pending_model_recovery_completions[key]=attempt
+                self.store.complete_model_recovery(attempt);self.store.pending_model_recovery_completions.pop(key,None)
