@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -280,3 +281,39 @@ class TakeoverTests(unittest.TestCase):
         self.transition('legacy','handoff'); self.transition('handoff','manager'); self.transition('manager','handoff'); self.transition('handoff','legacy')
         setup.restore_writer(self.home,'head','owner-one')
         self.assertEqual(self.reader_policy.read_bytes(),self.before[self.reader_policy])
+
+    def test_first_writer_preparation_cannot_race_readonly_install_policy_write(self):
+        entered=threading.Event(); release=threading.Event(); failures=[]
+        files={name:'# 只读安装夹具\n' for name in ('agents/node_rpc.py','agents/readonly_probe.py','agents/model_inventory.py')}
+        policy=json.loads(self.reader_policy.read_text())
+        bundle={'version':'0.4.0','files':files,'digest':hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'policy':policy}
+        original=setup.write_private
+        def pause_policy(path,content):
+            if path==self.reader_policy and threading.current_thread().name=='readonly-installer':
+                entered.set()
+                if not release.wait(5): raise RuntimeError('测试等待超时')
+            return original(path,content)
+        def install():
+            try:
+                setup.install_node(bundle,self.home,run=lambda command,**kwargs:subprocess.CompletedProcess(command,0,json.dumps({'version':1,'ok':True,'result':{'node_id':'head','online':True}}),''))
+            except Exception as exc: failures.append(exc)
+        with patch.object(setup,'write_private',side_effect=pause_policy):
+            thread=threading.Thread(target=install,name='readonly-installer'); thread.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                with self.assertRaises(ValueError): self.prepare()
+            finally: release.set(); thread.join(5)
+        self.assertFalse(thread.is_alive()); self.assertEqual(failures,[])
+        self.assertTrue(self.prepare()['prepared'])
+
+    def test_control_discovery_does_not_treat_empty_request_as_removing_existing_observers(self):
+        policy=json.loads(self.reader_policy.read_text()); policy['observers']={'protected.embedding':{'container':'vector-one','identity':{'id':'c'*64,'image':'sha256:'+'a'*64,'config_sha256':'b'*64},'probe':{'port':8005,'path':'/metrics'}}}
+        self.reader_policy.write_text(json.dumps(policy)); self.prepare(); original=Path.read_text
+        def read(path,*args,**kwargs):
+            if str(path)=='/etc/ssh/ssh_host_ed25519_key.pub': return 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMTEzQ40H4YTQxKE4sMEXV8RV2RSxowpcGZ1tqrLhGQz'
+            return original(path,*args,**kwargs)
+        with patch.object(Path,'read_text',autospec=True,side_effect=read):
+            result=setup.discover_control(self.home,'head','head','owner-one')
+        self.assertIn('spark_legacy_remote.py',result['policy']['files'])
+        setup.restore_writer(self.home,'head','owner-one')
+        self.assertEqual(json.loads(self.reader_policy.read_text())['observers'],policy['observers'])
