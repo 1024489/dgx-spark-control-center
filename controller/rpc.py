@@ -187,6 +187,7 @@ class RPCService:
                     'verify_model_files': principal.role == 'admin' and not self.read_only,
                     'model_assessments': True, 'assess_recipes': principal.role == 'admin' and not self.read_only,
                     'runtime_verifications': True, 'verify_recipe_runtime': principal.role == 'admin' and self.verify_recipe_runtime,
+                    'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
                     'usage_query': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
