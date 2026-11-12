@@ -77,7 +77,7 @@ def model_files(asset):
     def unavailable(reason): return {'status': 'unavailable', 'origin': 'host_model_config', 'reason': reason, 'weights_verified': False}
     if asset.get('identity_matches') is not True: return unavailable('deployment_identity_unverified')
     source = asset.get('source_model_path'); mount = asset.get('model_mount')
-    if not isinstance(source, str) or not isinstance(mount, dict) or not isinstance(mount.get('source'), str): return unavailable('model_path_unknown')
+    if not isinstance(source, str) or not isinstance(mount, dict) or not isinstance(mount.get('source'), str) or not Path(source).is_absolute() or not Path(mount['source']).is_absolute(): return unavailable('model_path_unknown')
     try:
         root = Path(mount['source']).resolve(strict=True); model = Path(source).resolve(strict=True)
         if root == Path(root.anchor): return unavailable('unregistered_model_mount')
