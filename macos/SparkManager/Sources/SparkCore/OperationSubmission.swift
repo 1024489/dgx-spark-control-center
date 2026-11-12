@@ -71,6 +71,15 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         }
         if action == .verifyModelFiles { return capabilities.verifyModelFiles == true && capabilities.role == "admin" }
         if action == .assessRecipe { return capabilities.assessRecipes == true && capabilities.role == "admin" }
+        if action == .recipeSave {
+            guard case .object(let document)? = payload["document"], case .object(let overrides)? = document["overrides"] else { return false }
+            for value in overrides.values {
+                guard case .object(let fields) = value else { return false }
+                if let value = fields["distributed_executor_backend"] {
+                    guard case .string(let backend) = value, capabilities.recipeExecutionBackends?.contains(backend) == true else { return false }
+                }
+            }
+        }
         return capabilities.authorRecipes == true && capabilities.role == "admin"
     }
 
@@ -144,7 +153,10 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
             for (node, value) in overrides {
                 try identifier(.string(node))
                 guard case let .object(values) = value else { throw ValidationError("逐节点参数无效") }
-                try fields(values, required: [], optional: ["max_model_len", "gpu_memory_utilization"])
+                try fields(values, required: [], optional: ["max_model_len", "gpu_memory_utilization", "distributed_executor_backend"])
+                if let backend = values["distributed_executor_backend"] {
+                    guard case let .string(value) = backend, ["uni", "mp", "ray"].contains(value) else { throw ValidationError("执行后端参数无效") }
+                }
                 if let context = values["max_model_len"] {
                     guard case let .int(number) = context, (1...100_000_000).contains(number) else { throw ValidationError("上下文参数无效") }
                 }
