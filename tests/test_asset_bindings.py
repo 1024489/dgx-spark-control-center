@@ -98,6 +98,11 @@ class AssetBindingsTests(unittest.TestCase):
         self.assertIn('qwen', asset['bindings']); self.assertFalse(asset['identity_matches'])
         self.assertNotIn('managed', asset)
 
+    def test_verified_deployment_freezes_registered_container_configuration(self):
+        self.assertEqual(self.read()['first-model']['container_config_sha256'], self.expected['config_sha256'])
+        self.item['Config']['Cmd'] = ['changed']
+        self.assertIsNone(self.read()['first-model']['container_config_sha256'])
+
     def test_invalid_or_oversized_source_is_rejected_without_execution(self):
         for source in ("QWEN = (\n", '#' * (256*1024+1)):
             with self.subTest(size=len(source)):
