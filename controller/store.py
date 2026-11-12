@@ -172,6 +172,10 @@ class TaskStore(Database):
             self._event(db, task_id, 'running', '任务已排空，按依赖执行变更')
             return True
 
+    def cancel_requested(self, task_id):
+        with self.connect() as db:
+            return db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?', (task_id,)).fetchone() is not None
+
     def finish_cancel(self, task_id):
         """仅由持锁执行器在入口恢复成功的安全点调用。"""
         with self.connect(write=True) as db:

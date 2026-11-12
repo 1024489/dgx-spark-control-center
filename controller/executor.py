@@ -51,6 +51,9 @@ class ModeExecutor:
             if status in ('checking', 'waiting_drain'):
                 try:
                     if gate_attempted:
+                        if self.tasks.cancel_requested(task_id):
+                            self._cancel(task_id, target)
+                            return self.tasks.get(task_id)
                         before = self.tasks.checkpoints(task_id)['before_apply']
                         if not self.adapter.verify(before['original']):
                             self._rollback(task_id, target, str(exc))
@@ -92,7 +95,7 @@ class ModeExecutor:
             restore['desired'] = original
             # 回执丢失不能证明动作没执行，重新采样后只补偿实际差异。
             # 入口可能部分放行后失败；即使状态未知，也先关闭受管入口再检查补偿计划。
-            self.adapter.drain(before['plan'])
+            self.adapter.drain_for_recovery(before['plan'])
             plan, _ = self._plan(restore, before['lock_resources'])
             self.tasks.checkpoint(task_id, 'rollback_after_drain', {'plan': plan})
             for step in plan['steps']:
