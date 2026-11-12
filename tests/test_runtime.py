@@ -3,24 +3,27 @@ import importlib
 import json
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
 from controller.rpc import Principal, RPCService
+from controller.daemon import ControllerServer
 from test_legacy import Reader, registry
 
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.runtime = importlib.import_module('controller.runtime')
-        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.tmp = tempfile.TemporaryDirectory(prefix='sm-runtime-', dir='/tmp'); self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name).resolve(); self.root = self.home / 'state'; self.root.mkdir(mode=0o700)
         (self.root / 'ssh').mkdir(mode=0o700)
         for name in ('control_ed25519', 'known_hosts'): self.write(self.root / 'ssh' / name, 'test-only')
         self.control = {'version': 1, 'enabled': True, 'generation': 'owner-one', 'roles': {'head': 'head', 'worker': 'worker', 'business': 'business'}}
         self.fleet = {'version': 1, 'local_node': 'head', 'peers': {'worker': {'host': '192.0.2.12', 'user': 'spark', 'port': 22}, 'business': {'host': '192.0.2.13', 'user': 'spark', 'port': 22}}}
         self.write(self.root / 'control.json', json.dumps(self.control)); self.write(self.root / 'fleet.json', json.dumps(self.fleet))
-        self.reader = Reader(); self.calls = []; self.defects = {}
+        self.reader = Reader(); self.calls = []; self.defects = {}; self.channel_error = None
         self.service = RPCService(self.root); self.service.fleet = self.reader
         document = registry(); document.pop('revision'); self.service.registry.save(document, 0)
         self.mode = self.service.modes.save({'name': '实际执行工厂', 'description': '', 'scope': ['head', 'worker'],
@@ -33,6 +36,8 @@ class RuntimeTests(unittest.TestCase):
         node = 'head' if command[0] != 'ssh' else {'192.0.2.12': 'worker', '192.0.2.13': 'business'}[command[-2]]
         request = json.loads(kwargs['input']); self.calls.append((node, request['method']))
         self.assertEqual(request['method'], 'capabilities', '工厂就绪检查不应执行动作')
+        if self.channel_error == 'timeout': raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+        if self.channel_error == 'io': raise OSError('测试能力通道不可用')
         caps = {'node_id': node, 'role': node, 'generation': 'owner-one', 'enabled': True, 'component_version': '0.5.0', 'component_digest': 'a'*64,
                 'writer': {'prepared': True, 'owner': 'manager', 'generation': 'owner-one'}}
         caps.update(self.defects.get(node, {}))
@@ -95,3 +100,33 @@ class RuntimeTests(unittest.TestCase):
     def test_readonly_service_remains_disabled_even_with_valid_control_configuration(self):
         self.service.read_only = True; self.configure()
         self.assertFalse(self.service.execute_modes); self.assertEqual(self.calls, [])
+
+    def test_same_submission_returns_original_task_after_node_or_control_state_changes(self):
+        self.configure(); payload = {'mode_id': self.mode['id'], 'revision': 1, 'control_generation': 'owner-one'}
+        request = {'key': 'lost-ack', 'action': 'apply_mode', 'payload': payload}
+        first = self.rpc('tasks.submit', request)['result']
+        self.reader.values['worker']['online'] = False
+        again = self.rpc('tasks.submit', request)
+        self.assertTrue(again['ok'], again); self.assertEqual(again['result']['id'], first['id'])
+        self.control['enabled'] = False; self.write(self.root / 'control.json', json.dumps(self.control))
+        self.assertEqual(self.rpc('tasks.submit', request)['result']['id'], first['id'])
+        self.assertFalse(self.rpc('tasks.submit', dict(request, key='new-request'))['ok'])
+        self.assertFalse(self.rpc('tasks.submit', dict(request, payload=dict(payload, control_generation='different')))['ok'])
+        self.assertEqual(len(self.service.tasks.list()), 1)
+
+    def test_capability_channel_failure_ends_queued_task_without_repeated_attempts(self):
+        self.configure(); server = ControllerServer(self.root, self.service)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            for failure in ('timeout', 'io'):
+                self.channel_error = failure; self.calls = []
+                task = self.task(key=failure); deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    current = self.service.tasks.get(task['id'])
+                    if current['status'] == 'failed': break
+                    time.sleep(.02)
+                self.assertEqual(current['status'], 'failed', self.service.tasks.events(task['id']))
+                self.assertIn('配置', self.service.tasks.events(task['id'])[-1]['message'])
+                self.assertLessEqual(len(self.calls), 3)
+        finally:
+            server.shutdown(); thread.join(timeout=3)
