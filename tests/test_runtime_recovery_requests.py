@@ -1,5 +1,7 @@
 """恢复请求先查询原键；关闭后仍可回读，撤销拦截迟到清理请求。"""
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import test_recipe_runtime as fixture
 from controller.rpc import RPCService, Principal
@@ -125,6 +127,32 @@ class RuntimeRecoveryRequestTests(unittest.TestCase):
             with self.subTest(writer_state=index), self.store.connect() as db:
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM tasks WHERE actor=? AND idem_key=?', (actor, key)).fetchone()[0], 0)
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM submission_withdrawals WHERE actor=? AND idem_key=?', (actor, key)).fetchone()[0], 0)
+
+    def test_task_and_recovery_race_accepts_only_one_request(self):
+        barrier = Barrier(2)
+        actor, key = self.admin.identity, self.params['key']
+        def normal():
+            barrier.wait()
+            try: self.store.submit(actor, key, 'inspect', {}); return True
+            except ValueError: return False
+        def recovery():
+            barrier.wait()
+            try: self.store.request_recovery(self.task['id'], actor, key, 'owner-one'); return True
+            except ValueError: return False
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(normal), pool.submit(recovery)
+            self.assertEqual(sum([first.result(timeout=10), second.result(timeout=10)]), 1)
+        with self.store.connect() as db:
+            normal_count = db.execute('SELECT COUNT(*) FROM tasks WHERE actor=? AND idem_key=?', (actor, key)).fetchone()[0]
+            recovery_count = db.execute('SELECT COUNT(*) FROM runtime_recovery_requests WHERE actor=? AND request_key=?', (actor, key)).fetchone()[0]
+            self.assertEqual(normal_count + recovery_count, 1)
+
+    def test_same_key_is_isolated_between_authenticated_actors(self):
+        accepted = self.call('recipes.runtime.recover', self.params)['result']
+        other = Principal('another-admin', 'admin')
+        self.assertEqual(self.call('recipes.runtime.recovery.find', self.params, other)['result'], {'recovery': None, 'withdrawn': False})
+        self.assertEqual(self.call('recipes.runtime.recovery.withdraw', self.params, other)['result'], {'recovery': None, 'withdrawn': True})
+        self.assertEqual(self.call('recipes.runtime.recovery.find', self.params)['result'], {'recovery': accepted, 'withdrawn': False})
 
 
 if __name__ == '__main__':
