@@ -3,12 +3,54 @@ import ast
 import json
 import os
 import re
+import shlex
+import socket
 import stat
+import subprocess
 from pathlib import Path
 
 FILES = ('spark_modes.py', 'fleet_control.py', 'dashboard.py', 'spark_manager_guard.py', 'runtime/manager-writer.json')
 RECORD = 'runtime/manager-guard-install.json'
 INTENT = 'runtime/manager-owner-intent.json'
+
+
+def ensure_quiet(root):
+    """已加载旧源码的进程不会自动获得新保护，安装和交接前须结束。"""
+    root = Path(root).resolve(); arguments = []
+    if Path('/proc').is_dir():
+        for path in Path('/proc').glob('[0-9]*/cmdline'):
+            try:
+                if int(path.parent.name) != os.getpid() and path.parent.stat().st_uid == os.geteuid():
+                    arguments.append((int(path.parent.name), [item.decode(errors='replace') for item in path.read_bytes().split(b'\0') if item]))
+            except FileNotFoundError: continue
+    else:
+        result = subprocess.run(['ps', '-axo', 'pid=,uid=,command='], capture_output=True, text=True, timeout=5)
+        if result.returncode: raise ValueError('无法核对旧Mac入口进程')
+        for line in result.stdout.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit() or int(fields[0]) == os.getpid() or int(fields[1]) != os.geteuid(): continue
+            if not any(name in fields[2] for name in FILES[:3]): continue
+            try: arguments.append((int(fields[0]), shlex.split(fields[2])))
+            except ValueError as exc: raise ValueError('旧Mac进程参数无法确认') from exc
+    for pid, argv in arguments:
+        for item in argv:
+            path = Path(item)
+            if path.name not in FILES[:3]: continue
+            if not path.is_absolute():
+                if Path('/proc').is_dir(): cwd = (Path('/proc') / str(pid) / 'cwd').resolve(strict=True)
+                else:
+                    result = subprocess.run(['lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'], capture_output=True, text=True, timeout=5)
+                    candidates = [line[1:] for line in result.stdout.splitlines() if line.startswith('n/')]
+                    if result.returncode or len(candidates) != 1: raise ValueError('旧Mac相对入口的目录无法确认')
+                    cwd = Path(candidates[0])
+                path = cwd / path
+            if path.resolve() == root / path.name: raise ValueError('旧Mac CLI或驾驶舱仍运行，请先结束旧入口再交接')
+    dashboard = ast.parse((root / 'dashboard.py').read_text())
+    ports = [node.value.value for node in dashboard.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == 'PORT' for target in node.targets) and isinstance(node.value, ast.Constant) and type(node.value.value) is int]
+    for port in ports:
+        with socket.socket() as connection:
+            connection.settimeout(.3)
+            if connection.connect_ex(('127.0.0.1', port)) == 0: raise ValueError('旧驾驶舱端口仍在监听，请先结束旧入口')
 
 
 def write(path, content):
@@ -32,6 +74,7 @@ def private_json(path):
 def record(root, generation):
     path = root / RECORD
     if not path.exists() and not path.is_symlink(): path = path.with_name(path.name + '.next')
+    if not path.exists() and not path.is_symlink(): raise ValueError('旧Mac入口尚未准备持久保护')
     value = private_json(path)
     if value.get('version') != 1 or value.get('generation') != generation or value.get('phase') not in ('preparing', 'prepared', 'restoring', 'restored'):
         raise ValueError('Mac保护记录身份或阶段不匹配')
@@ -83,7 +126,7 @@ def verify(root, generation, *, owner_update=False):
 
 def set_owner(root, generation, owner):
     if owner not in ('legacy', 'manager', 'handoff'): raise ValueError('Mac写入归属无效')
-    root = Path(root); actual = verify(root, generation, owner_update=True)
+    root = Path(root); ensure_quiet(root); actual = verify(root, generation, owner_update=True)
     path = root / INTENT; temporary = path.with_name(path.name + '.next'); pending = []
     value = load_intent(path, generation) if path.exists() or path.is_symlink() else None
     if temporary.exists() or temporary.is_symlink():
@@ -134,6 +177,7 @@ def guarded_source(source, name):
 
 def prepare(root, generation):
     root = Path(root)
+    ensure_quiet(root)
     if not isinstance(generation, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', generation): raise ValueError('Mac控制权版本无效')
     runtime = root / 'runtime'; info = runtime.stat()
     if runtime.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('Mac运行目录必须私有')
@@ -179,7 +223,7 @@ def require_legacy():
 
 
 def restore(root, generation):
-    root = Path(root); value = record(root, generation); pending = []
+    root = Path(root); ensure_quiet(root); value = record(root, generation); pending = []
     marker = root / 'runtime/manager-writer.json'
     if value['phase'] == 'prepared' and not marker.exists(): raise ValueError('已准备的Mac保护缺失归属标记，拒绝卸除')
     if marker.exists() and owner_state(root, generation)['owner'] != 'legacy': raise ValueError('尚未归还旧入口写入权，拒绝卸除保护')

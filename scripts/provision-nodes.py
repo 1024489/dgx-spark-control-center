@@ -3,6 +3,7 @@ import argparse
 import ast
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -14,6 +15,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_guard_spec = importlib.util.spec_from_file_location('spark_mac_legacy_guard', ROOT / 'scripts/legacy_guard.py')
+mac_guard = importlib.util.module_from_spec(_guard_spec); _guard_spec.loader.exec_module(mac_guard)
 CONTROL_FILES = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')
 
 
@@ -224,6 +227,10 @@ def transition_writers(config, control, legacy_root, expected_owner, owner, invo
             raise ValueError('协调端实际控制配置未关闭或身份不匹配')
         return status
     with legacy_switch_lock(legacy_root) as legacy_sources:
+        current = mac_guard.verify(legacy_root, control['generation'])
+        if current['owner'] not in (expected_owner, owner, 'handoff'): raise ValueError('Mac入口与本次交接阶段不匹配')
+        # 节点交接或回执失败后仍保留禁写，只有全部确认归还才解除。
+        mac_guard.set_owner(legacy_root, control['generation'], 'handoff')
         before = preflight(); _, digest = control_source(); receipts = {}
         for node in nodes:
             result = invoke(node, {'action': 'check_writer_transition', 'node_id': node['id'], 'generation': control['generation'],
@@ -237,8 +244,16 @@ def transition_writers(config, control, legacy_root, expected_owner, owner, invo
                 raise ValueError('节点交接未确认，请保持协调执行关闭：' + node['id'])
             receipts[node['id']] = result
         after = preflight()
+        mac_guard.set_owner(legacy_root, control['generation'], owner)
     return {'stage': 'writers-' + owner, 'owner': owner, 'control_enabled': False, 'nodes': list(receipts),
             'legacy_sources': legacy_sources, 'receipts': receipts, 'before': before, 'after': after}
+
+
+def prepare_mac_guard(config, control, legacy_root):
+    validate_control(config, control)
+    with legacy_switch_lock(legacy_root) as sources:
+        result = mac_guard.prepare(legacy_root, control['generation'])
+    return {'stage': 'mac-guard-prepared', 'owner': result['owner'], 'control_enabled': False, 'nodes': [], 'legacy_sources': sources}
 
 
 def main():
@@ -250,12 +265,13 @@ def main():
     operations = parser.add_mutually_exclusive_group()
     operations.add_argument('--writer-operation', choices=('prepare', 'restore'), help='在旧工具切换锁内准备或撤销固定入口保护，不交接控制权')
     operations.add_argument('--writer-transition', choices=('handoff', 'manager', 'legacy'), help='交接节点控制权，保持协调执行关闭')
+    operations.add_argument('--prepare-mac-guard', action='store_true', help='旧CLI和HTTP安装持久保护，要求旧进程已结束')
     parser.add_argument('--expected-owner', choices=('handoff', 'manager', 'legacy'), help='节点交接前预期归属；重试同一阶段保留原值')
     parser.add_argument('--legacy-root', type=Path, help='原Mac运行模式工具目录')
     args = parser.parse_args()
-    if (args.writer_operation or args.writer_transition) and (not args.control_config or not args.legacy_root or args.discover_only): raise ValueError('保护准备/交接需要控制配置和旧工具目录，且不能同时只读发现')
+    if (args.writer_operation or args.writer_transition or args.prepare_mac_guard) and (not args.control_config or not args.legacy_root or args.discover_only): raise ValueError('保护准备/交接需要控制配置和旧工具目录，且不能同时只读发现')
     if bool(args.writer_transition) != bool(args.expected_owner): raise ValueError('交接必须指定原归属与目标归属')
-    if args.legacy_root and not (args.writer_operation or args.writer_transition): raise ValueError('旧工具目录仅用于保护准备/交接')
+    if args.legacy_root and not (args.writer_operation or args.writer_transition or args.prepare_mac_guard): raise ValueError('旧工具目录仅用于保护准备/交接')
     if args.config.is_symlink() or args.config.stat().st_uid != os.geteuid() or args.config.stat().st_mode & 0o077:
         raise ValueError('引导配置须归当前账号所有且权限为 0600')
     if args.receipt.is_symlink(): raise ValueError('回执路径不能为符号链接')
@@ -264,7 +280,8 @@ def main():
         if args.control_config.is_symlink() or args.control_config.stat().st_uid != os.geteuid() or args.control_config.stat().st_mode & 0o077:
             raise ValueError('控制引导配置须归当前账号所有且权限为 0600')
         control = json.loads(args.control_config.read_text())
-        if args.writer_transition: receipt = transition_writers(config, control, args.legacy_root, args.expected_owner, args.writer_transition)
+        if args.prepare_mac_guard: receipt = prepare_mac_guard(config, control, args.legacy_root)
+        elif args.writer_transition: receipt = transition_writers(config, control, args.legacy_root, args.expected_owner, args.writer_transition)
         elif args.writer_operation: receipt = prepare_writers(config, control, args.legacy_root, restore=args.writer_operation == 'restore')
         else: receipt = provision_controls(config, control, discover_only=args.discover_only)
     else:
