@@ -143,6 +143,7 @@ try connectionDiagnosticsChecks()
 try connectionPersistenceChecks()
 try networkChecks()
 try resourceHistoryChecks()
+try resourceEvidenceChecks()
 let args = try SSHCommand.readOnly(node())
 expect(args.contains("StrictHostKeyChecking=yes"), "严格主机校验")
 expect(args.contains("BatchMode=yes"), "非交互认证")
@@ -400,6 +401,22 @@ if CommandLine.arguments.contains("--ssh-import-live") {
         catch { print("SSH导入与指纹实连未完成：" + error.localizedDescription); exit(1) }
     }
     dispatchMain()
+}
+
+if CommandLine.arguments.contains("--resources-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 3 else { fatalError("请指定原连接JSON与只读探针") }
+    Task { @MainActor in
+        do { try await liveResourceChecks(configurationURL: URL(fileURLWithPath: paths[1]), programURL: URL(fileURLWithPath: paths[2])); exit(0) }
+        catch { print("资源实连未完成：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
+if CommandLine.arguments.contains("--resources-reopen") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 3 else { fatalError("请指定原连接JSON与资源验收证据") }
+    do { try reopenResourceChecks(configurationURL: URL(fileURLWithPath: paths[1]), receiptURL: URL(fileURLWithPath: paths[2])); exit(0) }
+    catch { print("资源独立回读未完成：" + error.localizedDescription); exit(1) }
 }
 
 if CommandLine.arguments.contains("--live") {
