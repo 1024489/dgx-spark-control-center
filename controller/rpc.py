@@ -45,7 +45,7 @@ def inspect_local():
 
 
 class RPCService:
-    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'recipes.list', 'recipes.get', 'recipes.diff', 'modes.list', 'modes.get', 'modes.preflight',
+    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'modes.list', 'modes.get', 'modes.preflight',
              'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
@@ -69,7 +69,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.10.0')
+        self.server_version = metadata.get('version', '0.11.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -178,6 +178,9 @@ class RPCService:
         if method == 'models.weights.baseline':
             fields(p, ('task_id',))
             return self.file_check_store.baseline(text(p['task_id'], '基线任务 ID', 128))
+        if method == 'models.weights.baselines':
+            fields(p, ('recipe_id', 'revision'))
+            return self.file_check_store.baselines(text(p['recipe_id'], '配方 ID', 128), positive(p['revision'], '修订'))
         if method == 'recipes.list':
             fields(p)
             return self.recipes.list_recipes()

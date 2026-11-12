@@ -114,6 +114,14 @@ class FileCheckStore(TaskStore):
             if row is None: raise ValueError('完整校验基线不存在')
             return json.loads(row['payload'])
 
+    def baselines(self, recipe_id, revision):
+        with self.connect() as db:
+            recipe = RecipeStore._read(db, text(recipe_id, 128), positive(revision))
+            rows = db.execute("SELECT b.task_id,b.payload FROM weight_baselines b JOIN weight_check_refs r ON r.task_id=b.task_id JOIN tasks t ON t.id=b.task_id WHERE r.source_id=? AND r.source_revision=? AND t.status='succeeded' ORDER BY b.created_at DESC,b.task_id DESC LIMIT 50",
+                              (recipe['source_id'], recipe['source_revision'])).fetchall()
+            keys = ('source_id', 'source_revision', 'source_fingerprint', 'mode', 'total_bytes', 'completed_at', 'complete', 'trusted_source', 'matches_baseline')
+            return [dict({key: json.loads(row['payload'])[key] for key in keys}, task_id=row['task_id']) for row in rows]
+
     def complete_check(self, task_id, result):
         with self.connect(write=True) as db:
             task = db.execute('SELECT action,status FROM tasks WHERE id=?', (task_id,)).fetchone()
