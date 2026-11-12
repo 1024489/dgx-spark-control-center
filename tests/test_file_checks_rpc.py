@@ -81,6 +81,34 @@ class FileCheckRPCTests(unittest.TestCase):
         self.assertFalse(self.call('tasks.submit',request)['ok'])
         self.assertFalse(self.call('models.weights.baseline',{'task_id':'missing'})['ok'])
 
+    def test_baseline_picker_lists_only_complete_records_of_the_exact_source(self):
+        query={'recipe_id':self.recipe['id'],'revision':1}
+        empty=self.call('models.weights.baselines',query,'viewer')
+        self.assertTrue(empty['ok'],empty); self.assertEqual(empty['result'],[])
+        request=self.submission(); task=self.call('tasks.submit',request)['result']
+        self.service.file_checks.run(task['id'])
+        result=self.call('models.weights.baselines',query,'viewer')
+        self.assertTrue(result['ok'],result); self.assertEqual(len(result['result']),1)
+        summary=result['result'][0]
+        self.assertEqual(summary['task_id'],task['id']); self.assertEqual(summary['source_id'],self.recipe['source_id'])
+        self.assertTrue(summary['complete']); self.assertFalse(summary['trusted_source'])
+        self.assertNotIn('nodes',summary)
+        clone=self.service.recipes.clone_recipe('uid:501','clone',dict(query,name='共用来源'))
+        recipe=self.service.recipes.checkpoints(clone['id'])['recipe']
+        self.assertEqual(self.call('models.weights.baselines',{'recipe_id':recipe['id'],'revision':1})['result'],result['result'])
+        self.assertFalse(self.call('models.weights.baselines',dict(query,source_id='outside'))['ok'])
+        self.assertFalse(self.call('models.weights.baselines',{'recipe_id':'missing','revision':1})['ok'])
+
+    def test_baseline_list_excludes_queued_failed_and_cancelled_checks(self):
+        query={'recipe_id':self.recipe['id'],'revision':1}
+        request=self.submission(); task=self.call('tasks.submit',request)['result']
+        self.assertEqual(self.call('models.weights.baselines',query).get('result'),[])
+        self.service.tasks.request_cancel(task['id'])
+        request['key']='failed'; task=self.call('tasks.submit',request)['result']
+        self.fleet.bad_bytes=True; self.service.file_checks.run(task['id'])
+        self.assertEqual(self.service.tasks.get(task['id'])['status'],'failed')
+        self.assertEqual(self.call('models.weights.baselines',query)['result'],[])
+
     def start_server(self):
         self.server=ControllerServer(self.root,self.service)
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True); self.thread.start()
