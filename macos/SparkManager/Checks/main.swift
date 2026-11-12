@@ -221,6 +221,15 @@ expect(operation.permitsSubmit(recipeCaps) && operation.permitsWithdrawal(recipe
 expect(!authenticatedMode.permitsSubmit(recipeCaps) && !operation.permitsSubmit(caps), "执行权限与配方编辑权限分别核对，未知能力不能默认开放")
 let differentIdentityCaps: ControllerCapabilities = try RPCCodec.decode(Data(String(decoding: recipeCapsData, as: UTF8.self).replacingOccurrences(of: "uid:501", with: "uid:502").utf8), requestID: "r")
 expect(!operation.permitsSubmit(differentIdentityCaps) && !operation.permitsWithdrawal(differentIdentityCaps), "身份变化时原提交的重发及撤销均拒绝")
+expect(registered.services["pair"]?.driver == nil && recipe.overrides == nil, "旧目录和配方缺少字段时不猜测引擎或显式覆盖")
+let recipeDraft = RecipeDraft(name: "新草稿", description: "", overrides: ["head": ["max_model_len": .int(32768)]])
+let draftPayload = try recipeDraft.payload(source: recipe.source, editing: recipe)
+expect(draftPayload["recipe_id"] == .string(recipe.id) && draftPayload["expected_revision"] == .int(2) && draftPayload["source_fingerprint"] == .string(recipe.source.fingerprint), "编辑草稿固定原配方修订及新来源指纹")
+let unknownNodeDraft = RecipeDraft(name: "草稿", description: "", overrides: ["outside": ["max_model_len": .int(1)]])
+rejects("配方表单不能扩大参与设备") { _ = try unknownNodeDraft.payload(source: recipe.source) }
+var protectedSourcePayload = recipeSource; protectedSourcePayload["protected"] = true
+let protectedSource: ModelSourceSnapshot = try RPCCodec.decode(JSONSerialization.data(withJSONObject: ["version": 1, "id": "r", "ok": true, "result": protectedSourcePayload]), requestID: "r")
+rejects("受保护来源在表单阶段即拒绝参数覆盖") { _ = try recipeDraft.payload(source: protectedSource) }
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
