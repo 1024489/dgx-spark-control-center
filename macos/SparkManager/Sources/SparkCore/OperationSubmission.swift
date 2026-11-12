@@ -49,6 +49,19 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public var parameters: [String: RPCValue] { ["key": .string(key), "action": .string(action.rawValue), "payload": .object(payload)] }
     public func matchesController(_ current: NodeConnection) -> Bool { sameController(controller, current) }
 
+    public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
+        guard capabilities.identity == identity else { return false }
+        if action == .applyMode {
+            return capabilities.executeModes && payload["control_generation"] == capabilities.controlGeneration.map(RPCValue.string)
+        }
+        return capabilities.authorRecipes == true && capabilities.role == "admin"
+    }
+
+    public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
+        guard capabilities.identity == identity else { return false }
+        return action == .applyMode ? capabilities.inspect && ["admin", "operator"].contains(capabilities.role) : capabilities.authorRecipes == true && capabilities.role == "admin"
+    }
+
     public func validate() throws {
         try controller.validate()
         func text(_ value: RPCValue?, maximum: Int, empty: Bool = false) throws -> String {
@@ -149,6 +162,12 @@ public enum PendingSubmission: Codable, Equatable {
     public var action: ManagedOperation { if case .operation(let value) = self { return value.action }; return .applyMode }
     public var parameters: [String: RPCValue] { ["key": .string(key), "action": .string(action.rawValue), "payload": .object(payload)] }
     public func matchesController(_ current: NodeConnection) -> Bool { sameController(controller, current) }
+    public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
+        if case .operation(let value) = self { return value.permitsSubmit(capabilities) }; return false
+    }
+    public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
+        if case .operation(let value) = self { return value.permitsWithdrawal(capabilities) }; return false
+    }
     public func validate() throws { switch self { case .operation(let value): try value.validate(); case .legacyMode(let value): try value.validate() } }
     public func validateForRetry(identity: String, now: Date = Date()) throws {
         guard case .operation(let value) = self else { throw ValidationError("旧记录缺少原认证身份，仅可查询，不自动重发或撤销") }
