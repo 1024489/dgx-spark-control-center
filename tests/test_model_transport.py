@@ -99,5 +99,26 @@ class ModelTransportTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
         self.assertEqual(len(self.calls),count)
 
+    def entry_request(self,operation='block'):
+        params={key:self.request()['params'][key] for key in ('node_id','generation','task_id','action_id','expected_boot')}
+        params.update(operation=operation,target='all',require_blocked=operation=='open')
+        return {'version':1,'id':'model-entry','method':'action','params':params}
+
+    def test_model_task_can_only_pause_and_restore_worker_entry_without_mode_flag(self):
+        spec=self.spec()
+        for operation in ('block','open'):
+            self.assertTrue(self.transport.entry('worker',self.entry_request(operation),spec)['ok'])
+            self.assertEqual(self.calls[-1][1]['params']['operation'],operation);self.assertEqual(self.calls[-1][2]['timeout'],240)
+        self.assertFalse(self.control['enabled']);self.assertFalse(self.control['runtime_probes'])
+
+    def test_model_entry_never_expands_to_service_route_or_other_target(self):
+        spec=self.spec()
+        for change in ({'operation':'start'},{'operation':'route'},{'target':'qwen'},{'require_blocked':True},{'expected_boot':'other-boot'}):
+            request=self.entry_request();request['params'].update(change);count=len(self.calls)
+            with self.subTest(change=change),self.assertRaises(ValueError):self.transport.entry('worker',request,spec)
+            self.assertEqual(len(self.calls),count)
+        self.control['model_probes']=False;self.write('control.json',self.control)
+        with self.assertRaises(ValueError):self.transport.entry('worker',self.entry_request(),spec)
+
 
 if __name__=='__main__':unittest.main()
