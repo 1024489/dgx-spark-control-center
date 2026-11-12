@@ -129,6 +129,7 @@ func node() -> NodeConnection {
     NodeConnection(id: "head", label: "Spark-1", host: "192.0.2.11", user: "spark", sshAlias: "Spark1",
                    sshPort: 22, identityFile: "", python: "python3", diskPath: "/", probes: [])
 }
+try connectionEditingChecks()
 let args = try SSHCommand.readOnly(node())
 expect(args.contains("StrictHostKeyChecking=yes"), "严格主机校验")
 expect(args.contains("BatchMode=yes"), "非交互认证")
