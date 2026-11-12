@@ -104,6 +104,19 @@ class WriterWorkflowTests(unittest.TestCase):
         self.assertTrue(all(owner == 'legacy' for owner in self.owners.values()))
         self.assertTrue(all(action in ('ownership_preflight', 'check_writer_transition', 'transition_writer') for _, action in self.calls))
 
+    def test_explicit_closed_runtime_profile_is_compatible_with_legacy_handoff_config(self):
+        self.preflight_change = {'control': dict(self.control, runtime_probes=False)}
+        self.assertEqual(self.change_owners('legacy', 'handoff')['owner'], 'handoff')
+        self.control['runtime_probes'] = False
+        self.assertEqual(self.change_owners('handoff', 'legacy')['owner'], 'legacy')
+        for invalid in (True, 0, None, 'false'):
+            with self.assertRaises(ValueError): provision.validate_control(self.config, dict(self.control, runtime_probes=invalid))
+
+    def test_runtime_profile_enabled_preflight_cannot_transition_any_node(self):
+        self.preflight_change = {'verify_recipe_runtime': True}
+        with self.assertRaises(ValueError): self.change_owners('legacy', 'handoff')
+        self.assertEqual(self.calls, [('head', 'ownership_preflight')])
+
     def test_lost_transition_ack_does_not_reverse_or_enable_and_same_stage_can_resume(self):
         self.lost_ack = True
         with self.assertRaises(TimeoutError): self.change_owners('legacy', 'handoff')

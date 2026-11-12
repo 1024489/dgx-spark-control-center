@@ -90,6 +90,44 @@ class ControlSetupTests(unittest.TestCase):
             path.write_text(json.dumps(control)); path.chmod(0o644)
             with self.assertRaises(ValueError): setup.ownership_preflight(self.home, control)
 
+    def test_ownership_accepts_absent_and_explicit_closed_runtime_profile(self):
+        state = self.home / '.local/state/sparkmanager'; state.mkdir(mode=0o700, parents=True)
+        path = state / 'control.json'
+        base = {'version': 1, 'enabled': False, 'generation': 'owner-one', 'roles': {'head': 'head', 'worker': 'worker', 'business': 'business'}}
+        with patch.object(setup, 'control_preflight', return_value={}):
+            for actual, requested in ((dict(base, runtime_probes=False), base), (base, dict(base, runtime_probes=False))):
+                path.write_text(json.dumps(actual)); path.chmod(0o600)
+                self.assertEqual(setup.ownership_preflight(self.home, requested)['control'], actual)
+            for invalid in (True, 0, None, 'false'):
+                path.write_text(json.dumps(dict(base, runtime_probes=invalid)))
+                with self.assertRaises(ValueError): setup.ownership_preflight(self.home, base)
+
+    def test_configure_preserves_closed_profile_and_refuses_active_or_invalid_profile(self):
+        state = self.home / '.local/state/sparkmanager'; state.mkdir(mode=0o700, parents=True)
+        fleet = {'version': 1, 'local_node': 'head', 'peers': {'worker': {}, 'business': {}}}
+        (state / 'fleet.json').write_text(json.dumps(fleet))
+        base = {'version': 1, 'enabled': False, 'generation': 'owner-one', 'roles': {'head': 'head', 'worker': 'worker', 'business': 'business'}}
+        path = state / 'control.json'
+        setup.configure_control(dict(base, runtime_probes=False), self.home)
+        self.assertEqual(json.loads(path.read_text()), dict(base, runtime_probes=False))
+        for invalid in (True, 0, None, 'false'):
+            path.write_text(json.dumps(dict(base, runtime_probes=invalid))); before = path.read_bytes()
+            with self.assertRaises(ValueError): setup.configure_control(base, self.home)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_control_preflight_rejects_live_runtime_verification_capability(self):
+        state = self.home / '.local/state/sparkmanager'; state.mkdir(mode=0o700, parents=True)
+        database = state / 'control.sqlite'
+        with sqlite3.connect(database) as db: db.execute('CREATE TABLE tasks(status TEXT)')
+        database.chmod(0o600)
+        (state / 'fleet.json').write_text(json.dumps({'version': 1, 'local_node': 'head', 'peers': {}}))
+        (state / 'fleet.json').chmod(0o600)
+        def run(command, **kwargs):
+            request = json.loads(kwargs['input'])
+            return subprocess.CompletedProcess(command, 0, json.dumps({'version': 1, 'id': request['id'], 'ok': True,
+                'result': {'execute_modes': False, 'verify_recipe_runtime': True, 'worker': {'alive': True}}}), '')
+        with self.assertRaises(ValueError): setup.control_preflight(self.home, run)
+
     def test_installs_only_control_component_and_verifies_disabled_capabilities(self):
         result = setup.install_control(self.bundle, self.home, run=self.runner)
         self.assertFalse(result['control_enabled'])
