@@ -88,3 +88,15 @@ class TakeoverTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.prepare()
         setup.restore_writer(self.home, 'head', 'owner-one')
         self.assertEqual({item: item.read_bytes() for item in self.before}, self.before)
+
+    def test_fixed_bootstrap_protocol_prepares_and_restores_without_enabling_control(self):
+        program = Path(__file__).resolve().parents[1] / 'scripts/node_setup_remote.py'
+        request = {'action': 'prepare_writer', 'node_id': 'head', 'generation': 'owner-one', 'component_digest': self.digest}
+        result = self.runner([sys.executable, '-B', str(program)], input=json.dumps(request), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['owner'], 'legacy')
+        self.assertFalse(json.loads((self.state / 'policy.json').read_text())['enabled'])
+        request = {'action': 'restore_writer', 'node_id': 'head', 'generation': 'owner-one'}
+        result = self.runner([sys.executable, '-B', str(program)], input=json.dumps(request), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({path: path.read_bytes() for path in self.before}, self.before)
