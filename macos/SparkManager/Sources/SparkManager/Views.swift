@@ -40,6 +40,7 @@ struct ContentView: View {
                         Button { Task { await store.refresh(); await store.refreshControl() } } label: { Label("刷新", systemImage: "arrow.clockwise") }.disabled(store.refreshing || store.controlRefreshing)
                     }
                     if let message = store.message { Text(message).foregroundStyle(.orange).textSelection(.enabled) }
+                    SubmissionRecoveryView().environmentObject(store)
                     if page == "连接设置" { connections }
                     else if page == "运行模式" { ModeListView().environmentObject(store).id(store.controlGeneration) }
                     else if page == "任务中心" { TaskListView().environmentObject(store).id(store.controlGeneration) }

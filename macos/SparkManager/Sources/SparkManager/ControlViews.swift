@@ -12,8 +12,9 @@ struct ModeListView: View {
     @EnvironmentObject var store: AppStore
     @ControlState private var editing: ModeRevision?
     @ControlState private var newMode = false
-    @ControlState private var preview: ModePlan?
+    @ControlState private var preview: ModeReview?
     @ControlState private var previewError: String?
+    @ControlState private var checking = false
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
@@ -38,37 +39,35 @@ struct ModeListView: View {
                         Button("编辑") { editing = mode }.disabled(store.capabilities?.authorModes != true)
                         Button("复制") { Task { await store.cloneMode(mode) } }.disabled(store.capabilities?.authorModes != true)
                         Button("检查变更") {
+                            guard !checking else { return }
+                            checking = true
                             let generation = store.controlGeneration
                             Task {
+                                defer { checking = false }
                                 do {
-                                    let result: ModePlan = try await store.management().call("modes.preflight", ["mode_id": .string(mode.id), "revision": .int(mode.revision)])
+                                    let client = try store.management()
+                                    let result: ModePlan = try await client.call("modes.preflight", ["mode_id": .string(mode.id), "revision": .int(mode.revision)])
                                     guard generation == store.controlGeneration else { return }
-                                    preview = result; previewError = nil
+                                    preview = ModeReview(mode: mode, plan: result, controller: client.node, connectionGeneration: generation, receivedAt: Date()); previewError = nil
                                 }
                                 catch {
                                     guard generation == store.controlGeneration else { return }
                                     preview = nil; previewError = error.localizedDescription
                                 }
                             }
-                        }.disabled(store.capabilities == nil)
+                        }.disabled(store.capabilities == nil || checking)
                         Spacer()
                         Button("归档", role: .destructive) { Task { await store.archiveMode(mode) } }.disabled(store.capabilities?.authorModes != true)
                     }
                 }.padding(20).background(.background, in: RoundedRectangle(cornerRadius: 14))
             }
             if let error = previewError { Text("检查未通过：" + error).foregroundStyle(.orange) }
-            if let preview {
-                GroupBox("变更预览") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if preview.steps.isEmpty { Text("目标服务状态已匹配，没有停启步骤。") }
-                        ForEach(preview.steps) { step in Text("\(step.node)：\(step.action == "start" ? "启动" : "停止") \(step.service)") }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                }
-            }
-            if store.capabilities?.executeModes != true { Text("当前管理服务可管理模板和诊断任务，模型切换尚未接管。").font(.callout).foregroundStyle(.secondary) }
+            if checking { ProgressView("正在检查实际状态与影响…") }
+            if store.capabilities?.executeModes != true { Text(store.capabilities?.controlMessage ?? "当前管理服务可管理模板和诊断任务，模型切换尚未接管。").font(.callout).foregroundStyle(.secondary) }
         }
         .sheet(isPresented: $newMode) { ModeEditor(editing: nil).environmentObject(store) }
         .sheet(item: $editing) { mode in ModeEditor(editing: mode).environmentObject(store) }
+        .sheet(item: $preview) { review in ModeReviewView(review: review).environmentObject(store) }
     }
 }
 
