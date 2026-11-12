@@ -3,6 +3,7 @@ import json
 import time
 import uuid
 from core.database import Database, canonical
+from core.modes import SCHEMA as MODE_SCHEMA
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,actor TEXT NOT NULL,idem_key TEXT NOT NULL,
@@ -26,7 +27,7 @@ TERMINAL = {'succeeded', 'cancelled', 'failed', 'rolled_back'}
 
 class TaskStore(Database):
     def __init__(self, path):
-        super().__init__(path, SCHEMA)
+        super().__init__(path, MODE_SCHEMA + SCHEMA)
 
     @staticmethod
     def _event(db, task_id, status, message):
@@ -45,6 +46,15 @@ class TaskStore(Database):
                 task_id = prior['id']
             else:
                 task_id = uuid.uuid4().hex
+                if action == 'apply_mode':
+                    if not isinstance(payload, dict) or type(payload.get('revision')) is not int:
+                        raise ValueError('模式修订参数无效')
+                    mode_id, revision = payload.get('mode_id'), payload['revision']
+                    if not db.execute('SELECT 1 FROM mode_revisions WHERE mode_id=? AND revision=?',
+                                      (mode_id, revision)).fetchone():
+                        raise ValueError('模式修订不存在，任务未受理')
+                    db.execute('INSERT INTO mode_refs VALUES (?,?,?,?)',
+                               (mode_id, revision, 'task', task_id))
                 db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)', (task_id, actor, key, action, encoded, 'queued', time.time()))
                 self._event(db, task_id, 'queued', '任务已持久受理')
         return self.get(task_id)

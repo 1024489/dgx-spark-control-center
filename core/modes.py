@@ -108,6 +108,17 @@ def plan_mode(data, catalog):
             raise ValueError('服务受保护，不能停止：' + key)
         final[key] = state
     ordered, visiting, visited = [], set(), set()
+    relevant = set(desired)
+    changed = {key for key in desired if services[key].get('state') != desired[key]}
+    # 变更的反向依赖也受影响；无关设备上的故障不阻塞独立模式。
+    while True:
+        dependents = {key for key, service in services.items()
+                      if set(service.get('depends_on', [])) & changed}
+        expanded = changed | dependents
+        if expanded == changed:
+            break
+        changed = expanded
+    relevant |= changed
 
     def visit(key):
         if key in visiting:
@@ -116,6 +127,11 @@ def plan_mode(data, catalog):
             return
         if key not in services:
             raise ValueError('服务依赖未登记：' + key)
+        node = services[key]['node']
+        if node not in nodes or nodes[node].get('online') is not True:
+            raise ValueError('依赖或目标设备离线：' + node)
+        if services[key].get('state') not in ('running', 'stopped'):
+            raise ValueError('依赖或目标服务状态未知：' + key)
         visiting.add(key)
         for dependency in services[key].get('depends_on', []):
             visit(dependency)
@@ -123,7 +139,7 @@ def plan_mode(data, catalog):
                 raise ValueError('服务依赖未运行：' + dependency)
         visiting.remove(key); visited.add(key); ordered.append(key)
 
-    for key in services:
+    for key in sorted(relevant):
         visit(key)
     estimates = {}
     for node in scope:
@@ -148,4 +164,6 @@ def plan_mode(data, catalog):
     stopping = [key for key in reversed(ordered) if key in desired and services[key]['state'] != desired[key] and desired[key] == 'stopped']
     starting = [key for key in ordered if key in desired and services[key]['state'] != desired[key] and desired[key] == 'running']
     steps = [{'service': key, 'node': services[key]['node'], 'action': 'stop' if key in stopping else 'start'} for key in stopping + starting]
-    return {'steps': steps, 'estimated_memory_gib': estimates, 'scope': list(scope)}
+    return {'steps': steps, 'estimated_memory_gib': estimates, 'scope': list(scope),
+            'lock_resources': sorted({'service:' + key for key in visited}
+                                     | {'node:' + services[key]['node'] for key in visited})}
