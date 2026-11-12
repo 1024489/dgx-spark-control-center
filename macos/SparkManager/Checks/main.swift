@@ -1,6 +1,8 @@
 import Foundation
 import SparkCore
 
+connectionJournalContenderIfRequested()
+
 private struct LiveRecipeManifest: Codable {
     let controller: NodeConnection
     let identity: String
@@ -130,6 +132,8 @@ func node() -> NodeConnection {
                    sshPort: 22, identityFile: "", python: "python3", diskPath: "/", probes: [])
 }
 try connectionEditingChecks()
+try connectionDiagnosticsChecks()
+try connectionPersistenceChecks()
 let args = try SSHCommand.readOnly(node())
 expect(args.contains("StrictHostKeyChecking=yes"), "严格主机校验")
 expect(args.contains("BatchMode=yes"), "非交互认证")
