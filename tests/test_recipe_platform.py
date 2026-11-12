@@ -90,3 +90,17 @@ class RecipePlatformTests(unittest.TestCase):
                                     ('components','vllm',{'status':'read','path':'/safe','sha256':'e'*64,'version':'1.0','token':'must-not-return'})):
             metadata=runtime(); metadata[section][field]=value
             with self.subTest(section=section),self.assertRaises(ValueError): self.assess({'n1':metadata})
+
+    def test_non_object_component_is_a_protocol_failure(self):
+        for component in (None,[],True):
+            value=runtime(); value['components']['vllm']=component
+            with self.subTest(component=component),self.assertRaises(ValueError): self.assess({'n1':value})
+
+    def test_distributed_model_config_and_package_file_differences_are_blockers(self):
+        configuration=recipe(); member=copy.deepcopy(configuration['source']['members']['n1'])
+        member['model']['config_sha256']='f'*64; configuration['source']['members']['n2']=member
+        configuration['parameters']['n2']=copy.deepcopy(configuration['parameters']['n1'])
+        self.assertEqual(self.assess({'n1':runtime(),'n2':runtime(member)},configuration)['outcome'],'blocked')
+        member['model']['config_sha256']='d'*64; values={'n1':runtime(),'n2':runtime(member)}
+        values['n2']['components']['torch']['sha256']='f'*64
+        self.assertEqual(self.assess(values,configuration)['outcome'],'blocked')

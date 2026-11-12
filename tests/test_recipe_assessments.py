@@ -115,6 +115,15 @@ class RecipeAssessmentTests(unittest.TestCase):
         self.checks.run(task['id']); self.assertEqual(self.store.get(task['id'])['status'],'failed')
         self.assertNotIn('assessment-result',self.store.checkpoints(task['id'])); self.assertEqual(self.lock_count(),0)
 
+    def test_weight_change_during_final_runtime_confirmation_is_rechecked(self):
+        task=self.submit(); count=[0]
+        def change():
+            count[0]+=1
+            if count[0]==2: self.fleet.data['n1']=b'changed-after-final-runtime'
+        self.fleet.after_runtime=change; self.checks.run(task['id'])
+        self.assertEqual(self.store.get(task['id'])['status'],'failed')
+        self.assertNotIn('assessment-result',self.store.checkpoints(task['id']))
+
     def test_running_cancel_waits_for_current_read_and_never_publishes_a_report(self):
         task=self.submit(); self.fleet.after_runtime=lambda:self.store.request_cancel(task['id'])
         self.checks.run(task['id']); self.assertEqual(self.store.get(task['id'])['status'],'cancelled')
