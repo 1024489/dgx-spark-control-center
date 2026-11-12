@@ -64,7 +64,34 @@ def switch_current(base, target):
 def install_node(bundle, home, run=subprocess.run):
     home = Path(home).resolve()
     with setup_lock(home / '.local/share/sparkmanager-node', 'install.lock'):
-        return _install_node(bundle, home, run)
+        proposed = bundle.get('policy') if isinstance(bundle, dict) else None
+        with prepared_reader_policy(home, proposed.get('node_id') if isinstance(proposed, dict) else None) as preserved:
+            if preserved is not None and proposed != json.loads(preserved): raise ValueError('只读升级不能覆盖已准备保护的策略和原实现摘要')
+            return _install_node(bundle, home, run, preserved_policy=preserved)
+
+
+@contextmanager
+def prepared_reader_policy(home, node_id):
+    """只读组件升级保留takeover基线；不因重新发现而纳入外部漂移。"""
+    state = Path(home) / '.local/state/sparkmanager-control'; writer = state / 'writer.json'; takeover = state / 'takeover.json'
+    indicators = (writer, takeover, state / 'takeover.json.next')
+    if not any(path.exists() or path.is_symlink() for path in indicators):
+        yield None; return
+    with setup_lock(state, 'operation.lock'), setup_lock(state, 'writer.lock'):
+        if not writer.exists() and not writer.is_symlink():
+            path = takeover if takeover.exists() or takeover.is_symlink() else state / 'takeover.json.next'
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('保护记录身份无效')
+            value = json.loads(path.read_text())
+            if value.get('phase') != 'restored' or value.get('node_id') != node_id: raise ValueError('控制权准备未结束，不能升级只读组件')
+            check_pending((takeover,)); yield None; return
+        control_path = state / 'policy.json'; info = control_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('控制策略身份无效')
+        control = json.loads(control_path.read_text())
+        state, control, paths = writer_context(Path(home), node_id, control.get('generation'))
+        value = load_takeover(state, control, paths); check_pending((takeover, *paths.values()))
+        if value['phase'] != 'prepared' or writer_snapshot(paths) != value['after']: raise ValueError('保护基线有变化，不能重写只读策略')
+        yield value['after']['readonly_policy']
 
 
 def install_control(bundle, home, run=subprocess.run):
@@ -97,7 +124,7 @@ def install_control(bundle, home, run=subprocess.run):
         return _install_node(bundle, home, run, control=True)
 
 
-def _install_node(bundle, home, run, control=False):
+def _install_node(bundle, home, run, control=False, preserved_policy=None):
     if not isinstance(bundle, dict) or set(bundle) != {'version', 'files', 'digest', 'policy'} or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', bundle.get('version', '')):
         raise ValueError('节点组件包字段无效')
     files = bundle['files']
@@ -135,7 +162,7 @@ def _install_node(bundle, home, run, control=False):
             path = release / name; private_dir(path.parent); write_private(path, content)
     switched = False
     try:
-        write_private(policy, json.dumps(bundle['policy'], ensure_ascii=False, sort_keys=True))
+        write_private(policy, preserved_policy if preserved_policy is not None else json.dumps(bundle['policy'], ensure_ascii=False, sort_keys=True))
         switch_current(base, release.relative_to(base))
         switched = True
         request = {'version': 1, 'method': 'capabilities' if control else 'status', 'params': {}}
@@ -624,6 +651,12 @@ def discover(home, node_id, kind, observers, run=subprocess.run):
         argv = item['Config'].get('Cmd') or []
         allowed = ('--gpu-memory-utilization', '--max-model-len', '--tensor-parallel-size')
         parameters[binding] = {flag: argv[i + 1] for i, flag in enumerate(argv[:-1]) if flag in allowed}
+    with prepared_reader_policy(home, node_id) as preserved:
+        if preserved is not None:
+            previous = json.loads(preserved)
+            if previous.get('node_id') != node_id or previous.get('kind') != kind or previous.get('legacy_root') != str(root) or any(previous.get('files', {}).get(name) != digest for name, digest in files.items()) or previous.get('observers') != registered:
+                raise ValueError('重新发现与已准备保护的身份或观察登记不匹配')
+            files = previous['files']; registered = previous['observers']
     host_key = Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text().strip()
     return {'home': str(home), 'host_key': public_parts(host_key),
             'policy': {'version': 1, 'node_id': node_id, 'kind': kind, 'legacy_root': str(root), 'files': files, 'observers': registered},
