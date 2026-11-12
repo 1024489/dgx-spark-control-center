@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from .readonly_probe import service_probe
 from .model_inventory import collect as collect_inventory
-from .weight_files import anchor, build_manifest, canonical, hash_busy, hash_weight_file
+from .weight_files import anchor, build_manifest, canonical, hash_busy, hash_weight_file, reader_lease
 
 
 def number(value):
@@ -84,11 +84,12 @@ class ReadOnlyNode:
             return dict(base, busy=hash_busy(state))
         required = {'binding', 'expected'} | ({'manifest_sha256', 'file_index'} if method == 'weights.hash_file' else set())
         if not isinstance(params, dict) or set(params) != required: raise ValueError('权重查询字段无效')
-        asset = self.weight_asset(params)
-        if method == 'weights.manifest': return dict(base, manifest=build_manifest(asset))
-        result = hash_weight_file(asset, params['manifest_sha256'], params['file_index'], state)
-        self.check_pins(); self.weight_asset(params)
-        return dict(base, hash=result)
+        if method == 'weights.manifest': return dict(base, manifest=build_manifest(self.weight_asset(params)))
+        with reader_lease(Path.home()):
+            self.check_pins(); asset = self.weight_asset(params)
+            result = hash_weight_file(asset, params['manifest_sha256'], params['file_index'], state)
+            self.check_pins(); self.weight_asset(params)
+            return dict(base, hash=result)
 
     def status(self):
         self.check_pins()

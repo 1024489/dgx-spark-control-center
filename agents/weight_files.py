@@ -106,19 +106,29 @@ def build_manifest(asset):
         raise ValueError('登记权重清单未通过文件身份检查') from error
 
 
-def lock_descriptor(state, create):
+def lock_descriptor(state, create, name='weights.hash.lock'):
     state = Path(state)
     if create: state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not state.exists() and not state.is_symlink(): return None
     info = state.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('权重读取状态目录不私有')
-    try: descriptor = os.open(state/'weights.hash.lock', os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0), 0o600)
+    try: descriptor = os.open(state/name, os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0), 0o600)
     except FileNotFoundError: return None
     except OSError as error: raise ValueError('权重读取锁无效') from error
     info = os.fstat(descriptor)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
         os.close(descriptor); raise ValueError('权重读取锁身份无效')
     return descriptor
+
+
+@contextmanager
+def reader_lease(home):
+    descriptor = lock_descriptor(Path(home)/'.local/share/sparkmanager-node', True, 'install.lock')
+    try:
+        try: fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as error: raise ValueError('节点组件正在升级，未开始权重内容读取') from error
+        yield
+    finally: os.close(descriptor)
 
 
 def hash_busy(state):
