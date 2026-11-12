@@ -223,6 +223,7 @@ def main():
     service = RPCService(args.data_dir, read_only=args.read_only)
     configure_execution(service, args.data_dir)
     configure_runtime_transport(service, args.data_dir)
+    configure_model_transport(service, args.data_dir)
     server = ControllerServer(args.data_dir, service)
     stopped = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
