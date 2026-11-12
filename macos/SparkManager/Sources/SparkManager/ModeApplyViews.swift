@@ -19,7 +19,7 @@ struct ModeReviewView: View {
     let review: ModeReview
 
     private var canApply: Bool {
-        store.capabilities?.executeModes == true && !store.modeSubmitting && store.pendingMode == nil && store.submissionStorageError == nil &&
+        store.capabilities?.executeModes == true && !store.submissionInFlight && store.pendingSubmission == nil && store.submissionStorageError == nil &&
         store.controlGeneration == review.connectionGeneration && review.plan.controlGeneration != nil &&
         store.capabilities?.controlGeneration == review.plan.controlGeneration && (0...120).contains(Date().timeIntervalSince(review.receivedAt)) &&
         store.modes.first(where: { $0.id == review.mode.id })?.revision == review.mode.revision && store.serviceCatalog?.registryRevision == review.mode.catalogRevision
@@ -67,12 +67,12 @@ struct ModeReviewView: View {
             }
             if store.capabilities?.executeModes != true {
                 Text(store.capabilities?.controlMessage ?? "当前管理服务尚未接管模式执行，可以查看预览。").foregroundStyle(.secondary)
-            } else if !canApply && !store.modeSubmitting { Text("预览、连接或控制状态已变化，或已有提交待确认；请处理后重新检查。").foregroundStyle(.orange) }
+            } else if !canApply && !store.submissionInFlight { Text("预览、连接或控制状态已变化，或已有提交待确认；请处理后重新检查。").foregroundStyle(.orange) }
             if let error { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
             HStack {
                 Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                if store.modeSubmitting { ProgressView().controlSize(.small) }
+                if store.submissionInFlight { ProgressView().controlSize(.small) }
                 Button("确认并应用") {
                     Task {
                         let accepted = await store.applyMode(review.mode, plan: review.plan, controller: review.controller, receivedAt: review.receivedAt, connectionGeneration: review.connectionGeneration)
@@ -91,20 +91,21 @@ struct SubmissionRecoveryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let submission = store.pendingMode {
+            if let submission = store.pendingSubmission {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
-                        Label("有一条模式提交待确认", systemImage: "clock.arrow.circlepath").font(.headline)
+                        Label(submission.action.displayName + " · 提交待确认", systemImage: "clock.arrow.circlepath").font(.headline)
                         Text("管理节点：" + submission.controller.label).foregroundStyle(.secondary)
                         if !matches(submission) { Text("请切回原协调节点处理；当前连接不会查询或重试这次提交。").foregroundStyle(.orange) }
+                        if submission.identity == nil { Text("旧记录缺少原认证身份，仅允许查询原任务，不自动重发或撤销。").foregroundStyle(.orange) }
                         HStack {
-                            Button("查询原任务") { Task { await store.resolvePendingMode() } }
-                            Button("重试原请求") { Task { await store.resolvePendingMode(allowSubmit: true) } }
-                                .disabled(store.capabilities?.executeModes != true || store.capabilities?.controlGeneration != submission.controlGeneration || (try? submission.validateForRetry()) == nil)
-                            Button("撤销未受理提交") { Task { await store.withdrawPendingMode() } }
-                                .disabled(!["admin", "operator"].contains(store.capabilities?.role ?? ""))
-                            if store.modeSubmitting { ProgressView().controlSize(.small) }
-                        }.disabled(store.modeSubmitting || !matches(submission) || store.submissionStorageError != nil)
+                            Button("查询原任务") { Task { await store.resolvePendingSubmission(expected: submission) } }
+                            Button("重试原请求") { Task { await store.resolvePendingSubmission(allowSubmit: true, expected: submission) } }
+                                .disabled(!permitsSubmit(submission))
+                            Button("撤销未受理提交") { Task { await store.withdrawPendingSubmission(expected: submission) } }
+                                .disabled(store.capabilities.map { !submission.permitsWithdrawal($0) } ?? true)
+                            if store.submissionInFlight { ProgressView().controlSize(.small) }
+                        }.disabled(store.submissionInFlight || !matches(submission) || store.submissionStorageError != nil)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
                 }
             }
@@ -113,8 +114,14 @@ struct SubmissionRecoveryView: View {
         }
     }
 
-    private func matches(_ submission: ModeSubmission) -> Bool {
+    private func matches(_ submission: PendingSubmission) -> Bool {
         guard let node = store.config.nodes.first(where: { $0.id == store.config.controllerNodeId }) else { return false }
         return submission.matchesController(node)
+    }
+
+    private func permitsSubmit(_ submission: PendingSubmission) -> Bool {
+        guard let capabilities = store.capabilities else { return false }
+        return submission.permitsSubmit(capabilities) && (try? submission.validateForRetry(identity: capabilities.identity)) != nil &&
+            (try? submission.validateCatalogRevision(store.serviceCatalog?.registryRevision)) != nil
     }
 }

@@ -90,6 +90,7 @@ private final class LiveRecipeJourney {
 
     func recover() async throws {
         guard let original = manifest.operations["create"] else { throw ValidationError("缺少原验收请求") }
+        _ = try journal.loadPending(expected: .operation(original))
         let firstTask = try await perform("create", action: .recipeSave, payload: original.payload)
         let first = try await recipe(firstTask)
         let source: ModelSourceSnapshot = try await client.call("models.source", ["service_id": .string(first.serviceId), "catalog_revision": .int(first.source.registryRevision)])

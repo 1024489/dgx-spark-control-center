@@ -31,8 +31,8 @@ final class AppStore: ObservableObject {
     @Published private(set) var recipesReceivedAt: Date?
     @Published var controlError: String?
     @Published var controlRefreshing = false
-    @Published private(set) var pendingMode: ModeSubmission?
-    @Published private(set) var modeSubmitting = false
+    @Published private(set) var pendingSubmission: PendingSubmission?
+    @Published private(set) var submissionInFlight = false
     @Published private(set) var submissionStorageError: String?
     @Published var submissionNotice: String?
     @Published private(set) var controlGeneration = UUID()
@@ -46,7 +46,7 @@ final class AppStore: ObservableObject {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             if FileManager.default.fileExists(atPath: connectionURL.path) { config = try ConnectionConfig.decode(Data(contentsOf: connectionURL)) }
         } catch { message = "连接配置未能读取：" + error.localizedDescription }
-        reloadPendingMode()
+        reloadPendingSubmission()
     }
 
     func save(_ proposed: ConnectionConfig) throws {
@@ -75,7 +75,7 @@ final class AppStore: ObservableObject {
 
     func refreshControl() async {
         guard !controlRefreshing, !config.nodes.isEmpty else { return }
-        reloadPendingMode()
+        reloadPendingSubmission()
         controlRefreshing = true; defer { controlRefreshing = false }
         let generation = controlGeneration
         do {
@@ -172,16 +172,16 @@ final class AppStore: ObservableObject {
         } catch { if generation == controlGeneration { controlError = error.localizedDescription } }
     }
 
-    func reloadPendingMode() {
-        do { pendingMode = try submissionJournal.load(); submissionStorageError = nil }
+    func reloadPendingSubmission() {
+        do { pendingSubmission = try submissionJournal.loadPending(); submissionStorageError = nil }
         catch { submissionStorageError = "待确认提交记录无法读取，已阻止新提交：" + error.localizedDescription }
     }
 
     func applyMode(_ mode: ModeRevision, plan: ModePlan, controller: NodeConnection, receivedAt: Date, connectionGeneration: UUID) async -> Bool {
-        guard !modeSubmitting else { return false }
-        reloadPendingMode()
+        guard !submissionInFlight else { return false }
+        reloadPendingSubmission()
         do {
-            guard pendingMode == nil, submissionStorageError == nil else { throw ValidationError("请先处理已有待确认提交") }
+            guard pendingSubmission == nil, submissionStorageError == nil else { throw ValidationError("请先处理已有待确认提交") }
             guard connectionGeneration == controlGeneration, capabilities?.executeModes == true,
                   modes.first(where: { $0.id == mode.id })?.revision == mode.revision,
                   let catalog = serviceCatalog, catalog.registryRevision == mode.catalogRevision else {
@@ -192,49 +192,81 @@ final class AppStore: ObservableObject {
             guard submission.matchesController(try management().node), capabilities?.controlGeneration == submission.controlGeneration else {
                 throw ValidationError("预览所用协调节点或控制权版本已变化")
             }
-            try submissionJournal.save(submission); pendingMode = submission
+            guard let identity = capabilities?.identity else { throw ValidationError("尚未取得认证身份") }
+            let operation = try OperationSubmission(mode: submission, identity: identity)
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
         } catch {
-            reloadPendingMode(); submissionNotice = "尚未发送模式提交：" + error.localizedDescription
+            reloadPendingSubmission(); submissionNotice = "尚未发送模式提交：" + error.localizedDescription
             return false
         }
-        return await resolvePendingMode(allowSubmit: true)
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
-    private func clearResolvedSubmission(_ submission: ModeSubmission) -> String {
-        do { try submissionJournal.clear(key: submission.key); reloadPendingMode(); return "" }
-        catch { reloadPendingMode(); return "；本地记录清理未确认：" + error.localizedDescription }
+    func submitRecipeOperation(_ action: ManagedOperation, payload: [String: RPCValue], controller: NodeConnection, receivedAt: Date, connectionGeneration: UUID) async -> Bool {
+        guard !submissionInFlight else { return false }
+        reloadPendingSubmission()
+        do {
+            guard pendingSubmission == nil, submissionStorageError == nil else { throw ValidationError("请先处理已有待确认提交") }
+            guard connectionGeneration == controlGeneration, sameRecipeController(controller), capabilities?.authorRecipes == true,
+                  (0...120).contains(Date().timeIntervalSince(receivedAt)), let identity = capabilities?.identity else {
+                throw ValidationError("连接、权限或配置确认已变化，请重新核对")
+            }
+            let operation = try OperationSubmission(action: action, payload: payload, identity: identity, controller: controller)
+            try operation.validateCatalogRevision(serviceCatalog?.registryRevision)
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch {
+            reloadPendingSubmission(); submissionNotice = "尚未发送配方提交：" + error.localizedDescription
+            return false
+        }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
-    private func acceptedSubmission(_ submission: ModeSubmission, task: ManagedTask, session: UUID) async throws {
-        try submission.validateAccepted(task)
+    private func sameRecipeController(_ controller: NodeConnection) -> Bool {
+        guard let current = try? management().node else { return false }
+        return controller == current
+    }
+
+    private func clearResolvedSubmission(_ submission: PendingSubmission) -> String {
+        do { try submissionJournal.clearPending(submission); reloadPendingSubmission(); return "" }
+        catch { reloadPendingSubmission(); return "；本地记录清理未确认：" + error.localizedDescription }
+    }
+
+    private func acceptedSubmission(_ submission: PendingSubmission, task: ManagedTask, identity: String, session: UUID) async throws {
+        try submission.validateAccepted(task, identity: identity)
         let cleanup = clearResolvedSubmission(submission)
         submissionNotice = "协调节点已受理任务，可在任务中心查看进度" + cleanup
-        if session == controlGeneration { await refreshControl() }
+        if session == controlGeneration { await refreshControl(); await refreshRecipes() }
         else { submissionNotice = "原协调节点已受理任务，请切回“" + submission.controller.label + "”查看进度" + cleanup }
     }
 
     @discardableResult
-    func resolvePendingMode(allowSubmit: Bool = false) async -> Bool {
-        guard !modeSubmitting else { return false }
-        reloadPendingMode()
-        guard let submission = pendingMode, submissionStorageError == nil else { return false }
-        modeSubmitting = true; defer { modeSubmitting = false }
+    func resolvePendingSubmission(allowSubmit: Bool = false, expected: PendingSubmission? = nil) async -> Bool {
+        guard !submissionInFlight else { return false }
+        reloadPendingSubmission()
+        guard let submission = pendingSubmission, submissionStorageError == nil else { return false }
+        guard expected == nil || expected == submission else { submissionNotice = "提交记录已变化，请重新核对待确认操作"; return false }
+        submissionInFlight = true; defer { submissionInFlight = false }
         let session = controlGeneration
         do {
             guard submission.matchesController(try management().node) else { throw ValidationError("请切回原协调节点处理这次提交") }
             let client = ManagementClient(node: submission.controller)
+            let current: ControllerCapabilities = try await client.call("system.capabilities")
+            guard submission.identity == nil || submission.identity == current.identity else { throw ValidationError("认证身份已变化，请切回原身份处理此次提交") }
             let found: TaskLookup = try await client.call("tasks.find", ["key": .string(submission.key)])
-            if let task = found.task { try await acceptedSubmission(submission, task: task, session: session); return true }
+            if let task = found.task { try await acceptedSubmission(submission, task: task, identity: current.identity, session: session); return true }
             guard allowSubmit else {
                 submissionNotice = "尚未找到已受理任务；可重试原请求，或撤销未受理提交。查询结果不代表迟到请求已经停止。"
                 return false
             }
-            guard session == controlGeneration, capabilities?.executeModes == true, capabilities?.controlGeneration == submission.controlGeneration else {
-                throw ValidationError("当前控制状态或连接已变化；请查询原任务或撤销未受理提交")
+            guard session == controlGeneration, submission.permitsSubmit(current) else {
+                throw ValidationError("当前身份、能力或连接不允许重试；请先查询原任务")
             }
-            try submission.validateForRetry(); try submissionJournal.save(submission)
+            try submission.validateForRetry(identity: current.identity)
+            try submission.validateCatalogRevision(serviceCatalog?.registryRevision)
+            guard case .operation(let operation) = submission else { throw ValidationError("旧格式记录仅可查询原任务") }
+            try submissionJournal.saveOperation(operation)
             let task: ManagedTask = try await client.call("tasks.submit", submission.parameters)
-            try await acceptedSubmission(submission, task: task, session: session)
+            try await acceptedSubmission(submission, task: task, identity: current.identity, session: session)
             return true
         } catch {
             submissionNotice = "提交结果仍待确认，已保留原请求：" + error.localizedDescription
@@ -242,23 +274,27 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func withdrawPendingMode() async {
-        guard !modeSubmitting else { return }
-        reloadPendingMode()
-        guard let submission = pendingMode, submissionStorageError == nil else { return }
-        modeSubmitting = true; defer { modeSubmitting = false }
+    func withdrawPendingSubmission(expected: PendingSubmission) async {
+        guard !submissionInFlight else { return }
+        reloadPendingSubmission()
+        guard let submission = pendingSubmission, submissionStorageError == nil else { return }
+        guard expected == submission else { submissionNotice = "提交记录已变化，请重新核对待确认操作"; return }
+        submissionInFlight = true; defer { submissionInFlight = false }
         let session = controlGeneration
         do {
             guard submission.matchesController(try management().node) else { throw ValidationError("请切回原协调节点处理这次提交") }
-            let result: SubmissionWithdrawal = try await ManagementClient(node: submission.controller).call("tasks.withdraw", submission.parameters)
+            let client = ManagementClient(node: submission.controller)
+            let current: ControllerCapabilities = try await client.call("system.capabilities")
+            guard session == controlGeneration, submission.permitsWithdrawal(current) else { throw ValidationError("当前身份或记录不能安全撤销，请先查询原任务") }
+            let result: SubmissionWithdrawal = try await client.call("tasks.withdraw", submission.parameters)
             if let task = result.task {
                 guard !result.withdrawn else { throw ValidationError("撤销回执相互矛盾，已保留原请求") }
-                try await acceptedSubmission(submission, task: task, session: session)
+                try await acceptedSubmission(submission, task: task, identity: current.identity, session: session)
                 submissionNotice = (submissionNotice ?? "原请求已经受理") + "；本操作未取消已受理任务"
             } else {
                 guard result.withdrawn else { throw ValidationError("撤销结果未确认，已保留原请求") }
                 let cleanup = clearResolvedSubmission(submission)
-                submissionNotice = "未受理请求已撤销；原编号的迟到提交不会执行，可重新检查模式" + cleanup
+                submissionNotice = "未受理请求已撤销；原编号的迟到提交不会执行，可重新检查配置或运行目标" + cleanup
             }
         } catch { submissionNotice = "撤销尚未确认，已保留原请求：" + error.localizedDescription }
     }

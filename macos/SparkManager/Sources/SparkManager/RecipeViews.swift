@@ -1,20 +1,35 @@
 import SwiftUI
 import SparkCore
 
+private typealias RecipeViewState<Value> = SwiftUI.State<Value>
+private enum RecipeSheet: Identifiable {
+    case editor(RecipeEditorContext)
+    case action(RecipeActionContext)
+    var id: UUID { switch self { case .editor(let value): value.id; case .action(let value): value.id } }
+}
+
 struct ModelRecipesView: View {
     @EnvironmentObject var store: AppStore
+    @RecipeViewState private var sheet: RecipeSheet?
+    @RecipeViewState private var notice: String?
+
+    private var canEdit: Bool {
+        store.capabilities?.authorRecipes == true && store.pendingSubmission == nil && !store.submissionInFlight && store.submissionStorageError == nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("模型部署配方").font(.title2.bold())
                 Spacer()
+                Button("新建草稿") { openEditor(nil) }.disabled(!canEdit || store.serviceCatalog == nil)
                 Button("刷新配方") { Task { await store.refreshRecipes() } }
                     .disabled(store.recipesRefreshing || store.capabilities?.modelRecipes != true)
             }
             if store.capabilities?.modelRecipes == true {
                 Text("配方保留模型来源和逐台参数。草稿还需完成权重与部署验证，保存草稿不会改变设备运行。").foregroundStyle(.secondary)
                 if store.recipesRefreshing { ProgressView("正在读取配方…") }
+                if let notice { Text(notice).foregroundStyle(.orange) }
                 if let error = store.recipesError { Text("本次配方读取未完成：" + error).foregroundStyle(.orange) }
                 if let received = store.recipesReceivedAt {
                     Text("上次读取 " + received.formatted(date: .abbreviated, time: .standard)).font(.caption).foregroundStyle(.secondary)
@@ -27,6 +42,12 @@ struct ModelRecipesView: View {
                 Text("管理组件尚未提供配方查询能力。").foregroundStyle(.secondary)
             }
         }.task(id: store.capabilities?.modelRecipes) { await store.refreshRecipes() }
+        .sheet(item: $sheet) { item in
+            switch item {
+            case .editor(let context): RecipeEditorView(context: context)
+            case .action(let context): RecipeActionView(context: context)
+            }
+        }
     }
 
     private func recipeCard(_ recipe: ModelRecipe) -> some View {
@@ -50,7 +71,24 @@ struct ModelRecipesView: View {
             }
             Text("来源核对 " + Date(timeIntervalSince1970: recipe.sourceConfirmedAt).formatted(date: .abbreviated, time: .standard)).font(.caption).foregroundStyle(.secondary)
             if recipe.requiresValidation { Text("配方尚未完成部署验证。").font(.caption).foregroundStyle(.orange) }
+            HStack {
+                Button("编辑草稿") { openEditor(recipe) }
+                Button("复制") { openAction(.recipeClone, recipe) }
+                Button("归档") { openAction(.recipeArchive, recipe) }
+            }.disabled(!canEdit)
         }.padding(14).overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
+    }
+
+    private func openEditor(_ recipe: ModelRecipe?) {
+        do {
+            guard let catalog = store.serviceCatalog else { throw ValidationError("请先刷新服务目录") }
+            sheet = .editor(RecipeEditorContext(editing: recipe, controller: try store.management().node, catalog: catalog, session: store.controlGeneration))
+        } catch { notice = error.localizedDescription }
+    }
+
+    private func openAction(_ action: ManagedOperation, _ recipe: ModelRecipe) {
+        do { sheet = .action(RecipeActionContext(action: action, recipe: recipe, controller: try store.management().node, session: store.controlGeneration)) }
+        catch { notice = error.localizedDescription }
     }
 
     private func scalar(_ value: RPCValue?) -> String? {
