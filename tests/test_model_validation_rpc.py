@@ -2,6 +2,8 @@
 import threading
 import time
 import unittest
+import contextlib
+import io
 from unittest.mock import patch
 
 from controller.daemon import ControllerServer,rpc_exchange
@@ -106,6 +108,16 @@ class ModelValidationRPCTests(unittest.TestCase):
                 self.assertEqual(current['status'],'succeeded',self.store.events(task['id']))
                 self.assertTrue(self.store.model(task['id'])['inference_confirmed'])
             finally:server.shutdown();thread.join(timeout=3)
+
+    def test_daemon_main_configures_model_transport_before_starting_worker(self):
+        import controller.daemon as daemon
+        stopped=threading.Event();stopped.set()
+        with patch.object(daemon,'configure_execution'),patch.object(daemon,'configure_runtime_transport'),patch.object(daemon,'configure_model_transport') as configure,\
+             patch.object(daemon,'ControllerServer') as server,patch.object(daemon.signal,'signal'),patch.object(daemon.threading,'Event',return_value=stopped),patch.object(daemon.threading,'Thread'),\
+             patch('sys.argv',['spark-manager','--data-dir',str(self.root)]),contextlib.redirect_stdout(io.StringIO()):
+            daemon.main()
+        self.assertEqual(configure.call_count,1);self.assertEqual(configure.call_args.args[1],self.root)
+        server.return_value.shutdown.assert_called_once()
 
 
 if __name__=='__main__':unittest.main()
