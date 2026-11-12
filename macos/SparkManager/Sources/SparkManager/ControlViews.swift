@@ -172,7 +172,7 @@ struct TaskListView: View {
             ForEach(store.tasks) { task in
                 HStack {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(task.action == "inspect" ? "管理节点只读诊断" : "应用运行模式").font(.headline)
+                        Text(task.displayName).font(.headline)
                         Text(Date(timeIntervalSince1970: task.createdAt).formatted(date: .abbreviated, time: .standard)).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(); Text(taskStatus(task.status)).font(.callout)

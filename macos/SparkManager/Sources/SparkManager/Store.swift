@@ -25,6 +25,10 @@ final class AppStore: ObservableObject {
     @Published private(set) var modelInventory: ModelInventorySnapshot?
     @Published private(set) var inventoryRefreshing = false
     @Published private(set) var inventoryError: String?
+    @Published private(set) var recipes: [ModelRecipe] = []
+    @Published private(set) var recipesRefreshing = false
+    @Published private(set) var recipesError: String?
+    @Published private(set) var recipesReceivedAt: Date?
     @Published var controlError: String?
     @Published var controlRefreshing = false
     @Published private(set) var pendingMode: ModeSubmission?
@@ -55,6 +59,7 @@ final class AppStore: ObservableObject {
         if previousController != nextController {
             controlGeneration = UUID(); capabilities = nil; modes = []; tasks = []; serviceCatalog = nil; controlError = nil
             modelInventory = nil; inventoryRefreshing = false; inventoryError = nil
+            recipes = []; recipesRefreshing = false; recipesError = nil; recipesReceivedAt = nil
         }
         config = proposed
         readings = readings.filter { id, _ in unchanged.contains(id) }
@@ -100,6 +105,21 @@ final class AppStore: ObservableObject {
         } catch {
             guard generation == controlGeneration else { return }
             inventoryError = error.localizedDescription
+        }
+    }
+
+    func refreshRecipes() async {
+        guard !recipesRefreshing, capabilities?.modelRecipes == true else { return }
+        let generation = controlGeneration
+        recipesRefreshing = true
+        defer { if generation == controlGeneration { recipesRefreshing = false } }
+        do {
+            let values: [ModelRecipe] = try await management().call("recipes.list")
+            guard generation == controlGeneration else { return }
+            recipes = values; recipesError = nil; recipesReceivedAt = Date()
+        } catch {
+            guard generation == controlGeneration else { return }
+            recipesError = error.localizedDescription
         }
     }
 

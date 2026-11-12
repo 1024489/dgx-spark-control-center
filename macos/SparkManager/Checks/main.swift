@@ -281,3 +281,31 @@ if CommandLine.arguments.contains("--inventory-live") || CommandLine.arguments.c
     }
     dispatchMain()
 }
+
+if CommandLine.arguments.contains("--recipes-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count >= 2 else { fatalError("请指定连接 JSON 路径") }
+    let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
+    guard let node = config.nodes.first(where: { $0.id == config.controllerNodeId }) else { fatalError("未选择协调节点") }
+    let client = ManagementClient(node: node)
+    Task {
+        do {
+            let caps: ControllerCapabilities = try await client.call("system.capabilities")
+            expect(caps.modelRecipes == true && caps.deployModels == false && !caps.executeModes, "配方元数据已接入，设备变更能力保持关闭")
+            let recipes: [ModelRecipe] = try await client.call("recipes.list")
+            expect(recipes.contains { $0.source.members.count == 1 } && recipes.contains { $0.source.members.count > 1 }, "实际单机与双机配方均已登记")
+            for recipe in recipes {
+                let exact: ModelRecipe = try await client.call("recipes.get", ["recipe_id": .string(recipe.id), "revision": .int(recipe.revision)])
+                expect(exact.sourceId == recipe.sourceId && exact.sourceRevision == recipe.sourceRevision && exact.source.fingerprint == recipe.source.fingerprint, "实际配方读取固定来源修订")
+                expect(recipe.requiresValidation && !recipe.deployable && !recipe.weightsVerified, "实际配方保持待验证草稿")
+            }
+            let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let output = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SparkManager/recipes-verification.local.json")
+            try encoder.encode(recipes).write(to: output, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
+            print("真实模型配方查询通过：\(recipes.count) 项，含单机与双机；仅查询，均未部署。")
+            exit(0)
+        } catch { print("真实模型配方查询未通过：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}

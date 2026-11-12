@@ -24,6 +24,8 @@ struct ModelInventoryView: View {
                     Text("尚无资产扫描记录。").foregroundStyle(.secondary)
                 }
             }
+            Divider()
+            ModelRecipesView()
         }
         .textSelection(.enabled)
         .task(id: store.capabilities?.modelInventory) { await store.refreshInventory() }
