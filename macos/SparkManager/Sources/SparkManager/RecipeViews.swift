@@ -6,7 +6,8 @@ private enum RecipeSheet: Identifiable {
     case editor(RecipeEditorContext)
     case action(RecipeActionContext)
     case weights(WeightCheckContext)
-    var id: UUID { switch self { case .editor(let value): value.id; case .action(let value): value.id; case .weights(let value): value.id } }
+    case assessment(AssessmentContext)
+    var id: UUID { switch self { case .editor(let value): value.id; case .action(let value): value.id; case .weights(let value): value.id; case .assessment(let value): value.id } }
 }
 
 struct ModelRecipesView: View {
@@ -49,6 +50,7 @@ struct ModelRecipesView: View {
             case .editor(let context): RecipeEditorView(context: context)
             case .action(let context): RecipeActionView(context: context)
             case .weights(let context): WeightCheckView(context: context)
+            case .assessment(let context): RecipeAssessmentView(context: context)
             }
         }
     }
@@ -83,6 +85,12 @@ struct ModelRecipesView: View {
                 do { sheet = .weights(WeightCheckContext(recipe: recipe, controller: try store.management().node, session: store.controlGeneration)) }
                 catch { notice = error.localizedDescription }
             }.accessibilityLabel("文件校验与基线：" + recipe.name).disabled(store.capabilities?.verifyModelFiles == nil)
+            Button("平台检查与历史") {
+                do {
+                    guard let identity = store.capabilities?.identity else { throw ValidationError("尚未取得管理身份") }
+                    sheet = .assessment(AssessmentContext(recipe: recipe, controller: try store.management().node, session: store.controlGeneration, identity: identity))
+                } catch { notice = error.localizedDescription }
+            }.accessibilityLabel("平台检查与历史：" + recipe.name).disabled(store.capabilities?.modelAssessments != true)
         }.padding(14).overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
     }
 

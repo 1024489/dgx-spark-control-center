@@ -242,6 +242,22 @@ final class AppStore: ObservableObject {
         return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
+    func submitAssessment(_ plan: RecipeAssessmentPlan, recipe: ModelRecipe, baselineTaskID: String, controller: NodeConnection, receivedAt: Date, connectionGeneration: UUID, identity: String) async -> Bool {
+        guard !submissionInFlight else { return false }
+        reloadPendingSubmission()
+        do {
+            guard pendingSubmission == nil, submissionStorageError == nil else { throw ValidationError("请先处理已有待确认提交") }
+            guard connectionGeneration == controlGeneration, sameRecipeController(controller), capabilities?.modelAssessments == true,
+                  capabilities?.assessRecipes == true, capabilities?.role == "admin", capabilities?.identity == identity else { throw ValidationError("连接、认证身份或平台检查权限已变化") }
+            let operation = try OperationSubmission(assessment: plan, recipe: recipe, catalogRevision: serviceCatalog?.registryRevision, baselineTaskID: baselineTaskID, identity: identity, controller: controller, receivedAt: receivedAt)
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch {
+            reloadPendingSubmission(); submissionNotice = "尚未发送平台检查：" + error.localizedDescription
+            return false
+        }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
     private func clearResolvedSubmission(_ submission: PendingSubmission) -> String {
         do { try submissionJournal.clearPending(submission); reloadPendingSubmission(); return "" }
         catch { reloadPendingSubmission(); return "；本地记录清理未确认：" + error.localizedDescription }

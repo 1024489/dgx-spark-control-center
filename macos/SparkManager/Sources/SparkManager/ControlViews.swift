@@ -194,6 +194,8 @@ struct TaskDetails: View {
     @ControlState private var result: String?
     @ControlState private var weightResult: WeightCheckResult?
     @ControlState private var weightResultLoaded = false
+    @ControlState private var assessmentResult: RecipeAssessmentResult?
+    @ControlState private var assessmentResultLoaded = false
     @ControlState private var error: String?
     @ControlState private var session: UUID?
     @ControlState private var loading = false
@@ -212,6 +214,7 @@ struct TaskDetails: View {
                     }
                     if let result { DisclosureGroup("只读诊断详情") { Text(result).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
                     if let weightResult { WeightResultView(result: weightResult) }
+                    if let assessmentResult { AssessmentResultView(result: assessmentResult) }
                 }
             }
             if let error { Text(error).foregroundStyle(.orange) }
@@ -226,6 +229,15 @@ struct TaskDetails: View {
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
             guard session == store.controlGeneration else { return }
             events = items; error = nil
+            if ["succeeded", "failed", "cancelled"].contains(items.last?.status ?? ""), task.action == "assess_recipe", !assessmentResultLoaded {
+                let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
+                let value: RecipeAssessmentTaskResult = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                guard session == store.controlGeneration else { return }
+                guard current.id == task.id, current.action == task.action, current.actor == task.actor, current.idemKey == task.idemKey, current.payload == task.payload else { throw ValidationError("平台任务身份或参数发生变化") }
+                if let result = try value.validatedResult(for: current), current.status == "succeeded" { assessmentResult = result }
+                else if current.status == "succeeded" { throw ValidationError("任务已完成但缺少平台检查报告") }
+                assessmentResultLoaded = true
+            }
             if ["succeeded", "failed"].contains(items.last?.status ?? ""), task.action == "verify_model_files", !weightResultLoaded {
                 let value: WeightTaskResult = try await client.call("tasks.result", ["task_id": .string(task.id)])
                 guard session == store.controlGeneration else { return }

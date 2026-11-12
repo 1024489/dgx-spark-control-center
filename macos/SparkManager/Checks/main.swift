@@ -484,6 +484,19 @@ if CommandLine.arguments.contains("--usage-fixture") {
     exit(0)
 }
 
+if CommandLine.arguments.contains("--assessment-prepare-live") || CommandLine.arguments.contains("--assessment-recover-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 2 else { fatalError("请指定连接 JSON 路径") }
+    let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
+    guard let node = config.nodes.first(where: { $0.id == config.controllerNodeId }) else { fatalError("未选择协调节点") }
+    let prepare = CommandLine.arguments.contains("--assessment-prepare-live")
+    Task { @MainActor in
+        do { try await runLiveAssessmentRecovery(node: node, prepare: prepare); exit(0) }
+        catch { print("平台检查跨进程验收未完成，保留原记录：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
+
 if CommandLine.arguments.contains("--assessments-live") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count >= 2 else { fatalError("请指定连接 JSON 路径") }
