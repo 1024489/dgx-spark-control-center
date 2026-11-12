@@ -39,12 +39,17 @@ def model_validation_profile(recipe):
             'test': {'prompt': '1 + 1 =', 'expected': '2', 'max_tokens': 8, 'temperature': 0, 'seed': 0}}
 
 
-def model_validation_budget(profile, memory):
-    if not isinstance(profile, dict) or not isinstance(memory, dict): raise ValueError('模型验证配置或资源观察无效')
+def validate_model_validation_profile(profile):
+    if not isinstance(profile, dict): raise ValueError('模型验证配置无效')
     node, target = profile.get('node_id'), profile.get('target_parameters')
     if not identifier(node) or not isinstance(target, dict): raise ValueError('模型验证节点或原目标无效')
     expected = model_validation_profile({'protected': False, 'parameters': {node: target}})
     if canonical(expected) != canonical(profile): raise ValueError('模型验证配置包含未知字段或与原目标不符')
+
+
+def model_validation_budget(profile, memory):
+    validate_model_validation_profile(profile)
+    if not isinstance(memory, dict): raise ValueError('模型验证资源观察无效')
     total, available = memory.get('total'), memory.get('available')
     if any(type(value) is not int or not 0 < value <= 2**63-1 for value in (total, available)) or available > total:
         raise ValueError('单节点可用内存未知或无效')
