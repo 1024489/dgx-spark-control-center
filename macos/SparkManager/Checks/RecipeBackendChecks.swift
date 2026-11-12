@@ -10,6 +10,18 @@ func checkRecipeBackendContracts(recipe: ModelRecipe) throws {
     expect(values[node]?["distributed_executor_backend"] == .string("uni") && values[node]?["max_model_len"] == .int(32768) && values[node]?["gpu_memory_utilization"] == .number(0.4), "编辑参数同时保留后端、上下文和内存比例")
     let payload = try RecipeDraft(name: "后端草稿", description: "", overrides: values).payload(source: recipe.source, editing: recipe)
     expect(payload["expected_revision"] == .int(recipe.revision), "原生后端编辑仍绑定原配方修订")
+    let operation = try OperationSubmission(action: .recipeSave, payload: payload, identity: "uid:501", controller: node())
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("spark-backend-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let journal = SubmissionJournal(directory: directory)
+    try journal.saveOperation(operation)
+    let reloaded = SubmissionJournal(directory: directory)
+    if case .operation(let saved) = try reloaded.loadPending() {
+        expect(saved.payload == operation.payload && saved.key == operation.key, "新后端经统一主记录落盘并保留原请求键恢复")
+    } else { fatalError("原后端配置提交记录缺失") }
+    var badBackend = values; badBackend[node]?["distributed_executor_backend"] = .string("shell")
+    let badPayload = try RecipeDraft(name: "无效后端", description: "", overrides: badBackend).payload(source: recipe.source, editing: recipe)
+    rejects("统一主记录拒绝任意执行后端") { _ = try OperationSubmission(action: .recipeSave, payload: badPayload, identity: "uid:501", controller: node()) }
     let cleared = try RecipeDraft.editorOverrides(source: recipe.source, original: original, contexts: [:], fractions: [:], backend: "")
     expect(cleared.isEmpty, "明确选择沿用来源可清除目标后端覆盖")
     rejects("未知原参数不能被旧表单静默丢弃") { _ = try RecipeDraft.editorBackend(original: [node: ["future_parameter": .int(1)]], source: recipe.source) }
