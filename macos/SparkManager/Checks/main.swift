@@ -1,0 +1,43 @@
+import Foundation
+import SparkCore
+
+var checks = 0
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    checks += 1
+    if !condition() { fatalError("验证失败：" + message) }
+}
+func rejects(_ message: String, _ body: () throws -> Void) {
+    checks += 1
+    do { try body() } catch { return }
+    fatalError("应拒绝：" + message)
+}
+func node() -> NodeConnection {
+    NodeConnection(id: "head", label: "Spark-1", host: "192.0.2.11", user: "spark", sshAlias: "Spark1",
+                   sshPort: 22, identityFile: "", python: "python3", diskPath: "/", probes: [])
+}
+let args = try SSHCommand.readOnly(node())
+expect(args.contains("StrictHostKeyChecking=yes"), "严格主机校验")
+expect(args.contains("BatchMode=yes"), "非交互认证")
+expect(args.contains("ClearAllForwardings=yes"), "清除外部转发")
+expect(args.last == "python3 -B -", "固定采集调用")
+var invalid = node(); invalid.host = "-oProxyCommand=bad"
+rejects("SSH 参数注入") { try invalid.validate() }
+invalid = node(); invalid.python = "python3; touch /tmp/forbidden"
+rejects("Python 命令注入") { try invalid.validate() }
+invalid = node(); invalid.probes = [Probe(name: "unsafe", port: 80, path: "/admin/delete")]
+rejects("非固定 GET 探针") { try invalid.validate() }
+var other = node(); other.id = "other"; other.host = "192.0.2.12"
+try ConnectionConfig(version: 1, nodes: [node(), other]).validate()
+try ConnectionConfig(version: 1, nodes: [node()]).validate()
+rejects("重复设备") { try ConnectionConfig(version: 1, nodes: [node(), node()]).validate() }
+expect(SampleHealth.classify(online: false, sampledAt: 100, now: 101) == .unreachable, "失联")
+expect(SampleHealth.classify(online: true, sampledAt: nil, now: 101) == .unknown, "缺失采样")
+expect(SampleHealth.classify(online: true, sampledAt: 100, now: 150) == .stale, "过期采样")
+expect(SampleHealth.classify(online: true, sampledAt: 100, now: 105) == .fresh, "新鲜采样")
+let a = CPUPoint(bootId: "a", time: 100, total: 1000, idle: 500)
+expect(CPURate.percent(previous: nil, current: a) == nil, "首次 CPU 样本未知")
+expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "a", time: 110, total: 1200, idle: 600)) == 50, "CPU 差分")
+expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "b", time: 110, total: 1200, idle: 600)) == nil, "重启丢弃差分")
+expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "a", time: 200, total: 1200, idle: 600)) == nil, "过期丢弃差分")
+expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "a", time: 110, total: 900, idle: 600)) == nil, "计数回退")
+print("原生连接与状态合约通过：\(checks) 项")
