@@ -93,13 +93,47 @@ def read_archive(container, path, *, deadline, clock=time.monotonic, connection_
 def version_literals(raw):
     tree = ast.parse(raw)
     names = {'__version__': 'version', 'version': 'version', 'cuda': 'cuda', 'hip': 'hip'}
-    writes = {name: sum(isinstance(item, ast.Name) and item.id == name and isinstance(item.ctx, (ast.Store, ast.Del)) for item in ast.walk(tree)) for name in names}
-    for item in ast.walk(tree):
-        if isinstance(item, (ast.Import, ast.ImportFrom)):
+    writes = {name: 0 for name in names}; unsafe = False
+    def bind(name):
+        if name in writes: writes[name] += 1
+    def scan(item):
+        nonlocal unsafe
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bind(item.name)
+            expressions = list(item.decorator_list)
+            if isinstance(item, ast.ClassDef):
+                expressions += list(item.bases) + [keyword.value for keyword in item.keywords]
+                for child in ast.walk(item):
+                    if isinstance(child, ast.Global):
+                        for name in child.names:
+                            if name in writes: writes[name] += 2
+            else:
+                expressions += list(item.args.defaults) + list(item.args.kw_defaults) + [item.returns]
+            for expression in expressions:
+                if expression is not None: scan(expression)
+            return
+        if isinstance(item, ast.Lambda):
+            for expression in (*item.args.defaults, *item.args.kw_defaults):
+                if expression is not None: scan(expression)
+            return
+        if isinstance(item, ast.AnnAssign) and item.value is None:
+            scan(item.annotation); return
+        if isinstance(item, ast.comprehension):
+            scan(item.iter)
+            for expression in item.ifs: scan(expression)
+            return
+        if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)): bind(item.id)
+        elif isinstance(item, (ast.Import, ast.ImportFrom)):
             for alias in item.names:
-                name = alias.asname or alias.name.split('.')[0]
-                if name in writes: writes[name] += 1
-    if any(isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id in ('exec', 'eval', 'globals', 'locals', 'vars') for item in ast.walk(tree)): return {}
+                if alias.name == '*': unsafe = True
+                bind(alias.asname or alias.name.split('.')[0])
+        elif isinstance(item, ast.ExceptHandler): bind(item.name)
+        elif type(item).__name__ in ('MatchAs', 'MatchStar', 'MatchMapping'):
+            bind(getattr(item, 'name', None)); bind(getattr(item, 'rest', None))
+        elif isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id in ('exec', 'eval', 'globals', 'locals', 'vars'): unsafe = True
+        for child in ast.iter_child_nodes(item): scan(child)
+    scan(tree)
+    if unsafe: return {}
     result = {}; conflicts = set()
     for item in tree.body:
         targets = item.targets if isinstance(item, ast.Assign) else [item.target] if isinstance(item, ast.AnnAssign) else []
