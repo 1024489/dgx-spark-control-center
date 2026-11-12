@@ -1,0 +1,36 @@
+"""发布包包含校验任务实现并使用独立的新版本。"""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from controller.rpc import RPCService
+
+
+class ReleaseBundleTests(unittest.TestCase):
+    def test_weight_task_release_has_new_version_and_complete_modules(self):
+        project=Path(__file__).parents[1]
+        spec=importlib.util.spec_from_file_location('deploy_weight_release',project/'scripts/deploy-controller.py')
+        deploy=importlib.util.module_from_spec(spec); spec.loader.exec_module(deploy)
+        with tempfile.TemporaryDirectory() as folder:
+            config=Path(folder)/'config.json'
+            config.write_text(json.dumps({'nodes':[{'id':'head','host':'192.0.2.1','user':'spark'}]}))
+            calls=[]
+            def run(command,**kwargs):
+                calls.append((command,json.loads(kwargs['input'])))
+                return subprocess.CompletedProcess(command,0,'{}','')
+            with patch('sys.argv',['deploy','--config',str(config),'--node','head']),patch.object(deploy.subprocess,'run',side_effect=run),contextlib.redirect_stdout(io.StringIO()):
+                deploy.main()
+            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.10.0')
+            self.assertIn('controller/file_checks.py',bundle['files'])
+            encoded=json.dumps(bundle['files'],ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
+            self.assertEqual(bundle['digest'],hashlib.sha256(encoded).hexdigest())
+
+    def test_development_fallback_version_matches_release(self):
+        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.10.0')
