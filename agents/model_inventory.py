@@ -1,4 +1,5 @@
 """已登记容器的模型资产投影，只返回明确允许的元数据。"""
+import ast
 import hashlib
 import json
 import math
@@ -146,6 +147,49 @@ def asset(item, expected, registration):
         'restart_count': restarts if type(restarts) is int and restarts >= 0 else None, 'error': None}
 
 
+def declared_engine_bindings(policy):
+    """仅解析固定源码的明确声明；不执行代码，也不推断动态表达式。"""
+    pins = policy.get('files', {})
+    name = 'spark_legacy_remote.py' if 'spark_legacy_remote.py' in pins else 'remote_agent.py'
+    if name not in pins: return {}
+    try:
+        path = Path(policy['legacy_root']) / name
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= 256*1024: raise ValueError('绑定来源大小无效')
+            data = stream.read(256*1024+1); after = os.fstat(stream.fileno())
+        identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
+        if identity(before) != identity(after) or len(data) != before.st_size or hashlib.sha256(data).hexdigest() != pins[name]:
+            raise ValueError('绑定来源身份变化')
+        tree = ast.parse(data)
+    except (OSError, ValueError, SyntaxError, UnicodeError, RecursionError) as error:
+        raise ValueError('固定服务绑定源码未通过核对') from error
+    aliases = {'QWEN': 'qwen', 'DEEP': 'deepseek', 'EMBED': 'embedding'}
+    stores = {key: [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == key and isinstance(node.ctx, (ast.Store, ast.Del))] for key in aliases}
+    bindings = {}
+    for statement in tree.body:
+        if not isinstance(statement, ast.Assign) or len(statement.targets) != 1: continue
+        target = statement.targets[0]; value = statement.value
+        if not isinstance(target, ast.Name) or target.id not in aliases or stores[target.id] != [target]: continue
+        if not isinstance(value, ast.Constant) or not isinstance(value.value, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', value.value): continue
+        if value.value in bindings.values(): raise ValueError('多个引擎声明指向同一容器，不能确定服务绑定')
+        bindings[aliases[target.id]] = value.value
+    return bindings
+
+
+def registered_bindings(policy, targets):
+    """登记关系不代表已验证部署；调用方仍须核对实际资产身份。"""
+    bindings = {name: {'container.' + name} for name in targets}
+    owners = {'container.' + name: name for name in targets}
+    def add(binding, name):
+        if name not in targets: return
+        if binding in owners and owners[binding] != name: raise ValueError('同一服务绑定指向多个登记容器')
+        owners[binding] = name; bindings[name].add(binding)
+    for binding, name in declared_engine_bindings(policy).items(): add(binding, name)
+    for binding, observer in policy['observers'].items(): add(binding, observer['container'])
+    return {name: sorted(values) for name, values in bindings.items()}
+
+
 def collect(policy, runner=subprocess.run, clock=time.monotonic):
     result = {'node_id': policy['node_id'], 'online': True, 'observed_at': time.time(), 'supported': policy['kind'] == 'spark', 'complete': True, 'assets': {}}
     if not result['supported']: return result
@@ -161,11 +205,12 @@ def collect(policy, runner=subprocess.run, clock=time.monotonic):
         targets.setdefault(name, (observer['identity'], 'observer'))
     if len(targets) > 128 or not all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', name) for name in targets): raise ValueError('模型容器绑定无效')
     deadline = clock() + 8
+    bindings = registered_bindings(policy, targets)
     for name, (expected, registration) in targets.items():
         remaining = deadline - clock()
         if remaining <= 0:
             result['complete'] = False
-            result['assets'][name] = {'registration': registration, 'exists': None, 'state': 'unknown', 'identity_matches': None, 'error': 'deadline_exceeded'}
+            result['assets'][name] = {'registration': registration, 'exists': None, 'state': 'unknown', 'identity_matches': None, 'error': 'deadline_exceeded', 'bindings': bindings[name]}
             continue
         try:
             response = runner(['docker', 'inspect', name], capture_output=True, text=True, timeout=remaining)
@@ -181,4 +226,5 @@ def collect(policy, runner=subprocess.run, clock=time.monotonic):
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             result['complete'] = False
             result['assets'][name] = {'registration': registration, 'exists': None, 'state': 'unknown', 'identity_matches': None, 'error': 'inspect_failed'}
+        result['assets'][name]['bindings'] = bindings[name]
     return result
