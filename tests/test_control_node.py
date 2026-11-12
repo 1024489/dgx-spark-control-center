@@ -2,12 +2,16 @@
 import hashlib
 import json
 import subprocess
+import sqlite3
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
+from unittest.mock import patch
 from pathlib import Path
 from agents.control_rpc import ControlNode
 from core.database import canonical
+from core.database import Database
 
 
 class ControlNodeTests(unittest.TestCase):
@@ -134,3 +138,49 @@ class ControlNodeTests(unittest.TestCase):
         self.node.state_reader = changed_boot; self.node.runner = gate_action
         result = self.call(params=dict(self.params(), operation='open', require_blocked=False))
         self.assertFalse(result['ok']); self.assertTrue(result['entry_close_confirmed']); self.assertTrue(self.state['blocked'])
+
+    def test_real_legacy_route_ack_is_confirmed_by_status_readback(self):
+        self.enable(); self.state['route'] = {'mode': 'head', 'verified': True}
+        def route_action(command, **kwargs):
+            self.calls.append((command, kwargs)); target = command[-1]
+            self.state['route'] = {'mode': target, 'verified': True}
+            return subprocess.CompletedProcess(command, 0, json.dumps({'ok': True, 'mode': target, 'old_connections_drained': True}), '')
+        self.node.runner = route_action
+        result = self.call(params=dict(self.params(), operation='route', target='production'))
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(result['result']['verified']); self.assertEqual(len(self.calls), 1)
+
+    def test_malformed_state_after_open_is_closed_with_default_legacy_reader(self):
+        self.enable(); gates = {'qwen': 'blocked', 'deepseek': 'blocked'}; reads = [0]
+        def legacy(command, **kwargs):
+            self.calls.append((command, kwargs)); operation = command[-2] if command[-1] in ('qwen', 'all') else command[-1]
+            if operation == 'status':
+                reads[0] += 1
+                value = {'resources': None if reads[0] == 2 else {'boot_id': 'boot-one'}, 'gates': dict(gates)}
+            else:
+                for key in gates if command[-1] == 'all' else [command[-1]]: gates[key] = 'open' if operation == 'open' else 'blocked'
+                value = {'ok': True}
+            return subprocess.CompletedProcess(command, 0, json.dumps(value), '')
+        self.node = ControlNode(self.policy, self.root / 'state', runner=legacy)
+        result = self.call(params=dict(self.params(), operation='open', require_blocked=False))
+        self.assertFalse(result['ok']); self.assertEqual(gates['qwen'], 'blocked')
+        self.assertTrue(result['entry_close_confirmed'])
+
+    def test_open_receipt_save_failure_closes_entry_and_keeps_unknown_journal(self):
+        self.enable(); original = Database.connect; writes = [0]
+        @contextmanager
+        def failing_store(store, write=False):
+            if write:
+                writes[0] += 1
+                if writes[0] == 2: raise sqlite3.OperationalError('注入回执落盘失败')
+            with original(store, write=write) as db: yield db
+        def gate_action(command, **kwargs):
+            self.state['blocked'] = command[-2] == 'block'
+            return self.runner(command, **kwargs)
+        self.node.runner = gate_action
+        with patch.object(Database, 'connect', failing_store):
+            result = self.call(params=dict(self.params(), operation='open', require_blocked=False))
+        self.assertFalse(result['ok']); self.assertTrue(self.state['blocked']); self.assertTrue(result['entry_close_confirmed'])
+        retry = self.call(params=dict(self.params(), operation='open', require_blocked=False))
+        self.assertEqual(retry['error']['code'], 'needs_attention')
+        self.assertEqual(len(self.calls), 2)
