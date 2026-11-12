@@ -49,6 +49,7 @@ class RPCService:
         self.inspector = inspector or inspect_local
         self.read_only = read_only
         self.mode_adapter = mode_adapter
+        self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     @property
     def execute_modes(self):
@@ -64,7 +65,8 @@ class RPCService:
                 return self.error(request_id, 'protocol_mismatch', '管理协议版本不兼容')
             text(request['id'], '请求 ID', 100)
             method = text(request['method'], '方法', 80)
-            fields(request['params'], (), tuple(request['params']) if isinstance(request['params'], dict) else ())
+            if not isinstance(request['params'], dict):
+                raise ValueError('请求参数必须为对象')
             if method not in self.READS | self.WRITES:
                 raise ValueError('不支持的固定操作')
             if principal.role not in ('admin', 'operator', 'viewer'):
@@ -93,7 +95,8 @@ class RPCService:
             return {'protocol_version': 1, 'server_version': '0.2.0', 'identity': principal.identity,
                     'role': principal.role, 'author_modes': principal.role == 'admin' and not self.read_only,
                     'execute_modes': self.execute_modes and principal.role in ('admin', 'operator'),
-                    'inspect': principal.role != 'viewer' and not self.read_only}
+                    'inspect': principal.role != 'viewer' and not self.read_only,
+                    'worker': self.worker_health()}
         if method == 'catalog.get':
             fields(p)
             return self.snapshot()

@@ -7,9 +7,11 @@ import os
 import signal
 import socket
 import socketserver
+import sqlite3
 import struct
 import sys
 import threading
+import time
 from pathlib import Path
 
 from core.database import canonical
@@ -97,6 +99,8 @@ class ControllerServer:
             os.chmod(self.path, 0o600)
             self.service.tasks.reconcile_interrupted()
             self.worker = threading.Thread(target=self.work, name='spark-worker', daemon=True)
+            self.worker_state = {'status': 'starting'}
+            self.service.worker_health = lambda: dict(self.worker_state, alive=self.worker.is_alive())
         except BaseException:
             self.lock.close()
             raise
@@ -106,10 +110,21 @@ class ControllerServer:
         self.server.serve_forever(poll_interval=.1)
 
     def work(self):
+        cursor = None
         while not self.stopping.is_set():
-            for task in self.service.tasks.list(status='queued'):
+            try:
+                batch = self.service.tasks.list(status='queued', after=cursor)
+                if not batch:
+                    cursor = None
+                self.worker_state = {'status': 'ready', 'at': time.time()}
+            except (sqlite3.Error, OSError):
+                self.worker_state = {'status': 'degraded', 'at': time.time(), 'message': '管理数据库暂不可用，稍后重试'}
+                self.stopping.wait(.5)
+                continue
+            for task in batch:
                 if self.stopping.is_set():
                     break
+                cursor = (task['created_at'], task['id'])
                 try:
                     if task['action'] == 'inspect':
                         self.inspect(task['id'])
@@ -134,7 +149,7 @@ class ControllerServer:
             tasks.transition(task_id, 'verifying', '只读诊断结果已保存')
             tasks.transition(task_id, 'succeeded', '只读诊断任务完成')
         except Exception:
-            tasks.transition(task_id, 'needs_attention', '诊断未完成，需要查看执行环境')
+            tasks.fail_inspection(task_id)
 
     def shutdown(self):
         if self._closed:

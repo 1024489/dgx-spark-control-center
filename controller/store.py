@@ -70,14 +70,17 @@ class TaskStore(Database):
             result = dict(row); result['payload'] = json.loads(result['payload'])
             return result
 
-    def list(self, limit=100, status=None):
+    def list(self, limit=100, status=None, after=None):
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError('任务条数超出范围')
         with self.connect() as db:
             if status is None:
                 rows = db.execute('SELECT id FROM tasks ORDER BY created_at DESC,id DESC LIMIT ?', (limit,)).fetchall()
-            else:
+            elif after is None:
                 rows = db.execute('SELECT id FROM tasks WHERE status=? ORDER BY created_at,id LIMIT ?', (status, limit)).fetchall()
+            else:
+                rows = db.execute('SELECT id FROM tasks WHERE status=? AND (created_at,id)>(?,?) ORDER BY created_at,id LIMIT ?',
+                                  (status, after[0], after[1], limit)).fetchall()
         return [self.get(row['id']) for row in rows]
 
     def events(self, task_id, after=0):
@@ -110,11 +113,25 @@ class TaskStore(Database):
 
     def reconcile_interrupted(self):
         with self.connect(write=True) as db:
-            rows = db.execute("SELECT id FROM tasks WHERE status IN ('checking','waiting_drain','running','verifying','rolling_back')").fetchall()
+            rows = db.execute("SELECT id,action FROM tasks WHERE status IN ('checking','waiting_drain','running','verifying','rolling_back') OR (action='inspect' AND status='needs_attention')").fetchall()
             for row in rows:
-                db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?", (row['id'],))
-                self._event(db, row['id'], 'needs_attention', '协调服务中断，需要核对实际状态；未重新执行')
+                if row['action'] == 'inspect':
+                    db.execute("UPDATE tasks SET status='failed' WHERE id=?", (row['id'],))
+                    db.execute('DELETE FROM resource_locks WHERE task_id=?', (row['id'],))
+                    self._event(db, row['id'], 'failed', '只读诊断中断，未重新执行，可新建诊断任务')
+                else:
+                    db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?", (row['id'],))
+                    self._event(db, row['id'], 'needs_attention', '协调服务中断，需要核对实际状态；未重新执行')
             return [row['id'] for row in rows]
+
+    def fail_inspection(self, task_id):
+        with self.connect(write=True) as db:
+            row = db.execute('SELECT action,status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None or row['action'] != 'inspect' or row['status'] not in ('checking', 'running', 'verifying', 'needs_attention'):
+                raise ValueError('只允许结束已停止的只读诊断任务')
+            db.execute("UPDATE tasks SET status='failed' WHERE id=?", (task_id,))
+            db.execute('DELETE FROM resource_locks WHERE task_id=?', (task_id,))
+            self._event(db, task_id, 'failed', '只读诊断未完成，无设备变更，可重新提交')
 
     def checkpoint(self, task_id, name, payload):
         with self.connect(write=True) as db:
