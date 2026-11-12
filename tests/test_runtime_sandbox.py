@@ -93,6 +93,7 @@ class RuntimeSandboxTests(unittest.TestCase):
         result = self.run_probe()
         self.assertEqual(result['status'], 'succeeded'); self.assertTrue(result['cleanup_confirmed'])
         self.assertEqual(result['container_id'], CONTAINER); self.assertEqual(result['packages'], imports()['packages'])
+        self.assertEqual(result['origin'], 'isolated_image_imports'); self.assertFalse(result['deployable'])
         self.assertFalse(result['model_loaded']); self.assertFalse(result['deployment_verified'])
         self.assertIsNone(self.api.record)
 
