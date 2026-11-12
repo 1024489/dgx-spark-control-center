@@ -1,11 +1,17 @@
 """节点组件安装的路径、完整性和已有服务保护。"""
 import hashlib
 import importlib.util
+import io
 import json
 import subprocess
 import tempfile
+import threading
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from controller.store import TaskStore
 
 spec = importlib.util.spec_from_file_location('install_remote', Path(__file__).parents[1] / 'scripts/install_remote.py')
 installer = importlib.util.module_from_spec(spec)
@@ -107,3 +113,49 @@ class InstallTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '安装未完成'):
             installer.install_bundle(payload(), self.home, wrong_component)
         self.assertFalse((self.home / '.local/share/sparkmanager/current').exists())
+
+    def idle_database(self):
+        installer.install_bundle(payload(), self.home, self.run_command)
+        database = self.home / '.local/state/sparkmanager/control.sqlite'
+        store = TaskStore(database)
+        control = database.parent / 'control.json'
+        control.write_text(json.dumps({'enabled': False})); control.chmod(0o600)
+        self.calls.clear()
+        return store
+
+    def test_install_and_recovery_share_exclusive_lock(self):
+        with installer.installation_lock(self.home):
+            with self.assertRaisesRegex(ValueError, '安装'):
+                with installer.installation_lock(self.home): self.fail('并发安装越过互斥锁')
+
+    def test_cli_does_not_install_while_recovery_holds_lock(self):
+        stream = types.SimpleNamespace(buffer=io.BytesIO(json.dumps(payload()).encode()))
+        with installer.installation_lock(self.home), mock.patch.object(installer.Path, 'home', return_value=self.home), mock.patch.object(installer.sys, 'stdin', stream), mock.patch.object(installer, 'install_bundle') as install:
+            with self.assertRaisesRegex(ValueError, '安装'): installer.main()
+            install.assert_not_called()
+
+    def test_accepted_task_prevents_stop_before_any_service_command(self):
+        store = self.idle_database()
+        store.submit('admin', 'already-accepted', 'inspect', {})
+        with self.assertRaisesRegex(ValueError, '未完成'):
+            with installer.stopped_idle_service(self.home, self.run_command): self.fail('有在途任务仍停机')
+        self.assertEqual(self.calls, [])
+
+    def test_submit_cannot_overtake_idle_check_and_confirmed_stop(self):
+        store = self.idle_database()
+        attempting, accepted = threading.Event(), threading.Event()
+        failures = []
+        def submit():
+            attempting.set()
+            try: store.submit('admin', 'racing-submission', 'inspect', {}); accepted.set()
+            except Exception as error: failures.append(error)
+        def run(args, **kwargs):
+            if 'stop' in args:
+                thread = threading.Thread(target=submit); thread.start(); self.addCleanup(thread.join, 3)
+                self.assertTrue(attempting.wait(1))
+                self.assertFalse(accepted.wait(.1), '提交已越过空闲检查并可能启动设备读取')
+            return self.run_command(args, **kwargs)
+        with installer.stopped_idle_service(self.home, run):
+            self.assertTrue(accepted.wait(3))
+            self.assertEqual(failures, [])
+        self.assertTrue(any('stop' in call for call in self.calls))
