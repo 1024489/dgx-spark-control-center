@@ -2,6 +2,7 @@
 import base64
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -292,6 +293,136 @@ def discover_control(home, node_id, role, generation):
     if role != 'business' and json.loads(manifest).get('role') != role: raise ValueError('实际部署角色与控制角色不匹配')
     return {'node_id': node_id, 'policy': {'version': 1, 'node_id': node_id, 'role': role, 'legacy_root': source['legacy_root'], 'files': source['files'],
                                          'manifest_sha256': hashlib.sha256(manifest).hexdigest(), 'generation': generation, 'enabled': False}}
+
+
+def writer_context(home, node_id, generation):
+    state = home / '.local/state/sparkmanager-control'; path = state / 'policy.json'
+    info = path.stat()
+    if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('控制策略身份或权限无效')
+    policy = json.loads(path.read_text())
+    if policy.get('node_id') != node_id or policy.get('generation') != generation or policy.get('enabled') is not False or policy.get('role') not in ('head', 'worker', 'business'):
+        raise ValueError('保护准备只能针对当前关闭的控制策略')
+    business = policy['role'] == 'business'; root = home / ('spark-mode-dify' if business else 'spark-mode')
+    if root.is_symlink() or policy.get('legacy_root') != str(root) or root.stat().st_uid != os.geteuid():
+        raise ValueError('既有固定入口目录不匹配')
+    database = state / 'actions.sqlite'
+    if database.exists() or database.is_symlink():
+        if database.is_symlink(): raise ValueError('节点动作数据库不能为符号链接')
+        try:
+            with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
+                if db.execute("SELECT 1 FROM node_actions WHERE status IS NOT 'succeeded' LIMIT 1").fetchone(): raise ValueError('存在未确认节点动作，拒绝准备或撤销保护')
+        except sqlite3.Error as exc: raise ValueError('无法核对节点动作，拒绝变更保护') from exc
+    paths = {'writer': state / 'writer.json', 'implementation': root / ('spark_legacy_dify.py' if business else 'spark_legacy_remote.py'),
+             'entry': root / ('dify_agent.py' if business else 'remote_agent.py'), 'manifest': root / 'manifest.json',
+             'readonly_policy': home / '.local/state/sparkmanager-node/policy.json', 'control_policy': path}
+    return state, policy, paths
+
+
+def writer_snapshot(paths):
+    result = {}
+    for name, path in paths.items():
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_uid != os.geteuid())):
+            raise ValueError('保护文件不能为符号链接或其他账号所有')
+        result[name] = path.read_text() if path.exists() else None
+    return result
+
+
+def write_writer_snapshot(paths, snapshot, modes, reverse=False):
+    for name in reversed(list(paths)) if reverse else paths:
+        path = paths[name]; content = snapshot[name]
+        if content is None: path.unlink(missing_ok=True)
+        else:
+            write_private(path, content); path.chmod(modes.get(name, 0o600))
+
+
+def load_takeover(state, policy, paths):
+    path = state / 'takeover.json'; info = path.stat()
+    if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('保护恢复记录必须私有')
+    record = json.loads(path.read_text())
+    if record.get('version') != 1 or any(record.get(key) != policy[key] for key in ('node_id', 'generation', 'role')) or record.get('phase') not in ('preparing', 'prepared', 'restored', 'needs_attention'):
+        raise ValueError('保护恢复记录身份或阶段不匹配')
+    for field in ('before', 'after'):
+        value = record.get(field)
+        if not isinstance(value, dict) or set(value) != set(paths) or not all(item is None or isinstance(item, str) for item in value.values()): raise ValueError('保护恢复快照无效')
+    modes = record.get('modes')
+    if not isinstance(modes, dict) or not set(modes) <= set(paths) or not all(type(value) is int and 0 <= value <= 0o777 for value in modes.values()): raise ValueError('保护恢复权限无效')
+    return record
+
+
+def restore_writer_record(state, paths, record):
+    actual = writer_snapshot(paths)
+    if any(actual[name] not in (record['before'][name], record['after'][name]) for name in paths):
+        raise ValueError('保护文件或控制权有外部变化，拒绝覆盖恢复')
+    check_pending(paths.values())
+    write_writer_snapshot(paths, record['before'], record['modes'], reverse=True)
+    if writer_snapshot(paths) != record['before']: raise RuntimeError('保护文件恢复未确认')
+    record['phase'] = 'restored'; write_private(state / 'takeover.json', json.dumps(record, ensure_ascii=False, sort_keys=True))
+
+
+def control_caps(home, node_id, generation, digest, run):
+    request = {'version': 1, 'id': 'writer-prepare-check', 'method': 'capabilities', 'params': {}}
+    response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager-control/current/spark_control.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
+    if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('保护准备的控制入口未返回能力')
+    value = json.loads(response.stdout); caps = value.get('result', {})
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not False or caps.get('component_digest') != digest or caps.get('component_version') != '0.5.0':
+        raise ValueError('保护准备的节点、版本或关闭状态未通过')
+    return caps
+
+
+def prepare_writer(home, node_id, generation, component_digest, run=subprocess.run):
+    home = Path(home).resolve(); state = home / '.local/state/sparkmanager-control'
+    with setup_lock(state, 'operation.lock'), setup_lock(state, 'writer.lock'):
+        state, policy, paths = writer_context(home, node_id, generation)
+        before = writer_snapshot(paths); check_pending([state / 'takeover.json', *paths.values()])
+        caps = control_caps(home, node_id, generation, component_digest, run)
+        record_path = state / 'takeover.json'
+        if record_path.exists():
+            record = load_takeover(state, policy, paths)
+            if record['phase'] == 'prepared' and before == record['after'] and caps.get('writer', {}).get('prepared') is True and caps['writer'].get('owner') == 'legacy':
+                return {'node_id': node_id, 'prepared': True, 'owner': 'legacy', 'generation': generation}
+            if record['phase'] != 'restored' or before != record['before']: raise ValueError('存在待核对的保护准备记录，请先撤销或恢复')
+        if before['writer'] is not None or before['implementation'] is not None: raise ValueError('已有其他控制权记录或原实现备份，拒绝覆盖')
+        reader = json.loads(before['readonly_policy'])
+        if reader.get('node_id') != node_id or reader.get('legacy_root') != policy['legacy_root'] or reader.get('files') != policy['files']:
+            raise ValueError('只读与控制策略尚未绑定同一既有源码')
+        base = home / '.local/share/sparkmanager-control/current'
+        names = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')
+        files = {name: (base / name).read_text() for name in names}
+        if hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest() != component_digest: raise ValueError('控制组件源码摘要不匹配')
+        helper = base / 'agents/writer_guard.py'; spec = importlib.util.spec_from_file_location('spark_writer_guard_setup', helper)
+        guard = importlib.util.module_from_spec(spec); spec.loader.exec_module(guard)
+        original_hash = hashlib.sha256(before['entry'].encode()).hexdigest()
+        if policy['files'].get(paths['entry'].name) != original_hash or policy['manifest_sha256'] != hashlib.sha256(before['manifest'].encode()).hexdigest(): raise ValueError('既有入口或部署清单在检查后变化')
+        after = dict(before, implementation=before['entry'], entry=guard.render_wrapper(policy['role'], node_id, original_hash, hashlib.sha256(files['agents/writer_guard.py'].encode()).hexdigest()),
+                     writer=json.dumps({'version': 1, 'node_id': node_id, 'generation': generation, 'owner': 'legacy'}, sort_keys=True))
+        updated = dict(policy['files'], **{paths['entry'].name: hashlib.sha256(after['entry'].encode()).hexdigest(), paths['implementation'].name: original_hash})
+        manifest = json.loads(before['manifest']); manifest.setdefault('files', {}).update({str(paths[name]): updated[paths[name].name] for name in ('entry', 'implementation')})
+        after['manifest'] = json.dumps(manifest, ensure_ascii=False, sort_keys=True)
+        after['readonly_policy'] = json.dumps(dict(reader, files=updated), ensure_ascii=False, sort_keys=True)
+        after['control_policy'] = json.dumps(dict(policy, files=updated, manifest_sha256=hashlib.sha256(after['manifest'].encode()).hexdigest()), ensure_ascii=False, sort_keys=True)
+        record = {'version': 1, 'node_id': node_id, 'generation': generation, 'role': policy['role'], 'phase': 'preparing', 'before': before, 'after': after,
+                  'modes': {name: path.stat().st_mode & 0o777 for name, path in paths.items() if path.exists()}}
+        write_private(record_path, json.dumps(record, ensure_ascii=False, sort_keys=True))
+        try:
+            write_writer_snapshot(paths, after, record['modes'])
+            verified = control_caps(home, node_id, generation, component_digest, run)
+            if verified.get('writer') != {'prepared': True, 'owner': 'legacy', 'generation': generation}: raise ValueError('保护准备后控制权未保持旧入口')
+            record['phase'] = 'prepared'; write_private(record_path, json.dumps(record, ensure_ascii=False, sort_keys=True))
+        except Exception as exc:
+            try: restore_writer_record(state, paths, record)
+            except Exception as restore:
+                raise RuntimeError('保护准备失败，文件恢复未确认，请核对takeover.json') from restore
+            raise RuntimeError('保护准备未通过，已恢复原入口和策略') from exc
+    return {'node_id': node_id, 'prepared': True, 'owner': 'legacy', 'generation': generation}
+
+
+def restore_writer(home, node_id, generation):
+    home = Path(home).resolve(); state = home / '.local/state/sparkmanager-control'
+    with setup_lock(state, 'operation.lock'), setup_lock(state, 'writer.lock'):
+        state, policy, paths = writer_context(home, node_id, generation)
+        record = load_takeover(state, policy, paths)
+        restore_writer_record(state, paths, record)
+    return {'node_id': node_id, 'restored': True, 'generation': generation}
 
 
 def configure_reader(fleet, host_lines, home):
