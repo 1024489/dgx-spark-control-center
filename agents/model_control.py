@@ -95,8 +95,19 @@ def cpu_auxiliary(value,expected):
         if mount.get('Type')!='bind' or mount.get('RW') is not False or any(not isinstance(path,str) or not path.startswith('/') or '..' in Path(path).parts or len(path)>4096 or any(ord(char)<32 for char in path) for path in (source,destination)):
             raise ValueError('辅助容器只允许只读配置挂载')
         path=Path(source);resolved=path.resolve(strict=True);info=path.lstat()
-        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)) or any(target==Path('/') or any(target.is_relative_to(Path(root)) for root in ('/dev','/proc','/sys')) for target in (resolved,Path(destination))):
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)) or any(target==Path('/') or any(target.is_relative_to(Path(root)) for root in ('/dev','/proc','/sys','/run')) for target in (resolved,Path(destination))):
             raise ValueError('辅助容器挂载包含设备或系统目录')
+        if stat.S_ISDIR(info.st_mode):
+            descriptor=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:
+                before=os.fstat(descriptor)
+                with os.scandir(descriptor) as entries:
+                    for count,entry in enumerate(entries):
+                        child=entry.stat(follow_symlinks=False)
+                        if count>=128 or not stat.S_ISREG(child.st_mode) or child.st_dev!=before.st_dev:raise ValueError('辅助配置目录仅支持128个普通配置文件，不允许socket、符号链接或子目录')
+                identity=lambda value:(value.st_dev,value.st_ino,value.st_mtime_ns,value.st_ctime_ns)
+                if identity(info)!=identity(before) or identity(before)!=identity(os.fstat(descriptor)) or identity(before)!=identity(path.lstat()):raise ValueError('辅助配置目录读取期间变化')
+            finally:os.close(descriptor)
 
 
 def idle(node,params,registered,api):
