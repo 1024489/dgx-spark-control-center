@@ -54,6 +54,9 @@ class ModeStore(Database):
                     raise ValueError('模式不存在或已归档')
                 if type(expected_revision) is not int or expected_revision != row['latest']:
                     raise ValueError('修订冲突，请重新读取后编辑')
+                if catalog_revision is None:
+                    previous = db.execute('SELECT payload FROM mode_revisions WHERE mode_id=? AND revision=?', (mode_id, row['latest'])).fetchone()
+                    catalog_revision = json.loads(previous['payload']).get('catalog_revision')
                 revision = row['latest'] + 1
                 db.execute('UPDATE modes SET latest=? WHERE id=?', (revision, mode_id))
             payload = dict(data, id=mode_id, revision=revision)
@@ -112,7 +115,7 @@ def plan_mode(data, catalog):
         if type(sampled) not in (float, int) or not math.isfinite(sampled) or not -5 <= time.time() - sampled <= 30:
             raise ValueError('设备采样缺失或过期：' + node)
 
-    for node in scope:
+    for node in set(scope) | set(catalog.get('guard_nodes', [])):
         check_node(node)
     def allocations(service):
         return service.get('allocations', {service['node']: service.get('memory_gib')})
@@ -127,13 +130,6 @@ def plan_mode(data, catalog):
         action = 'start' if state == 'running' else 'stop'
         if services[key].get('state') != state and action not in services[key].get('actions', ['start', 'stop']):
             raise ValueError('服务未登记该操作能力：' + key)
-    claims = {}
-    for key, service in services.items():
-        if final[key] != 'running': continue
-        for resource, value in service.get('claims', {}).items():
-            if resource in claims and claims[resource] != value:
-                raise ValueError('服务资源配置不兼容：' + resource)
-            claims[resource] = value
     ordered, visiting, visited = [], set(), set()
     relevant = set(desired)
     changed = {key for key in desired if services[key].get('state') != desired[key]}
@@ -166,6 +162,17 @@ def plan_mode(data, catalog):
 
     for key in sorted(relevant):
         visit(key)
+    claim_resources = {resource for key, service in services.items()
+                       if key in visited or set(allocations(service)) & set(scope)
+                       for resource in service.get('claims', {})}
+    claims = {}
+    for key, service in services.items():
+        if final[key] != 'running': continue
+        for resource, value in service.get('claims', {}).items():
+            if resource not in claim_resources: continue
+            if resource in claims and claims[resource] != value:
+                raise ValueError('服务资源配置不兼容：' + resource)
+            claims[resource] = value
     estimates = {}
     for node in scope:
         total = nodes[node].get('memory_gib')
@@ -191,4 +198,6 @@ def plan_mode(data, catalog):
     steps = [{'service': key, 'node': services[key]['node'], 'action': 'stop' if key in stopping else 'start'} for key in stopping + starting]
     return {'steps': steps, 'estimated_memory_gib': estimates, 'scope': list(scope), 'desired': dict(desired),
             'lock_resources': sorted({'service:' + key for key in visited}
-                                     | {'node:' + node for key in visited for node in allocations(services[key])})}
+                                     | {'node:' + node for key in visited for node in allocations(services[key])}
+                                     | {'guard:' + node for node in catalog.get('guard_nodes', [])}
+                                     | {'profile:' + resource for resource in claim_resources})}

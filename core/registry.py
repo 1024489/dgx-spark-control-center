@@ -2,7 +2,6 @@
 import copy
 import json
 import math
-import time
 from .database import Database, canonical
 from .modes import identifier
 
@@ -22,9 +21,10 @@ def validate_registry(data):
     for key, spec in nodes.items():
         if not identifier(key) or not isinstance(spec, dict) or set(spec) != {'label', 'role', 'reserved_memory_gib'}:
             raise ValueError('登记节点字段无效')
-        if not isinstance(spec['label'], str) or not 1 <= len(spec['label']) <= 80 or spec['role'] not in ('spark', 'integration') or not nonnegative(spec['reserved_memory_gib']):
+        if not isinstance(spec['label'], str) or not 1 <= len(spec['label']) <= 80 or spec['role'] not in ('spark', 'integration', 'guard') or not nonnegative(spec['reserved_memory_gib']):
             raise ValueError('节点名称、类型或资源保留无效')
     fields = {'label', 'node', 'driver', 'members', 'allocations', 'depends_on', 'protected', 'claims', 'actions'}
+    actual_bindings = set()
     for key, spec in services.items():
         if not identifier(key) or not isinstance(spec, dict) or set(spec) != fields:
             raise ValueError('登记服务字段无效，不允许命令或脚本字段')
@@ -35,6 +35,10 @@ def validate_registry(data):
         members, allocations = spec['members'], spec['allocations']
         if not isinstance(members, dict) or not members or spec['node'] not in members or not all(n in nodes and identifier(binding) for n, binding in members.items()):
             raise ValueError('服务参与节点或绑定无效')
+        for node, binding in members.items():
+            if (node, binding) in actual_bindings:
+                raise ValueError('同一实际节点绑定不能重复登记为多个服务')
+            actual_bindings.add((node, binding))
         if not isinstance(allocations, dict) or set(allocations) != set(members):
             raise ValueError('必须逐参与节点登记资源预算')
         for node, reservation in allocations.items():
@@ -88,14 +92,14 @@ class RegistryStore(Database):
 
 
 def build_catalog(registry, observed):
-    result = {'registry_revision': registry['revision'], 'nodes': {}, 'services': {}}
-    now = time.time()
+    result = {'registry_revision': registry['revision'], 'nodes': {}, 'services': {},
+              'guard_nodes': [key for key, value in registry['nodes'].items() if value['role'] == 'guard']}
     for key, spec in registry['nodes'].items():
         sample = observed.get(key, {})
         total = sample.get('memory', {}).get('total')
         memory_gib = total / 1024 ** 3 if nonnegative(total) and total > 0 else None
         result['nodes'][key] = dict(spec, online=sample.get('online') is True,
-                                   memory_gib=memory_gib, sampled_at=sample.get('observed_at', now),
+                                   memory_gib=memory_gib, sampled_at=sample.get('observed_at'),
                                    error=sample.get('error'))
     for key, spec in registry['services'].items():
         readings = [observed.get(node, {}).get('services', {}).get(binding, {})
