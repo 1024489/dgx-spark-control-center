@@ -64,6 +64,32 @@ public struct ModeRevision: Decodable, Identifiable {
     public let desired: [String: String]
     public let revision: Int
     public let catalogRevision: Int?
+    public let unsupportedFields: [String]
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case id, name, description, scope, desired, revision, catalogRevision
+    }
+    private struct FieldKey: CodingKey {
+        let stringValue: String
+        let intValue: Int? = nil
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        name = try fields.decode(String.self, forKey: .name)
+        description = try fields.decode(String.self, forKey: .description)
+        scope = try fields.decode([String].self, forKey: .scope)
+        desired = try fields.decode([String: String].self, forKey: .desired)
+        revision = try fields.decode(Int.self, forKey: .revision)
+        catalogRevision = try fields.decodeIfPresent(Int.self, forKey: .catalogRevision)
+        let keys = try decoder.container(keyedBy: FieldKey.self).allKeys.map(\.stringValue)
+        unsupportedFields = keys.filter { !CodingKeys.allCases.map(\.rawValue).contains($0) }.sorted()
+    }
+    public func validateEditable() throws {
+        guard unsupportedFields.isEmpty else { throw ValidationError("此模式包含当前应用不支持的字段，请升级应用后编辑：" + unsupportedFields.joined(separator: "、")) }
+    }
 }
 
 public struct ServiceCatalog: Decodable {
