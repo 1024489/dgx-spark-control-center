@@ -184,6 +184,12 @@ class RuntimeImageProbe:
             return False, container_id
 
     def run(self, action_id, image_id, expected_boot):
+        return self._run(action_id, image_id, expected_boot, recover_only=False)
+
+    def recover(self, action_id, image_id, expected_boot):
+        return self._run(action_id, image_id, expected_boot, recover_only=True)
+
+    def _run(self, action_id, image_id, expected_boot, *, recover_only):
         if not _matches(r'[0-9a-f]{32}', action_id) or image_id not in self.images or not _matches(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', expected_boot):
             raise ValueError('隔离动作、固定镜像或启动身份无效')
         name = 'spark-manager-runtime-'+action_id; body = self._body(action_id, image_id, expected_boot)
@@ -197,6 +203,7 @@ class RuntimeImageProbe:
                     if previous['status'] != 'needs_attention': return previous
                 container_id = row['container_id']; candidate = json.loads(row['candidate']) if row['candidate'] else {'status': 'failed', 'reason': 'interrupted'}
             else:
+                if recover_only: raise ValueError('原隔离动作主记录不存在，恢复不能创建新容器')
                 self._check(expected_boot)
                 image = self.api.request('GET', '/images/'+image_id+'/json')
                 if not isinstance(image, dict) or image.get('Id') != image_id or image.get('Os') != 'linux' or image.get('Architecture') != 'arm64' or image.get('Config', {}).get('Volumes'):

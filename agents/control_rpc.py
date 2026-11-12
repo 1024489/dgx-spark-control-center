@@ -214,10 +214,17 @@ class ControlNode:
                 self.check_pins()
                 manifest = Path(__file__).resolve().parents[1] / 'release.json'
                 component = json.loads(manifest.read_text()) if manifest.is_file() else {}
+                runtime_supported = self.policy['role'] in ('head', 'worker') and Path(__file__).with_name('runtime_control.py').is_file()
+                writer = self.writer_state()
                 result = {'ok': True, 'result': {'node_id': self.policy['node_id'], 'role': self.policy['role'], 'enabled': self.policy['enabled'], 'generation': self.policy['generation'],
-                                                  'component_digest': component.get('digest'), 'component_version': component.get('version'), 'writer': self.writer_state()}}
+                                                  'component_digest': component.get('digest'), 'component_version': component.get('version'), 'writer': writer,
+                                                  'runtime_probe_protocol': 1 if runtime_supported else None,
+                                                  'runtime_probes': runtime_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager'}}
             elif request['method'] == 'action': result = self.action(request['params'])
             elif request['method'] == 'receipt': result = {'ok': True, 'result': self.receipt(request['params'])}
+            elif request['method'] in ('runtime.probe', 'runtime.recover'):
+                from .runtime_control import run
+                result = run(self, request['params'], recover=request['method'] == 'runtime.recover')
             else: raise ValueError('不支持的固定节点操作')
             return dict(result, version=1, id=request_id)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
