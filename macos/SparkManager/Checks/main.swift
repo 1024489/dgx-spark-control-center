@@ -114,6 +114,12 @@ rejects("尚未确认的请求不能被新编号覆盖") { try journal.save(anot
 rejects("不匹配的请求不能清除本地记录") { try journal.clear(key: anotherSubmission.key) }
 try journal.clear(key: confirmed.key)
 let clearedJournal = try journal.load(); expect(clearedJournal == nil, "原请求明确解决后可清除记录")
+var directorySyncAttempts = 0
+let failingSyncJournal = SubmissionJournal(directory: journalDirectory, syncDirectoryDescriptor: { _ in directorySyncAttempts += 1; return -1 })
+rejects("原子发布后目录同步失败不能报告保存成功") { try failingSyncJournal.save(confirmed) }
+rejects("同记录重试也必须再次确认目录同步") { try failingSyncJournal.save(confirmed) }
+expect(directorySyncAttempts == 2, "每次保存都重新核对目录持久化")
+try journal.clear(key: confirmed.key)
 try Data("invalid-record".utf8).write(to: journal.fileURL)
 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.fileURL.path)
 rejects("损坏的提交记录不能被当作不存在") { _ = try journal.load() }
