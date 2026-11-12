@@ -95,7 +95,7 @@ def aggregate_usage(selection, source):
         metadata['status']='partial'; metadata['errors']=[*metadata.get('errors',[]),'部分请求元数据格式不完整']
     coverage=metadata.get('coverage_start_ms'); as_of=metadata.get('as_of_ms')
     def covered(first,last):
-        return metadata['status']=='ok' and type(coverage) is int and type(as_of) is int and coverage<last and as_of>=first
+        return metadata['status']=='ok' and type(coverage) is int and type(as_of) is int and coverage<=first and as_of>=first
     complete=covered(start,end) and metadata.get('retention_verified') is True and coverage<=start and as_of>=end
     def groups(key,label):
         batches={}

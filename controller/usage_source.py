@@ -19,6 +19,10 @@ from core.usage import UsageSelection, project_record, text
 COLUMNS = ('id','timestamp_ms','kind','route','caller_id','model','outcome','status','duration_ms','input_tokens','output_tokens','total_tokens')
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl): return None
+
+
 def private(path):
     info=path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1: raise ValueError('统计策略文件身份或权限无效')
@@ -62,7 +66,7 @@ def load_legacy(policy):
 
 def collect_health():
     try:
-        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
         with opener.open('http://127.0.0.1:19084/health',timeout=1) as response:
             raw=response.read(16385)
         if len(raw)>16384: raise ValueError('采集健康响应过大')
