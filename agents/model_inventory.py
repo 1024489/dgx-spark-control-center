@@ -1,1 +1,98 @@
 """已登记容器的模型资产投影，只返回明确允许的元数据。"""
+import hashlib
+import json
+import math
+import re
+import shlex
+import subprocess
+import time
+from pathlib import Path, PurePosixPath
+
+
+def model_name(value):
+    return isinstance(value, str) and re.fullmatch(r'/?[A-Za-z0-9_][A-Za-z0-9_.:/@+-]{0,1023}', value) and '..' not in PurePosixPath(value).parts
+
+
+def parameters(config):
+    parts = list(config.get('Entrypoint') or []) + list(config.get('Cmd') or [])
+    if len(parts) > 512 or not all(isinstance(value, str) and len(value) <= 65536 for value in parts): raise ValueError('容器参数超限或格式无效')
+    if len(parts) >= 3 and Path(parts[0]).name in ('sh', 'bash') and parts[1] in ('-c', '-lc'):
+        parts = shlex.split(parts[2])
+    if len(parts) > 512: raise ValueError('容器参数数量超限')
+    result = {}; index = 0
+    while index < len(parts):
+        token = parts[index]; key, equal, value = token.partition('=')
+        if token == 'serve' and index > 0 and Path(parts[index - 1]).name == 'vllm' and index + 1 < len(parts) and model_name(parts[index + 1]):
+            result['model'] = parts[index + 1]; index += 2; continue
+        if not key.startswith('--'): index += 1; continue
+        if not equal and index + 1 < len(parts) and not parts[index + 1].startswith('--'):
+            value = parts[index + 1]; index += 1
+        name = key[2:].replace('-', '_')
+        if name in ('model', 'served_model_name', 'revision') and model_name(value): result[name] = value
+        elif name in ('max_model_len', 'tensor_parallel_size', 'pipeline_parallel_size') and re.fullmatch(r'[0-9]{1,9}', value):
+            number = int(value)
+            if 0 < number <= (100000000 if name == 'max_model_len' else 64): result[name] = number
+        elif name == 'gpu_memory_utilization':
+            try: number = float(value)
+            except ValueError: number = math.nan
+            if math.isfinite(number) and 0 < number <= 1: result[name] = number
+        elif name == 'dtype' and value in ('auto', 'half', 'float16', 'bfloat16', 'float', 'float32'): result[name] = value
+        elif name == 'quantization' and re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', value): result[name] = value
+        index += 1
+    return result
+
+
+def matches(item, expected):
+    if not isinstance(expected, dict) or item['Id'] != expected.get('id') or item['Image'] != expected.get('image'): return False
+    hosts = [item['HostConfig']]
+    for key, empty in (('OomKillDisable', False), ('Dns', []), ('DnsOptions', []), ('DnsSearch', [])):
+        value = item['HostConfig'].get(key)
+        if key in item['HostConfig'] and (value is None or (value is False if key == 'OomKillDisable' else isinstance(value, list) and not value)):
+            hosts = [dict(host, **{key: alternative}) for host in hosts for alternative in (None, empty)]
+    return any(hashlib.sha256(json.dumps([item['Config'], host], sort_keys=True).encode()).hexdigest() == expected.get('config_sha256') for host in hosts)
+
+
+def asset(item, expected, registration):
+    config = item['Config']; values = parameters(config); model = values.get('model'); mounts = []
+    if model and model.startswith('/'):
+        for mount in item.get('Mounts', []):
+            source, destination = mount.get('Source'), mount.get('Destination')
+            if mount.get('Type') not in ('bind', 'volume') or not all(isinstance(value, str) and value.startswith('/') and '..' not in PurePosixPath(value).parts for value in (source, destination)): continue
+            try: suffix = PurePosixPath(model).relative_to(destination)
+            except ValueError: continue
+            mounts.append((len(destination), {'source': source, 'destination': destination, 'read_only': mount.get('RW') is False}, str(PurePosixPath(source) / suffix)))
+    selected = max(mounts, key=lambda value: value[0]) if mounts else None
+    image = config.get('Image')
+    if not isinstance(image, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./:-]{0,511}(?:@sha256:[0-9a-f]{64})?', image): image = None
+    running = item['State'].get('Running'); restarts = item.get('RestartCount')
+    return {'registration': registration, 'exists': True, 'state': 'running' if running is True else 'stopped' if running is False else 'unknown',
+        'identity_matches': matches(item, expected), 'container_id': item['Id'], 'image_id': item['Image'], 'image_ref': image,
+        'parameters': values, 'source_model_path': selected[2] if selected else None, 'model_mount': selected[1] if selected else None,
+        'restart_count': restarts if type(restarts) is int and restarts >= 0 else None, 'error': None}
+
+
+def collect(policy, runner=subprocess.run):
+    result = {'node_id': policy['node_id'], 'observed_at': time.time(), 'supported': policy['kind'] == 'spark', 'complete': True, 'assets': {}}
+    if not result['supported']: return result
+    manifest = Path(policy['legacy_root']) / 'manifest.json'
+    if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 1024*1024: raise ValueError('模型清单来源无效')
+    known = json.loads(manifest.read_text()).get('containers')
+    if not isinstance(known, dict) or len(known) > 128: raise ValueError('模型容器清单格式无效')
+    targets = {name: (expected, 'legacy_manifest') for name, expected in known.items()}
+    for observer in policy['observers'].values():
+        name = observer['container']
+        if name in targets and targets[name][0] != observer['identity']: raise ValueError('同一容器登记身份冲突')
+        targets.setdefault(name, (observer['identity'], 'observer'))
+    if len(targets) > 128 or not all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', name) for name in targets): raise ValueError('模型容器绑定无效')
+    for name, (expected, registration) in targets.items():
+        try:
+            response = runner(['docker', 'inspect', name], capture_output=True, text=True, timeout=15)
+            if response.returncode or len(response.stdout.encode()) > 4*1024*1024: raise ValueError('容器检查未完成')
+            items = json.loads(response.stdout)
+            if not isinstance(items, list) or len(items) != 1: raise ValueError('容器检查数量无效')
+            result['assets'][name] = asset(items[0], expected, registration)
+            if result['assets'][name]['state'] == 'unknown': result['complete'] = False
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            result['complete'] = False
+            result['assets'][name] = {'registration': registration, 'exists': None, 'state': 'unknown', 'identity_matches': None, 'error': 'inspect_failed'}
+    return result
