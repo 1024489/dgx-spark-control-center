@@ -6,7 +6,7 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
-from controller.recipe_runtime import RuntimeStore, RecipeRuntimes
+from controller.recipe_runtime import RuntimeStore, RecipeRuntimes, validate_node_result
 import test_assessment_rpc as assessment_fixture
 from test_runtime_sandbox import imports
 
@@ -189,3 +189,10 @@ class RecipeRuntimeTests(unittest.TestCase):
         self.assertTrue(failed[0]); self.assertEqual(len(self.transport.calls),calls)
         self.assertEqual(self.store.get(task['id'])['status'],'needs_attention')
         self.store.request_recovery(task['id'],self.admin.identity,'new-cleanup','owner-one')
+
+    def test_partial_import_metadata_cannot_hide_unvalidated_payload(self):
+        params={'node_id':'n1','generation':'owner-one','task_id':'task','action_id':'a'*32,
+                'expected_boot':'11111111-2222-3333-4444-555555555555','source':{'image_id':'sha256:'+'b'*64}}
+        value=self.transport.result(params,status='failed',reason='probe_unconfirmed')
+        value['python']={'unvalidated':'must-not-store'}
+        with self.assertRaises(ValueError): validate_node_result(value,params)
