@@ -1,10 +1,25 @@
 import SwiftUI
 import SparkCore
 
+private typealias InventoryState<Value> = SwiftUI.State<Value>
+
 struct ModelInventoryView: View {
     @EnvironmentObject var store: AppStore
+    @InventoryState private var section = "assets"
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Picker("模型页面", selection: $section) {
+                Text("已部署资产").tag("assets")
+                Text("部署配方").tag("recipes")
+            }.pickerStyle(.segmented)
+            if section == "assets" { assets }
+            else { ModelRecipesView() }
+        }
+        .task(id: store.capabilities?.modelInventory) { await store.refreshInventory() }
+    }
+
+    private var assets: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("已登记模型与关联容器").font(.title2.bold())
             Text("记录扫描时的模型参数、镜像身份和模型挂载。部署、恢复与存储管理继续开发。").foregroundStyle(.secondary)
@@ -24,11 +39,8 @@ struct ModelInventoryView: View {
                     Text("尚无资产扫描记录。").foregroundStyle(.secondary)
                 }
             }
-            Divider()
-            ModelRecipesView()
         }
         .textSelection(.enabled)
-        .task(id: store.capabilities?.modelInventory) { await store.refreshInventory() }
     }
 
     @ViewBuilder

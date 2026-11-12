@@ -23,8 +23,9 @@ struct ModelRecipesView: View {
             HStack {
                 Text("模型部署配方").font(.title2.bold())
                 Spacer()
-                Button("新建草稿") { openEditor(nil) }.disabled(!canEdit || store.serviceCatalog == nil)
+                Button("新建草稿") { openEditor(nil) }.accessibilityLabel("新建模型配方草稿").disabled(!canEdit || store.serviceCatalog == nil)
                 Button("刷新配方") { Task { await store.refreshRecipes() } }
+                    .accessibilityLabel("刷新模型配方")
                     .disabled(store.recipesRefreshing || store.capabilities?.modelRecipes != true)
             }
             if store.capabilities?.modelRecipes == true {
@@ -74,14 +75,14 @@ struct ModelRecipesView: View {
             Text("来源核对 " + Date(timeIntervalSince1970: recipe.sourceConfirmedAt).formatted(date: .abbreviated, time: .standard)).font(.caption).foregroundStyle(.secondary)
             if recipe.requiresValidation { Text("配方尚未完成部署验证。").font(.caption).foregroundStyle(.orange) }
             HStack {
-                Button("编辑草稿") { openEditor(recipe) }
-                Button("复制") { openAction(.recipeClone, recipe) }
-                Button("归档") { openAction(.recipeArchive, recipe) }
+                Button("编辑草稿") { openEditor(recipe) }.accessibilityLabel("编辑草稿：" + recipe.name)
+                Button("复制") { openAction(.recipeClone, recipe) }.accessibilityLabel("复制配方：" + recipe.name)
+                Button("归档") { openAction(.recipeArchive, recipe) }.accessibilityLabel("归档配方：" + recipe.name)
             }.disabled(!canEdit)
             Button("文件校验与基线") {
                 do { sheet = .weights(WeightCheckContext(recipe: recipe, controller: try store.management().node, session: store.controlGeneration)) }
                 catch { notice = error.localizedDescription }
-            }.disabled(store.capabilities?.verifyModelFiles == nil)
+            }.accessibilityLabel("文件校验与基线：" + recipe.name).disabled(store.capabilities?.verifyModelFiles == nil)
         }.padding(14).overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
     }
 
