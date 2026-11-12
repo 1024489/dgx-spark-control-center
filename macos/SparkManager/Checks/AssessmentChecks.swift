@@ -85,4 +85,12 @@ func checkAssessmentContracts() throws {
     rejects("其他基线任务不能复用平台结果") { _ = try result.validatedResult(for: otherTask) }
     var missing = checkpointDocument; missing.removeValue(forKey: "assessment-confirmed:head")
     rejects("缺少节点最终确认不能显示完整报告") { let value: RecipeAssessmentTaskResult = try decode(missing, as: RecipeAssessmentTaskResult.self); _ = try value.validatedResult(for: task) }
+    let summary: [String: Any] = ["task_id": "assessment-task", "recipe_id": recipe.id, "revision": recipe.revision, "baseline_task_id": "baseline-one", "status": "succeeded", "created_at": 100, "outcome": "requires_validation", "checked_at": 100, "expires_at": 700, "expired": false]
+    let item: RecipeAssessmentSummary = try decode(summary, as: RecipeAssessmentSummary.self)
+    try item.validate(recipe: recipe)
+    expect(item.taskId == task.id, "平台检查历史固定原配方修订和任务身份")
+    for changes in [["recipe_id": "different"], ["checked_at": NSNull()], ["outcome": "deployable"]] as [[String: Any]] {
+        var changed = summary; changed.merge(changes) { _, new in new }
+        rejects("平台历史记录缺失或错绑时不显示成功") { let value: RecipeAssessmentSummary = try decode(changed, as: RecipeAssessmentSummary.self); try value.validate(recipe: recipe) }
+    }
 }
