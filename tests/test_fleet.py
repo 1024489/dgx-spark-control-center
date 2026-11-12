@@ -1,6 +1,5 @@
 """受限节点采样、目标身份与未知状态合约。"""
 import json
-import os
 import subprocess
 import tempfile
 import threading

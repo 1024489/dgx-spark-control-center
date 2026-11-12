@@ -37,7 +37,7 @@ def rpc_exchange(path, request):
     if len(payload) > MAX_REQUEST:
         raise ValueError('管理请求超限')
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(8)
+        client.settimeout(15)
         client.connect(str(path))
         client.sendall(payload)
         with client.makefile('rb') as stream:

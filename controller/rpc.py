@@ -8,6 +8,7 @@ from agents.readonly_probe import sample
 from core.modes import ModeStore, plan_mode
 from core.registry import RegistryStore, build_catalog
 from .store import TaskStore
+from .fleet import FleetReader
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class RPCService:
         self.tasks = TaskStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
+        self.fleet = FleetReader(root)
         self.snapshot = snapshot or self.registered_snapshot
         self.inspector = inspector or inspect_local
         self.read_only = read_only
@@ -58,7 +60,7 @@ class RPCService:
 
     def registered_snapshot(self):
         registry = self.registry.get()
-        return build_catalog(registry, {}) if registry else {'nodes': {}, 'services': {}}
+        return build_catalog(registry, self.fleet.collect(registry['nodes'])) if registry else {'nodes': {}, 'services': {}}
 
     @property
     def execute_modes(self):
