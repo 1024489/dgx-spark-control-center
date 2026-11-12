@@ -1,0 +1,90 @@
+"""在临时节点准备/撤销旧入口保护，真实加载控制组件，失败保留原配置。"""
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location('takeover_setup', Path(__file__).resolve().parents[1] / 'scripts/node_setup_remote.py')
+setup = importlib.util.module_from_spec(spec); spec.loader.exec_module(setup)
+
+
+class TakeoverTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name).resolve(); self.root = self.home / 'spark-mode'; self.root.mkdir()
+        self.state = self.home / '.local/state/sparkmanager-control'
+        self.entry = self.root / 'remote_agent.py'
+        self.entry.write_text("import hashlib,json,sys\nfrom pathlib import Path\nr=Path(__file__).parent\nm=json.loads((r/'manifest.json').read_text())\nassert all(hashlib.sha256(Path(p).read_bytes()).hexdigest()==h for p,h in m['files'].items())\nif sys.argv[1]!='status': (r/'effect').write_text('effect')\nprint(json.dumps({'ok':True}))\n")
+        for name in ('resources.py', 'production_routes.py', 'power_control.py'): (self.root / name).write_text('# 固定既有组件\n')
+        files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.root.glob('*.py')}
+        self.manifest = self.root / 'manifest.json'; self.manifest.write_text(json.dumps({'role': 'head', 'files': {str(self.root / name): digest for name, digest in files.items()}}))
+        policy = {'version': 1, 'node_id': 'head', 'role': 'head', 'legacy_root': str(self.root), 'files': files,
+                  'manifest_sha256': hashlib.sha256(self.manifest.read_bytes()).hexdigest(), 'generation': 'owner-one', 'enabled': False}
+        source = Path(__file__).resolve().parents[1]
+        code = {name: (source / name).read_text() for name in ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')}
+        self.digest = hashlib.sha256(json.dumps(code, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        setup.install_control({'version': '0.5.0', 'files': code, 'digest': self.digest, 'policy': policy}, self.home, self.runner)
+        readonly = self.home / '.local/state/sparkmanager-node'; readonly.mkdir(mode=0o700)
+        self.reader_policy = readonly / 'policy.json'; self.reader_policy.write_text(json.dumps({'version': 1, 'node_id': 'head', 'kind': 'spark', 'legacy_root': str(self.root), 'files': files, 'observers': {}})); self.reader_policy.chmod(0o600)
+        self.before = {path: path.read_bytes() for path in (self.entry, self.manifest, self.reader_policy, self.state / 'policy.json')}
+
+    def runner(self, command, **kwargs):
+        return subprocess.run(command, env=dict(os.environ, HOME=str(self.home)), **kwargs)
+
+    def prepare(self, run=None):
+        return setup.prepare_writer(self.home, 'head', 'owner-one', self.digest, run or self.runner)
+
+    def test_preparation_preserves_implementation_and_keeps_legacy_owner(self):
+        result = self.prepare(); self.assertEqual(result['owner'], 'legacy'); self.assertTrue(result['prepared'])
+        self.assertEqual((self.root / 'spark_legacy_remote.py').read_bytes(), self.before[self.entry])
+        policy = json.loads((self.state / 'policy.json').read_text()); reader = json.loads(self.reader_policy.read_text())
+        self.assertFalse(policy['enabled']); self.assertEqual(reader['files'], policy['files'])
+        self.assertEqual(policy['manifest_sha256'], hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+        self.assertEqual(self.runner([sys.executable, '-B', str(self.entry), 'status'], capture_output=True, text=True, timeout=5).returncode, 0)
+        once = {path: path.read_bytes() for path in self.before}; self.assertTrue(self.prepare()['prepared'])
+        self.assertEqual({path: path.read_bytes() for path in self.before}, once)
+        setup.restore_writer(self.home, 'head', 'owner-one')
+        self.assertEqual({path: path.read_bytes() for path in self.before}, self.before)
+        self.assertFalse((self.root / 'spark_legacy_remote.py').exists()); self.assertFalse((self.state / 'writer.json').exists())
+
+    def test_postcheck_failure_restores_every_original_file(self):
+        calls = [0]
+        def failing(command, **kwargs):
+            calls[0] += 1
+            if calls[0] == 2: return subprocess.CompletedProcess(command, 0, '{}', '')
+            return self.runner(command, **kwargs)
+        with self.assertRaises(RuntimeError): self.prepare(failing)
+        self.assertEqual({path: path.read_bytes() for path in self.before}, self.before)
+        self.assertFalse((self.root / 'spark_legacy_remote.py').exists())
+        self.assertEqual(json.loads((self.state / 'takeover.json').read_text())['phase'], 'restored')
+
+    def test_source_drift_or_live_lock_does_not_change_files(self):
+        with setup.setup_lock(self.state, 'operation.lock'):
+            with self.assertRaises(ValueError): self.prepare()
+        with setup.setup_lock(self.state, 'writer.lock'):
+            with self.assertRaises(ValueError): self.prepare()
+        self.assertEqual({path: path.read_bytes() for path in self.before}, self.before)
+        self.entry.write_text('# 外部变更\n')
+        with self.assertRaises(ValueError): self.prepare()
+        self.assertEqual(self.entry.read_text(), '# 外部变更\n')
+
+    def test_restoration_refuses_changed_owner_or_unexpected_external_content(self):
+        self.prepare(); owner_path = self.state / 'writer.json'; owner = json.loads(owner_path.read_text())
+        owner_path.write_text(json.dumps(dict(owner, owner='manager')))
+        with self.assertRaises(ValueError): setup.restore_writer(self.home, 'head', 'owner-one')
+        owner_path.write_text(json.dumps(owner)); self.manifest.write_text('{"outside":true}')
+        with self.assertRaises(ValueError): setup.restore_writer(self.home, 'head', 'owner-one')
+        self.assertEqual(self.manifest.read_text(), '{"outside":true}')
+
+    def test_interrupted_partial_preparation_can_restore_only_known_files(self):
+        self.prepare(); path = self.state / 'takeover.json'; transaction = json.loads(path.read_text())
+        transaction['phase'] = 'preparing'; path.write_text(json.dumps(transaction))
+        self.entry.write_bytes(self.before[self.entry])
+        with self.assertRaises(ValueError): self.prepare()
+        setup.restore_writer(self.home, 'head', 'owner-one')
+        self.assertEqual({item: item.read_bytes() for item in self.before}, self.before)
