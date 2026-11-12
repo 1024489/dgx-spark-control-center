@@ -24,9 +24,9 @@ class ReadOnlyNode:
         root = policy['legacy_root']
         if not isinstance(root, str) or not Path(root).is_absolute() or any(ord(c) < 32 for c in root):
             raise ValueError('固定入口目录无效')
-        required = 'remote_agent.py' if policy['kind'] == 'spark' else 'dify_agent.py'
+        required = {'remote_agent.py', 'resources.py', 'production_routes.py', 'power_control.py'} if policy['kind'] == 'spark' else {'dify_agent.py'}
         files = policy['files']
-        if not isinstance(files, dict) or required not in files or not all(re.fullmatch(r'[a-z_]+\.py', k) and isinstance(v, str) and re.fullmatch(r'[0-9a-f]{64}', v) for k, v in files.items()):
+        if not isinstance(files, dict) or not required <= set(files) or not all(isinstance(k, str) and re.fullmatch(r'[a-z_]+\.py', k) and isinstance(v, str) and re.fullmatch(r'[0-9a-f]{64}', v) for k, v in files.items()):
             raise ValueError('固定入口源码身份无效')
         if not isinstance(policy['observers'], dict):
             raise ValueError('只读观察对象无效')
@@ -68,9 +68,14 @@ class ReadOnlyNode:
             return {'online': True, 'observed_at': time.time(), 'services': {},
                     'guard': {k: data[k] for k in ('blocked', 'boot_id', 'active_workflows', 'db_running')}}
         containers = data.get('containers', {})
-        matched = data.get('files_match') is True and bool(containers) and all(c.get('identity_matches') is True for c in containers.values())
+        engines = data.get('engines')
+        if not isinstance(containers, dict) or not isinstance(engines, dict) or not isinstance(data.get('memory'), dict):
+            raise ValueError('节点状态结构不完整')
+        matched = data.get('files_match') is True and bool(containers) and all(isinstance(c, dict) and c.get('identity_matches') is True for c in containers.values())
         services = {}
-        for key, engine in data.get('engines', {}).items():
+        for key, engine in engines.items():
+            if not isinstance(engine, dict) or type(engine.get('running')) is not bool or type(engine.get('ready')) is not bool:
+                raise ValueError('引擎状态结构无效，不能判断已停止或就绪')
             running = engine.get('running') is True
             counts = {k: number(engine.get(k)) for k in ('num_requests_running', 'num_requests_waiting')}
             models = engine.get('models') or []
