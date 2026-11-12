@@ -167,6 +167,13 @@ public struct UsageSnapshot: Decodable {
             guard group.count <= groupLimit, Set(group.compactMap(\.key)).count == group.count else { throw ValidationError("来源或模型分组缺失或重复") }
             for stat in group { try stat.summary.validate(); guard stat.key?.isEmpty == false, stat.name?.isEmpty == false else { throw ValidationError("分组标识不完整") } }
         }
+        let observed = summary.requests ?? 0
+        guard hourly.reduce(0, { $0 + ($1.summary.requests ?? 0) }) == observed,
+              daily.reduce(0, { $0 + ($1.summary.requests ?? 0) }) == observed else { throw ValidationError("趋势与已观察汇总数量不一致") }
+        for (values, omitted) in [(callers, callersOmitted), (models, modelsOmitted)] {
+            let total = values.reduce(0) { $0 + ($1.summary.requests ?? 0) }
+            guard omitted == 0 ? total == observed : total <= observed else { throw ValidationError("分组与已观察汇总数量不一致") }
+        }
         for record in recent { try record.validate(selection: selection, source: source) }
     }
 }
@@ -202,10 +209,15 @@ public struct UsageExport {
     private var finished = false
     public var isComplete: Bool { finished }
     public init(snapshot: UsageSnapshot) throws {
+        try snapshot.validate(expected: snapshot.selection)
         guard snapshot.canExport else { throw ValidationError("未知来源不能导出为空调用文件") }
         self.snapshot = snapshot
     }
     public mutating func append(_ page: UsageCSVPage) throws {
+        let header = "timestamp_beijing,id,kind,route,caller_id,caller,model,outcome,status,duration_ms,input_tokens,output_tokens,total_tokens,source,source_status,coverage_complete"
+        let lines = page.csv.components(separatedBy: "\r\n")
+        guard lines.last == "", lines.count == page.rows + (rowCount == 0 ? 2 : 1), rowCount != 0 || lines.first == header,
+              !lines.dropLast().contains("") else { throw ValidationError("CSV实际行数或表头不符合当前元数据协议") }
         guard !finished, let total = snapshot.totalRows, page.queryId == snapshot.queryId, page.offset == rowCount,
               page.rows == min(100, total-rowCount), page.metadata.selection == snapshot.selection, page.metadata.timezone == snapshot.timezone,
               page.metadata.source == snapshot.source, page.metadata.complete == snapshot.complete,
