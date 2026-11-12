@@ -1,0 +1,149 @@
+"""容器停止时也能只读固定运行时版本；归档不落盘、不执行包代码。"""
+import base64
+import hashlib
+import io
+import json
+import subprocess
+import tarfile
+import unittest
+from unittest.mock import patch
+
+from agents import model_runtime as runtime
+
+
+ROOT = '/opt/venv/lib/python3.12/site-packages'
+CONTAINER = 'c' * 64
+IMAGE = 'sha256:' + 'a' * 64
+BOOT = '11111111-2222-3333-4444-555555555555'
+
+
+def archive(name, content=b"__version__ = '0.31.0'\n", kind=tarfile.REGTYPE):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode='w') as value:
+        item = tarfile.TarInfo(name); item.type = kind
+        item.size = len(content) if kind == tarfile.REGTYPE else 0
+        if kind != tarfile.REGTYPE: item.linkname = '/private/secret'
+        value.addfile(item, io.BytesIO(content) if kind == tarfile.REGTYPE else None)
+    return stream.getvalue()
+
+
+def file_stat(**changes):
+    return dict({'name': '_version.py', 'size': 22, 'mode': 0o644, 'mtime': '2026-11-12T10:00:00Z', 'linkTarget': ''}, **changes)
+
+
+class Response:
+    def __init__(self, body=b'', status=200, info=None):
+        self.status = status; self.body = io.BytesIO(body); self.info = info or file_stat(); self.reads = 0
+    def getheader(self, name):
+        if name == 'X-Docker-Container-Path-Stat': return base64.b64encode(json.dumps(self.info).encode()).decode()
+        return None
+    def read1(self, size):
+        self.reads += 1; return self.body.read(size)
+    def close(self): pass
+
+
+class Connection:
+    def __init__(self, response):
+        self.response = response; self.requests = []; self.closed = False; self.sock = self
+    def request(self, method, path): self.requests.append((method, path))
+    def getresponse(self): return self.response
+    def settimeout(self, value): pass
+    def close(self): self.closed = True
+
+
+class ModelRuntimeTests(unittest.TestCase):
+    def connections(self, responses):
+        values = [Connection(value) for value in responses]; pending = list(values)
+        def factory(**kwargs): return pending.pop(0)
+        return factory, values
+
+    def test_fixed_archive_is_bounded_regular_and_stat_stable_without_extracting(self):
+        content = b"__version__ = '0.31.0'\n"; info = file_stat(size=len(content))
+        factory, values = self.connections([Response(archive('_version.py', content), info=info), Response(info=info)])
+        raw = runtime.read_archive(CONTAINER, ROOT+'/vllm/_version.py', deadline=10, clock=lambda: 0, connection_factory=factory)
+        self.assertEqual(raw, content)
+        self.assertEqual([value.requests[0][0] for value in values], ['GET', 'HEAD'])
+        self.assertTrue(all(value.closed for value in values))
+        self.assertIn('/containers/'+CONTAINER+'/archive?path=', values[0].requests[0][1])
+
+    def test_arbitrary_path_or_container_never_opens_socket(self):
+        for identity, path in [(CONTAINER, '/run/secrets/token'), ('--other', ROOT+'/vllm/_version.py')]:
+            with self.assertRaises(ValueError):
+                runtime.read_archive(identity, path, deadline=10, clock=lambda: 0, connection_factory=lambda **kwargs: self.fail('不得连接'))
+
+    def test_missing_file_is_unknown_and_redirect_is_not_followed(self):
+        for status in (404, 302):
+            factory, values = self.connections([Response(status=status)])
+            if status == 404:
+                self.assertIsNone(runtime.read_archive(CONTAINER, ROOT+'/vllm/_version.py', deadline=10, clock=lambda: 0, connection_factory=factory))
+            else:
+                with self.assertRaises(ValueError): runtime.read_archive(CONTAINER, ROOT+'/vllm/_version.py', deadline=10, clock=lambda: 0, connection_factory=factory)
+            self.assertTrue(values[0].closed); self.assertEqual(values[0].response.reads, 0)
+
+    def test_oversize_or_symlink_stat_is_rejected_before_body_read(self):
+        for info in (file_stat(size=runtime.FILE_LIMIT+1), file_stat(mode=0x08000000, linkTarget='/private/secret')):
+            factory, values = self.connections([Response(info=info)])
+            with self.assertRaises(ValueError): runtime.read_archive(CONTAINER, ROOT+'/vllm/_version.py', deadline=10, clock=lambda: 0, connection_factory=factory)
+            self.assertEqual(values[0].response.reads, 0); self.assertTrue(values[0].closed)
+
+    def test_tar_symlink_traversal_extra_members_and_changed_stat_are_rejected(self):
+        content=b"__version__ = '0.31.0'\n"; info=file_stat(size=len(content))
+        for body in (archive('_version.py', kind=tarfile.SYMTYPE), archive('../_version.py', content), b'x'*(runtime.ARCHIVE_LIMIT+1)):
+            factory, _ = self.connections([Response(body, info=info), Response(info=info)])
+            with self.assertRaises(ValueError): runtime.read_archive(CONTAINER, ROOT+'/vllm/_version.py', deadline=10, clock=lambda: 0, connection_factory=factory)
+        factory, _ = self.connections([Response(archive('_version.py', content), info=info), Response(info=file_stat(size=len(content), mtime='changed'))])
+        with self.assertRaises(ValueError): runtime.read_archive(CONTAINER, ROOT+'/vllm/_version.py', deadline=10, clock=lambda: 0, connection_factory=factory)
+
+    def test_expired_budget_never_opens_socket(self):
+        with self.assertRaises(ValueError):
+            runtime.read_archive(CONTAINER, ROOT+'/vllm/_version.py', deadline=1, clock=lambda: 2, connection_factory=lambda **kwargs: self.fail('超时后不得连接'))
+
+    def test_version_literals_are_not_executed_or_inferred_from_dynamic_code(self):
+        values = runtime.version_literals(b"__version__: str = '2.12.0+cu130'\ncuda = '13.0'\nprivate = 'must-not-return'\n")
+        self.assertEqual(values, {'version': '2.12.0+cu130', 'cuda': '13.0'})
+        self.assertEqual(runtime.version_literals(b"__version__ = __import__('os').getenv('TOKEN')\n"), {})
+        self.assertEqual(runtime.version_literals(b"__version__ = '1.0'\n__version__ = build_version()\n"), {})
+        self.assertEqual(runtime.version_literals(b"__version__='must-not-return; command'\n"), {})
+
+    def asset(self):
+        return {'exists': True, 'identity_matches': True, 'state': 'stopped', 'container_id': CONTAINER, 'image_id': IMAGE,
+                'container_config_sha256': 'b'*64, 'model_files': {'config_sha256': 'd'*64, 'model_type': 'qwen3_5', 'architectures': ['Qwen3_5ForConditionalGeneration'], 'dtype': 'bfloat16', 'private': 'must-not-return'}}
+
+    def runner(self, args, **kwargs):
+        if args[:3] == ['docker', 'image', 'inspect']:
+            value = {'Id': IMAGE, 'Architecture': 'arm64', 'Os': 'linux', 'RepoDigests': ['example/engine@sha256:'+'e'*64], 'Config': {'Labels': {'org.opencontainers.image.version': '9.0'}, 'Env': ['TOKEN=must-not-return']}}
+            return subprocess.CompletedProcess(args, 0, json.dumps([value]), '')
+        self.assertEqual(args[0], 'nvidia-smi')
+        return subprocess.CompletedProcess(args, 0, 'NVIDIA GB10, 580.178.04, 12.1\n', '')
+
+    def files(self, identity, path, **kwargs):
+        self.assertEqual(identity, CONTAINER)
+        values = {'vllm/_version.py': b"__version__='0.31.0+local'\n",
+                  'torch/version.py': b"__version__='2.12.0'\ncuda='13.0'\n",
+                  'transformers/__init__.py': b"__version__='4.99.0'\n",
+                  'ray/_version.py': b"version='2.50.0'\n"}
+        return values.get(path[len(ROOT)+1:]) if path.startswith(ROOT+'/') else None
+
+    def collect(self, archive_reader=None):
+        with patch.object(runtime, 'read_boot_id', return_value=BOOT), patch.object(runtime.platform, 'system', return_value='Linux'), patch.object(runtime.platform, 'machine', return_value='aarch64'), patch.object(runtime.platform, 'release', return_value='6.11.0-test'):
+            return runtime.collect(self.asset(), runner=self.runner, archive_reader=archive_reader or self.files)
+
+    def test_stopped_container_versions_are_files_not_base_image_labels(self):
+        value = self.collect()
+        self.assertTrue(value['complete']); self.assertFalse(value['deployment_verified'])
+        self.assertEqual(value['components']['vllm']['version'], '0.31.0+local')
+        self.assertEqual(value['components']['torch']['cuda'], '13.0')
+        self.assertEqual(value['image']['architecture'], 'arm64'); self.assertEqual(value['host']['gpus'][0]['compute_capability'], '12.1')
+        self.assertNotIn('must-not-return', json.dumps(value)); self.assertNotIn('9.0', json.dumps(value))
+        component = value['components']['torch']
+        self.assertEqual(component['sha256'], hashlib.sha256(self.files(CONTAINER, component['path'])).hexdigest())
+
+    def test_missing_runtime_file_remains_incomplete_without_guessing(self):
+        value = self.collect(lambda *args, **kwargs: None)
+        self.assertFalse(value['complete'])
+        self.assertEqual(value['components']['vllm']['status'], 'unavailable')
+        self.assertNotIn('version', value['components']['vllm'])
+
+    def test_reboot_during_read_never_returns_a_stable_runtime_evidence(self):
+        with patch.object(runtime, 'read_boot_id', side_effect=[BOOT, 'aaaaaaaa-2222-3333-4444-555555555555']):
+            with self.assertRaises(ValueError): runtime.collect(self.asset(), runner=self.runner, archive_reader=self.files)
