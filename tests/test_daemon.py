@@ -114,6 +114,22 @@ class DaemonTests(unittest.TestCase):
         self.assertIsNot(created[0], created[1])
         self.assertFalse(reader.values['business']['guard']['blocked'])
 
+    def test_invalid_adapter_configuration_ends_queued_task_with_reason(self):
+        from test_modes import mode
+        attempts = []
+        def invalid(task_id): attempts.append(task_id); raise ValueError('节点角色不完整')
+        self.service.mode_adapter_factory = invalid
+        item = self.service.modes.save(mode())
+        task = self.call('tasks.submit', {'key': 'invalid-adapter', 'action': 'apply_mode', 'payload': {'mode_id': item['id'], 'revision': 1}})['result']
+        deadline = time.monotonic() + .7
+        while time.monotonic() < deadline:
+            current = self.service.tasks.get(task['id'])
+            if current['status'] != 'queued': break
+            time.sleep(.02)
+        self.assertEqual(current['status'], 'failed')
+        self.assertEqual(len(attempts), 1)
+        self.assertIn('节点角色不完整', self.service.tasks.events(task['id'])[-1]['message'])
+
     def test_failed_result_persistence_is_cleaned_after_database_recovers(self):
         import sqlite3
         trigger, locked, released = threading.Event(), threading.Event(), threading.Event()

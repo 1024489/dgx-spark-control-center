@@ -197,3 +197,17 @@ class LegacyTests(unittest.TestCase):
         self.adapter.apply({'service': 'chat', 'node': 'head', 'action': 'stop'})
         entry = next(value for value in self.client.preconditions if value[:3] == ('head', 'stop', 'qwen'))
         self.assertEqual(entry[3], {'expected_boot': 'head-boot', 'require_blocked': True})
+
+    def test_entry_open_rejects_reboot_between_sampling_and_remote_action(self):
+        for node in ('head', 'business'):
+            with self.subTest(node=node):
+                self.setUp(); before = self.adapter.snapshot()['entries']; self.adapter.drain(self.plan()); call = self.client.call
+                def reboot_before_open(target_node, operation, target='', **kwargs):
+                    if target_node == node and operation == 'open':
+                        if node == 'head': self.reader.values[node]['resources']['boot_id'] = 'raced-boot'
+                        else: self.reader.values[node]['guard']['boot_id'] = 'raced-boot'
+                    return call(target_node, operation, target, **kwargs)
+                self.client.call = reboot_before_open
+                with self.assertRaises(ValueError): self.adapter.restore_entries(before)
+                if node == 'head': self.assertEqual(self.reader.values[node]['guard']['gates']['qwen'], 'blocked')
+                else: self.assertTrue(self.reader.values[node]['guard']['blocked'])
