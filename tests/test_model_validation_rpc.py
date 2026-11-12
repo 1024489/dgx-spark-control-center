@@ -4,6 +4,7 @@ import time
 import unittest
 import contextlib
 import io
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from controller.daemon import ControllerServer,rpc_exchange
@@ -75,6 +76,28 @@ class ModelValidationRPCTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.runtime_store.request_recovery(self.runtime_id,self.admin.identity,params['key'],'owner-one')
         self.runtime_store.request_recovery(self.runtime_id,self.admin.identity,'cpu-recovery-key','owner-one')
         self.assertFalse(self.call('recipes.model.recover',dict(params,key='cpu-recovery-key'))['ok'])
+
+    def test_recovery_races_with_normal_task_and_cpu_recovery_have_one_winner(self):
+        task=self.unknown_task();actor=self.admin.identity
+        def race(key,left,right):
+            barrier=threading.Barrier(2)
+            def attempt(function):
+                barrier.wait(timeout=2)
+                try:function();return True
+                except ValueError:return False
+            with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(attempt,(left,right)))
+            self.assertEqual(sum(results),1)
+            with self.store.connect() as db:
+                count=db.execute('SELECT COUNT(*) FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone()[0]
+                count+=sum(db.execute('SELECT COUNT(*) FROM '+table+' WHERE actor=? AND request_key=?',(actor,key)).fetchone()[0] for table in ('runtime_recovery_requests','model_recovery_requests'))
+            self.assertEqual(count,1)
+        key='model-vs-normal'
+        race(key,lambda:self.store.submit(actor,key,'inspect',{}),lambda:self.store.request_model_recovery(task['id'],actor,key,'owner-one'))
+        with self.store.connect(write=True) as db:
+            db.execute("UPDATE model_recovery_requests SET status='completed'")
+            db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(self.runtime_id,))
+        key='model-vs-cpu'
+        race(key,lambda:self.runtime_store.request_recovery(self.runtime_id,actor,key,'owner-one'),lambda:self.store.request_model_recovery(task['id'],actor,key,'owner-one'))
 
     def test_background_recovery_only_cleans_original_and_restores_entry(self):
         task=self.unknown_task();params=self.recovery(task);self.assertTrue(self.call('recipes.model.recover',params)['ok'])

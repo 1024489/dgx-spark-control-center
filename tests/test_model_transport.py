@@ -4,8 +4,9 @@ import json
 import subprocess
 import unittest
 
-from controller.model_transport import ModelControlTransport
+from controller.model_transport import ModelControlTransport,configure_model_transport
 from controller.node_client import load_control
+from controller.rpc import RPCService
 from core.model_validation import model_validation_profile
 import test_node_client as fixture
 
@@ -48,6 +49,14 @@ class ModelTransportTests(unittest.TestCase):
             self.assertFalse(self.transport.ready())
             if value is not False:
                 with self.assertRaises(ValueError):load_control(self.root)
+
+    def test_service_configuration_uses_independent_profile_and_readonly_is_closed(self):
+        service=RPCService(self.root);configure_model_transport(service,self.root,home=self.home,runner=self.runner)
+        self.assertTrue(service.verify_recipe_model);self.assertFalse(service.execute_modes);self.assertFalse(service.verify_recipe_runtime)
+        self.assertEqual(self.calls,[])
+        self.control['model_probes']=False;self.write('control.json',self.control);self.assertFalse(service.verify_recipe_model)
+        service.read_only=True;configure_model_transport(service,self.root,home=self.home,runner=self.runner)
+        self.assertIsNone(service.model_transport);self.assertFalse(service.verify_recipe_model)
 
     def test_cpu_switch_alone_never_grants_model_execution(self):
         self.control.pop('model_probes');self.control['runtime_probes']=True;self.write('control.json',self.control)
