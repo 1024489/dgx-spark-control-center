@@ -12,9 +12,10 @@ class NodeRPCTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        path = self.root / 'remote_agent.py'; path.write_text('# 既有固定入口\n')
+        for name in ['remote_agent.py', 'resources.py', 'production_routes.py', 'power_control.py']:
+            (self.root / name).write_text('# 既有固定入口\n')
         self.policy = {'version': 1, 'kind': 'spark', 'legacy_root': str(self.root),
-                       'files': {'remote_agent.py': hashlib.sha256(path.read_bytes()).hexdigest()}, 'observers': {}}
+                       'files': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.root.glob('*.py')}, 'observers': {}}
         self.calls = []
         self.data = {'files_match': True, 'containers': {'model': {'identity_matches': True}},
                      'memory': {'total': 120 * 1024 ** 3},
@@ -65,3 +66,13 @@ class NodeRPCTests(unittest.TestCase):
         self.assertEqual(self.calls[0][0][-1], 'state')
         self.assertNotIn('must-not-return', str(result))
         self.assertEqual(result['guard']['db_running'], 0)
+
+
+    def test_malformed_engine_structure_returns_error_not_exception_or_idle(self):
+        for value in [None, [], {}, {'running': None, 'ready': False}]:
+            self.data['engines']['qwen'] = value
+            self.assertFalse(self.call()['ok'])
+
+    def test_spark_policy_must_pin_imported_legacy_helpers(self):
+        self.policy['files'] = {'remote_agent.py': self.policy['files']['remote_agent.py']}
+        with self.assertRaises(ValueError): ReadOnlyNode(self.policy, runner=self.runner)
