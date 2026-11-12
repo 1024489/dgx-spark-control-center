@@ -39,6 +39,15 @@ func checkUsageContracts() throws {
     var absentOne = unknown; absentOne["date"] = "2026-11-10"; var absentTwo = unknown; absentTwo["date"] = "2026-11-11"; unavailable["daily"] = [absentOne, absentTwo]
     let absent: UsageSnapshot = try decode(unavailable, as: UsageSnapshot.self); try absent.validate(expected: filter, now: now)
     expect(absent.summary.requests == nil && !absent.canExport, "统计不可用显示未知并禁止空导出")
+    for status in ["unavailable", "not_configured"] {
+        for bucket in ["hourly", "daily", "callers", "models"] {
+            var invalid = unavailable; invalid["source"] = ["id": "spark", "status": status]
+            if bucket == "hourly" { invalid[bucket] = hourly.map { row -> [String: Any] in var value = zero; value["timestamp_ms"] = row["timestamp_ms"]; return value } }
+            else if bucket == "daily" { var a = zero; a["date"] = "2026-11-10"; var b = zero; b["date"] = "2026-11-11"; invalid[bucket] = [a, b] }
+            else { var group = zero; group["id"] = "unobserved"; group["name"] = "未观察"; invalid[bucket] = [group] }
+            rejects("\(status)来源的\(bucket)不能将未知显示为零") { let value: UsageSnapshot = try decode(invalid, as: UsageSnapshot.self); try value.validate(expected: filter, now: now) }
+        }
+    }
     let csv = "timestamp_beijing,id,kind,route,caller_id,caller,model,outcome,status,duration_ms,input_tokens,output_tokens,total_tokens,source,source_status,coverage_complete\r\n2026-11-10T00:00:00+08:00,request-a,chat,qwen,192.0.2.1,共享来源,model-a,success,200,1000,10,20,30,spark,ok,false\r\n"
     let metadata: [String: Any] = ["selection": selection, "timezone": "Asia/Shanghai", "source": source, "complete": false]
     let chunkDocument: [String: Any] = ["query_id": snapshot.queryId, "csv": csv, "rows": 1, "offset": 0, "next_offset": NSNull(), "metadata": metadata]
