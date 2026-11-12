@@ -6,6 +6,7 @@ from pathlib import Path
 from core.modes import ModeStore
 from controller.store import TaskStore
 from controller.executor import ModeExecutor
+from controller.errors import UnconfirmedNodeAction
 from test_modes import catalog, mode
 
 
@@ -232,3 +233,14 @@ class ExecutorTests(unittest.TestCase):
         self.executor.run(self.task['id'])
         self.assertEqual(self.tasks.get(self.task['id'])['status'], 'cancelled')
         self.assertEqual(self.adapter.entry_restores, [{'business': {'blocked': False}}])
+
+    def test_unconfirmed_inflight_node_action_keeps_locks_without_competing_rollback(self):
+        def in_flight(step):
+            self.adapter.calls.append('inflight-node-action')
+            raise UnconfirmedNodeAction('节点动作仍在执行')
+        self.adapter.apply = in_flight
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'needs_attention')
+        self.assertEqual(self.adapter.calls, ['drain', 'inflight-node-action'])
+        other = self.tasks.submit('admin', 'another-mode', 'apply_mode', {'mode_id': self.mode['id'], 'revision': 1})
+        with self.assertRaises(ValueError): self.tasks.claim(other['id'], ['entry:managed'])
