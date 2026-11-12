@@ -4,7 +4,9 @@ import importlib.util
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('node_setup', Path(__file__).resolve().parents[1] / 'scripts/node_setup_remote.py')
@@ -84,3 +86,79 @@ class NodeSetupTests(unittest.TestCase):
         self.assertEqual(key.read_text(), 'private material must stay remote')
         self.assertEqual((state / 'fleet.json').stat().st_mode & 0o777, 0o600)
         self.assertEqual((ssh / 'known_hosts').stat().st_mode & 0o777, 0o600)
+
+    def test_wide_authorization_with_tabs_or_spaces_is_detected(self):
+        ssh = self.home / '.ssh'; ssh.mkdir(mode=0o700)
+        keys = ssh / 'authorized_keys'
+        for separator in ('\t', '   '):
+            content = self.public.replace(' ', separator, 1) + '\n'
+            keys.write_text(content); keys.chmod(0o600)
+            with self.assertRaises(ValueError): setup.authorize_reader(self.public, self.home)
+            self.assertEqual(keys.read_text(), content)
+
+    def test_authorization_does_not_replace_another_open_writer_inode(self):
+        ssh = self.home / '.ssh'; ssh.mkdir(mode=0o700)
+        keys = ssh / 'authorized_keys'; keys.write_text('ssh-rsa original\n'); keys.chmod(0o600)
+        with keys.open('a') as other_writer:
+            setup.authorize_reader(self.public, self.home)
+            other_writer.write('ssh-rsa concurrent-administrator\n')
+        self.assertIn('concurrent-administrator', keys.read_text())
+        self.assertIn('restrict,command=', keys.read_text())
+
+    def test_stale_switch_never_changes_visible_policy(self):
+        setup.install_node(self.bundle, self.home, run=self.runner)
+        base = self.home / '.local/share/sparkmanager-node'
+        (base / 'current.next').symlink_to('interrupted-install')
+        self.bundle['policy'] = {'node_id': 'new-node'}
+        with self.assertRaises((ValueError, RuntimeError)):
+            setup.install_node(self.bundle, self.home, run=self.runner)
+        self.assertEqual(json.loads((self.home / '.local/state/sparkmanager-node/policy.json').read_text()), self.policy)
+
+    def test_concurrent_node_install_is_rejected_until_verification_finishes(self):
+        entered = threading.Event(); release = threading.Event(); errors = []
+        def blocking(args, **kwargs):
+            entered.set(); release.wait(timeout=5)
+            return self.runner(args, **kwargs)
+        def install_first():
+            try: setup.install_node(self.bundle, self.home, run=blocking)
+            except Exception as exc: errors.append(exc)
+        thread = threading.Thread(target=install_first); thread.start()
+        try:
+            self.assertTrue(entered.wait(timeout=3))
+            changed = dict(self.bundle, version='0.3.1')
+            with self.assertRaises(ValueError): setup.install_node(changed, self.home, run=self.runner)
+        finally:
+            release.set(); thread.join(timeout=5)
+        self.assertEqual(errors, [])
+
+    def test_invalid_fleet_and_partial_update_preserve_previous_pair(self):
+        fleet = {'version': 1, 'local_node': 'head', 'peers': {'worker': {'host': '192.0.2.12', 'user': 'spark', 'port': 22}}}
+        hosts = ['192.0.2.12 ' + self.public.rsplit(' ', 1)[0]]
+        setup.configure_reader(fleet, hosts, self.home)
+        state = self.home / '.local/state/sparkmanager'
+        before = ((state / 'fleet.json').read_text(), (state / 'ssh/known_hosts').read_text())
+        invalid = dict(fleet, peers={'worker': {'host': '-oProxyCommand=bad', 'user': 'spark', 'port': 22}})
+        with self.assertRaises(ValueError): setup.configure_reader(invalid, hosts, self.home)
+        (state / 'fleet.json.next').write_text('interrupted')
+        with self.assertRaises((ValueError, OSError)):
+            setup.configure_reader(fleet, [hosts[0].replace('192.0.2.12', '192.0.2.13')], self.home)
+        self.assertEqual(((state / 'fleet.json').read_text(), (state / 'ssh/known_hosts').read_text()), before)
+
+    def test_failed_second_config_write_restores_both_files(self):
+        fleet = {'version': 1, 'local_node': 'head', 'peers': {'worker': {'host': '192.0.2.12', 'user': 'spark', 'port': 22}}}
+        hosts = ['192.0.2.12 ' + self.public.rsplit(' ', 1)[0]]
+        setup.configure_reader(fleet, hosts, self.home)
+        state = self.home / '.local/state/sparkmanager'; before = (state / 'ssh/known_hosts').read_text()
+        original_write = setup.write_private; failed = [False]
+        def fail_once(path, content):
+            if path.name == 'fleet.json' and not failed[0]:
+                failed[0] = True; raise OSError('注入落盘失败')
+            original_write(path, content)
+        with patch.object(setup, 'write_private', side_effect=fail_once):
+            with self.assertRaises((OSError, RuntimeError)):
+                setup.configure_reader(dict(fleet, peers={'worker': {'host': '192.0.2.13', 'user': 'spark', 'port': 22}}), [hosts[0].replace('192.0.2.12', '192.0.2.13')], self.home)
+        self.assertEqual((state / 'ssh/known_hosts').read_text(), before)
+
+    def test_single_node_reader_needs_no_remote_trust_entries(self):
+        result = setup.configure_reader({'version': 1, 'local_node': 'head', 'peers': {}}, [], self.home)
+        self.assertTrue(result['configured'])
