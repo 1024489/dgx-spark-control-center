@@ -12,6 +12,8 @@ from controller.legacy import LegacyModeAdapter
 from controller.node_client import NodeController
 from controller.store import TaskStore
 from core.modes import ModeStore
+from controller.rpc import Principal, RPCService
+from controller.runtime import configure_execution
 from test_legacy import Client, Reader, registry
 from writer_fixture import prepare_writer
 
@@ -63,6 +65,9 @@ class ControlIntegrationTests(unittest.TestCase):
         node = 'head' if command[0] != 'ssh' else {'192.0.2.12': 'worker', '192.0.2.13': 'business'}[command[-2]]
         request = json.loads(kwargs['input']); self.requests.append((node, request))
         response = self.nodes[node].handle(request)
+        if request['method'] == 'capabilities' and response.get('ok') is True:
+            # 本夹具直接加载源码类；补齐真实安装后才有的发布元数据，动作仍经过实际节点协议。
+            response['result'].update(component_version='0.5.0', component_digest='a'*64)
         if self.lose_ack and not self.lost and request['method'] == 'action':
             self.lost = True
             raise subprocess.TimeoutExpired(command, kwargs['timeout'])
@@ -107,3 +112,23 @@ class ControlIntegrationTests(unittest.TestCase):
         result, _, _ = self.execute(['vector', 'pair'])
         self.assertNotEqual(result['status'], 'succeeded')
         self.assertFalse(any(operation in ('start', 'stop', 'route') for _, operation, _ in self.effects.calls))
+
+    def test_configured_factory_rpc_and_node_protocol_execute_four_combinations(self):
+        service = RPCService(self.root); service.fleet = self.reader
+        service.registry.save({key: value for key, value in self.reg.items() if key != 'revision'}, 0)
+        configure_execution(service, self.root, home=self.home, runner=self.transport)
+        self.assertTrue(service.execute_modes)
+        for index, running in enumerate((['vector', 'chat', 'video'], ['vector', 'chat', 'embedding', 'replica', 'route'], ['vector', 'pair'], ['vector', 'chat'])):
+            mode = service.modes.save({'name': '工厂通用组合', 'description': '', 'scope': ['head', 'worker'],
+                'desired': {key: 'running' if key in running else 'stopped' for key in self.reg['services']}}, catalog_revision=1)
+            response = service.handle({'version': 1, 'id': str(index), 'method': 'tasks.submit', 'params': {'key': str(index), 'action': 'apply_mode',
+                'payload': {'mode_id': mode['id'], 'revision': 1, 'control_generation': 'test-owner'}}}, Principal('uid:501', 'admin'))
+            self.assertTrue(response['ok'], response); task = response['result']
+            adapter = service.mode_adapter_factory(task['id'])
+            adapter.sleep = lambda seconds: setattr(self, 'now', self.now + seconds)
+            adapter.clock = lambda: self.now; adapter.drain_timeout = 30; adapter.load_timeout = 30
+            result = ModeExecutor(service.tasks, service.modes, adapter).run(task['id'])
+            self.assertEqual(result['status'], 'succeeded', service.tasks.events(task['id']))
+            self.assertTrue(adapter.verify(mode['desired']))
+            self.assertTrue(any('暂停新增业务' in event['message'] for event in service.tasks.events(task['id'])))
+        self.assertNotIn(('head', 'stop', 'protected.embedding'), self.effects.calls)
