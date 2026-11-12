@@ -26,6 +26,12 @@ class InstallTests(unittest.TestCase):
 
     def run_command(self, args, **kwargs):
         self.calls.append(args)
+        if args[-1].endswith('spark_rpc.py'):
+            metadata = json.loads((Path(args[-1]).parent / 'release.json').read_text())
+            response = {'version': 1, 'id': 'installation-check', 'ok': True,
+                        'result': {'component_digest': metadata['digest'], 'server_version': metadata['version'],
+                                   'execute_modes': False, 'worker': {'alive': True}}}
+            return subprocess.CompletedProcess(args, 0, json.dumps(response), '')
         return subprocess.CompletedProcess(args, 3 if 'is-active' in args else 0, 'ActiveState=inactive\nMainPID=0\n' if 'show' in args else '', '')
 
     def test_first_install_is_private_and_only_touches_own_service(self):

@@ -7,6 +7,7 @@ import re
 import subprocess
 import sqlite3
 import sys
+import time
 from pathlib import Path, PurePosixPath
 
 MARKER = '# Spark 管理中心自有服务'
@@ -70,6 +71,26 @@ def switch_current(base, target):
         raise ValueError('存在未完成安装入口，请先核对')
     temporary.symlink_to(target)
     os.replace(temporary, base / 'current')
+
+
+def verify_started(release, bundle, run):
+    request = json.dumps({'version': 1, 'id': 'installation-check', 'method': 'system.capabilities', 'params': {}})
+    deadline = time.monotonic() + 8
+    while True:
+        response = run([sys.executable, '-B', str(release / 'spark_rpc.py')], input=request, capture_output=True, text=True, timeout=10)
+        try:
+            result = json.loads(response.stdout)
+        except ValueError:
+            result = {}
+        if result.get('ok') is True:
+            caps = result.get('result', {})
+            if result.get('version') != 1 or result.get('id') != 'installation-check' or caps.get('component_digest') != bundle['digest'] or caps.get('server_version') != bundle['version'] or caps.get('execute_modes') is not False:
+                raise ValueError('已启动服务的组件身份或保护状态不匹配')
+            if caps.get('worker', {}).get('alive') is True:
+                return
+        if time.monotonic() >= deadline:
+            raise RuntimeError('管理服务启动后的 RPC 或工作线程未通过验证')
+        time.sleep(.1)
 
 
 def install_bundle(bundle, home, run=subprocess.run):
@@ -144,11 +165,12 @@ WantedBy=default.target
         write_private(unit, unit_content)
         run(['systemctl', '--user', 'daemon-reload'], check=True, capture_output=True, text=True, timeout=10)
         run(['systemctl', '--user', 'enable', '--now', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
+        verify_started(release, bundle, run)
     except Exception as exc:
         recovery_errors = []
         try:
             run(['systemctl', '--user', 'stop', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
-        except subprocess.SubprocessError:
+        except (OSError, subprocess.SubprocessError):
             recovery_errors.append('未确认新管理服务已停止')
         if previous is None:
             current.unlink(missing_ok=True)
@@ -157,14 +179,14 @@ WantedBy=default.target
         if previous_unit is None:
             try:
                 run(['systemctl', '--user', 'disable', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
-            except subprocess.SubprocessError:
+            except (OSError, subprocess.SubprocessError):
                 recovery_errors.append('未确认新服务自启动已禁用')
             unit.unlink(missing_ok=True)
         else:
             write_private(unit, previous_unit)
         try:
             run(['systemctl', '--user', 'daemon-reload'], check=True, capture_output=True, text=True, timeout=10)
-        except subprocess.SubprocessError:
+        except (OSError, subprocess.SubprocessError):
             recovery_errors.append('恢复后的用户服务配置未确认重载')
         raise RuntimeError('安装未完成，已恢复原组件入口与服务文件；' + '；'.join(recovery_errors)) from exc
     return {'version': bundle['version'], 'digest': bundle['digest'], 'production_execution': False}
@@ -181,6 +203,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(json.dumps({'error': str(exc)}), file=sys.stderr)
         sys.exit(1)

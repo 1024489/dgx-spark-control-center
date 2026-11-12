@@ -1,5 +1,6 @@
 """版本化固定 RPC；身份由本机套接字的内核凭据决定。"""
 import platform
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,6 +50,8 @@ class RPCService:
         self.inspector = inspector or inspect_local
         self.read_only = read_only
         self.mode_adapter = mode_adapter
+        manifest = Path(__file__).resolve().parents[1] / 'release.json'
+        self.component_digest = json.loads(manifest.read_text()).get('digest') if manifest.is_file() else None
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     @property
@@ -96,7 +99,7 @@ class RPCService:
                     'role': principal.role, 'author_modes': principal.role == 'admin' and not self.read_only,
                     'execute_modes': self.execute_modes and principal.role in ('admin', 'operator'),
                     'inspect': principal.role != 'viewer' and not self.read_only,
-                    'worker': self.worker_health()}
+                    'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
             fields(p)
             return self.snapshot()
