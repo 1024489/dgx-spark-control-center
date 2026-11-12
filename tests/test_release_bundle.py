@@ -33,8 +33,16 @@ class ReleaseBundleTests(unittest.TestCase):
             self.assertIn('controller/recipe_assessments.py',bundle['files']); self.assertIn('core/recipe_platform.py',bundle['files'])
             self.assertIn('controller/recipe_runtime.py',bundle['files']); self.assertIn('controller/runtime_transport.py',bundle['files'])
             self.assertIn('core/runtime_requirements.py',bundle['files'])
+            self.assertIn('controller/model_validation_tasks.py',set(bundle['files']))
+            self.assertIn('agents/model_inference.py',set(bundle['files']))
             encoded=json.dumps(bundle['files'],ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
             self.assertEqual(bundle['digest'],hashlib.sha256(encoded).hexdigest())
+            with tempfile.TemporaryDirectory() as isolated:
+                release=Path(isolated)
+                for name,content in bundle['files'].items():
+                    path=release/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content)
+                result=subprocess.run(['python3','-I','-B','-c','import sys;sys.path.insert(0,sys.argv[1]);from controller.model_validation_tasks import ModelValidationStore,ModelValidations',str(release)],cwd=release,capture_output=True,text=True,timeout=10)
+                self.assertEqual(result.returncode,0,result.stderr)
 
     def test_development_fallback_version_matches_release(self):
         with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.16.0')
