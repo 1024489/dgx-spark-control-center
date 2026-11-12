@@ -44,15 +44,26 @@ final class AppStore: ObservableObject {
         directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SparkManager", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            if FileManager.default.fileExists(atPath: connectionURL.path) { config = try ConnectionConfig.decode(Data(contentsOf: connectionURL)) }
+            config = try submissionJournal.loadConnections() ?? ConnectionConfig()
         } catch { message = "连接配置未能读取：" + error.localizedDescription }
         reloadPendingSubmission()
     }
 
     func save(_ proposed: ConnectionConfig) throws {
-        let data = try proposed.encoded()
-        try data.write(to: connectionURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: connectionURL.path)
+        guard !submissionInFlight else { throw ValidationError("正在发送原操作，请等待回执后再修改连接登记") }
+        do { try submissionJournal.updateConnections(proposed, replacing: config) }
+        catch { reloadPendingSubmission(); throw error }
+        applyConnections(proposed)
+        reloadPendingSubmission()
+    }
+
+    func reloadConnections() {
+        guard !submissionInFlight else { message = "正在发送原操作，请等待回执后重新载入连接"; return }
+        do { applyConnections(try submissionJournal.loadConnections() ?? ConnectionConfig()); reloadPendingSubmission() }
+        catch { message = "连接登记重新载入未完成：" + error.localizedDescription }
+    }
+
+    private func applyConnections(_ proposed: ConnectionConfig) {
         let unchanged = proposed.unchangedNodeIDs(comparedTo: config)
         let previousController = config.nodes.first { $0.id == config.controllerNodeId }
         let nextController = proposed.nodes.first { $0.id == proposed.controllerNodeId }

@@ -15,6 +15,8 @@ struct ContentView: View {
     @EnvironmentObject var store: AppStore
     @ViewState private var page = "运行总览"
     @ViewState private var showEditor = false
+    @ViewState private var editingNode: NodeConnection?
+    @ViewState private var removingNode: NodeConnection?
     let timer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -57,6 +59,17 @@ struct ContentView: View {
         }
         .frame(minWidth: 900, minHeight: 650)
         .sheet(isPresented: $showEditor) { ConnectionEditor().environmentObject(store) }
+        .sheet(item: $editingNode) { node in ConnectionEditor(editing: node).environmentObject(store) }
+        .confirmationDialog("移除设备登记", isPresented: Binding(get: { removingNode != nil }, set: { if !$0 { removingNode = nil } }), presenting: removingNode) { node in
+            Button("移除“" + node.label + "”的登记", role: .destructive) {
+                do { try store.save(store.config.removingNode(node)) }
+                catch { store.message = error.localizedDescription }
+                removingNode = nil
+            }
+            Button("取消", role: .cancel) { removingNode = nil }
+        } message: { node in
+            Text("仅移除这台Mac保存的“" + node.label + "”连接；设备上的模型和服务继续运行。若移除的是当前协调节点，需要重新选择协调连接。")
+        }
         .task { await store.refresh(); await store.refreshControl() }
         .onReceive(timer) { _ in Task { await store.refresh(); await store.refreshControl() } }
     }
@@ -84,7 +97,7 @@ struct ContentView: View {
     }
     var connections: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack { Button("导入现有 JSON 配置") { store.importConfig() }; Button("添加设备") { showEditor = true } }
+            HStack { Button("导入现有 JSON 配置") { store.importConfig() }; Button("添加设备") { showEditor = true }; Button("重新载入登记") { store.reloadConnections() } }
             Picker("管理协调节点", selection: Binding(get: { store.config.controllerNodeId ?? "" }, set: { selected in
                 var proposed = store.config; proposed.controllerNodeId = selected.isEmpty ? nil : selected
                 do { try store.save(proposed) } catch { store.message = error.localizedDescription }
@@ -99,10 +112,8 @@ struct ContentView: View {
                 HStack {
                     VStack(alignment: .leading) { Text(node.label).font(.headline); Text("\(node.user)@\(node.host):\(node.sshPort) · \(node.probes.count) 个 GET 探针").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
-                    Button("移除登记", role: .destructive) {
-                        do { try store.save(store.config.removingNode(node.id)) }
-                        catch { store.message = error.localizedDescription }
-                    }
+                    Button("编辑") { editingNode = node }
+                    Button("移除登记", role: .destructive) { removingNode = node }
                 }.padding().background(.background, in: RoundedRectangle(cornerRadius: 12))
             }
         }
@@ -146,36 +157,5 @@ struct NodeCard: View {
     }
     func metric(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 5) { Text(title).font(.caption).foregroundStyle(.secondary); Text(value).font(.title3.monospacedDigit()) }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-struct ConnectionEditor: View {
-    @EnvironmentObject var store: AppStore
-    @Environment(\.dismiss) var dismiss
-    @ViewState private var label = ""
-    @ViewState private var host = ""
-    @ViewState private var user = ""
-    @ViewState private var alias = ""
-    @ViewState private var port = "22"
-    @ViewState private var error: String?
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("添加设备").font(.title2.bold())
-            Form {
-                TextField("显示名称", text: $label)
-                TextField("IP 或主机名", text: $host)
-                TextField("SSH 用户", text: $user)
-                TextField("SSH 别名（可选）", text: $alias)
-                TextField("SSH 端口", text: $port)
-            }
-            if let error { Text(error).foregroundStyle(.orange) }
-            HStack { Spacer(); Button("取消") { dismiss() }; Button("保存") {
-                do {
-                    let node = NodeConnection(id: UUID().uuidString, label: label, host: host, user: user, sshAlias: alias, sshPort: Int(port) ?? 0)
-                    var proposed = store.config; proposed.nodes.append(node)
-                    try store.save(proposed); dismiss()
-                } catch { self.error = error.localizedDescription }
-            }.keyboardShortcut(.defaultAction) }
-        }.padding(24).frame(width: 440)
     }
 }
