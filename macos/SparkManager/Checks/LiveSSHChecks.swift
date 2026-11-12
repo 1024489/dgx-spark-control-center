@@ -7,6 +7,21 @@ func requireLiveSSHCoverage(expected: [NodeConnection], sampled: [String]) throw
     guard !expected.isEmpty, sampled.count == expected.count, Set(sampled) == Set(expected.map(\.id)) else { throw ValidationError("SSH导入引用未完成全部原登记节点的实际采样") }
 }
 
+func registeredSSHImport(_ candidate: NodeConnection, in nodes: [NodeConnection]) throws -> NodeConnection? {
+    let matches = nodes.filter {
+        $0.user == candidate.user && $0.sshPort == candidate.sshPort &&
+        ($0.host.lowercased() == candidate.host.lowercased() || !$0.sshAlias.isEmpty && $0.sshAlias == candidate.sshAlias)
+    }
+    guard matches.count <= 1 else { throw ValidationError("SSH导入别名对应多个原登记目标，不能自动选择") }
+    return matches.first
+}
+
+func requireSameLiveSSHDevice(expected: String?, actual: String?) throws {
+    guard let expected, let actual, UUID(uuidString: expected) != nil, expected == actual else {
+        throw ValidationError("SSH导入连接与原登记连接未取得相同的有效启动标识")
+    }
+}
+
 @MainActor
 func liveSSHImportChecks(configurationURL: URL, programURL: URL) async throws {
     let original = try Data(contentsOf: configurationURL)
@@ -20,6 +35,7 @@ func liveSSHImportChecks(configurationURL: URL, programURL: URL) async throws {
         return try SSHConfiguration.read(file, systemDefaults: node.sshConfigFile == nil ? URL(fileURLWithPath: "/etc/ssh/ssh_config") : nil)
     }
     var fingerprints: [[String: Any]] = []
+    var baselineBoots: [String: String] = [:]
     var originals: [String: Data] = [:]
     var missing = Set<String>()
     func capture(_ lookup: KnownHostLookup) throws {
@@ -46,6 +62,9 @@ func liveSSHImportChecks(configurationURL: URL, programURL: URL) async throws {
         let report = try KnownHostInspector.inspect(lookup)
         try capture(lookup)
         try configuration.validateUnchanged()
+        let baseline = try await ReadOnlySampler.sample(node: node, program: program)
+        guard baseline.online, let boot = baseline.resources.bootId, UUID(uuidString: boot) != nil else { throw ValidationError("原登记连接未取得有效的设备启动标识") }
+        baselineBoots[node.id] = boot
         fingerprints.append(["node_id": node.id, "lookup": report.target, "notices": report.notices,
             "keys": report.keys.map { ["algorithm": $0.algorithm, "fingerprint": $0.fingerprint, "kind": $0.kind.rawValue, "file": $0.sourceFile, "line": $0.line, "lookup_target": $0.lookupTarget] as [String: Any] }])
         print(node.label + "：已读取本机保存的\(report.keys.count)项指纹文件记录；未核对远端实际公钥。")
@@ -54,14 +73,15 @@ func liveSSHImportChecks(configurationURL: URL, programURL: URL) async throws {
     var sampled: [String] = []
     for alias in source.aliases {
         let node = try source.resolve(alias).connection()
-        guard let registered = current.nodes.first(where: { $0.host.lowercased() == node.host.lowercased() && $0.sshPort == node.sshPort && $0.user == node.user }), !sampled.contains(registered.id) else { continue }
+        guard let registered = try registeredSSHImport(node, in: current.nodes), !sampled.contains(registered.id) else { continue }
         let lookup = try source.hostKeyLookup(for: node)
         _ = try KnownHostInspector.inspect(lookup)
         try capture(lookup)
         let sample = try await ReadOnlySampler.sample(node: node, program: program)
         guard sample.online, (sample.memory.total ?? 0) > 0 else { throw ValidationError("SSH导入引用未取得有效的实际采样") }
+        try requireSameLiveSSHDevice(expected: baselineBoots[registered.id], actual: sample.resources.bootId)
         sampled.append(registered.id)
-        imported.append(["node_id": registered.id, "alias": alias, "host": node.host, "user": node.user, "port": node.sshPort, "ssh_config_file": node.sshConfigFile as Any? ?? NSNull(), "sample_received": true])
+        imported.append(["node_id": registered.id, "alias": alias, "host": node.host, "user": node.user, "port": node.sshPort, "ssh_config_file": node.sshConfigFile as Any? ?? NSNull(), "sample_received": true, "boot_id_matches_original": true, "boot_id": sample.resources.bootId as Any? ?? NSNull()])
         print(alias + "：从实际SSH配置解析的连接已只读采样成功，未保存导入登记。")
     }
     try requireLiveSSHCoverage(expected: current.nodes, sampled: sampled)
