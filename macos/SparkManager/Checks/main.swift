@@ -356,6 +356,7 @@ rejects("当前目录未知时不得创建配方保存意图") { try operation.v
 try wrongOperation.validateCatalogRevision(nil)
 try checkWeightContracts(recipe: recipe)
 try checkAssessmentContracts()
+try checkRecipeBackendContracts(recipe: recipe)
 try checkUsageContracts()
 try FileManager.default.removeItem(at: journalDirectory)
 try FileManager.default.removeItem(at: unifiedDirectory)
