@@ -65,6 +65,8 @@ class ModeExecutor:
         try:
             original = self.tasks.checkpoints(task_id)['before_apply']['original']
             restore = {key: target[key] for key in ('name', 'description', 'scope')}
+            if 'catalog_revision' in target:
+                restore['catalog_revision'] = target['catalog_revision']
             restore['desired'] = original
             # 回执丢失不能证明动作没执行，重新采样后只补偿实际差异。
             plan = plan_mode(restore, self.adapter.snapshot())
