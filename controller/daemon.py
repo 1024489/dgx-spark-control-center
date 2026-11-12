@@ -18,6 +18,7 @@ from core.database import canonical
 from .executor import ModeExecutor
 from .rpc import Principal, RPCService
 from .runtime import configure_execution
+from .runtime_transport import configure_runtime_transport
 
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -218,6 +219,7 @@ def main():
     args.data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     service = RPCService(args.data_dir, read_only=args.read_only)
     configure_execution(service, args.data_dir)
+    configure_runtime_transport(service, args.data_dir)
     server = ControllerServer(args.data_dir, service)
     stopped = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):

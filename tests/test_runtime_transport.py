@@ -30,6 +30,10 @@ class RuntimeTransportTests(unittest.TestCase):
         return {'version':1,'id':'r','method':method,'params':{'node_id':'worker','generation':'owner-one','task_id':'runtime-task','action_id':'b'*32,
                     'expected_boot':'11111111-2222-3333-4444-555555555555','source':{'container_id':'c'*64,'image_id':'sha256:'+'d'*64,'container_config_sha256':'e'*64}}}
 
+    def spec(self):
+        params=self.request()['params']
+        return dict(self.transport.context(['worker'])['nodes']['worker'],source=params['source'],expected_boot=params['expected_boot'])
+
     def test_runtime_profile_is_explicit_and_does_not_enable_mode_execution(self):
         self.assertTrue(self.transport.ready()); self.assertFalse(self.control['enabled'])
         service=RPCService(self.root); configure_runtime_transport(service,self.root,home=self.home,runner=self.runner)
@@ -39,38 +43,38 @@ class RuntimeTransportTests(unittest.TestCase):
 
     def test_context_pins_source_component_and_uses_dedicated_ssh(self):
         context=self.transport.context(['worker'],write=True); self.assertEqual(context['generation'],'owner-one')
-        spec=context['nodes']['worker']; self.assertEqual(spec['component_digest'],'a'*64)
+        spec=self.spec(); self.assertEqual(spec['component_digest'],'a'*64)
         self.assertTrue(self.transport.exchange('worker',self.request(),spec)['ok'])
         command,_,_=self.calls[-1]; self.assertIn(str(self.root/'ssh/control_ed25519'),command)
         self.assertIn('StrictHostKeyChecking=yes',command); self.assertNotIn('shell',self.calls[-1][2])
 
     def test_endpoint_role_or_key_change_is_rejected_before_network(self):
-        spec=self.transport.context(['worker'])['nodes']['worker']; before=len(self.calls)
+        spec=self.spec(); before=len(self.calls)
         self.fleet['peers']['worker']['host']='192.0.2.99'; self.write('fleet.json',self.fleet)
         with self.assertRaises(ValueError): self.transport.exchange('worker',self.request(),spec)
         self.assertEqual(len(self.calls),before)
 
     def test_key_identity_change_rejects_old_pin(self):
-        spec=self.transport.context(['worker'])['nodes']['worker']; before=len(self.calls)
+        spec=self.spec(); before=len(self.calls)
         (self.root/'ssh/control_ed25519').write_text('changed-test-only-key')
         with self.assertRaises(ValueError): self.transport.exchange('worker',self.request(),spec)
         self.assertEqual(len(self.calls),before)
 
     def test_component_drift_and_business_target_never_receive_probe(self):
-        spec=self.transport.context(['worker'])['nodes']['worker']; self.digest='f'*64
+        spec=self.spec(); self.digest='f'*64
         with self.assertRaises(ValueError): self.transport.exchange('worker',self.request(),spec)
         with self.assertRaises(ValueError): self.transport.context(['business'])
         self.assertFalse(any(request['method']=='runtime.probe' for _,request,_ in self.calls))
 
     def test_disabled_profile_allows_original_receipt_but_not_cleanup_write(self):
-        spec=self.transport.context(['worker'])['nodes']['worker']
+        spec=self.spec()
         self.control['runtime_probes']=False; self.write('control.json',self.control); self.enabled=False
         request=self.request('receipt'); request['params']={key:request['params'][key] for key in ('node_id','generation','task_id','action_id')}
         self.assertTrue(self.transport.exchange('worker',request,spec)['ok'])
         with self.assertRaises(ValueError): self.transport.exchange('worker',self.request('runtime.recover'),spec)
 
     def test_unknown_method_target_and_generation_are_rejected(self):
-        spec=self.transport.context(['worker'])['nodes']['worker']; before=len(self.calls)
+        spec=self.spec(); before=len(self.calls)
         for change in ('method','node_id','generation'):
             request=self.request()
             if change=='method': request['method']='action'
