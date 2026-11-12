@@ -40,9 +40,12 @@ public struct ResourcePoint: Codable, Equatable {
             add(.powerW, sample.resources.gpu?.powerW)
             add(.diskFreeGiB, sample.resources.disk?.free, divisor: 1_073_741_824)
             if let current = sample.networkPoint, let prior = previous?.networkPoint, !current.interfaces.isEmpty,
-               Set(current.interfaces.keys) == Set(prior.interfaces.keys) {
+               Set(current.interfaces.keys) == Set(prior.interfaces.keys),
+               current.interfaces.values.allSatisfy({ $0.up != nil }), prior.interfaces.values.allSatisfy({ $0.up != nil }) {
                 let rates = NetworkRates.calculate(previous: prior, current: current)
-                if rates.count == current.interfaces.count {
+                let active = Set(current.interfaces.filter { $0.value.up == true }.keys)
+                let previousActive = Set(prior.interfaces.filter { $0.value.up == true }.keys)
+                if !active.isEmpty, active == previousActive, rates.count == active.count {
                     add(.rxMiBPerSecond, rates.values.reduce(0) { $0 + $1.rxBytesPerSecond }, divisor: 1_048_576)
                     add(.txMiBPerSecond, rates.values.reduce(0) { $0 + $1.txBytesPerSecond }, divisor: 1_048_576)
                 }
