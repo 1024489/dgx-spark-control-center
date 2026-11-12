@@ -40,6 +40,13 @@ class NodeSetupTests(unittest.TestCase):
         self.assertEqual((self.home / '.local/state/sparkmanager-node/policy.json').stat().st_mode & 0o777, 0o600)
         setup.install_node(self.bundle, self.home, run=self.runner)
 
+    def test_inventory_node_release_requires_its_fixed_module_and_accepts_no_other_file(self):
+        bundle=dict(self.bundle,version='0.4.0')
+        with self.assertRaises(ValueError): setup.install_node(bundle,self.home,run=self.runner)
+        files=dict(self.bundle['files'],**{'agents/model_inventory.py':'# 模型资产只读投影\n'})
+        bundle.update(files=files,digest=hashlib.sha256(json.dumps(files,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest())
+        self.assertTrue(setup.install_node(bundle,self.home,run=self.runner)['readonly'])
+
     def test_foreign_current_symlink_and_arbitrary_bundle_path_are_rejected(self):
         base = self.home / '.local/share/sparkmanager-node'; base.mkdir(parents=True, mode=0o700)
         (base / 'current').symlink_to(self.home)

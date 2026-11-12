@@ -88,3 +88,12 @@ class FleetTests(unittest.TestCase):
             response = {'version': 1, 'ok': True, 'result': {'node_id': ids[command[-2]], 'online': True}}
             return subprocess.CompletedProcess(command, 0, json.dumps(response), '')
         self.assertTrue(all(v['online'] for v in self.reader(synchronized).collect(ids.values()).values()))
+
+    def test_fixed_inventory_query_verifies_node_and_inventory_schema(self):
+        def run(command,**kwargs):
+            self.calls.append((command,kwargs)); request=json.loads(kwargs['input']); self.assertEqual(request,{'version':1,'method':'inventory','params':{}})
+            value={'node_id':'worker' if command[0]=='ssh' else 'head','online':True,'observed_at':123,'supported':True,'complete':False,'assets':{}}
+            return subprocess.CompletedProcess(command,0,json.dumps({'version':1,'ok':True,'result':value}),'')
+        value=self.reader(run).inventory(['head','worker']); self.assertTrue(all(item['online'] for item in value.values()))
+        self.assertFalse(value['head']['complete'])
+        self.assertFalse(self.reader().inventory(['head'])['head']['online'])

@@ -85,3 +85,26 @@ class NodeRPCTests(unittest.TestCase):
         self.data['containers']['spark-deepseek-v4-flash']['running'] = True
         value = self.call()['result']['services']['container.spark-deepseek-v4-flash']
         self.assertEqual(value['state'], 'running'); self.assertTrue(value['ready'])
+
+    def test_fixed_inventory_query_uses_only_registered_container_and_filters_private_fields(self):
+        item={'Id':'c'*64,'Image':'sha256:'+'a'*64,'Config':{'Image':'engine:fixed','Cmd':['vllm','serve','org/Model'],'Env':['TOKEN=private']},
+              'HostConfig':{},'State':{'Running':True},'Mounts':[]}
+        expected={'id':item['Id'],'image':item['Image'],'config_sha256':hashlib.sha256(json.dumps([item['Config'],item['HostConfig']],sort_keys=True).encode()).hexdigest()}
+        (self.root/'manifest.json').write_text(json.dumps({'containers':{'model-one':expected}}))
+        calls=[]
+        def run(command,**kwargs):
+            calls.append(command); return subprocess.CompletedProcess(command,0,json.dumps([item]),'')
+        node=ReadOnlyNode(self.policy,runner=run)
+        result=node.handle({'version':1,'method':'inventory','params':{}})
+        self.assertTrue(result['ok'],result); self.assertTrue(result['result']['online'])
+        self.assertEqual(result['result']['assets']['model-one']['parameters']['model'],'org/Model')
+        self.assertNotIn('TOKEN',str(result)); self.assertEqual(calls,[['docker','inspect','model-one']])
+        (self.root/'resources.py').write_text('changed'); calls.clear()
+        self.assertFalse(node.handle({'version':1,'method':'inventory','params':{}})['ok']); self.assertEqual(calls,[])
+
+    def test_inventory_rejects_arbitrary_paths_and_dify_is_explicitly_unsupported(self):
+        self.assertFalse(self.call('inventory',{'path':'/private'})['ok']); self.assertEqual(self.calls,[])
+        path=self.root/'dify_agent.py'; path.write_text('# Dify只读入口\n')
+        self.policy.update(kind='dify',files={'dify_agent.py':hashlib.sha256(path.read_bytes()).hexdigest()})
+        result=self.call('inventory'); self.assertTrue(result['ok'],result)
+        self.assertFalse(result['result']['supported']); self.assertEqual(result['result']['assets'],{})

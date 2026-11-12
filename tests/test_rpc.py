@@ -24,6 +24,19 @@ class RPCServiceTests(unittest.TestCase):
         self.assertFalse(result['execute_modes'])
         self.assertTrue(result['author_modes'])
 
+    def test_inventory_is_readonly_registered_scope_and_does_not_create_tasks(self):
+        self.assertEqual(self.call('inventory.get')['result'],{'registry_revision':None,'nodes':{}})
+        saved=self.service.registry.save(document(),0); calls=[]
+        class Reader:
+            def inventory(self,nodes):
+                calls.append(list(nodes)); return {node:{'node_id':node,'online':False,'error':'unavailable'} for node in nodes}
+        self.service.fleet=Reader(); self.service.read_only=True
+        result=self.call('inventory.get',principal=self.viewer)
+        self.assertTrue(result['ok'],result); self.assertEqual(result['result']['registry_revision'],saved['revision'])
+        self.assertEqual(calls,[list(saved['nodes'])]); self.assertEqual(self.service.tasks.list(),[])
+        self.assertFalse(self.call('inventory.get',{'nodes':['outside']})['ok'])
+        self.assertTrue(self.call('system.capabilities')['result']['model_inventory'])
+
     def test_arbitrary_method_and_client_identity_are_rejected(self):
         self.assertEqual(self.call('shell.exec', {'command': 'touch forbidden'})['error']['code'], 'invalid_request')
         result = self.service.handle({'version': 1, 'id': 'r', 'method': 'modes.list', 'params': {}, 'role': 'admin'}, self.viewer)
