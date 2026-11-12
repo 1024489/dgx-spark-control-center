@@ -148,6 +148,8 @@ def read_archive(container, path, *, deadline, clock=time.monotonic, connection_
 
 def version_literals(raw):
     tree = ast.parse(raw)
+    if any(isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id in ('exec', 'eval', 'globals', 'locals', 'vars') for item in ast.walk(tree)):
+        return {}
     names = {'__version__': 'version', 'version': 'version', 'cuda': 'cuda', 'hip': 'hip'}
     writes = {name: 0 for name in names}; unsafe = False
     def bind(name):
@@ -161,8 +163,6 @@ def version_literals(raw):
                 if isinstance(child, ast.Global):
                     for name in child.names:
                         if name in writes: writes[name] += 2
-                elif isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id in ('exec', 'eval', 'globals', 'locals', 'vars'):
-                    unsafe = True
             if isinstance(item, ast.ClassDef):
                 expressions += list(item.bases) + [keyword.value for keyword in item.keywords]
             else:
@@ -188,7 +188,6 @@ def version_literals(raw):
         elif isinstance(item, ast.ExceptHandler): bind(item.name)
         elif type(item).__name__ in ('MatchAs', 'MatchStar', 'MatchMapping'):
             bind(getattr(item, 'name', None)); bind(getattr(item, 'rest', None))
-        elif isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id in ('exec', 'eval', 'globals', 'locals', 'vars'): unsafe = True
         for child in ast.iter_child_nodes(item): scan(child)
     scan(tree)
     if unsafe: return {}
