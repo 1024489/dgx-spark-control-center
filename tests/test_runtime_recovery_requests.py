@@ -65,6 +65,14 @@ class RuntimeRecoveryRequestTests(unittest.TestCase):
         self.assertTrue(self.call('recipes.runtime.recovery.find', self.params)['ok'])
         self.assertTrue(self.call('recipes.runtime.recovery.withdraw', self.params)['ok'])
 
+    def test_closed_execution_refuses_new_recovery(self):
+        self.transport.enabled = False
+        result = self.call('recipes.runtime.recover', self.params)
+        self.assertFalse(result['ok'], result)
+        self.assertEqual(result['error']['code'], 'unsupported')
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM runtime_recovery_requests').fetchone()[0], 0)
+
     def test_non_admin_cannot_withdraw_and_readonly_never_writes(self):
         for role in ('operator', 'viewer'):
             result = self.call('recipes.runtime.recovery.withdraw', self.params, principal=Principal('other-' + role, role))
