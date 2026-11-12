@@ -108,10 +108,16 @@ if CommandLine.arguments.contains("--rpc-live") {
         do {
             let caps: ControllerCapabilities = try await client.call("system.capabilities")
             expect(caps.authorModes && !caps.executeModes, "真实服务配置能力和生产执行隔离")
+            let catalog: ServiceCatalog = try await client.call("catalog.get")
+            let scope = catalog.registryRevision == nil ? [node.id] : catalog.nodes.keys.filter { catalog.nodes[$0]?.role == "spark" }.sorted()
+            let serviceID = catalog.services.keys.sorted().first ?? "verification.placeholder"
+            let desiredState = catalog.services[serviceID]?.protected == true ? "running" : "stopped"
             var created: [ModeRevision] = []
             for i in 1...4 {
-                let document: [String: RPCValue] = ["name": .string("接入验收·临时模板" + String(i)), "description": .string("仅验证配置接口，未应用"), "scope": .array([.string(node.id)]), "desired": .object(["verification.placeholder": .string("stopped")])]
-                let item: ModeRevision = try await client.call("modes.save", ["document": .object(document)])
+                let document: [String: RPCValue] = ["name": .string("接入验收·临时模板" + String(i)), "description": .string("仅验证配置接口，未应用"), "scope": .array(scope.map(RPCValue.string)), "desired": .object([serviceID: .string(desiredState)])]
+                var params: [String: RPCValue] = ["document": .object(document)]
+                if let revision = catalog.registryRevision { params["catalog_revision"] = .int(revision) }
+                let item: ModeRevision = try await client.call("modes.save", params)
                 created.append(item)
             }
             let first = created[0]
