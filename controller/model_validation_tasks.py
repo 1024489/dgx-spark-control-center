@@ -1,4 +1,4 @@
-"""GPU模型验证的不可变计划与持久受理；任务保存本身不执行设备动作。"""
+"""GPU模型验证的持久计划、入口排空及仅处理原意图的恢复。"""
 import json
 import math
 import re
@@ -119,7 +119,7 @@ class ModelValidationStore(RuntimeStore):
         with self.connect(write=True) as db:
             task=db.execute('SELECT action,status,payload FROM tasks WHERE id=?',(task_id,)).fetchone()
             if task is None or task['action']!='verify_recipe_model' or task['status'] not in ('checking','waiting_drain','running','verifying','needs_attention') or phase=='probe' and task['status']!='running':raise ValueError('模型任务不在可写入意图阶段')
-            plan=json.loads(db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='model-plan'",(task_id,)).fetchone()[0]);self.validate_model_plan(db,json.loads(task['payload']),plan,fresh=False)
+            plan=json.loads(db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='model-plan'",(task_id,)).fetchone()[0]);self.validate_model_plan(db,json.loads(task['payload']),plan,fresh=phase=='probe')
             resources={'entry:managed','node:'+plan['node_id'],'source:'+plan['source_id']}
             actual={row[0] for row in db.execute('SELECT resource FROM resource_locks WHERE task_id=?',(task_id,))}
             if not resources<=actual:raise ValueError('模型任务缺少原设备和入口锁')
@@ -127,6 +127,13 @@ class ModelValidationStore(RuntimeStore):
             if phase=='probe':expected.update({key:spec[key] for key in ('source','manifest_sha256','profile')})
             else:expected.update(operation=phase,target='all',require_blocked=phase=='open')
             if request['method']!=('model.probe' if phase=='probe' else 'action') or canonical(params)!=canonical(expected):raise ValueError('模型节点意图与原计划不符')
+            if phase=='probe':
+                saved={row['name']:json.loads(row['payload']) for row in db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?',(task_id,))}
+                admission=saved.get('model-admitted');fields(admission,('at','plan_sha256','observed_at','boot_id','blocked','active','running','waiting','memory'))
+                before=saved.get('model-entry-before',{})
+                if type(before.get('blocked')) is not bool or before['blocked'] is False and saved.get('model-node:block',{}).get('kind')!='accepted' or admission['plan_sha256']!=plan['plan_sha256'] or admission['boot_id']!=spec['expected_boot'] or admission['blocked'] is not True or type(admission['active']) is not bool:raise ValueError('GPU准入缺少已知原入口及暂停证明')
+                if any(type(admission[key]) not in (int,float) or not math.isfinite(admission[key]) or not -5<=time.time()-admission[key]<=30 for key in ('at','observed_at')) or admission['at']>plan['expires_at'] or admission['active'] and any(type(admission[key]) not in (int,float) or admission[key]!=0 for key in ('running','waiting')):raise ValueError('GPU准入资源或排空证据过期或未知')
+                model_validation_budget(spec['profile'],admission['memory'])
             if phase=='open':
                 saved={row['name']:json.loads(row['payload']) for row in db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?',(task_id,))}
                 if saved.get('model-entry-before',{}).get('blocked') is not False or saved.get('model-node:block',{}).get('kind')!='accepted' or 'model-intent:probe' in saved and 'model-node:probe' not in saved:raise ValueError('原入口或GPU清理未确认，禁止恢复入口')
@@ -280,13 +287,15 @@ class ModelValidations:
             if not video['blocked'] and self.perform(task_id,plan,'block')['kind']=='rejected':self.store.finish_model(task_id,'entry_pause_rejected');return
             self.store.transition(task_id,'waiting_drain','原入口已暂停，等待视频队列排空');deadline=self.clock()+self.drain_timeout
             while True:
-                _,video=self.state(plan,admit=True)
+                state,video=self.state(plan,admit=True)
                 if not video['blocked']:raise UnconfirmedNodeAction('工作节点入口不再暂停')
                 if self.store.cancel_requested(task_id) or not video['active'] or video['running']==video['waiting']==0:break
                 if self.clock()>=deadline:raise ValueError('视频队列在期限内未排空')
                 self.pause(2)
             if not self.store.cancel_requested(task_id):
-                self.check_current(plan);self.store.save_model(task_id,'model-admitted',{'at':time.time(),'plan_sha256':plan['plan_sha256']})
+                self.check_current(plan);self.store.save_model(task_id,'model-admitted',{'at':time.time(),'plan_sha256':plan['plan_sha256'],
+                    'observed_at':state['observed_at'],'boot_id':plan['spec']['expected_boot'],'memory':state['memory'],
+                    **{key:video.get(key) for key in ('blocked','active','running','waiting')}})
                 self.store.transition(task_id,'running','开始固定来源GPU模型加载与最小生成');self.perform(task_id,plan,'probe')
             self.restore(task_id,plan);self.store.finish_model(task_id)
         except UnconfirmedNodeAction:self.store.attention_model(task_id)
@@ -306,6 +315,8 @@ class ModelValidations:
                 try:self.save_response(task_id,'probe',intent,self.receipt(plan,intent))
                 except Exception:
                     request=dict(intent['request'],id=uuid.uuid4().hex,method='model.recover')
-                    self.save_response(task_id,'probe',intent,self.transport.exchange(plan['node_id'],request,plan['spec']))
+                    response=self.transport.exchange(plan['node_id'],request,plan['spec'])
+                    if response.get('ok') is not True:raise UnconfirmedNodeAction('原模型清理被拒绝，不能推断原容器不存在')
+                    self.save_response(task_id,'probe',intent,response)
             self.restore(task_id,plan);self.store.finish_model(task_id)
         except Exception:self.store.attention_model(task_id)
