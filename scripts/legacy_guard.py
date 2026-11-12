@@ -8,6 +8,7 @@ from pathlib import Path
 
 FILES = ('spark_modes.py', 'fleet_control.py', 'dashboard.py', 'spark_manager_guard.py', 'runtime/manager-writer.json')
 RECORD = 'runtime/manager-guard-install.json'
+INTENT = 'runtime/manager-owner-intent.json'
 
 
 def write(path, content):
@@ -32,7 +33,7 @@ def record(root, generation):
     path = root / RECORD
     if not path.exists() and not path.is_symlink(): path = path.with_name(path.name + '.next')
     value = private_json(path)
-    if value.get('version') != 1 or value.get('generation') != generation or value.get('phase') not in ('preparing', 'prepared', 'restored'):
+    if value.get('version') != 1 or value.get('generation') != generation or value.get('phase') not in ('preparing', 'prepared', 'restoring', 'restored'):
         raise ValueError('Mac保护记录身份或阶段不匹配')
     for key in ('before', 'after'):
         if not isinstance(value.get(key), dict) or set(value[key]) != set(FILES) or not all(item is None or isinstance(item, str) for item in value[key].values()):
@@ -43,13 +44,24 @@ def record(root, generation):
 
 
 def owner_state(root, generation):
-    value = private_json(root / 'runtime/manager-writer.json')
+    return validate_owner(private_json(root / 'runtime/manager-writer.json'), generation)
+
+
+def validate_owner(value, generation):
     if not isinstance(value, dict) or set(value) != {'version', 'generation', 'owner'} or type(value['version']) is not int or value['version'] != 1 or value['generation'] != generation or value['owner'] not in ('legacy', 'manager', 'handoff'):
         raise ValueError('Mac写入归属无效')
     return value
 
 
-def verify(root, generation):
+def load_intent(path, generation):
+    value = private_json(path)
+    if not isinstance(value, dict) or set(value) != {'version', 'generation', 'phase', 'before', 'after'} or type(value['version']) is not int or value['version'] != 1 or value['generation'] != generation or value['phase'] not in ('changing', 'completed'):
+        raise ValueError('Mac归属更新意图无效')
+    validate_owner(value['before'], generation); validate_owner(value['after'], generation)
+    return value
+
+
+def verify(root, generation, *, owner_update=False):
     root = Path(root); value = record(root, generation)
     if value['phase'] != 'prepared': raise ValueError('Mac保护未完成，请先恢复安装记录')
     for name in FILES[:-1]:
@@ -57,15 +69,42 @@ def verify(root, generation):
         if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.geteuid() or path.read_text() != value['after'][name]:
             raise ValueError('Mac CLI或HTTP保护源码已变化')
     for name in (*FILES, RECORD):
+        if owner_update and name == 'runtime/manager-writer.json': continue
         pending = (root / name).with_name(Path(name).name + '.next')
         if pending.exists() or pending.is_symlink(): raise ValueError('Mac保护仍有未完成文件')
-    return owner_state(root, generation)
+    actual = owner_state(root, generation); intent = root / INTENT
+    if not owner_update:
+        if intent.with_name(intent.name + '.next').exists() or intent.with_name(intent.name + '.next').is_symlink(): raise ValueError('Mac归属更新仍有暂存意图')
+        if intent.exists() or intent.is_symlink():
+            value = load_intent(intent, generation)
+            if value['phase'] != 'completed' or value['after'] != actual: raise ValueError('Mac归属更新尚未完成')
+    return actual
 
 
 def set_owner(root, generation, owner):
     if owner not in ('legacy', 'manager', 'handoff'): raise ValueError('Mac写入归属无效')
-    root = Path(root); value = verify(root, generation)
-    write(root / 'runtime/manager-writer.json', json.dumps(dict(value, owner=owner), ensure_ascii=False, sort_keys=True))
+    root = Path(root); actual = verify(root, generation, owner_update=True)
+    path = root / INTENT; temporary = path.with_name(path.name + '.next'); pending = []
+    value = load_intent(path, generation) if path.exists() or path.is_symlink() else None
+    if temporary.exists() or temporary.is_symlink():
+        candidate = load_intent(temporary, generation)
+        if value and ((value['phase'] == 'changing' and dict(candidate, phase='changing') != value) or (value['phase'] == 'completed' and candidate != value and (candidate['phase'] != 'changing' or candidate['before'] != value['after']))):
+            raise ValueError('Mac归属暂存意图与已保存记录冲突')
+        value = candidate; pending.append(temporary)
+    if value and value['phase'] == 'changing':
+        if value['after']['owner'] != owner or actual not in (value['before'], value['after']): raise ValueError('请使用原目标继续未完成的Mac归属更新')
+    else:
+        if value and actual != value['after']: raise ValueError('Mac归属已被外部改变')
+        value = {'version': 1, 'generation': generation, 'phase': 'changing', 'before': actual, 'after': dict(actual, owner=owner)}
+    marker = root / 'runtime/manager-writer.json'; marker_pending = marker.with_name(marker.name + '.next')
+    if marker_pending.exists() or marker_pending.is_symlink():
+        if private_json(marker_pending) != value['after']: raise ValueError('Mac归属暂存标记不属于本次更新')
+        pending.append(marker_pending)
+    for item in pending: item.unlink()
+    write(path, json.dumps(dict(value, phase='changing'), ensure_ascii=False, sort_keys=True))
+    write(marker, json.dumps(value['after'], ensure_ascii=False, sort_keys=True))
+    write(path, json.dumps(dict(value, phase='completed'), ensure_ascii=False, sort_keys=True))
+    return verify(root, generation)
 
 
 def guarded_source(source, name):
@@ -142,11 +181,17 @@ def require_legacy():
 def restore(root, generation):
     root = Path(root); value = record(root, generation); pending = []
     marker = root / 'runtime/manager-writer.json'
+    if value['phase'] == 'prepared' and not marker.exists(): raise ValueError('已准备的Mac保护缺失归属标记，拒绝卸除')
     if marker.exists() and owner_state(root, generation)['owner'] != 'legacy': raise ValueError('尚未归还旧入口写入权，拒绝卸除保护')
+    intent_path = root / INTENT; intent_pending = intent_path.with_name(intent_path.name + '.next')
+    if intent_pending.exists() or intent_pending.is_symlink(): raise ValueError('归属更新意图仍有暂存，请先继续原更新')
+    if intent_path.exists() or intent_path.is_symlink():
+        intent = load_intent(intent_path, generation)
+        if intent['phase'] != 'completed' or intent['after']['owner'] != 'legacy': raise ValueError('归属更新未确认归还legacy，拒绝卸除保护')
     phase_pending = (root / RECORD).with_name(Path(RECORD).name + '.next')
     if phase_pending.exists() or phase_pending.is_symlink():
         candidate = private_json(phase_pending)
-        if not isinstance(candidate, dict) or candidate.get('phase') not in ('preparing', 'prepared', 'restored') or dict(candidate, phase=value['phase']) != value:
+        if not isinstance(candidate, dict) or candidate.get('phase') not in ('preparing', 'prepared', 'restoring', 'restored') or dict(candidate, phase=value['phase']) != value:
             raise ValueError('Mac保护阶段暂存记录未知，拒绝恢复')
         pending.append(phase_pending)
     for name in FILES:
@@ -160,9 +205,11 @@ def restore(root, generation):
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1 or temporary.read_text() not in (value['before'][name], value['after'][name]): raise ValueError('Mac保护暂存内容未知')
             pending.append(temporary)
     for path in pending: path.unlink()
+    value['phase'] = 'restoring'; write(root / RECORD, json.dumps(value, ensure_ascii=False, sort_keys=True))
     for name in reversed(FILES):
         path = root / name
         if value['before'][name] is None: path.unlink(missing_ok=True)
         else:
             write(path, value['before'][name]); path.chmod(value['modes'][name])
+    intent_path.unlink(missing_ok=True)
     value['phase'] = 'restored'; write(root / RECORD, json.dumps(value, ensure_ascii=False, sort_keys=True))
