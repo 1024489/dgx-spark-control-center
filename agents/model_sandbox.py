@@ -35,7 +35,8 @@ class ModelInferenceProbe(RuntimeImageProbe):
         self.source_guard,self.memory_reader,self.clock,self.pause=source_guard,memory_reader,clock,pause
 
     @staticmethod
-    def _model_body(action_id,image,boot,context):
+    def _model_body(action_id,image,boot,context,*,version=2):
+        if type(version) is not int or version not in (1,2): raise ValueError('模型执行体版本不受支持')
         body=RuntimeImageProbe._body(action_id,image,boot)
         del body['Labels']['local.sparkmanager.fingerprint']
         uid,gid=os.getuid(),os.getgid()
@@ -45,9 +46,9 @@ class ModelInferenceProbe(RuntimeImageProbe):
                  'HF_HOME=/tmp/hf','HOME=/tmp','TORCH_HOME=/tmp/torch','XDG_CACHE_HOME=/tmp/cache','CUDA_CACHE_PATH=/tmp/cuda',
                  'VLLM_CACHE_ROOT=/tmp/vllm','VLLM_LOGGING_LEVEL=ERROR','VLLM_PLUGINS=','VLLM_NO_USAGE_STATS=1','HF_HUB_DISABLE_TELEMETRY=1','DO_NOT_TRACK=1'])
         budget=model_validation_budget(context['profile'],context['memory'])
-        body['HostConfig'].update(Runtime='nvidia',Memory=budget['container_memory_bytes'],MemorySwap=budget['container_memory_bytes'],
+        body['HostConfig'].update(Runtime='nvidia' if version==1 else 'runc',Memory=budget['container_memory_bytes'],MemorySwap=budget['container_memory_bytes'],
             NanoCpus=4_000_000_000,PidsLimit=512,ShmSize=2*GIB,
-            DeviceRequests=[{'Driver':'nvidia','Count':0,'DeviceIDs':['0'],'Capabilities':[['gpu']],'Options':{}}],
+            DeviceRequests=[{'Driver':'nvidia' if version==1 else '','Count':0,'DeviceIDs':['0'],'Capabilities':[['gpu']],'Options':{}}],
             Mounts=[{'Type':'bind','Source':context['model_path'],'Target':'/model','ReadOnly':True,'BindOptions':{'Propagation':'rprivate'}}])
         body['Labels'].update({'local.sparkmanager.kind':'model-validation','local.sparkmanager.profile_sha256':hashlib.sha256(canonical(context['profile']).encode()).hexdigest(),
                               'local.sparkmanager.manifest_sha256':context['manifest_sha256']})
@@ -99,10 +100,13 @@ class ModelInferenceProbe(RuntimeImageProbe):
             with store.connect() as db: row=db.execute('SELECT * FROM runtime_probes WHERE action_id=?',(action_id,)).fetchone()
             if row is not None:
                 original=json.loads(row['request'])
-                if set(original)!={'image_id','expected_boot','context','fingerprint'} or original['image_id']!=image_id or original['expected_boot']!=expected_boot: raise ValueError('原模型动作与镜像或启动身份不符')
-                context=_context(original['context']);body=self._model_body(action_id,image_id,expected_boot,context)
+                fields={'image_id','expected_boot','context','fingerprint'}
+                if not isinstance(original,dict) or set(original) not in (fields,fields|{'body_version'}) or original['image_id']!=image_id or original['expected_boot']!=expected_boot: raise ValueError('原模型动作与镜像或启动身份不符')
+                version=1 if set(original)==fields else original['body_version']
+                if set(original)!=fields and (type(version) is not int or version!=2): raise ValueError('原模型执行体版本不受支持')
+                context=_context(original['context']);body=self._model_body(action_id,image_id,expected_boot,context,version=version)
                 if original['fingerprint']!=body['Labels']['local.sparkmanager.fingerprint']: raise ValueError('原模型执行体指纹变化')
-                if not recover_only and self.context is not None and self._model_body(action_id,image_id,expected_boot,self.context)['Labels']['local.sparkmanager.fingerprint']!=original['fingerprint']: raise ValueError('模型动作编号已被另一目标使用')
+                if not recover_only and self.context is not None and self._model_body(action_id,image_id,expected_boot,self.context,version=version)['Labels']['local.sparkmanager.fingerprint']!=original['fingerprint']: raise ValueError('模型动作编号已被另一目标使用')
                 if row['result'] is not None:
                     result=json.loads(row['result'])
                     if result['status']!='needs_attention': return result
@@ -114,7 +118,7 @@ class ModelInferenceProbe(RuntimeImageProbe):
                 image=self.api.request('GET','/images/'+image_id+'/json')
                 if not isinstance(image,dict) or image.get('Id')!=image_id or image.get('Os')!='linux' or image.get('Architecture')!='arm64' or image.get('Config',{}).get('Volumes'): raise ValueError('模型镜像身份、平台或声明卷不受支持')
                 if self.api.request('GET','/containers/'+name+'/json') is not None: raise ValueError('存在同名对象但没有原模型意图，拒绝接管')
-                request=canonical({'image_id':image_id,'expected_boot':expected_boot,'context':context,'fingerprint':body['Labels']['local.sparkmanager.fingerprint']})
+                request=canonical({'image_id':image_id,'expected_boot':expected_boot,'context':context,'fingerprint':body['Labels']['local.sparkmanager.fingerprint'],'body_version':2})
                 with store.connect(write=True) as db: db.execute('INSERT INTO runtime_probes VALUES (?,?,NULL,NULL,NULL)',(action_id,request))
                 container_id=None;candidate={'probe':None,'reason':'probe_unconfirmed'}
                 try:
