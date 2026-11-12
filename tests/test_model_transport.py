@@ -70,7 +70,7 @@ class ModelTransportTests(unittest.TestCase):
     def test_only_supported_worker_component_and_binding_are_accepted(self):
         for node in ('head','business'):
             with self.assertRaises(ValueError):self.transport.context([node])
-        for field,value in (('component_version','0.6.0'),('protocol',None),('bindings',[]),('bindings',['deepseek'])):
+        for field,value in (('component_version','0.6.0'),('protocol',None),('protocol',True),('protocol',1.0),('bindings',[]),('bindings',['deepseek'])):
             previous=getattr(self,field);setattr(self,field,value)
             with self.subTest(field=field),self.assertRaises(ValueError):self.transport.context(['worker'])
             setattr(self,field,previous)
