@@ -92,7 +92,7 @@ def _install_node(bundle, home, run, control=False):
     if not isinstance(bundle, dict) or set(bundle) != {'version', 'files', 'digest', 'policy'} or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', bundle.get('version', '')):
         raise ValueError('节点组件包字段无效')
     files = bundle['files']
-    allowed = {'agents/__init__.py', 'agents/control_rpc.py', 'core/__init__.py', 'core/database.py'} if control else {'agents/node_rpc.py', 'agents/readonly_probe.py'}
+    allowed = {'agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py'} if control else {'agents/node_rpc.py', 'agents/readonly_probe.py'}
     if not isinstance(files, dict) or set(files) != allowed or not all(isinstance(v, str) and len(v.encode()) <= 200000 for v in files.values()):
         raise ValueError('节点组件包路径或内容无效')
     encoded = json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()

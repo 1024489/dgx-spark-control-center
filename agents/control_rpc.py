@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from core.database import Database, canonical
+from .writer_guard import current_owner, render_wrapper
 
 SCHEMA = '''CREATE TABLE IF NOT EXISTS node_actions(
 action_id TEXT PRIMARY KEY,request TEXT NOT NULL,status TEXT NOT NULL,result TEXT);'''
@@ -47,6 +48,23 @@ class ControlNode:
             if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise ValueError('既有源码或部署清单有变化，拒绝控制')
 
+    def writer_state(self):
+        try:
+            owner = current_owner(self.state_dir, self.policy['node_id'])
+            script, implementation = ('dify_agent.py', 'spark_legacy_dify.py') if self.policy['role'] == 'business' else ('remote_agent.py', 'spark_legacy_remote.py')
+            helper = Path(__file__).with_name('writer_guard.py')
+            wrapper = render_wrapper(self.policy['role'], self.policy['node_id'], self.policy['files'][implementation], hashlib.sha256(helper.read_bytes()).hexdigest())
+            if owner['generation'] != self.policy['generation'] or hashlib.sha256(wrapper.encode()).hexdigest() != self.policy['files'][script]:
+                raise ValueError('固定入口尚未绑定当前控制权保护')
+            return {'prepared': True, 'owner': owner['owner'], 'generation': owner['generation']}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {'prepared': False, 'owner': None, 'generation': None}
+
+    def require_writer(self):
+        state = self.writer_state()
+        if state['prepared'] is not True or state['owner'] != 'manager':
+            raise ValueError('固定入口尚未准备或未交接给管理服务')
+
     def allowed(self, operation, target):
         role = self.policy['role']
         if role == 'business': return operation in ('block', 'open', 'probe-qwen', 'probe-deepseek') and target == ''
@@ -61,7 +79,9 @@ class ControlNode:
         script = 'dify_agent.py' if self.policy['role'] == 'business' else 'remote_agent.py'
         timeout = 3700 if operation == 'route' else (300 if operation.startswith('probe-') else (180 if operation == 'probe' else (120 if operation in ('start', 'stop') else 30)))
         command = [sys.executable, '-B', str(self.root / script), operation] + ([target] if target else [])
-        result = self.runner(command, capture_output=True, text=True, timeout=timeout)
+        environment = {key: os.environ[key] for key in ('HOME', 'PATH', 'USER', 'LOGNAME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'LANG', 'LC_ALL') if key in os.environ}
+        environment['SPARK_MANAGER_GENERATION'] = self.policy['generation']
+        result = self.runner(command, capture_output=True, text=True, timeout=timeout, env=environment)
         if result.returncode or len(result.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('固定操作未确认')
         value = json.loads(result.stdout)
         if not isinstance(value, dict) or 'error' in value: raise ValueError('固定操作返回无效')
@@ -161,6 +181,7 @@ class ControlNode:
                     if row['request'] != canonical(params): raise ValueError('节点动作幂等键已被其他参数使用')
                     if row['result'] is None: return {'ok': False, 'error': {'code': 'needs_attention', 'message': '上次动作中断或回执未落库，未重复执行'}}
                     return json.loads(row['result'])
+                self.require_writer()
                 db.execute('INSERT INTO node_actions VALUES (?,?,?,?)', (params['action_id'], canonical(params), 'running', None))
             try:
                 result = {'ok': True, 'result': self.perform(params)}; status = 'succeeded'
@@ -194,7 +215,7 @@ class ControlNode:
                 manifest = Path(__file__).resolve().parents[1] / 'release.json'
                 component = json.loads(manifest.read_text()) if manifest.is_file() else {}
                 result = {'ok': True, 'result': {'node_id': self.policy['node_id'], 'role': self.policy['role'], 'enabled': self.policy['enabled'], 'generation': self.policy['generation'],
-                                                  'component_digest': component.get('digest'), 'component_version': component.get('version')}}
+                                                  'component_digest': component.get('digest'), 'component_version': component.get('version'), 'writer': self.writer_state()}}
             elif request['method'] == 'action': result = self.action(request['params'])
             elif request['method'] == 'receipt': result = {'ok': True, 'result': self.receipt(request['params'])}
             else: raise ValueError('不支持的固定节点操作')
