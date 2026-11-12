@@ -1,4 +1,4 @@
-"""通过 Mac 已认证的 SSH 连接引导受限只读节点，不复制现有私钥。"""
+"""通过 Mac 已认证的 SSH 连接引导受限节点；控制安装保持关闭，不复制现有私钥。"""
 import argparse
 import hashlib
 import json
@@ -40,7 +40,7 @@ def remote(node, request):
     return response
 
 
-def provision(config, invoke=remote, discover_only=False):
+def validate_config(config):
     if not isinstance(config, dict) or set(config) != {'version', 'coordinator', 'nodes'} or type(config['version']) is not int or config['version'] != 1 or not isinstance(config['nodes'], list) or not 1 <= len(config['nodes']) <= 32:
         raise ValueError('引导配置格式无效')
     nodes = config['nodes']; ids = set(); endpoints = set()
@@ -54,6 +54,11 @@ def provision(config, invoke=remote, discover_only=False):
     if config['coordinator'] not in ids: raise ValueError('协调节点未登记')
     head = next(node for node in nodes if node['id'] == config['coordinator'])
     if head['kind'] != 'spark': raise ValueError('协调节点须为 Spark')
+    return nodes, head
+
+
+def provision(config, invoke=remote, discover_only=False):
+    nodes, head = validate_config(config)
     discovered = {}
     for node in nodes:
         value = invoke(node, {'action': 'discover', 'node_id': node['id'], 'kind': node['kind'], 'observers': node['observers']})
@@ -84,21 +89,79 @@ def provision(config, invoke=remote, discover_only=False):
     return {'nodes': [node['id'] for node in nodes], 'digest': digest, 'readonly': True, 'discoveries': discovered, 'authorizations': authorizations}
 
 
+def provision_controls(config, control, invoke=remote, discover_only=False):
+    nodes, head = validate_config(config)
+    identifier = lambda value: isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value)
+    if not isinstance(control, dict) or set(control) != {'version', 'enabled', 'generation', 'roles'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or not identifier(control['generation']):
+        raise ValueError('控制引导必须提供关闭状态和控制权版本')
+    roles = control['roles']; by_id = {node['id']: node for node in nodes}
+    if not isinstance(roles, dict) or set(roles) != {'head', 'worker', 'business'} or not all(identifier(value) and value in by_id for value in roles.values()) or len(set(roles.values())) != 3 or roles['head'] != head['id']:
+        raise ValueError('控制角色必须绑定已登记的不同节点及协调节点')
+    if any(by_id[node]['kind'] != ('dify' if role == 'business' else 'spark') for role, node in roles.items()):
+        raise ValueError('控制角色与节点类型不匹配')
+    nodes = [node for node in nodes if node['id'] in roles.values()]
+
+    def preflight():
+        status = invoke(head, {'action': 'control_preflight'})
+        if status.get('execute_modes') is not False or type(status.get('nonterminal_tasks')) is not int or status['nonterminal_tasks'] != 0 or status.get('worker_alive') is not True:
+            raise ValueError('协调服务未保持关闭、存在未完成任务或工作线程未就绪')
+        return status
+
+    before = preflight(); discovered = {}
+    for node in nodes:
+        role = next(role for role, node_id in roles.items() if node_id == node['id'])
+        value = invoke(node, {'action': 'discover_control', 'node_id': node['id'], 'role': role, 'generation': control['generation']})
+        policy = value.get('policy', {})
+        if value.get('node_id') != node['id'] or policy.get('node_id') != node['id'] or policy.get('role') != role or policy.get('generation') != control['generation'] or policy.get('enabled') is not False:
+            raise ValueError('控制发现的身份、角色或关闭状态未通过')
+        discovered[node['id']] = value
+    if discover_only: return {'stage': 'discovered', 'control_enabled': False, 'discoveries': discovered, 'preflight': before}
+    files = {name: (ROOT / name).read_text() for name in ('agents/__init__.py', 'agents/control_rpc.py', 'core/__init__.py', 'core/database.py')}
+    digest = hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    installed = {}
+    for node in nodes:
+        bundle = {'version': '0.4.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
+        receipt = invoke(node, {'action': 'install_control', 'bundle': bundle})
+        if receipt.get('node_id') != node['id'] or receipt.get('control_enabled') is not False or receipt.get('digest') != digest or receipt.get('version') != bundle['version']:
+            raise ValueError('控制组件安装身份或关闭状态未通过')
+        installed[node['id']] = receipt
+    public = invoke(head, {'action': 'control_key'})['public_key']; authorizations = {}
+    for node in nodes:
+        if node['id'] == head['id']: continue
+        receipt = invoke(node, {'action': 'authorize_control', 'public_key': public})
+        if receipt.get('restricted') is not True: raise ValueError('独立控制公钥授权未通过')
+        authorizations[node['id']] = receipt
+    configured = invoke(head, {'action': 'configure_control', 'control': control})
+    if configured.get('configured') is not True or configured.get('enabled') is not False:
+        raise ValueError('协调节点关闭状态配置未通过')
+    after = preflight()
+    return {'nodes': [node['id'] for node in nodes], 'digest': digest, 'control_enabled': False, 'discoveries': discovered,
+            'installed': installed, 'authorizations': authorizations, 'control': control, 'before': before, 'after': after}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--receipt', type=Path, required=True)
     parser.add_argument('--discover-only', action='store_true')
+    parser.add_argument('--control-config', type=Path, help='显式安装关闭状态的独立控制组件；不启用模型管控')
     args = parser.parse_args()
     if args.config.is_symlink() or args.config.stat().st_uid != os.geteuid() or args.config.stat().st_mode & 0o077:
         raise ValueError('引导配置须归当前账号所有且权限为 0600')
-    receipt = provision(json.loads(args.config.read_text()), discover_only=args.discover_only)
     if args.receipt.is_symlink(): raise ValueError('回执路径不能为符号链接')
+    config = json.loads(args.config.read_text())
+    if args.control_config:
+        if args.control_config.is_symlink() or args.control_config.stat().st_uid != os.geteuid() or args.control_config.stat().st_mode & 0o077:
+            raise ValueError('控制引导配置须归当前账号所有且权限为 0600')
+        receipt = provision_controls(config, json.loads(args.control_config.read_text()), discover_only=args.discover_only)
+    else:
+        receipt = provision(config, discover_only=args.discover_only)
     args.receipt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(args.receipt, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
         json.dump(receipt, stream, ensure_ascii=False, indent=2)
     args.receipt.chmod(0o600)
-    print(json.dumps({'stage': 'discovered' if args.discover_only else 'provisioned', 'nodes': len(receipt['discoveries']), 'receipt': str(args.receipt)}, ensure_ascii=False))
+    stage = 'discovered' if args.discover_only else ('controls-provisioned-disabled' if args.control_config else 'provisioned')
+    print(json.dumps({'stage': stage, 'nodes': len(receipt['discoveries']), 'receipt': str(args.receipt)}, ensure_ascii=False))
 
 
 if __name__ == '__main__':

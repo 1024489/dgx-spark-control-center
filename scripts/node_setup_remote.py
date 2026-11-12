@@ -255,6 +255,28 @@ def configure_control(control, home):
     return {'configured': True, 'enabled': False}
 
 
+def control_preflight(home, run=subprocess.run):
+    home = Path(home).resolve(); state = home / '.local/state/sparkmanager'; database = state / 'control.sqlite'
+    for path in (state, database):
+        stat = path.stat()
+        if path.is_symlink() or stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
+            raise ValueError('协调服务数据身份或权限无效')
+    request = {'version': 1, 'id': 'control-bootstrap-check', 'method': 'system.capabilities', 'params': {}}
+    response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager/current/spark_rpc.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
+    if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('协调服务未返回有效能力')
+    value = json.loads(response.stdout); caps = value.get('result', {})
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('execute_modes') is not False or caps.get('worker', {}).get('alive') is not True:
+        raise ValueError('协调服务执行能力未关闭或工作线程未就绪')
+    try:
+        with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=1) as db:
+            count = db.execute("SELECT COUNT(*) FROM tasks WHERE status NOT IN ('succeeded','failed','cancelled','rolled_back')").fetchone()[0]
+    except sqlite3.Error as exc:
+        raise ValueError('无法核对全部任务，拒绝安装控制组件') from exc
+    if count: raise ValueError('仍有未完成或待核查任务，拒绝安装控制组件')
+    return {'execute_modes': False, 'nonterminal_tasks': count, 'worker_alive': True,
+            'component_digest': caps.get('component_digest'), 'server_version': caps.get('server_version')}
+
+
 def discover_control(home, node_id, role, generation):
     if role not in ('head', 'worker', 'business') or not isinstance(generation, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', generation):
         raise ValueError('控制发现角色或版本无效')
@@ -336,7 +358,7 @@ def main():
     if len(raw) > 4 * 1024 * 1024: raise ValueError('节点引导请求超限')
     request = json.loads(raw); action = request.pop('action'); home = Path.home()
     fields = {'install': {'bundle'}, 'authorize': {'public_key'}, 'reader_key': set(), 'configure': {'fleet', 'host_lines'}, 'discover': {'node_id', 'kind', 'observers'},
-              'install_control': {'bundle'}, 'authorize_control': {'public_key'}, 'control_key': set(), 'configure_control': {'control'}, 'discover_control': {'node_id', 'role', 'generation'}}
+              'install_control': {'bundle'}, 'authorize_control': {'public_key'}, 'control_key': set(), 'configure_control': {'control'}, 'discover_control': {'node_id', 'role', 'generation'}, 'control_preflight': set()}
     if action not in fields or set(request) != fields[action]: raise ValueError('不支持的固定引导操作')
     if action == 'install': result = install_node(request['bundle'], home)
     elif action == 'authorize': result = authorize_reader(request['public_key'], home)
@@ -346,6 +368,7 @@ def main():
     elif action == 'authorize_control': result = authorize_control(request['public_key'], home)
     elif action == 'control_key': result = prepare_control(home)
     elif action == 'configure_control': result = configure_control(request['control'], home)
+    elif action == 'control_preflight': result = control_preflight(home)
     elif action == 'discover_control': result = discover_control(home, request['node_id'], request['role'], request['generation'])
     else: result = discover(home, request['node_id'], request['kind'], request['observers'])
     print(json.dumps(result, ensure_ascii=False))
