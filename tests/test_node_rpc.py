@@ -4,8 +4,11 @@ import json
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from agents.node_rpc import ReadOnlyNode
+from agents.model_inventory import collect
+from agents.weight_files import anchor
 
 
 class NodeRPCTests(unittest.TestCase):
@@ -108,3 +111,46 @@ class NodeRPCTests(unittest.TestCase):
         self.policy.update(kind='dify',files={'dify_agent.py':hashlib.sha256(path.read_bytes()).hexdigest()})
         result=self.call('inventory'); self.assertTrue(result['ok'],result)
         self.assertFalse(result['result']['supported']); self.assertEqual(result['result']['assets'],{})
+
+    def weight_node(self):
+        model = self.root/'models'; model.mkdir()
+        model.joinpath('config.json').write_text('{"model_type":"test"}')
+        model.joinpath('model.safetensors').write_bytes(b'local-node-weights')
+        item = {'Id':'c'*64,'Image':'sha256:'+'a'*64,'Config':{'Cmd':['vllm','serve','/models']},
+                'HostConfig':{},'State':{'Running':False},'Mounts':[{'Type':'bind','Source':str(model),'Destination':'/models','RW':False}]}
+        expected = {'id':item['Id'],'image':item['Image'],'config_sha256':hashlib.sha256(json.dumps([item['Config'],item['HostConfig']],sort_keys=True).encode()).hexdigest()}
+        self.root.joinpath('manifest.json').write_text(json.dumps({'containers':{'registered-model':expected}}))
+        def run(command, **kwargs): return subprocess.CompletedProcess(command,0,json.dumps([item]),'')
+        asset = collect(self.policy,runner=run)['assets']['registered-model']
+        return ReadOnlyNode(self.policy,runner=run), {'binding':'container.registered-model','expected':anchor(asset)[2]}, item
+
+    def test_fixed_weight_manifest_and_file_hash_return_only_registered_content_digest(self):
+        node, params, _ = self.weight_node()
+        with patch.object(Path,'home',return_value=self.root):
+            manifest = node.handle({'version':1,'method':'weights.manifest','params':params})
+            self.assertTrue(manifest['ok'],manifest); value=manifest['result']
+            result = node.handle({'version':1,'method':'weights.hash_file','params':dict(params,manifest_sha256=value['manifest']['manifest_sha256'],file_index=0)})
+            self.assertTrue(result['ok'],result)
+            self.assertEqual(result['result']['hash']['sha256'],hashlib.sha256(b'local-node-weights').hexdigest())
+            self.assertNotIn('local-node-weights',str(result))
+            self.assertEqual(result['result']['node_id'],'head')
+            self.assertFalse(node.handle({'version':1,'method':'weights.busy','params':{}})['result']['busy'])
+
+    def test_weight_query_rejects_arbitrary_paths_and_stale_registered_identity(self):
+        node, params, _ = self.weight_node()
+        for changed in (dict(params,path='/private'),dict(params,binding='outside'),dict(params,expected={}),
+                        dict(params,manifest_sha256='0'*64,file_index=0)):
+            method = 'weights.hash_file' if 'file_index' in changed else 'weights.manifest'
+            self.assertFalse(node.handle({'version':1,'method':method,'params':changed})['ok'])
+
+    def test_deployment_replacement_during_weight_read_rejects_result(self):
+        node, params, item = self.weight_node()
+        called = []
+        def changed(asset, manifest_sha256, file_index, state):
+            called.append(True)
+            item['Id']='e'*64
+            return {'sha256':'f'*64}
+        with patch('agents.node_rpc.hash_weight_file',side_effect=changed):
+            result=node.handle({'version':1,'method':'weights.hash_file','params':dict(params,manifest_sha256='0'*64,file_index=0)})
+        self.assertFalse(result['ok'])
+        self.assertEqual(called,[True])

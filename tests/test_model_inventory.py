@@ -113,6 +113,14 @@ class ModelInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError): inventory.collect(self.policy,runner=self.runner)
         self.assertEqual(self.commands,[])
 
+    def test_single_registered_binding_query_never_inspects_other_containers(self):
+        (self.root/'manifest.json').write_text(json.dumps({'containers': {'model-one': self.expected, 'model-two': self.expected}}))
+        value = inventory.collect(self.policy, runner=self.runner, binding='container.model-one')
+        self.assertEqual(list(value['assets']), ['model-one']); self.assertEqual(self.commands, [['docker', 'inspect', 'model-one']])
+        self.commands.clear()
+        with self.assertRaises(ValueError): inventory.collect(self.policy, runner=self.runner, binding='outside')
+        self.assertEqual(self.commands, [])
+
     def test_inventory_includes_filtered_host_config_and_keeps_container_when_file_is_unavailable(self):
         value=inventory.collect(self.policy,runner=self.runner)
         self.assertEqual(value['assets']['model-one']['model_files']['status'],'read'); self.assertTrue(value['complete'])
