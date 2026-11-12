@@ -150,9 +150,9 @@ class TaskStore(Database):
 
     def reconcile_interrupted(self):
         with self.connect(write=True) as db:
-            rows = db.execute("SELECT id,action FROM tasks WHERE status IN ('checking','waiting_drain','running','verifying','rolling_back') OR (action='inspect' AND status='needs_attention')").fetchall()
+            rows = db.execute("SELECT id,action FROM tasks WHERE status IN ('checking','waiting_drain','running','verifying','rolling_back') OR (action IN ('inspect','assess_recipe') AND status='needs_attention')").fetchall()
             for row in rows:
-                if row['action'] == 'inspect':
+                if row['action'] in ('inspect','assess_recipe'):
                     db.execute("UPDATE tasks SET status='failed' WHERE id=?", (row['id'],))
                     db.execute('DELETE FROM resource_locks WHERE task_id=?', (row['id'],))
                     self._event(db, row['id'], 'failed', '只读诊断中断，未重新执行，可新建诊断任务')
@@ -164,7 +164,7 @@ class TaskStore(Database):
     def fail_inspection(self, task_id):
         with self.connect(write=True) as db:
             row = db.execute('SELECT action,status FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row is None or row['action'] != 'inspect' or row['status'] not in ('checking', 'running', 'verifying', 'needs_attention'):
+            if row is None or row['action'] not in ('inspect','assess_recipe') or row['status'] not in ('checking', 'running', 'verifying', 'needs_attention'):
                 raise ValueError('只允许结束已停止的只读诊断任务')
             db.execute("UPDATE tasks SET status='failed' WHERE id=?", (task_id,))
             db.execute('DELETE FROM resource_locks WHERE task_id=?', (task_id,))
@@ -207,7 +207,8 @@ class TaskStore(Database):
         with self.connect(write=True) as db:
             row = db.execute('SELECT action,status FROM tasks WHERE id=?', (task_id,)).fetchone()
             file_check = row is not None and row['action'] == 'verify_model_files'
-            allowed = ('queued', 'checking', 'waiting_drain') + (('running', 'verifying', 'needs_attention') if file_check else ())
+            assessment = row is not None and row['action'] == 'assess_recipe'
+            allowed = ('queued', 'checking', 'waiting_drain') + (('running', 'verifying', 'needs_attention') if file_check or assessment else ())
             if row is None or row['status'] not in allowed:
                 raise ValueError('当前阶段不能取消')
             if row['status'] == 'queued':
@@ -215,7 +216,7 @@ class TaskStore(Database):
                 self._event(db, task_id, 'cancelled', '执行前取消')
             else:
                 db.execute('INSERT OR IGNORE INTO cancel_requests VALUES (?,?)', (task_id, time.time()))
-                self._event(db, task_id, row['status'], '已请求取消，等待当前文件读取结束' if file_check else '已请求取消，等待入口恢复后完成')
+                self._event(db, task_id, row['status'], '已请求取消，等待当前节点证据读取结束' if assessment else '已请求取消，等待当前文件读取结束' if file_check else '已请求取消，等待入口恢复后完成')
 
     def begin_running(self, task_id):
         with self.connect(write=True) as db:
