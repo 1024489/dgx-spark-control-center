@@ -132,6 +132,7 @@ func node() -> NodeConnection {
                    sshPort: 22, identityFile: "", python: "python3", diskPath: "/", probes: [])
 }
 try connectionEditingChecks()
+try connectionGroupingChecks()
 try connectionDiagnosticsChecks()
 try connectionPersistenceChecks()
 let args = try SSHCommand.readOnly(node())
