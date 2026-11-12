@@ -323,7 +323,7 @@ def control_preflight(home, run=subprocess.run):
 def discover_control(home, node_id, role, generation):
     if role not in ('head', 'worker', 'business') or not isinstance(generation, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', generation):
         raise ValueError('控制发现角色或版本无效')
-    found = discover(home, node_id, 'dify' if role == 'business' else 'spark', {})
+    found = discover(home, node_id, 'dify' if role == 'business' else 'spark', {}, preserve_observers=True)
     source = found['policy']; path = Path(source['legacy_root']) / 'manifest.json'
     manifest = path.read_bytes()
     if role != 'business' and json.loads(manifest).get('role') != role: raise ValueError('实际部署角色与控制角色不匹配')
@@ -470,7 +470,7 @@ def active_legacy_writers(entry):
 def prepare_writer(home, node_id, generation, component_digest, run=subprocess.run):
     """调用方须暂停旧入口提交并持有Mac切换锁；此处保持控制关闭及legacy归属。"""
     home = Path(home).resolve(); state = home / '.local/state/sparkmanager-control'
-    with setup_lock(state, 'operation.lock'), setup_lock(state, 'writer.lock'):
+    with setup_lock(home / '.local/share/sparkmanager-node', 'install.lock'), setup_lock(state, 'operation.lock'), setup_lock(state, 'writer.lock'):
         state, policy, paths = writer_context(home, node_id, generation)
         before = writer_snapshot(paths); check_pending([state / 'takeover.json', *paths.values()])
         caps = control_caps(home, node_id, generation, component_digest, run)
@@ -518,7 +518,7 @@ def prepare_writer(home, node_id, generation, component_digest, run=subprocess.r
 
 def restore_writer(home, node_id, generation):
     home = Path(home).resolve(); state = home / '.local/state/sparkmanager-control'
-    with setup_lock(state, 'operation.lock'), setup_lock(state, 'writer.lock'):
+    with setup_lock(home / '.local/share/sparkmanager-node', 'install.lock'), setup_lock(state, 'operation.lock'), setup_lock(state, 'writer.lock'):
         state, policy, paths = writer_context(home, node_id, generation)
         record = load_takeover(state, policy, paths)
         restore_writer_record(state, paths, record)
@@ -634,7 +634,7 @@ def configure_reader(fleet, host_lines, home):
     return {'configured': True}
 
 
-def discover(home, node_id, kind, observers, run=subprocess.run):
+def discover(home, node_id, kind, observers, run=subprocess.run, *, preserve_observers=False):
     if kind not in ('spark', 'dify') or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', node_id) or not isinstance(observers, dict):
         raise ValueError('发现请求字段无效')
     root = Path(home) / ('spark-mode' if kind == 'spark' else 'spark-mode-dify')
@@ -654,7 +654,7 @@ def discover(home, node_id, kind, observers, run=subprocess.run):
     with prepared_reader_policy(home, node_id) as preserved:
         if preserved is not None:
             previous = json.loads(preserved)
-            if previous.get('node_id') != node_id or previous.get('kind') != kind or previous.get('legacy_root') != str(root) or any(previous.get('files', {}).get(name) != digest for name, digest in files.items()) or previous.get('observers') != registered:
+            if previous.get('node_id') != node_id or previous.get('kind') != kind or previous.get('legacy_root') != str(root) or any(previous.get('files', {}).get(name) != digest for name, digest in files.items()) or (not preserve_observers and previous.get('observers') != registered):
                 raise ValueError('重新发现与已准备保护的身份或观察登记不匹配')
             files = previous['files']; registered = previous['observers']
     host_key = Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text().strip()
