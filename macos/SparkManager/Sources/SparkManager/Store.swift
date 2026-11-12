@@ -263,6 +263,23 @@ final class AppStore: ObservableObject {
         catch { reloadPendingSubmission(); return "；本地记录清理未确认：" + error.localizedDescription }
     }
 
+    func submitRuntime(_ plan: RecipeRuntimePlan, recipe: ModelRecipe, assessmentTaskID: String, controller: NodeConnection, receivedAt: Date, connectionGeneration: UUID, identity: String) async -> Bool {
+        guard !submissionInFlight else { return false }
+        reloadPendingSubmission()
+        do {
+            guard pendingSubmission == nil, submissionStorageError == nil else { throw ValidationError("请先处理已有待确认提交") }
+            guard connectionGeneration == controlGeneration, sameRecipeController(controller), let current = capabilities,
+                  current.identity == identity else { throw ValidationError("运行时预览的连接或认证身份已变化") }
+            let operation = try OperationSubmission(runtime: plan, recipe: recipe, catalogRevision: serviceCatalog?.registryRevision, assessmentTaskID: assessmentTaskID, identity: identity, controller: controller, receivedAt: receivedAt)
+            guard operation.permitsSubmit(current) else { throw ValidationError("当前运行时执行能力或计划版本未开放") }
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch {
+            reloadPendingSubmission(); submissionNotice = "尚未发送运行时验证：" + error.localizedDescription
+            return false
+        }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
     private func acceptedSubmission(_ submission: PendingSubmission, task: ManagedTask, identity: String, session: UUID) async throws {
         try submission.validateAccepted(task, identity: identity)
         let cleanup = clearResolvedSubmission(submission)
@@ -296,6 +313,13 @@ final class AppStore: ObservableObject {
             try submission.validateForRetry(identity: current.identity)
             try submission.validateCatalogRevision(serviceCatalog?.registryRevision)
             guard case .operation(let operation) = submission else { throw ValidationError("旧格式记录仅可查询原任务") }
+            if operation.action == .verifyRecipeRuntime {
+                let preview: RecipeRuntimePlan = try await client.call("recipes.runtime.preview", operation.payload.filter { ["recipe_id", "revision", "assessment_task_id"].contains($0.key) })
+                try operation.validateRuntimePreview(preview)
+                guard session == controlGeneration else { throw ValidationError("预览复核期间连接已变化") }
+                try operation.validateForRetry(identity: current.identity)
+                _ = try submissionJournal.loadPending(expected: submission)
+            }
             try submissionJournal.saveOperation(operation)
             let task: ManagedTask = try await client.call("tasks.submit", submission.parameters)
             try await acceptedSubmission(submission, task: task, identity: current.identity, session: session)

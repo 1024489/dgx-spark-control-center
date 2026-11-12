@@ -237,8 +237,7 @@ public struct RecipeRuntimeTaskResult: Decodable {
               intents.isEmpty || intents.values.map(\.startedAt).min() == result.checkedAt, result.requirements == plan.requirements else { throw ValidationError("隔离报告与原节点记录、时间或验证边界不符") }
         var confirmed: Bool
         if let requirements = plan.requirements {
-            let checks = requirements.nodes.mapValues { _ in RuntimeDependencyCheck(status: "not_confirmed", probeStatus: nil, requiredUnavailable: nil, optionalUnavailable: nil) }
-            let expected = checks.mapValues { $0 }.merging(Dictionary(uniqueKeysWithValues: requirements.nodes.map { node, spec in (node, RuntimeNodeResult.dependencyCheck(result.nodes[node]?.value, requirement: spec)) })) { _, new in new }
+            let expected = Dictionary(uniqueKeysWithValues: requirements.nodes.map { node, spec in (node, RuntimeNodeResult.dependencyCheck(result.nodes[node]?.value, requirement: spec)) })
             guard result.dependencyChecks == expected else { throw ValidationError("隔离依赖结论与原导入结果不符") }
             confirmed = expected.values.allSatisfy { $0.status == "passed" }
         } else {

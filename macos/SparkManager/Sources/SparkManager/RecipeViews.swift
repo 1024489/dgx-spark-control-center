@@ -7,7 +7,8 @@ private enum RecipeSheet: Identifiable {
     case action(RecipeActionContext)
     case weights(WeightCheckContext)
     case assessment(AssessmentContext)
-    var id: UUID { switch self { case .editor(let value): value.id; case .action(let value): value.id; case .weights(let value): value.id; case .assessment(let value): value.id } }
+    case runtime(AssessmentContext)
+    var id: UUID { switch self { case .editor(let value): value.id; case .action(let value): value.id; case .weights(let value): value.id; case .assessment(let value): value.id; case .runtime(let value): value.id } }
 }
 
 struct ModelRecipesView: View {
@@ -51,6 +52,7 @@ struct ModelRecipesView: View {
             case .action(let context): RecipeActionView(context: context)
             case .weights(let context): WeightCheckView(context: context)
             case .assessment(let context): RecipeAssessmentView(context: context)
+            case .runtime(let context): RecipeRuntimeView(context: context)
             }
         }
     }
@@ -91,6 +93,12 @@ struct ModelRecipesView: View {
                     sheet = .assessment(AssessmentContext(recipe: recipe, controller: try store.management().node, session: store.controlGeneration, identity: identity))
                 } catch { notice = error.localizedDescription }
             }.accessibilityLabel("平台检查与历史：" + recipe.name).disabled(store.capabilities?.modelAssessments != true)
+            Button("运行时验证与报告") {
+                do {
+                    guard let identity = store.capabilities?.identity else { throw ValidationError("尚未取得管理身份") }
+                    sheet = .runtime(AssessmentContext(recipe: recipe, controller: try store.management().node, session: store.controlGeneration, identity: identity))
+                } catch { notice = error.localizedDescription }
+            }.accessibilityLabel("运行时验证与报告：" + recipe.name).disabled(store.capabilities?.runtimeVerifications != true)
         }.padding(14).overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
     }
 

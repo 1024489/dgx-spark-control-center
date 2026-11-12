@@ -196,6 +196,8 @@ struct TaskDetails: View {
     @ControlState private var weightResultLoaded = false
     @ControlState private var assessmentResult: RecipeAssessmentResult?
     @ControlState private var assessmentResultLoaded = false
+    @ControlState private var runtimeResult: RecipeRuntimeReport?
+    @ControlState private var runtimeResultLoaded = false
     @ControlState private var error: String?
     @ControlState private var session: UUID?
     @ControlState private var loading = false
@@ -215,6 +217,7 @@ struct TaskDetails: View {
                     if let result { DisclosureGroup("只读诊断详情") { Text(result).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
                     if let weightResult { WeightResultView(result: weightResult) }
                     if let assessmentResult { AssessmentResultView(result: assessmentResult) }
+                    if let runtimeResult { RuntimeResultView(result: runtimeResult) }
                 }
             }
             if let error { Text(error).foregroundStyle(.orange) }
@@ -229,6 +232,13 @@ struct TaskDetails: View {
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
             guard session == store.controlGeneration else { return }
             events = items; error = nil
+            if ["succeeded", "failed", "cancelled"].contains(items.last?.status ?? ""), task.action == "verify_recipe_runtime", !runtimeResultLoaded {
+                let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
+                let value: RecipeRuntimeTaskResult = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                guard session == store.controlGeneration else { return }
+                guard current.id == task.id, current.action == task.action, current.actor == task.actor, current.idemKey == task.idemKey, current.payload == task.payload else { throw ValidationError("运行时原任务身份或参数变化") }
+                runtimeResult = try value.validatedResult(for: current); runtimeResultLoaded = true
+            }
             if ["succeeded", "failed", "cancelled"].contains(items.last?.status ?? ""), task.action == "assess_recipe", !assessmentResultLoaded {
                 let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
                 let value: RecipeAssessmentTaskResult = try await client.call("tasks.result", ["task_id": .string(task.id)])
