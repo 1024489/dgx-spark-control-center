@@ -115,7 +115,10 @@ struct ModeEditor: View {
                                     ForEach(catalog.services.keys.sorted(), id: \.self) { id in Text(catalog.services[id]!.label).tag(id) }
                                 }.labelsHidden()
                             } else { TextField("服务登记 ID", text: $target.service) }
-                            Picker("目标", selection: $target.state) { Text("运行").tag("running"); Text("停止").tag("stopped").disabled(catalog?.services[target.service]?.protected == true) }.labelsHidden().frame(width: 90)
+                            Picker("目标", selection: $target.state) {
+                                Text("运行").tag("running")
+                                if catalog?.services[target.service]?.protected != true { Text("停止").tag("stopped") }
+                            }.labelsHidden().frame(width: 90)
                             Button { targets.removeAll { $0.id == target.id } } label: { Image(systemName: "minus.circle") }.help("移除此目标")
                         }
                     }
