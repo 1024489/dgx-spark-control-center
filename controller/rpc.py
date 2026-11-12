@@ -149,7 +149,7 @@ class RPCService:
                     'control_generation': self.control_generation if self.execute_modes else None, 'control_message': self.control_message,
                     'inspect': principal.role != 'viewer' and not self.read_only,
                     'registered_catalog': True, 'model_inventory': True, 'model_source_preview': True,
-                    'author_recipes': principal.role == 'admin' and not self.read_only, 'deploy_models': False,
+                    'model_recipes': True, 'author_recipes': principal.role == 'admin' and not self.read_only, 'deploy_models': False,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
             fields(p)

@@ -37,6 +37,9 @@ public struct ControllerCapabilities: Decodable {
     public let controlGeneration: String?
     public let controlMessage: String?
     public let modelInventory: Bool?
+    public let modelRecipes: Bool?
+    public let authorRecipes: Bool?
+    public let deployModels: Bool?
 }
 
 public struct ModeRevision: Decodable, Identifiable {
@@ -96,6 +99,17 @@ public struct ManagedTask: Decodable, Identifiable {
     public let createdAt: Double
     public let payload: [String: RPCValue]
     public let idemKey: String?
+
+    public var displayName: String {
+        switch action {
+        case "inspect": return "管理节点只读诊断"
+        case "apply_mode": return "应用运行模式"
+        case "recipe_save": return "保存模型配方"
+        case "recipe_clone": return "复制模型配方"
+        case "recipe_archive": return "归档模型配方"
+        default: return "管理操作"
+        }
+    }
 }
 
 public struct TaskLookup: Decodable { public let task: ManagedTask? }
