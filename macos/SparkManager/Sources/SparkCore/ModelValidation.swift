@@ -116,6 +116,7 @@ public struct ModelValidationHistory {
         for (key, value) in checkpoints where key.hasPrefix("model-node:") {
             let phase = String(key.dropFirst(11)), record = try modelObject(value)
             guard let intent = intents[phase] else { throw ValidationError("GPU节点回执没有原意图") }
+            guard Set(record.keys) == (record["kind"] == .string("rejected") ? ["kind"] : ["kind", "value"]) else { throw ValidationError("GPU节点回执包含未知字段") }
             let request = try modelObject(intent["request"]), params = try modelObject(request["params"])
             if phase == "probe" {
                 if record["kind"] == .string("result") {
@@ -133,7 +134,8 @@ public struct ModelValidationHistory {
                   result.node == records["probe"], result.checkedAt.isFinite, result.checkedAt >= 0, result.completedAt.isFinite, result.completedAt >= result.checkedAt,
                   result.expiresAt == result.checkedAt + 600, intents["probe"] == nil || modelNumber(intents["probe"]?["started_at"]) == result.checkedAt,
                   result.modelLoaded == (node?["model_loaded"] == .bool(true)), result.inferenceConfirmed == (node?["inference_confirmed"] == .bool(true)) else { throw ValidationError("GPU完成报告与原回执、时间或验证边界不符") }
-            if let before = checkpoints["model-entry-before"] {
+            guard Set(intents.keys) == Set(records.keys), let before = checkpoints["model-entry-before"] else { throw ValidationError("GPU完成报告仍有未确认意图或缺少原入口") }
+            do {
                 let entry = try modelObject(before)
                 guard case let .bool(blocked)? = entry["blocked"], entry["boot_id"] == .string(plan.spec.expectedBoot) else { throw ValidationError("GPU原入口身份未知") }
                 if blocked || records["block"] != nil {
@@ -178,13 +180,15 @@ public struct ModelValidationHistory {
         for key in ["torch_version", "vllm_version"] {
             guard value[key] == .null || modelText(value[key])?.range(of: "^[0-9][A-Za-z0-9.!+_-]{0,95}$", options: .regularExpression) != nil else { throw ValidationError("GPU包版本无效") }
         }
-        if value["gpu_operation_confirmed"] == .bool(true) {
+        guard value["engine_device"] == .null || modelText(value["engine_device"])?.range(of: "^[a-z][a-z0-9_]{0,31}$", options: .regularExpression) != nil else { throw ValidationError("GPU引擎设备声明无效") }
+        if value["device"] != .null {
             let device = try modelObject(value["device"])
             guard Set(device.keys) == ["name", "capability", "total_bytes", "free_before_bytes"], let name = modelText(device["name"]), !name.isEmpty, name.count <= 96, !name.unicodeScalars.contains(where: { $0.value < 32 }),
                   case let .array(capability)? = device["capability"], capability.count == 2,
                   capability.allSatisfy({ if case let .int(number) = $0 { return (0...99).contains(number) }; return false }), capability[0] != .int(0),
                   case let .int(total)? = device["total_bytes"], case let .int(free)? = device["free_before_bytes"], free > 0, free <= total else { throw ValidationError("GPU设备能力或内存证据无效") }
         }
+        guard value["gpu_operation_confirmed"] != .bool(true) || value["device"] != .null else { throw ValidationError("GPU运算缺少设备证据") }
         guard value["model_loaded"] != .bool(true) || value["gpu_operation_confirmed"] == .bool(true) else { throw ValidationError("GPU模型加载缺少实际运算") }
         if value["inference_confirmed"] == .bool(true) {
             guard value["model_loaded"] == .bool(true), value["engine_device"] == .string("cuda"), tokens > 0,
