@@ -1,5 +1,4 @@
 """GPU模型容器仅操作原对象；源漂移和资源压力也必须清理自身。"""
-import copy
 import json
 import tempfile
 import unittest
@@ -113,6 +112,26 @@ class ModelSandboxTests(unittest.TestCase):
         self.api.exit_code=1
         result=self.run_probe()
         self.assertEqual(result['status'],'failed');self.assertTrue(result['cleanup_confirmed']);self.assertFalse(result['inference_confirmed'])
+
+    def test_model_deadline_forces_own_cleanup_without_inference_claim(self):
+        self.api.on_start=lambda:self.api.record['State'].update(Running=True)
+        probe=self.probe();probe.pause=lambda seconds:setattr(self,'time',self.time+2000)
+        result=probe.run(ACTION,IMAGE,BOOT)
+        self.assertEqual(result['status'],'failed');self.assertEqual(result['reason'],'probe_unconfirmed')
+        self.assertTrue(result['cleanup_confirmed']);self.assertFalse(result['inference_confirmed']);self.assertIsNone(self.api.record)
+
+    def test_root_or_unknown_memory_never_reaches_gpu_creation(self):
+        with patch('agents.model_sandbox.os.getuid',return_value=0),self.assertRaises(ValueError):self.run_probe()
+        self.memory=None
+        with self.assertRaisesRegex(ValueError,'memory_unconfirmed'):self.run_probe()
+        self.assertEqual(self.api.count('/create?'),0)
+
+    def test_other_configuration_digest_cannot_be_promoted_from_valid_program_output(self):
+        value=program_result();value['model_config_sha256']='f'*64
+        self.api.output=frame('SPARK_MODEL_PROBE_V1='+json.dumps(value)+'\n')
+        result=self.run_probe()
+        self.assertEqual(result['status'],'failed');self.assertEqual(result['reason'],'source_changed');self.assertTrue(result['cleanup_confirmed'])
+        self.assertFalse(result['deployable']);self.assertIsNone(self.api.record)
 
 
 if __name__=='__main__':unittest.main()
