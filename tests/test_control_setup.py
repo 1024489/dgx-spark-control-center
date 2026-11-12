@@ -72,6 +72,28 @@ class ControlSetupTests(unittest.TestCase):
             db.execute('CREATE TABLE node_actions(status TEXT)'); db.execute("INSERT INTO node_actions VALUES ('running')")
         with self.assertRaises(ValueError): setup.install_control(self.bundle, self.home, run=self.runner)
 
+    def test_same_generation_cannot_rebind_node_identity_or_role(self):
+        setup.install_control(self.bundle, self.home, run=self.runner)
+        state = self.home / '.local/state/sparkmanager-control'; policy = state / 'policy.json'
+        current = self.home / '.local/share/sparkmanager-control/current'
+        before = (policy.read_bytes(), current.readlink())
+        database = state / 'actions.sqlite'
+        with sqlite3.connect(database) as db:
+            db.execute('CREATE TABLE node_actions(status TEXT,result TEXT)')
+            db.execute("INSERT INTO node_actions VALUES ('succeeded','retained-receipt')")
+        def accepts_new_identity(args, **kwargs):
+            result = self.runner(args, **kwargs); value = json.loads(result.stdout)
+            installed = json.loads(policy.read_text())
+            value['result'].update(node_id=installed['node_id'], role=installed['role'])
+            return subprocess.CompletedProcess(args, 0, json.dumps(value), '')
+        for changed in ({'node_id': 'worker-renamed'}, {'role': 'head'}):
+            with self.subTest(changed=changed):
+                with self.assertRaises(ValueError):
+                    setup.install_control(dict(self.bundle, policy=dict(self.policy, **changed)), self.home, run=accepts_new_identity)
+                self.assertEqual((policy.read_bytes(), current.readlink()), before)
+                with sqlite3.connect(database) as db:
+                    self.assertEqual(db.execute('SELECT result FROM node_actions').fetchone()[0], 'retained-receipt')
+
     def test_control_authorization_cannot_reuse_readonly_public_key(self):
         setup.authorize_reader(self.pub1, self.home)
         keys = self.home / '.ssh/authorized_keys'; before = keys.read_text()
@@ -90,3 +112,7 @@ class ControlSetupTests(unittest.TestCase):
         setup.configure_control(control, self.home)
         self.assertFalse(json.loads((state / 'control.json').read_text())['enabled']); self.assertEqual(key.read_text(), 'must-stay')
         with self.assertRaises(ValueError): setup.configure_control(dict(control, enabled=True), self.home)
+        before = (state / 'control.json').read_bytes()
+        with self.assertRaises(ValueError):
+            setup.configure_control(dict(control, roles=dict(control['roles'], worker='business', business='worker')), self.home)
+        self.assertEqual((state / 'control.json').read_bytes(), before)
