@@ -136,6 +136,25 @@ expect(inventory.nodes["head"]?.assets?["model-one"]?.sourceModelPath == nil, "�
 expect(inventory.inspectedAssetCount == 1 && inventory.unresolvedAssetCount == 1, "真实元数据与未知占位条目分别计数")
 let unresolvedInventory: ModelInventorySnapshot = try RPCCodec.decode(Data(String(decoding: inventoryData, as: UTF8.self).replacingOccurrences(of: #""exists":true"#, with: #""exists":null"#).utf8), requestID: "inventory")
 expect(unresolvedInventory.inspectedAssetCount == 0 && unresolvedInventory.unresolvedAssetCount == 2, "全部检查失败不能因占位条目而判定有真实资产")
+expect(inventory.nodes["head"]?.assets?["model-one"]?.modelFiles == nil, "旧采集组件未提供模型文件信息时保持未提供")
+let filePayload: [String: Any] = ["status": "read", "origin": "host_model_config", "weights_verified": false,
+    "config_sha256": String(repeating: "a", count: 64), "resolved_model_path": "/srv/models/example",
+    "file_identity": ["device": 1, "inode": 2, "size": 100, "mtime_ns": 10000], "model_type": "qwen3_5_moe",
+    "architectures": ["Qwen3_5MoeForCausalLM"], "dtype": "bfloat16", "max_position_embeddings": 262144,
+    "quantization": ["method": "modelopt", "algorithm": "NVFP4", "bits": 4]]
+let fileEnvelope = try JSONSerialization.data(withJSONObject: ["version": 1, "id": "files", "ok": true, "result": filePayload])
+let modelFiles: ModelFileMetadata = try RPCCodec.decode(fileEnvelope, requestID: "files")
+expect(modelFiles.configurationRead && !modelFiles.weightsVerified, "配置已读取仍不等于权重校验")
+expect(modelFiles.modelType == "qwen3_5_moe" && modelFiles.maxPositionEmbeddings == 262144, "配置模型类型与声明上下文按来源读取")
+expect(modelFiles.quantization?["algorithm"] == .string("NVFP4") && modelFiles.declaredRevision == nil, "量化信息保留，未声明的模型修订保持未知")
+let unavailableFileEnvelope = try JSONSerialization.data(withJSONObject: ["version": 1, "id": "files", "ok": true,
+    "result": ["status": "unavailable", "origin": "host_model_config", "weights_verified": false, "reason": "config_not_found"]])
+let unavailableFiles: ModelFileMetadata = try RPCCodec.decode(unavailableFileEnvelope, requestID: "files")
+expect(!unavailableFiles.configurationRead && unavailableFiles.dtype == nil && unavailableFiles.configSha256 == nil, "配置不可读不提供默认类型或摘要")
+var missingIdentityPayload = filePayload; missingIdentityPayload.removeValue(forKey: "file_identity")
+let missingIdentityEnvelope = try JSONSerialization.data(withJSONObject: ["version": 1, "id": "files", "ok": true, "result": missingIdentityPayload])
+let missingFileIdentity: ModelFileMetadata = try RPCCodec.decode(missingIdentityEnvelope, requestID: "files")
+expect(!missingFileIdentity.configurationRead, "缺少实际文件身份的read标签不充当已核验配置")
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
