@@ -140,3 +140,13 @@ class WeightFilesTests(unittest.TestCase):
                 changed[0] = True; replacement = self.model/'replacement'; replacement.write_bytes(candidate.read_bytes()); os.replace(replacement, candidate)
             return descriptor
         with patch.object(weight_files, 'open_model_config', side_effect=replace), self.assertRaises(ValueError): build_manifest(self.asset)
+
+    def test_index_replacement_after_its_stream_closed_is_detected_before_manifest_return(self):
+        self.sharded(); original = weight_files.anchor; calls = [0]
+        def replace(asset):
+            calls[0] += 1
+            if calls[0] == 2:
+                index = self.model/'model.safetensors.index.json'; replacement = self.model/'replacement'
+                replacement.write_bytes(index.read_bytes()); os.replace(replacement, index)
+            return original(asset)
+        with patch.object(weight_files, 'anchor', side_effect=replace), self.assertRaises(ValueError): build_manifest(self.asset)
