@@ -53,7 +53,7 @@ public struct ConnectionConfig: Codable {
     public init(version: Int = 2, nodes: [NodeConnection] = [], controllerNodeId: String? = nil) {
         self.version = version; self.nodes = nodes; self.controllerNodeId = controllerNodeId
     }
-    public func validate() throws {
+    public func validate(preserving pendingController: NodeConnection? = nil) throws {
         guard [1, 2].contains(version), nodes.count <= 32 else { throw ValidationError("不支持的配置版本或设备数量") }
         for node in nodes { try node.validate() }
         if let controllerNodeId, !nodes.contains(where: { $0.id == controllerNodeId }) {
@@ -62,6 +62,11 @@ public struct ConnectionConfig: Codable {
         guard Set(nodes.map(\.id)).count == nodes.count,
               Set(nodes.map { "\($0.host.lowercased()):\($0.sshPort)" }).count == nodes.count else {
             throw ValidationError("设备 ID 或连接目标重复")
+        }
+        if let pendingController {
+            guard let retained = nodes.first(where: { $0.id == pendingController.id }), sameController(retained, pendingController) else {
+                throw ValidationError("原操作提交待确认，请先查询或处理原请求，再修改或移除其协调连接")
+            }
         }
     }
     public static func decode(_ data: Data) throws -> ConnectionConfig {
@@ -81,6 +86,25 @@ public struct ConnectionConfig: Codable {
     }
     public func unchangedNodeIDs(comparedTo previous: ConnectionConfig) -> Set<String> {
         Set(nodes.filter { node in previous.nodes.first(where: { $0.id == node.id }) == node }.map(\.id))
+    }
+    public func upsertingNode(_ node: NodeConnection, replacing original: NodeConnection? = nil) throws -> ConnectionConfig {
+        var updated = self
+        if let original {
+            guard node.id == original.id, let index = nodes.firstIndex(where: { $0.id == original.id }), nodes[index] == original else {
+                throw ValidationError("设备登记已变化，请重新打开编辑；设备ID保持原值")
+            }
+            updated.nodes[index] = node
+        } else {
+            guard !nodes.contains(where: { $0.id == node.id }) else { throw ValidationError("设备ID已登记，不能通过新增覆盖") }
+            updated.nodes.append(node)
+        }
+        updated.version = 2
+        try updated.validate()
+        return updated
+    }
+    public func removingNode(_ original: NodeConnection) throws -> ConnectionConfig {
+        guard nodes.first(where: { $0.id == original.id }) == original else { throw ValidationError("设备登记已变化，请重新确认移除") }
+        return removingNode(original.id)
     }
     public func removingNode(_ id: String) -> ConnectionConfig {
         var updated = self
