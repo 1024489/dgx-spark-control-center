@@ -7,6 +7,11 @@ public enum SampleHealth: String, Codable {
         guard let time = sampledAt, time.isFinite, now.isFinite, time <= now + 5 else { return .unknown }
         return now - time > 30 ? .stale : .fresh
     }
+    public static func resources(online: Bool, sampledAt: Double?, receivedAt: Double?, now: Double) -> Self {
+        let received = classify(online: online, sampledAt: receivedAt, now: now)
+        guard received == .fresh, let receivedAt else { return received }
+        return classify(online: true, sampledAt: sampledAt, now: receivedAt)
+    }
 }
 
 public struct CPUPoint {
