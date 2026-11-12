@@ -1,0 +1,165 @@
+import Foundation
+
+public enum ManagedOperation: String, Codable {
+    case applyMode = "apply_mode"
+    case recipeSave = "recipe_save"
+    case recipeClone = "recipe_clone"
+    case recipeArchive = "recipe_archive"
+
+    public var displayName: String {
+        switch self {
+        case .applyMode: return "应用运行模式"
+        case .recipeSave: return "保存模型配方"
+        case .recipeClone: return "复制模型配方"
+        case .recipeArchive: return "归档模型配方"
+        }
+    }
+}
+
+func sameController(_ left: NodeConnection, _ right: NodeConnection) -> Bool {
+    left.id == right.id && left.host.lowercased() == right.host.lowercased() && left.user == right.user &&
+    left.sshAlias == right.sshAlias && left.sshPort == right.sshPort && left.identityFile == right.identityFile && left.python == right.python
+}
+
+public struct OperationSubmission: Codable, Equatable, Identifiable {
+    public var id: String { key }
+    public let key: String
+    public let action: ManagedOperation
+    public let payload: [String: RPCValue]
+    public let identity: String
+    public let controller: NodeConnection
+    public let createdAt: Date
+
+    public init(action: ManagedOperation, payload: [String: RPCValue], identity: String, controller: NodeConnection, now: Date = Date()) throws {
+        guard action != .applyMode else { throw ValidationError("运行模式提交须从已核对的预览创建") }
+        self.key = UUID().uuidString; self.action = action
+        // 固定与落盘、网络传输及服务端回执一致的数值表示。
+        self.payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(payload))
+        self.identity = identity; self.controller = controller; self.createdAt = now
+        try validate()
+    }
+
+    public init(mode: ModeSubmission, identity: String) throws {
+        try mode.validate()
+        self.key = mode.key; self.action = .applyMode; self.payload = mode.payload; self.identity = identity
+        self.controller = mode.controller; self.createdAt = mode.createdAt
+        try validate()
+    }
+
+    public var parameters: [String: RPCValue] { ["key": .string(key), "action": .string(action.rawValue), "payload": .object(payload)] }
+    public func matchesController(_ current: NodeConnection) -> Bool { sameController(controller, current) }
+
+    public func validate() throws {
+        try controller.validate()
+        func text(_ value: RPCValue?, maximum: Int, empty: Bool = false) throws -> String {
+            guard case let .string(string) = value, string.count <= maximum, (empty || !string.trimmingCharacters(in: .whitespaces).isEmpty),
+                  !string.unicodeScalars.contains(where: { $0.value < 32 }) else { throw ValidationError("提交记录文本无效") }
+            return string
+        }
+        func identifier(_ value: RPCValue?) throws {
+            let value = try text(value, maximum: 128)
+            guard value.range(of: "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", options: .regularExpression) != nil else { throw ValidationError("提交记录对象身份无效") }
+        }
+        func revision(_ value: RPCValue?) throws {
+            guard case let .int(number) = value, (1...Int(Int32.max)).contains(number) else { throw ValidationError("提交记录修订无效") }
+        }
+        func fields(_ object: [String: RPCValue], required: Set<String>, optional: Set<String> = []) throws {
+            guard required.isSubset(of: Set(object.keys)), Set(object.keys).isSubset(of: required.union(optional)) else { throw ValidationError("提交记录字段缺失或不支持") }
+        }
+        try identifier(.string(key)); _ = try text(.string(identity), maximum: 200)
+        guard createdAt.timeIntervalSince1970.isFinite, createdAt.timeIntervalSince1970 >= 0 else { throw ValidationError("提交记录时间无效") }
+        switch action {
+        case .applyMode:
+            try fields(payload, required: ["mode_id", "revision", "control_generation"])
+            try identifier(payload["mode_id"]); try revision(payload["revision"]); try identifier(payload["control_generation"])
+        case .recipeClone:
+            try fields(payload, required: ["recipe_id", "revision", "name"])
+            try identifier(payload["recipe_id"]); try revision(payload["revision"]); _ = try text(payload["name"], maximum: 80)
+        case .recipeArchive:
+            try fields(payload, required: ["recipe_id", "expected_revision"])
+            try identifier(payload["recipe_id"]); try revision(payload["expected_revision"])
+        case .recipeSave:
+            try fields(payload, required: ["service_id", "catalog_revision", "source_fingerprint", "document"], optional: ["recipe_id", "expected_revision"])
+            try identifier(payload["service_id"]); try revision(payload["catalog_revision"])
+            let fingerprint = try text(payload["source_fingerprint"], maximum: 64)
+            guard fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { throw ValidationError("来源指纹无效") }
+            guard (payload["recipe_id"] == nil) == (payload["expected_revision"] == nil) else { throw ValidationError("编辑配方需要明确ID及修订") }
+            if payload["recipe_id"] != nil { try identifier(payload["recipe_id"]); try revision(payload["expected_revision"]) }
+            guard case let .object(document) = payload["document"] else { throw ValidationError("配方文档无效") }
+            try fields(document, required: ["name", "description", "overrides"])
+            _ = try text(document["name"], maximum: 80); _ = try text(document["description"], maximum: 2000, empty: true)
+            guard case let .object(overrides) = document["overrides"], overrides.count <= 32 else { throw ValidationError("配方参与节点无效") }
+            for (node, value) in overrides {
+                try identifier(.string(node))
+                guard case let .object(values) = value else { throw ValidationError("逐节点参数无效") }
+                try fields(values, required: [], optional: ["max_model_len", "gpu_memory_utilization"])
+                if let context = values["max_model_len"] {
+                    guard case let .int(number) = context, (1...100_000_000).contains(number) else { throw ValidationError("上下文参数无效") }
+                }
+                if let memory = values["gpu_memory_utilization"] {
+                    switch memory {
+                    case .int(1): break
+                    case let .number(value) where value.isFinite && value > 0 && value <= 1: break
+                    default: throw ValidationError("引擎内存比例无效")
+                    }
+                }
+            }
+        }
+    }
+
+    public func validateForRetry(identity current: String, now: Date = Date()) throws {
+        try validate()
+        guard current == identity else { throw ValidationError("认证身份已变化，请切回原身份查询此次提交") }
+        guard (0...120).contains(now.timeIntervalSince(createdAt)) else { throw ValidationError("提交确认已过期，请查询原任务或撤销未受理请求") }
+    }
+
+    public func validateAccepted(_ task: ManagedTask, identity current: String) throws {
+        try validate()
+        guard current == identity, task.actor == identity, task.idemKey == key, task.action == action.rawValue, task.payload == payload else {
+            throw ValidationError("返回任务与原身份、操作或参数不匹配，保留待确认记录")
+        }
+    }
+}
+
+public enum PendingSubmission: Codable, Equatable {
+    case operation(OperationSubmission)
+    case legacyMode(ModeSubmission)
+
+    private enum CodingKeys: String, CodingKey { case formatVersion, operation }
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.formatVersion) {
+            guard try container.decode(Int.self, forKey: .formatVersion) == 1 else { throw ValidationError("提交记录版本不支持") }
+            self = .operation(try container.decode(OperationSubmission.self, forKey: .operation))
+        } else { self = .legacyMode(try ModeSubmission(from: decoder)) }
+        try validate()
+    }
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case .legacyMode(let mode): try mode.encode(to: encoder)
+        case .operation(let operation):
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(1, forKey: .formatVersion); try container.encode(operation, forKey: .operation)
+        }
+    }
+    public var key: String { switch self { case .operation(let value): value.key; case .legacyMode(let value): value.key } }
+    public var payload: [String: RPCValue] { switch self { case .operation(let value): value.payload; case .legacyMode(let value): value.payload } }
+    public var controller: NodeConnection { switch self { case .operation(let value): value.controller; case .legacyMode(let value): value.controller } }
+    public var identity: String? { if case .operation(let value) = self { return value.identity }; return nil }
+    public var action: ManagedOperation { if case .operation(let value) = self { return value.action }; return .applyMode }
+    public var parameters: [String: RPCValue] { ["key": .string(key), "action": .string(action.rawValue), "payload": .object(payload)] }
+    public func matchesController(_ current: NodeConnection) -> Bool { sameController(controller, current) }
+    public func validate() throws { switch self { case .operation(let value): try value.validate(); case .legacyMode(let value): try value.validate() } }
+    public func validateForRetry(identity: String, now: Date = Date()) throws {
+        guard case .operation(let value) = self else { throw ValidationError("旧记录缺少原认证身份，仅可查询，不自动重发或撤销") }
+        try value.validateForRetry(identity: identity, now: now)
+    }
+    public func validateAccepted(_ task: ManagedTask, identity: String) throws {
+        switch self {
+        case .operation(let value): try value.validateAccepted(task, identity: identity)
+        case .legacyMode(let value):
+            guard task.actor == identity else { throw ValidationError("原任务与当前查询身份不匹配") }
+            try value.validateAccepted(task)
+        }
+    }
+}

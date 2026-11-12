@@ -47,8 +47,7 @@ public struct ModeSubmission: Codable, Identifiable, Equatable {
     }
 
     public func matchesController(_ current: NodeConnection) -> Bool {
-        controller.id == current.id && controller.host.lowercased() == current.host.lowercased() && controller.user == current.user &&
-        controller.sshAlias == current.sshAlias && controller.sshPort == current.sshPort && controller.identityFile == current.identityFile && controller.python == current.python
+        sameController(controller, current)
     }
 
     public func validateAccepted(_ task: ManagedTask) throws {
@@ -79,7 +78,7 @@ public struct SubmissionJournal {
         return try body()
     }
 
-    private func loadUnlocked() throws -> ModeSubmission? {
+    private func loadUnlocked() throws -> PendingSubmission? {
         var info = stat()
         if lstat(fileURL.path, &info) != 0 {
             if errno == ENOENT { return nil }
@@ -87,7 +86,7 @@ public struct SubmissionJournal {
         }
         guard (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
               info.st_size >= 0, info.st_size <= 65_536 else { throw ValidationError("提交记录身份、权限或大小无效") }
-        let submission = try JSONDecoder().decode(ModeSubmission.self, from: Data(contentsOf: fileURL))
+        let submission = try JSONDecoder().decode(PendingSubmission.self, from: Data(contentsOf: fileURL))
         try submission.validate(); return submission
     }
 
@@ -103,15 +102,27 @@ public struct SubmissionJournal {
         do { try handle.synchronize(); try handle.close() } catch { try? handle.close(); throw error }
     }
 
-    public func load() throws -> ModeSubmission? { try withLock { try loadUnlocked() } }
+    public func loadPending() throws -> PendingSubmission? { try withLock { try loadUnlocked() } }
+    public func load() throws -> ModeSubmission? {
+        try withLock {
+            guard let pending = try loadUnlocked() else { return nil }
+            guard case .legacyMode(let mode) = pending else { throw ValidationError("记录已使用统一提交格式，请使用当前版本处理") }
+            return mode
+        }
+    }
 
     public func save(_ submission: ModeSubmission) throws {
+        try savePending(.legacyMode(submission))
+    }
+    public func saveOperation(_ submission: OperationSubmission) throws { try savePending(.operation(submission)) }
+
+    private func savePending(_ submission: PendingSubmission) throws {
         try submission.validate()
         let encoded = try JSONEncoder().encode(submission)
         guard encoded.count <= 65_536 else { throw ValidationError("提交记录超过可恢复大小，未保存或发送请求") }
         try withLock {
             if let existing = try loadUnlocked() {
-                guard existing == submission else { throw ValidationError("已有模式提交待确认，不能创建新的提交") }
+                guard existing == submission else { throw ValidationError("已有操作提交待确认，不能创建新的提交") }
                 try syncFile(fileURL); try syncDirectory()
                 return
             }
@@ -128,7 +139,16 @@ public struct SubmissionJournal {
     public func clear(key: String) throws {
         try withLock {
             guard let existing = try loadUnlocked() else { return }
+            guard case .legacyMode = existing else { throw ValidationError("统一提交记录须核对完整原请求后清除") }
             guard existing.key == key else { throw ValidationError("提交记录已变化，不能清除另一请求") }
+            try FileManager.default.removeItem(at: fileURL); try syncDirectory()
+        }
+    }
+
+    public func clearPending(_ submission: PendingSubmission) throws {
+        try withLock {
+            guard let existing = try loadUnlocked() else { return }
+            guard existing == submission else { throw ValidationError("提交记录已变化，不能清除另一请求") }
             try FileManager.default.removeItem(at: fileURL); try syncDirectory()
         }
     }
