@@ -112,6 +112,17 @@ class WriterWorkflowTests(unittest.TestCase):
         for invalid in (True, 0, None, 'false'):
             with self.assertRaises(ValueError): provision.validate_control(self.config, dict(self.control, runtime_probes=invalid))
 
+    def test_absent_and_explicit_closed_model_profile_support_both_handoff_directions(self):
+        self.preflight_change={'control':dict(self.control,model_probes=False)}
+        self.assertEqual(self.change_owners('legacy','handoff')['owner'],'handoff')
+        base=dict(self.control);self.control['model_probes']=False;self.preflight_change={'control':base}
+        self.assertEqual(self.change_owners('handoff','legacy')['owner'],'legacy')
+        self.assertEqual(guard.verify(self.root,'owner-one')['owner'],'legacy')
+        self.preflight_change={'verify_recipe_model':True}
+        before=dict(self.owners)
+        with self.assertRaises(ValueError):self.change_owners('legacy','handoff')
+        self.assertEqual(self.owners,before)
+
     def test_runtime_profile_enabled_preflight_cannot_transition_any_node(self):
         self.preflight_change = {'verify_recipe_runtime': True}
         with self.assertRaises(ValueError): self.change_owners('legacy', 'handoff')
