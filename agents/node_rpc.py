@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from .readonly_probe import service_probe
 from .model_inventory import collect as collect_inventory
+from .weight_files import anchor, build_manifest, canonical, hash_busy, hash_weight_file
 
 
 def number(value):
@@ -64,6 +65,30 @@ class ReadOnlyNode:
     def inventory(self):
         self.check_pins()
         return collect_inventory(self.policy, runner=self.runner)
+
+    def weight_asset(self, params):
+        binding = params['binding']
+        if not isinstance(binding, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}', binding): raise ValueError('权重服务绑定无效')
+        value = collect_inventory(self.policy, runner=self.runner, binding=binding)
+        if len(value['assets']) != 1: raise ValueError('节点未提供登记模型来源')
+        asset = next(iter(value['assets'].values()))
+        if canonical(anchor(asset)[2]) != canonical(params['expected']): raise ValueError('模型来源身份已变化')
+        return asset
+
+    def weights(self, method, params):
+        self.check_pins()
+        state = Path.home()/'.local/state/sparkmanager-node'
+        base = {'node_id': self.policy['node_id'], 'online': True, 'observed_at': time.time()}
+        if method == 'weights.busy':
+            if params != {}: raise ValueError('权重读取状态不接受参数')
+            return dict(base, busy=hash_busy(state))
+        required = {'binding', 'expected'} | ({'manifest_sha256', 'file_index'} if method == 'weights.hash_file' else set())
+        if not isinstance(params, dict) or set(params) != required: raise ValueError('权重查询字段无效')
+        asset = self.weight_asset(params)
+        if method == 'weights.manifest': return dict(base, manifest=build_manifest(asset))
+        result = hash_weight_file(asset, params['manifest_sha256'], params['file_index'], state)
+        self.check_pins(); self.weight_asset(params)
+        return dict(base, hash=result)
 
     def status(self):
         self.check_pins()
@@ -128,8 +153,11 @@ class ReadOnlyNode:
 
     def handle(self, request):
         try:
-            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory') or request['params'] != {}:
+            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory', 'weights.manifest', 'weights.hash_file', 'weights.busy') or not isinstance(request['params'], dict):
                 raise ValueError('此固定入口只允许已定义的只读查询')
+            if request['method'].startswith('weights.'):
+                return {'version': 1, 'ok': True, 'result': self.weights(request['method'], request['params'])}
+            if request['params'] != {}: raise ValueError('固定状态查询不接受参数')
             return {'version': 1, 'ok': True, 'result': self.inventory() if request['method'] == 'inventory' else self.status()}
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             return {'version': 1, 'ok': False, 'error': {'code': 'readonly_status_failed', 'message': '只读请求、源码身份或节点状态未通过校验'}}

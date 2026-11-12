@@ -203,7 +203,7 @@ def registered_bindings(policy, targets):
     return {name: sorted(values) for name, values in bindings.items()}
 
 
-def collect(policy, runner=subprocess.run, clock=time.monotonic):
+def collect(policy, runner=subprocess.run, clock=time.monotonic, binding=None):
     result = {'node_id': policy['node_id'], 'online': True, 'observed_at': time.time(), 'supported': policy['kind'] == 'spark', 'complete': True, 'assets': {}}
     if not result['supported']: return result
     manifest = Path(policy['legacy_root']) / 'manifest.json'
@@ -219,6 +219,10 @@ def collect(policy, runner=subprocess.run, clock=time.monotonic):
     if len(targets) > 128 or not all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', name) for name in targets): raise ValueError('模型容器绑定无效')
     deadline = clock() + 8
     bindings = registered_bindings(policy, targets)
+    if binding is not None:
+        selected = [name for name, values in bindings.items() if binding in values]
+        if len(selected) != 1: raise ValueError('服务绑定未登记或存在歧义')
+        targets = {selected[0]: targets[selected[0]]}
     for name, (expected, registration) in targets.items():
         remaining = deadline - clock()
         if remaining <= 0:
