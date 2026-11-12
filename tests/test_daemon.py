@@ -86,13 +86,19 @@ class DaemonTests(unittest.TestCase):
         from test_modes import mode
         self.service.mode_adapter_factory = lambda task_id: Adapter()
         document = self.service.modes.save(mode())
-        hold = self.service.tasks.submit('admin', 'holder', 'apply_mode', {'mode_id': document['id'], 'revision': 1})
-        self.service.tasks.claim(hold['id'], ['entry:managed'])
-        self.service.tasks.transition(hold['id'], 'needs_attention', '保留锁等待核查')
-        for i in range(100):
-            self.service.tasks.submit('admin', 'blocked-' + str(i), 'apply_mode', {'mode_id': document['id'], 'revision': 1})
+        # 先完成占锁场景准备，再让真实后台线程读取队列。
+        paused=threading.Event()
+        def empty_queue(*args, **kwargs): paused.set();return []
+        with patch.object(self.service.tasks, 'list', side_effect=empty_queue):
+            self.assertTrue(paused.wait(2))
+            hold = self.service.tasks.submit('admin', 'holder', 'apply_mode', {'mode_id': document['id'], 'revision': 1})
+            self.service.tasks.claim(hold['id'], ['entry:managed'])
+            self.service.tasks.transition(hold['id'], 'needs_attention', '保留锁等待核查')
+            for i in range(100):
+                self.service.tasks.submit('admin', 'blocked-' + str(i), 'apply_mode', {'mode_id': document['id'], 'revision': 1})
         task = self.call('tasks.submit', {'key': 'independent', 'action': 'inspect', 'payload': {}})['result']
         self.assertEqual(self.wait_task(task['id'])['status'], 'succeeded')
+        self.assertEqual([self.service.tasks.find('admin','blocked-'+str(i))['status'] for i in range(100)],['queued']*100)
 
     def test_each_mode_task_has_fresh_adapter_after_legitimate_reboot(self):
         from test_legacy import Reader, Client, registry
