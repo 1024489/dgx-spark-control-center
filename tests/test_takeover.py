@@ -246,3 +246,12 @@ class TakeoverTests(unittest.TestCase):
                    'expected_owner': 'legacy', 'owner': 'handoff'}
         result = self.runner([sys.executable, '-B', str(program)], input=json.dumps(request), capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr); self.assertEqual(json.loads(result.stdout)['owner'], 'handoff')
+
+    def test_fixed_transition_check_reports_readiness_without_mutating_ownership(self):
+        self.prepare(); before = (self.state / 'writer.json').read_bytes(); program = Path(__file__).resolve().parents[1] / 'scripts/node_setup_remote.py'
+        request = {'action': 'check_writer_transition', 'node_id': 'head', 'generation': 'owner-one', 'component_digest': self.digest,
+                   'expected_owner': 'legacy', 'owner': 'handoff'}
+        result = self.runner([sys.executable, '-B', str(program)], input=json.dumps(request), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        value = json.loads(result.stdout); self.assertEqual(value['ready_for_owner'], 'handoff'); self.assertEqual(value['owner'], 'legacy')
+        self.assertEqual((self.state / 'writer.json').read_bytes(), before)
