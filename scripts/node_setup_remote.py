@@ -398,6 +398,32 @@ def control_caps(home, node_id, generation, digest, run):
     return caps
 
 
+def active_legacy_writers(entry):
+    """包装入口已经替换且写锁仍持有时，核对替换前已经启动的旧CLI。"""
+    arguments = []
+    if Path('/proc').is_dir():
+        for path in Path('/proc').glob('[0-9]*/cmdline'):
+            try:
+                if int(path.parent.name) == os.getpid() or path.parent.stat().st_uid != os.geteuid(): continue
+                arguments.append([value.decode(errors='replace') for value in path.read_bytes().split(b'\0') if value])
+            except FileNotFoundError: continue
+            except OSError as exc: raise ValueError('无法确认同账号旧进程状态') from exc
+    else:
+        result = subprocess.run(['ps', '-axo', 'pid=,uid=,command='], capture_output=True, text=True, timeout=5)
+        if result.returncode: raise ValueError('无法核对旧固定入口进程')
+        for line in result.stdout.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit(): continue
+            if int(fields[0]) == os.getpid() or int(fields[1]) != os.geteuid() or str(entry) not in fields[2]: continue
+            try: arguments.append(shlex.split(fields[2]))
+            except ValueError as exc: raise ValueError('无法确认旧固定入口进程参数') from exc
+    for argv in arguments:
+        if str(entry) not in argv: continue
+        index = argv.index(str(entry))
+        if index + 1 >= len(argv) or argv[index + 1] not in ('status', 'state', 'power-check'): return True
+    return False
+
+
 def prepare_writer(home, node_id, generation, component_digest, run=subprocess.run):
     """调用方须暂停旧入口提交并持有Mac切换锁；此处保持控制关闭及legacy归属。"""
     home = Path(home).resolve(); state = home / '.local/state/sparkmanager-control'
@@ -435,6 +461,7 @@ def prepare_writer(home, node_id, generation, component_digest, run=subprocess.r
         write_private(record_path, json.dumps(record, ensure_ascii=False, sort_keys=True))
         try:
             write_writer_snapshot(paths, after, record['modes'])
+            if active_legacy_writers(paths['entry']): raise ValueError('替换前启动的旧写进程仍活动，拒绝完成保护准备')
             verified = control_caps(home, node_id, generation, component_digest, run)
             if verified.get('writer') != {'prepared': True, 'owner': 'legacy', 'generation': generation}: raise ValueError('保护准备后控制权未保持旧入口')
             record['phase'] = 'prepared'; write_private(record_path, json.dumps(record, ensure_ascii=False, sort_keys=True))
