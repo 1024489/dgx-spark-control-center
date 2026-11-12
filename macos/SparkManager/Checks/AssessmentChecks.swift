@@ -68,6 +68,11 @@ func checkAssessmentContracts() throws {
     let resultDocument: [String: Any] = ["version": 1, "recipe_id": recipe.id, "revision": recipe.revision, "plan_sha256": digest, "recipe_sha256": digest, "baseline_task_id": "baseline-one", "baseline_sha256": digest, "checked_at": 100, "expires_at": 700, "runtimes": ["head": runtime], "report": report, "deployable": false, "deployment_verified": false]
     let confirmation: [String: Any] = ["sha256": runtimeHash, "checked_at": 100]
     let checkpointDocument: [String: Any] = ["assessment-plan": planDocument, "assessment-result": resultDocument, "assessment-confirmed:head": confirmation]
+    let underscoreJSON = String(decoding: try JSONSerialization.data(withJSONObject: checkpointDocument), as: UTF8.self).replacingOccurrences(of: "head", with: "head_node")
+    let underscoreDocument = try JSONSerialization.jsonObject(with: Data(underscoreJSON.utf8)) as! [String: Any]
+    let underscoreResult: RecipeAssessmentTaskResult = try decode(underscoreDocument, as: RecipeAssessmentTaskResult.self)
+    let underscoreValidated = try underscoreResult.validatedResult(for: task)
+    expect(underscoreValidated?.runtimes["head_node"] != nil, "含下划线的节点确认键不被蛇形字段转换改名")
     let result: RecipeAssessmentTaskResult = try decode(checkpointDocument, as: RecipeAssessmentTaskResult.self)
     let validated = try result.validatedResult(for: task)
     expect(validated?.report.outcome == "requires_validation" && validated?.isExpired(now: Date(timeIntervalSince1970: 701)) == true, "平台结果按原任务核对并保留证据过期状态")
