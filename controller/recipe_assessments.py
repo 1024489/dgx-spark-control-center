@@ -96,7 +96,15 @@ class AssessmentStore(FileCheckStore):
             recipe=self._validate_plan(db,json.loads(task['payload']),plan)
             if any(result[key] != plan[key] for key in ('plan_sha256','recipe_id','revision','recipe_sha256','baseline_task_id','baseline_sha256')) or result['deployable'] is not False or result['deployment_verified'] is not False or canonical(result['report']) != canonical(assess_platform(recipe,result['runtimes'])):
                 raise ValueError('平台结果与原配方、证据或验证边界不符')
-            if any(type(result[key]) not in (int,float) or not math.isfinite(result[key]) for key in ('checked_at','expires_at')) or result['expires_at']-result['checked_at'] != 600:
+            confirmations=[]; now=time.time()
+            for node in plan['file_plan']['nodes']:
+                row=db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(task_id,'assessment-confirmed:'+node)).fetchone()
+                if row is None: raise ValueError('平台证据缺少节点最终确认')
+                confirmation=json.loads(row['payload']); checked=confirmation.get('checked_at')
+                if confirmation.get('sha256') != sha(result['runtimes'][node]) or type(checked) not in (int,float) or not math.isfinite(checked) or not 0 <= now-checked <= 600:
+                    raise ValueError('节点平台证据已过期或与最终确认不符')
+                confirmations.append(checked)
+            if any(type(result[key]) not in (int,float) or not math.isfinite(result[key]) for key in ('checked_at','expires_at')) or result['checked_at'] != min(confirmations) or result['expires_at']-result['checked_at'] != 600 or now>result['expires_at']:
                 raise ValueError('平台证据有效时间无效')
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'assessment-result',canonical(result)))
             db.execute("UPDATE tasks SET status='succeeded' WHERE id=?",(task_id,)); db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
@@ -170,14 +178,17 @@ class RecipeAssessments:
             if self.store.cancel_requested(task_id): self.stop(task_id,'读取后取消'); return
             self.store.transition(task_id,'verifying','重新核对文件基线及每个节点的平台证据')
             if self.preview(plan['recipe_id'],plan['revision'],plan['baseline_task_id'])['plan_sha256'] != plan['plan_sha256']: raise ValueError('检查期间配方来源或权重文件身份发生变化')
+            confirmed=[]
             for node,spec in file_plan['nodes'].items():
                 if self.store.cancel_requested(task_id): self.stop(task_id,'核对阶段取消'); return
+                started=time.time()
                 fresh=self.files.fleet.model_runtime(node,spec['binding'],spec['expected'],transport_pin=spec['transport_pin'])
                 if canonical(fresh) != canonical(runtimes[node]): raise ValueError('读取期间节点启动身份、镜像或包文件证据发生变化')
-                self.store.checkpoint(task_id,'assessment-confirmed:'+node,{'sha256':sha(fresh),'checked_at':time.time()})
+                confirmed.append(started)
+                self.store.checkpoint(task_id,'assessment-confirmed:'+node,{'sha256':sha(fresh),'checked_at':started})
             if self.preview(plan['recipe_id'],plan['revision'],plan['baseline_task_id'])['plan_sha256'] != plan['plan_sha256']: raise ValueError('最终节点核对期间权重来源发生变化')
-            now=time.time(); result={key:plan[key] for key in ('plan_sha256','recipe_id','revision','recipe_sha256','baseline_task_id','baseline_sha256')}
-            result.update(version=1,checked_at=now,expires_at=now+600,runtimes=runtimes,report=assess_platform(recipe,runtimes),deployable=False,deployment_verified=False)
+            oldest=min(confirmed); result={key:plan[key] for key in ('plan_sha256','recipe_id','revision','recipe_sha256','baseline_task_id','baseline_sha256')}
+            result.update(version=1,checked_at=oldest,expires_at=oldest+600,runtimes=runtimes,report=assess_platform(recipe,runtimes),deployable=False,deployment_verified=False)
             if not self.store.complete_assessment(task_id,result): self.stop(task_id,'完成前取消')
         except (ValueError,OSError,KeyError,TypeError) as error:
             self.stop(task_id,str(error) if isinstance(error,ValueError) else '平台检查未完成，没有发布验证结论')
