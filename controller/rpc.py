@@ -44,7 +44,9 @@ class RPCService:
              'tasks.list', 'tasks.get', 'tasks.events', 'tasks.result'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.cancel'}
 
-    def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter=None):
+    def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
+        if mode_adapter_factory is not None and not callable(mode_adapter_factory):
+            raise ValueError('模式执行器必须使用按任务创建适配器的工厂')
         root = Path(root)
         self.tasks = TaskStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
@@ -53,7 +55,7 @@ class RPCService:
         self.snapshot = snapshot or self.registered_snapshot
         self.inspector = inspector or inspect_local
         self.read_only = read_only
-        self.mode_adapter = mode_adapter
+        self.mode_adapter_factory = mode_adapter_factory
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
@@ -66,7 +68,7 @@ class RPCService:
 
     @property
     def execute_modes(self):
-        return self.mode_adapter is not None and not self.read_only
+        return callable(self.mode_adapter_factory) and not self.read_only
 
     def handle(self, request, principal):
         request_id = request.get('id') if isinstance(request, dict) else None

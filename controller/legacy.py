@@ -14,6 +14,7 @@ def count(value):
 
 
 class LegacyModeAdapter:
+    """每个任务创建一个实例；同一任务的补偿继续使用其原始入口基线。"""
     def __init__(self, registry, reader, client, roles, *, sleep=time.sleep, clock=time.monotonic,
                  poll_interval=5, drain_timeout=3600, load_timeout=1500, cancelled=lambda: False, report=lambda message: None):
         validate_registry({key: value for key, value in registry.items() if key != 'revision'})
@@ -65,8 +66,9 @@ class LegacyModeAdapter:
                 raise ValueError('排空或执行期间节点发生重启：' + node)
         return catalog
 
-    def _call(self, node, operation, target=''):
-        value = self.client.call(node, operation, target)
+    def _call(self, node, operation, target='', guarded=False):
+        preconditions = {'expected_boot': self.origin[node]['boot_id'], 'require_blocked': True} if guarded else {}
+        value = self.client.call(node, operation, target, **preconditions)
         valid = isinstance(value, dict) and (value.get('passed') is True if operation.startswith('probe-') else value.get('ok') is True)
         if operation == 'route': valid = valid and value.get('verified') is True and value.get('mode') == target
         if not valid: raise ValueError('固定操作结果未通过校验：' + node + '/' + operation)
@@ -111,6 +113,26 @@ class LegacyModeAdapter:
 
     def drain_for_recovery(self, plan): self._drain(plan, cancellable=False)
 
+    def _assert_closed(self, current):
+        entries = current['entries']; head, worker, guard = (self.roles[key] for key in ('head', 'worker', 'business'))
+        if any(value != 'blocked' for value in entries[head]['gates'].values()) or entries[worker]['blocked'] is not True or entries[guard]['blocked'] is not True:
+            raise ValueError('模型、视频或业务入口保护未持续生效')
+
+    def _queues_idle(self, current):
+        self._assert_closed(current); total = 0
+        for role, bindings in (('head', ('qwen', 'deepseek')), ('worker', ('qwen', 'embedding', 'video'))):
+            for binding in bindings:
+                reading = current['observed'][self.roles[role]].get('services', {}).get(binding, {})
+                if reading.get('state') == 'stopped': continue
+                if reading.get('state') != 'running' or reading.get('ready') is not True:
+                    raise ValueError('已有引擎正在加载或状态未知，拒绝卸载')
+                fields = ('running', 'waiting') if binding == 'video' else ('num_requests_running', 'num_requests_waiting')
+                total += sum(count(reading.get(key)) for key in fields)
+        return total == 0
+
+    def _before_write(self):
+        if not self._queues_idle(self._state()): raise ValueError('排空后又出现活动请求，停止执行新步骤')
+
     def _drain(self, plan, cancellable):
         for step in plan['steps']: self._spec(step)
         if self.origin is None:
@@ -132,67 +154,73 @@ class LegacyModeAdapter:
         self._wait(workflows_idle, self.drain_timeout, stable=2, cancellable=cancellable)
         self._call(self.roles['head'], 'block', 'all')
         self.report('业务工作流已结束，等待引擎与视频队列连续为空')
-        def engines_idle():
-            current = self._state(); total = 0
-            for role, bindings in (('head', ('qwen', 'deepseek')), ('worker', ('qwen', 'embedding', 'video'))):
-                for binding in bindings:
-                    reading = current['observed'][self.roles[role]].get('services', {}).get(binding, {})
-                    if reading.get('state') == 'stopped': continue
-                    if reading.get('state') != 'running' or reading.get('ready') is not True:
-                        raise ValueError('已有引擎正在加载或状态未知，拒绝卸载')
-                    fields = ('running', 'waiting') if binding == 'video' else ('num_requests_running', 'num_requests_waiting')
-                    total += sum(count(reading.get(key)) for key in fields)
-            return total == 0
-        self._wait(engines_idle, self.drain_timeout, stable=3, cancellable=cancellable)
+        self._wait(lambda: self._queues_idle(self._state()), self.drain_timeout, stable=3, cancellable=cancellable)
         self.drained = True
 
     def apply(self, step):
         spec = self._spec(step)
         if not self.drained: raise ValueError('入口和队列尚未排空')
+        self._before_write()
         action = step['action']; service_id = step['service']; driver = spec['driver']
         self.report(('启动' if action == 'start' else '停止') + '服务：' + service_id)
         if driver == 'legacy_route':
-            self._call(spec['node'], 'route', 'production' if action == 'start' else 'head')
-        elif driver == 'legacy_video': self._call(spec['node'], action, 'video')
+            self._call(spec['node'], 'route', 'production' if action == 'start' else 'head', guarded=True)
+        elif driver == 'legacy_video': self._call(spec['node'], action, 'video', guarded=True)
         else:
             members = {node: self._binding(node, binding) for node, binding in spec['members'].items()}
             if action == 'start' and len(members) > 1:
                 with ThreadPoolExecutor(max_workers=len(members)) as pool:
-                    pending = [pool.submit(self._call, node, action, binding) for node, binding in members.items()]
+                    pending = [pool.submit(self._call, node, action, binding, guarded=True) for node, binding in members.items()]
                     errors = []
                     for future in pending:
                         try: future.result()
                         except Exception as exc: errors.append(exc)
                 if errors: raise RuntimeError('协同启动未全部确认，按实际状态核查') from errors[0]
             else:
-                for node in [spec['node']] + sorted(set(members) - {spec['node']}): self._call(node, action, members[node])
+                for node in [spec['node']] + sorted(set(members) - {spec['node']}):
+                    self._before_write()
+                    self._call(node, action, members[node], guarded=True)
         expected = 'running' if action == 'start' else 'stopped'
         self._wait(lambda: self._state()['services'][service_id]['state'] == expected, self.load_timeout)
         if action == 'start' and driver == 'legacy_engine':
             for node, binding in spec['members'].items():
                 if binding.startswith('container.'): continue
-                self._call(node, 'probe', binding)
+                self._call(node, 'probe', binding, guarded=True)
 
     def verify(self, desired):
         current = self._state()
+        if self.drained: self._assert_closed(current)
         return all(key in current['services'] and current['services'][key]['state'] == state for key, state in desired.items())
 
-    def _set_flags(self, entries, business=True):
+    def _set_flags(self, entries):
         self._validate_entries(entries)
         current = self._state()
         if any(current['entries'][node]['boot_id'] != value['boot_id'] for node, value in entries.items()):
             raise ValueError('原入口启动身份变化，拒绝自动恢复')
-        head, worker, guard = (self.roles[key] for key in ('head', 'worker', 'business'))
+        head, worker = (self.roles[key] for key in ('head', 'worker'))
         for engine, state in entries[head]['gates'].items(): self._call(head, 'open' if state == 'open' else 'block', engine)
         self._call(worker, 'block' if entries[worker]['blocked'] else 'open', 'all')
-        if business: self._call(guard, 'block' if entries[guard]['blocked'] else 'open')
 
     def _verify_flags(self, expected):
         if self._state()['entries'] != expected: raise ValueError('入口恢复后的实际状态未通过')
         self.drained = False
 
     def restore_entries(self, entries):
+        if self.origin is None: self.origin = copy.deepcopy(entries)
+        self._state()
+        self._call(self.roles['business'], 'block')
         self._set_flags(entries)
+        self._finish_entries(entries)
+
+    def _finish_entries(self, entries):
+        head, guard = self.roles['head'], self.roles['business']
+        if not entries[guard]['blocked']:
+            current = self._state()
+            active = [engine for engine, flag in entries[head]['gates'].items()
+                      if flag == 'open' and current['observed'][head]['services'].get(engine, {}).get('ready') is True]
+            if not active: raise ValueError('没有可验证的问答入口，保留业务暂停')
+            for engine in active: self._call(guard, 'probe-' + engine, guarded=True)
+        self._call(guard, 'block' if entries[guard]['blocked'] else 'open')
         self._verify_flags(entries)
 
     def open_entries(self, desired):
@@ -209,10 +237,6 @@ class LegacyModeAdapter:
         active = [engine for engine, flag in entries[head]['gates'].items()
                   if flag == 'open' and current['observed'][head]['services'].get(engine, {}).get('ready') is True]
         if explicit_llm: entries[guard]['blocked'] = not active
-        self._set_flags(entries, business=False)
-        # 提供商测试走现有固定入口；不恢复已归档的Dify应用。
-        if not entries[guard]['blocked']:
-            if not active: raise ValueError('没有可验证的问答入口，保留业务暂停')
-            for engine in active: self._call(guard, 'probe-' + engine)
-        self._call(guard, 'block' if entries[guard]['blocked'] else 'open')
-        self._verify_flags(entries)
+        self._set_flags(entries)
+        # 成功和恢复均先验证将开放的提供商；不恢复已归档的Dify应用。
+        self._finish_entries(entries)

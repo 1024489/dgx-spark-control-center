@@ -136,7 +136,8 @@ class ControllerServer:
                     if task['action'] == 'inspect':
                         self.inspect(task['id'])
                     elif task['action'] == 'apply_mode' and self.service.execute_modes:
-                        ModeExecutor(self.service.tasks, self.service.modes, self.service.mode_adapter).run(task['id'])
+                        adapter = self.service.mode_adapter_factory(task['id'])
+                        ModeExecutor(self.service.tasks, self.service.modes, adapter).run(task['id'])
                     else:
                         self.service.tasks.fail_if_queued(task['id'], '该任务能力未接管，未执行')
                 except ValueError:

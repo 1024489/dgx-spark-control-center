@@ -83,7 +83,7 @@ class DaemonTests(unittest.TestCase):
     def test_independent_task_is_not_starved_by_one_hundred_blocked_modes(self):
         from test_executor import Adapter
         from test_modes import mode
-        self.service.mode_adapter = Adapter()
+        self.service.mode_adapter_factory = lambda task_id: Adapter()
         document = self.service.modes.save(mode())
         hold = self.service.tasks.submit('admin', 'holder', 'apply_mode', {'mode_id': document['id'], 'revision': 1})
         self.service.tasks.claim(hold['id'], ['entry:managed'])
