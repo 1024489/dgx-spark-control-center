@@ -37,12 +37,15 @@ class ConfiguredModeFactory:
         except (OSError, ValueError): return False
 
     def __call__(self, task_id):
-        client = self.current_client(task_id); task = self.service.tasks.get(task_id)
-        if task['action'] != 'apply_mode' or task['status'] != 'queued' or task['payload'].get('control_generation') != self.generation:
-            raise ValueError('任务类型、阶段或提交时控制权版本不匹配')
-        registry = self.service.registry.get()
-        if registry is None: raise ValueError('服务目录尚未登记')
-        self.check_nodes(client)
+        try:
+            client = self.current_client(task_id); task = self.service.tasks.get(task_id)
+            if task['action'] != 'apply_mode' or task['status'] != 'queued' or task['payload'].get('control_generation') != self.generation:
+                raise ValueError('任务类型、阶段或提交时控制权版本不匹配')
+            registry = self.service.registry.get()
+            if registry is None: raise ValueError('服务目录尚未登记')
+            self.check_nodes(client)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError('执行前配置或能力连接检查未完成，未发送节点动作') from exc
         return LegacyModeAdapter(registry, self.service.fleet, client, self.control['roles'],
             cancelled=lambda: self.service.tasks.cancel_requested(task_id), report=lambda message: self.service.tasks.progress(task_id, message))
 

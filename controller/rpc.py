@@ -163,17 +163,23 @@ class RPCService:
             if action == 'inspect':
                 fields(p['payload'])
             elif action == 'apply_mode':
-                if not self.execute_modes:
-                    raise NotImplementedError()
                 fields(p['payload'], ('mode_id', 'revision'), ('control_generation',))
                 text(p['payload']['mode_id'], '模式 ID'); positive(p['payload']['revision'], '修订')
+                if 'control_generation' in p['payload']: text(p['payload']['control_generation'], '控制权版本', 128)
+            else:
+                raise ValueError('不支持的任务类型')
+            key = text(p['key'], '幂等键')
+            prior = self.tasks.find(principal.identity, key)
+            if prior is not None:
+                if prior['action'] != action or prior['payload'] != p['payload']: raise ValueError('幂等键已被不同请求使用')
+                return prior
+            if action == 'apply_mode':
+                if not self.execute_modes: raise NotImplementedError()
                 if self.control_generation is not None:
                     if p['payload'].get('control_generation') != self.control_generation: raise ValueError('提交时控制权版本已变化，请重新检查并确认')
                     document = self.modes.get(p['payload']['mode_id'], p['payload']['revision'])
                     plan_mode(document, self.snapshot())
-            else:
-                raise ValueError('不支持的任务类型')
-            return self.tasks.submit(principal.identity, text(p['key'], '幂等键'), action, p['payload'])
+            return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.find':
             fields(p, ('key',))
             return {'task': self.tasks.find(principal.identity, text(p['key'], '幂等键'))}
