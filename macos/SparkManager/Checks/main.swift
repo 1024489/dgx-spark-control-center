@@ -85,3 +85,46 @@ if CommandLine.arguments.contains("--live") {
     }
     dispatchMain()
 }
+
+
+if CommandLine.arguments.contains("--rpc-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count >= 2 else { fatalError("请指定连接 JSON 路径") }
+    let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
+    guard let node = config.nodes.first(where: { $0.id == config.controllerNodeId }) else { fatalError("未选择协调节点") }
+    let client = ManagementClient(node: node)
+    Task {
+        do {
+            let caps: ControllerCapabilities = try await client.call("system.capabilities")
+            expect(caps.authorModes && !caps.executeModes, "真实服务配置能力和生产执行隔离")
+            var created: [ModeRevision] = []
+            for i in 1...4 {
+                let document: [String: RPCValue] = ["name": .string("接入验收·临时模板" + String(i)), "description": .string("仅验证配置接口，未应用"), "scope": .array([.string(node.id)]), "desired": .object(["verification.placeholder": .string("stopped")])]
+                let item: ModeRevision = try await client.call("modes.save", ["document": .object(document)])
+                created.append(item)
+            }
+            let first = created[0]
+            let clone: ModeRevision = try await client.call("modes.clone", ["mode_id": .string(first.id), "revision": .int(1), "name": .string("接入验收·副本")])
+            created.append(clone)
+            expect(Set(created.map(\.id)).count == 5, "真实服务不限制三种模式且支持复制")
+            for item in created { let _: RPCValue = try await client.call("modes.archive", ["mode_id": .string(item.id)]) }
+            let task: ManagedTask = try await client.call("tasks.submit", ["key": .string(UUID().uuidString), "action": .string("inspect"), "payload": .object([:])])
+            var finished = task
+            for _ in 0..<60 {
+                finished = try await client.call("tasks.get", ["task_id": .string(task.id)])
+                if ["succeeded", "failed", "needs_attention"].contains(finished.status) { break }
+                try await Task.sleep(nanoseconds: 200_000_000)
+            }
+            expect(finished.status == "succeeded", "原生客户端提交的服务器后台任务完成")
+            let events: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
+            expect(events.count >= 5 && events.last?.status == "succeeded", "服务器持久阶段记录完整")
+            let receipt = try JSONSerialization.data(withJSONObject: ["task_id": task.id, "mode_ids": created.map(\.id), "server_version": caps.serverVersion], options: [.prettyPrinted, .sortedKeys])
+            let output = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SparkManager/rpc-verification.local.json")
+            try receipt.write(to: output, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
+            print("真实管理服务验证通过：四种配置、复制归档、独立诊断任务、持久事件；任务 " + task.id)
+            exit(0)
+        } catch { print("真实管理服务验证未通过：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}

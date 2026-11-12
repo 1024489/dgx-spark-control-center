@@ -1,10 +1,11 @@
 # Spark 管理中心
 
-按已审阅的完整计划开发 DGX Spark 原生 Mac 管理应用。当前为开发版本，完整控制服务尚未部署，正式功能验收以实施记录为准。
+按已审阅的完整计划开发 DGX Spark 原生 Mac 管理应用。当前为 0.2.0 开发版本，独立管理服务已部署并支持模式模板和只读诊断；生产模型控制尚未接管，正式验收以实施记录为准。
 
 - [完整计划](设计方案/DGX%20Spark%20管理应用完整实施计划.md)
 - [实施进度](docs/实施进度.md)
 - [当前基线](docs/现状基线-20261112.md)
+- [真实管理服务接入](docs/管理服务接入与验收-20261112.md)
 
 ## 本地构建与检查
 
@@ -23,3 +24,10 @@ swift run --package-path macos/SparkManager --build-system native SparkCoreCheck
 ```
 
 应用和设备配置、运行数据、密钥、权重及生成媒体不应提交到版本库。
+
+
+显式验证已安装的协调服务及只读诊断（会创建并归档临时模板）：
+
+```sh
+swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --rpc-live /path/to/connections.local.json
+```
