@@ -41,6 +41,9 @@ func knownHostsChecks() throws {
     expect(absent.keys.isEmpty, "未找到记录保留未配置状态")
     let after = try Data(contentsOf: hostfile)
     expect(after == data, "指纹查询未写入或删除主机信任记录")
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: hostfile.path)
+    rejects("指纹库不可读取不能伪装成未保存记录") { _ = try KnownHostInspector.inspect(config.hostKeyLookup(for: node)) }
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: hostfile.path)
     let aliasConfig = home.appendingPathComponent(".ssh/alias")
     try Data(("Host fixture\n HostKeyAlias fixture.example\n UserKnownHostsFile \"" + hostfile.path + "\"\n GlobalKnownHostsFile none\n KnownHostsCommand /never/executed\n").utf8).write(to: aliasConfig)
     let aliasReader = try SSHConfiguration.read(aliasConfig, home: home)
