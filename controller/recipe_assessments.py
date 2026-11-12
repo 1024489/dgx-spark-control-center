@@ -148,11 +148,23 @@ class RecipeAssessments:
 
     def preview(self,recipe_id,revision,baseline_task_id):
         recipe=self.files.recipes.get_recipe(recipe_id,revision)
-        file_plan=self.files.preview(recipe_id,revision,baseline_task_id)
-        baseline=self.files.store.baseline(baseline_task_id); validate_basis(baseline,file_plan)
+        baseline=self.files.store.baseline(baseline_task_id)
+        file_plan=self.files.store.checkpoints(baseline_task_id)['weight-plan']
+        file_plan.update(recipe_id=recipe_id,revision=revision,mode='compare',baseline_task_id=baseline_task_id)
+        for node,spec in file_plan['nodes'].items(): spec['transport_pin']=self.files.fleet.weight_identity(node)
+        file_plan['plan_sha256']=sha({key:value for key,value in file_plan.items() if key!='plan_sha256'})
+        validate_basis(baseline,file_plan)
+        if self.files.registry.get()['revision'] != recipe['source']['registry_revision'] or any(file_plan[key] != recipe[key] for key in ('source_id','source_revision','service_id')) or file_plan['source_fingerprint'] != recipe['source']['fingerprint']:
+            raise ValueError('配方与完整基线的来源或登记目录修订不符')
         plan={'version':1,'rules_version':RULES_VERSION,'recipe_id':recipe_id,'revision':revision,'recipe_sha256':sha(recipe),
               'baseline_task_id':baseline_task_id,'baseline_sha256':sha(baseline),'file_plan':file_plan}
         return dict(plan,plan_sha256=sha(plan))
+
+    def check_current(self,plan):
+        recipe=self.files.recipes.get_recipe(plan['recipe_id'],plan['revision'])
+        fresh=self.files.preview(plan['recipe_id'],plan['revision'],plan['baseline_task_id'])
+        if sha(recipe) != plan['recipe_sha256'] or fresh['plan_sha256'] != plan['file_plan']['plan_sha256']:
+            raise ValueError('配方检查期间来源、完整文件身份或连接发生变化')
 
     def stop(self,task_id,message):
         cancelled=self.store.cancel_requested(task_id)
@@ -166,7 +178,7 @@ class RecipeAssessments:
         except ValueError: return
         try:
             if self.store.cancel_requested(task_id): self.stop(task_id,'执行前取消'); return
-            if self.preview(plan['recipe_id'],plan['revision'],plan['baseline_task_id'])['plan_sha256'] != plan['plan_sha256']: raise ValueError('执行前配方、来源或完整基线发生变化')
+            self.check_current(plan)
             recipe=self.files.recipes.get_recipe(plan['recipe_id'],plan['revision']); runtimes={}
             self.store.transition(task_id,'running','读取各参与节点固定镜像、包文件及主机平台声明')
             for node,spec in file_plan['nodes'].items():
@@ -177,7 +189,7 @@ class RecipeAssessments:
                 self.store.checkpoint(task_id,'assessment-runtime:'+node,value)
             if self.store.cancel_requested(task_id): self.stop(task_id,'读取后取消'); return
             self.store.transition(task_id,'verifying','重新核对文件基线及每个节点的平台证据')
-            if self.preview(plan['recipe_id'],plan['revision'],plan['baseline_task_id'])['plan_sha256'] != plan['plan_sha256']: raise ValueError('检查期间配方来源或权重文件身份发生变化')
+            self.check_current(plan)
             confirmed=[]
             for node,spec in file_plan['nodes'].items():
                 if self.store.cancel_requested(task_id): self.stop(task_id,'核对阶段取消'); return
@@ -186,7 +198,7 @@ class RecipeAssessments:
                 if canonical(fresh) != canonical(runtimes[node]): raise ValueError('读取期间节点启动身份、镜像或包文件证据发生变化')
                 confirmed.append(started)
                 self.store.checkpoint(task_id,'assessment-confirmed:'+node,{'sha256':sha(fresh),'checked_at':started})
-            if self.preview(plan['recipe_id'],plan['revision'],plan['baseline_task_id'])['plan_sha256'] != plan['plan_sha256']: raise ValueError('最终节点核对期间权重来源发生变化')
+            self.check_current(plan)
             oldest=min(confirmed); result={key:plan[key] for key in ('plan_sha256','recipe_id','revision','recipe_sha256','baseline_task_id','baseline_sha256')}
             result.update(version=1,checked_at=oldest,expires_at=oldest+600,runtimes=runtimes,report=assess_platform(recipe,runtimes),deployable=False,deployment_verified=False)
             if not self.store.complete_assessment(task_id,result): self.stop(task_id,'完成前取消')
