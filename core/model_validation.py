@@ -42,6 +42,7 @@ def model_validation_profile(recipe):
 def model_validation_budget(profile, memory):
     if not isinstance(profile, dict) or not isinstance(memory, dict): raise ValueError('模型验证配置或资源观察无效')
     node, target = profile.get('node_id'), profile.get('target_parameters')
+    if not identifier(node) or not isinstance(target, dict): raise ValueError('模型验证节点或原目标无效')
     expected = model_validation_profile({'protected': False, 'parameters': {node: target}})
     if canonical(expected) != canonical(profile): raise ValueError('模型验证配置包含未知字段或与原目标不符')
     total, available = memory.get('total'), memory.get('available')
