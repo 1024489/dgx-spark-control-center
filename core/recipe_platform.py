@@ -4,8 +4,9 @@ import re
 from .database import canonical
 from .model_sources import absolute_path, digest
 
-RULES_VERSION = 1
+RULES_VERSION = 2
 CUDA_REFERENCE = 'https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html'
+IMAGE_REFERENCE = 'https://github.com/moby/moby/blob/master/daemon/containerd/image_inspect.go'
 
 
 def fields(value, required, optional=()):
@@ -86,13 +87,16 @@ def assess_platform(recipe, runtimes):
     if len(members)>1:
         signatures=[]
         for value in runtimes.values():
-            signatures.append((value['image']['id'],value['model']['config_sha256'],
+            signatures.append((value['model']['config_sha256'],
                                *(value['components'][key].get('version') for key in ('vllm','torch','transformers')),
                                value['components']['torch'].get('cuda'),
                                *(value['components'][key].get('sha256') for key in ('vllm','torch','transformers'))))
         disagreement=any(len({signature[index] for signature in signatures if signature[index] is not None})>1 for index in range(len(signatures[0])))
-        status='blocked' if disagreement else 'unknown' if any(None in signature for signature in signatures) else 'passed'
-        add('distributed_environment',None,status,'多节点环境声明','参与节点需要相同固定镜像、模型配置和包文件声明；一致仍不证明多机通信与推理通过。')
+        local_ids_differ=len({value['image']['id'] for value in runtimes.values()})>1
+        status='blocked' if disagreement else 'unknown' if local_ids_differ or any(None in signature for signature in signatures) else 'passed'
+        detail='模型配置和包文件声明需一致；一致仍不证明多机通信与推理通过。'
+        if local_ids_differ: detail+='Docker本地镜像ID不同，需核对平台镜像身份；不能仅据此认定内容不同。'
+        add('distributed_environment',None,status,'多节点环境声明',detail)
     add('isolated_validation',None,'unknown','指定配方的隔离验证','尚未完成入口实际加载包、量化与算子、资源预算、最小推理及失败恢复验证。')
     return {'rules_version':RULES_VERSION,'outcome':'blocked' if any(check['status']=='blocked' for check in checks) else 'requires_validation',
-            'deployable':False,'deployment_verified':False,'checks':checks,'references':[CUDA_REFERENCE]}
+            'deployable':False,'deployment_verified':False,'checks':checks,'references':[CUDA_REFERENCE,IMAGE_REFERENCE]}
