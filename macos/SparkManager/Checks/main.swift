@@ -215,6 +215,12 @@ var invalidConfiguration = configurationPayload; invalidConfiguration["path"] = 
 rejects("统一记录不接受任意路径字段") { _ = try OperationSubmission(action: .recipeSave, payload: invalidConfiguration, identity: "uid:501", controller: node()) }
 let authenticatedMode = try OperationSubmission(mode: confirmed, identity: "uid:501")
 expect(authenticatedMode.action == .applyMode && authenticatedMode.payload == confirmed.payload, "模式执行复用统一身份及提交记录")
+let recipeCapsData = Data(#"{"version":1,"id":"r","ok":true,"result":{"protocol_version":1,"server_version":"0.9.0","identity":"uid:501","role":"admin","author_modes":true,"execute_modes":false,"inspect":true,"author_recipes":true,"model_recipes":true,"deploy_models":false}}"#.utf8)
+let recipeCaps: ControllerCapabilities = try RPCCodec.decode(recipeCapsData, requestID: "r")
+expect(operation.permitsSubmit(recipeCaps) && operation.permitsWithdrawal(recipeCaps), "管理员可提交和撤销配置，模型控制关闭不妨碍配置管理")
+expect(!authenticatedMode.permitsSubmit(recipeCaps) && !operation.permitsSubmit(caps), "执行权限与配方编辑权限分别核对，未知能力不能默认开放")
+let differentIdentityCaps: ControllerCapabilities = try RPCCodec.decode(Data(String(decoding: recipeCapsData, as: UTF8.self).replacingOccurrences(of: "uid:501", with: "uid:502").utf8), requestID: "r")
+expect(!operation.permitsSubmit(differentIdentityCaps) && !operation.permitsWithdrawal(differentIdentityCaps), "身份变化时原提交的重发及撤销均拒绝")
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
