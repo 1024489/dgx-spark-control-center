@@ -104,6 +104,9 @@ try FileManager.default.createDirectory(at: journalDirectory, withIntermediateDi
 defer { try? FileManager.default.removeItem(at: journalDirectory) }
 let journal = SubmissionJournal(directory: journalDirectory)
 let emptyJournal = try journal.load(); expect(emptyJournal == nil, "没有本地提交记录时保持空状态")
+var oversizedController = node(); oversizedController.diskPath = "/" + String(repeating: "x", count: 70_000)
+let oversizedSubmission = try ModeSubmission(mode: boundMode, plan: boundPlan, controller: oversizedController, receivedAt: Date(), now: Date())
+rejects("超出可恢复大小的记录必须在保存前拒绝") { try journal.save(oversizedSubmission) }
 try journal.save(confirmed); try journal.save(confirmed)
 let recoveredSubmission = try journal.load(); expect(recoveredSubmission?.key == confirmed.key, "原子落盘后可恢复原请求")
 let anotherSubmission = try ModeSubmission(mode: boundMode, plan: boundPlan, controller: node(), receivedAt: Date(timeIntervalSince1970: 100), now: Date(timeIntervalSince1970: 102))
