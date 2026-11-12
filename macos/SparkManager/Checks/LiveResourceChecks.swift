@@ -93,7 +93,7 @@ func reopenResourceChecks(configurationURL: URL, receiptURL: URL) throws {
     let data = try Data(contentsOf: receiptURL)
     guard data.count <= 1_048_576 else { throw ValidationError("资源证据文件超过上限") }
     let receipt = try JSONDecoder().decode(ResourceLiveReceipt.self, from: data)
-    guard receipt.version == 1, receipt.modelsRequested == false, receipt.configurationSHA256 == resourceChecksum(original),
+    guard !config.nodes.isEmpty, receipt.version == 1, receipt.modelsRequested == false, receipt.configurationSHA256 == resourceChecksum(original),
           receipt.nodes.count == config.nodes.count, Set(receipt.nodes.map(\.nodeId)) == Set(config.nodes.map(\.id)) else {
         throw ValidationError("资源回读证据与原登记设备不一致")
     }
@@ -102,7 +102,13 @@ func reopenResourceChecks(configurationURL: URL, receiptURL: URL) throws {
     let store = try ResourceHistoryStore(directory: directory)
     for expected in receipt.nodes {
         guard let node = config.nodes.first(where: { $0.id == expected.nodeId }), try ResourcePoint.connectionKey(node) == expected.connectionKey,
-              expected.points.count == 2, expected.raw.count == 2 else { throw ValidationError("资源回读证据缺少原目标或两轮观察") }
+              expected.points.count == 2, expected.raw.count == 2,
+              expected.points[1].receivedAt > expected.points[0].receivedAt,
+              Int64(expected.points[0].receivedAt/10) != Int64(expected.points[1].receivedAt/10),
+              zip(expected.points,expected.raw).allSatisfy({ point, raw in
+                  point.nodeId == node.id && point.connectionKey == expected.connectionKey && point.health == .fresh &&
+                  point.receivedAt == raw.receivedAt && point.sampledAt == raw.sampledAt && point.bootId == raw.bootId
+              }) else { throw ValidationError("资源回读证据缺少原目标、两轮独立观察或原计数绑定") }
         let points = try store.query(node: node, from: receipt.from, to: receipt.to)
         guard expected.points.allSatisfy(points.contains) else { throw ValidationError("独立进程未能读取全部原资源观察点") }
     }
