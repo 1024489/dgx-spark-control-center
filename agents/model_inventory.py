@@ -173,6 +173,10 @@ def collect(policy, runner=subprocess.run, clock=time.monotonic):
             items = json.loads(response.stdout)
             if not isinstance(items, list) or len(items) != 1: raise ValueError('容器检查数量无效')
             result['assets'][name] = asset(items[0], expected, registration)
+            observed = result['assets'][name]
+            if observed['parameters'].get('model'):
+                observed['model_files'] = model_files(observed) if clock() < deadline else {'status': 'unavailable', 'origin': 'host_model_config', 'reason': 'deadline_exceeded', 'weights_verified': False}
+                if observed['model_files']['status'] != 'read': result['complete'] = False
             if result['assets'][name]['state'] == 'unknown': result['complete'] = False
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             result['complete'] = False
