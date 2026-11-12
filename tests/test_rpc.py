@@ -141,6 +141,17 @@ class RPCServiceTests(unittest.TestCase):
             self.assertFalse(self.call('tasks.submit', bad)['ok'])
         self.assertEqual(self.call('recipes.list')['result'], []); self.assertEqual(self.service.tasks.list(), [])
 
+    def test_idempotent_recipe_request_does_not_conflate_nested_booleans_and_numbers(self):
+        payload = self.recipe_payload(); payload['document']['overrides'] = {'n1': {'gpu_memory_utilization': 1}}
+        request = {'key': 'strict-payload', 'action': 'recipe_save', 'payload': payload}
+        first = self.call('tasks.submit', request); self.assertTrue(first['ok'], first)
+        for changed in (True, 1.0):
+            with self.subTest(changed=changed):
+                altered = dict(payload, document={'name': '测试配方', 'description': '', 'overrides': {'n1': {'gpu_memory_utilization': changed}}})
+                response = self.call('tasks.submit', dict(request, payload=altered))
+                self.assertFalse(response['ok']); self.assertIn('幂等', response['error']['message'])
+        self.assertEqual(len(self.service.tasks.list()), 1)
+
     def test_arbitrary_method_and_client_identity_are_rejected(self):
         self.assertEqual(self.call('shell.exec', {'command': 'touch forbidden'})['error']['code'], 'invalid_request')
         result = self.service.handle({'version': 1, 'id': 'r', 'method': 'modes.list', 'params': {}, 'role': 'admin'}, self.viewer)
