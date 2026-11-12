@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agents.model_inventory import model_files
-from agents.weight_files import build_manifest, hash_weight_file, hash_busy
+from agents.weight_files import build_manifest, hash_weight_file, hash_busy, reader_lease
 from agents import weight_files
 
 
@@ -150,3 +150,10 @@ class WeightFilesTests(unittest.TestCase):
                 replacement.write_bytes(index.read_bytes()); os.replace(replacement, index)
             return original(asset)
         with patch.object(weight_files, 'anchor', side_effect=replace), self.assertRaises(ValueError): build_manifest(self.asset)
+
+    def test_active_hash_reader_prevents_component_installation_lock(self):
+        with reader_lease(self.root):
+            path = self.root/'.local/share/sparkmanager-node/install.lock'; descriptor = os.open(path,os.O_RDWR)
+            try:
+                with self.assertRaises(BlockingIOError): fcntl.flock(descriptor,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            finally: os.close(descriptor)
