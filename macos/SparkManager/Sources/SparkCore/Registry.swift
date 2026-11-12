@@ -46,6 +46,7 @@ public struct RegistryServiceSpec: Equatable {
 }
 
 private func registryIdentifier(_ value: String) -> Bool { value.range(of: "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", options: .regularExpression) != nil }
+private let maximumRegistryBudget = 9_007_199_254_740_992.0
 private func registryFields(_ value: [String: RPCValue], _ keys: Set<String>) throws {
     guard Set(value.keys) == keys else { throw ValidationError("登记目录包含缺失或当前应用不支持的字段，请核对或升级应用") }
 }
@@ -58,7 +59,7 @@ private func registryNumber(_ value: RPCValue?) throws -> Double {
     case .number(let v): number = v
     default: throw ValidationError("目录资源预算须为数字")
     }
-    guard number.isFinite, number >= 0 else { throw ValidationError("目录资源预算须为有限非负数字") }
+    guard number.isFinite, number >= 0, number <= maximumRegistryBudget else { throw ValidationError("资源预算超出当前表单可精确表示范围，不能编辑以免改变原值") }
     return number
 }
 private func registryStrings(_ value: RPCValue?) throws -> [String] {
@@ -81,6 +82,13 @@ public struct RegistryDraft: Equatable {
     public var nodes: [String: RegistryNodeSpec]
     public var services: [String: RegistryServiceSpec]
     public init(revision: Int = 0, nodes: [String: RegistryNodeSpec] = [:], services: [String: RegistryServiceSpec] = [:]) { self.revision = revision; self.nodes = nodes; self.services = services }
+    public static func parseBudget(_ text: String) throws -> Double {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let locale = Locale(identifier: "en_US_POSIX")
+        guard let number = Double(text), number.isFinite, number >= 0, number <= maximumRegistryBudget,
+              let input = Decimal(string: text, locale: locale), let displayed = Decimal(string: String(number), locale: locale), input == displayed else { throw ValidationError("请输入当前表单可精确表达的非负预算数字") }
+        return number
+    }
     public init(snapshot: RegistrySnapshot) throws {
         guard var value = snapshot.document else { self.init(); return }
         guard case let .int(revision)? = value.removeValue(forKey: "revision"), (1...Int(Int32.max)).contains(revision) else { throw ValidationError("目录响应缺少确切修订") }
@@ -123,7 +131,7 @@ public struct RegistryDraft: Equatable {
     public func validate() throws {
         guard (0...Int(Int32.max)).contains(revision), (1...32).contains(nodes.count), services.count <= 128 else { throw ValidationError("目录修订或节点/服务数量无效") }
         for (id, node) in nodes {
-            guard registryIdentifier(id), (1...80).contains(node.label.unicodeScalars.count), ["spark", "integration", "guard"].contains(node.role), node.reservedMemoryGib.isFinite, node.reservedMemoryGib >= 0 else { throw ValidationError("目录节点身份、名称、角色或预留无效："+id) }
+            guard registryIdentifier(id), (1...80).contains(node.label.unicodeScalars.count), ["spark", "integration", "guard"].contains(node.role), node.reservedMemoryGib.isFinite, node.reservedMemoryGib >= 0, node.reservedMemoryGib <= maximumRegistryBudget else { throw ValidationError("目录节点身份、名称、角色或预留超出可编辑范围："+id) }
         }
         var bindings = Set<String>()
         for (id, service) in services {
@@ -133,7 +141,7 @@ public struct RegistryDraft: Equatable {
             for (node, binding) in service.members {
                 guard nodes[node]?.role == "spark", registryIdentifier(binding), bindings.insert(node+"\0"+binding).inserted else { throw ValidationError("节点绑定不存在、重复或非Spark资源节点："+id) }
                 guard let allocation = service.allocations[node] else { throw ValidationError("缺少逐节点资源预算") }
-                if let value = allocation.amount { guard value.isFinite, value >= 0, allocation.kind != "fraction" || value <= 1 else { throw ValidationError("资源预算超出范围："+id) } }
+                if let value = allocation.amount { guard value.isFinite, value >= 0, value <= maximumRegistryBudget, allocation.kind != "fraction" || value <= 1 else { throw ValidationError("资源预算超出范围："+id) } }
             }
             guard Set(service.dependsOn).count == service.dependsOn.count, service.dependsOn.allSatisfy({ services[$0] != nil }),
                   Set(service.actions).count == service.actions.count, Set(service.actions).isSubset(of: ["start", "stop"]),
