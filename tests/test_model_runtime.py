@@ -174,6 +174,12 @@ class ModelRuntimeTests(unittest.TestCase):
                        b"__version__='1.0'\nclass Patch:\n globals()['__version__']='2.0'\n"):
             with self.subTest(source=source): self.assertEqual(runtime.version_literals(source), {})
 
+    def test_lambda_dynamic_namespace_invalidates_literal_but_local_binding_does_not(self):
+        for source in (b"__version__='1.0'\n(lambda: globals().__setitem__('__version__','2.0'))()\n",
+                       b"cuda='12.0'\nchange=lambda: globals().__setitem__('cuda','13.0')\nchange()\n"):
+            with self.subTest(source=source): self.assertEqual(runtime.version_literals(source), {})
+        self.assertEqual(runtime.version_literals(b"__version__='1.0'\n(lambda: (version := 'local'))()\n"), {'version':'1.0'})
+
     def asset(self):
         return {'exists': True, 'identity_matches': True, 'state': 'stopped', 'container_id': CONTAINER, 'image_id': IMAGE,
                 'container_config_sha256': 'b'*64, 'model_files': {'config_sha256': 'd'*64, 'file_identity': {'device': 1, 'inode': 2, 'size': 100, 'mtime_ns': 1}, 'model_type': 'qwen3_5', 'architectures': ['Qwen3_5ForConditionalGeneration'], 'dtype': 'bfloat16', 'private': 'must-not-return'}}
