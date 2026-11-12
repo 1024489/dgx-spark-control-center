@@ -36,20 +36,21 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public let controller: NodeConnection
     public let createdAt: Date
     public let catalogRevision: Int?
+    public let runtimePlanVersion: Int?
 
     public init(action: ManagedOperation, payload: [String: RPCValue], identity: String, controller: NodeConnection, now: Date = Date()) throws {
         guard ![.applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime].contains(action) else { throw ValidationError("运行模式、文件、平台和运行时检查须从已核对的预览创建") }
         self.key = UUID().uuidString; self.action = action
         // 固定与落盘、网络传输及服务端回执一致的数值表示。
         self.payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(payload))
-        self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = nil
+        self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = nil; self.runtimePlanVersion = nil
         try validate()
     }
 
     public init(mode: ModeSubmission, identity: String) throws {
         try mode.validate()
         self.key = mode.key; self.action = .applyMode; self.payload = mode.payload; self.identity = identity
-        self.controller = mode.controller; self.createdAt = mode.createdAt; self.catalogRevision = nil
+        self.controller = mode.controller; self.createdAt = mode.createdAt; self.catalogRevision = nil; self.runtimePlanVersion = nil
         try validate()
     }
 
@@ -59,7 +60,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         self.key = UUID().uuidString; self.action = .verifyModelFiles
         var payload: [String: RPCValue] = ["recipe_id": .string(weights.recipeId), "revision": .int(weights.revision), "plan_sha256": .string(weights.planSha256)]
         if let baselineTaskID { payload["baseline_task_id"] = .string(baselineTaskID) }
-        self.payload = payload; self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = catalogRevision
+        self.payload = payload; self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = catalogRevision; self.runtimePlanVersion = nil
         try validate()
     }
 
@@ -73,7 +74,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         }
         if action == .verifyModelFiles { return capabilities.verifyModelFiles == true && capabilities.role == "admin" }
         if action == .assessRecipe { return capabilities.assessRecipes == true && capabilities.role == "admin" }
-        if action == .verifyRecipeRuntime { return capabilities.runtimeVerifications == true && capabilities.verifyRecipeRuntime == true && capabilities.role == "admin" && capabilities.runtimePlanVersions?.contains(where: { [1, 2].contains($0) }) == true }
+        if action == .verifyRecipeRuntime { return capabilities.runtimeVerifications == true && capabilities.verifyRecipeRuntime == true && capabilities.role == "admin" && runtimePlanVersion.map { capabilities.runtimePlanVersions?.contains($0) == true } == true }
         if action == .recipeSave {
             guard case .object(let document)? = payload["document"], case .object(let overrides)? = document["overrides"] else { return false }
             for value in overrides.values {
@@ -122,6 +123,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         }
         try identifier(.string(key)); _ = try text(.string(identity), maximum: 200)
         guard createdAt.timeIntervalSince1970.isFinite, createdAt.timeIntervalSince1970 >= 0 else { throw ValidationError("提交记录时间无效") }
+        guard action == .verifyRecipeRuntime ? runtimePlanVersion.map({ [1, 2].contains($0) }) == true : runtimePlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带运行时计划版本") }
         switch action {
         case .verifyRecipeRuntime:
             try fields(payload, required: ["recipe_id", "revision", "assessment_task_id", "control_generation", "plan_sha256"])

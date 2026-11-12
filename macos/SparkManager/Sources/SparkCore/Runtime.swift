@@ -89,12 +89,12 @@ extension OperationSubmission {
         try runtime.validate(recipe: recipe, catalogRevision: catalogRevision, assessmentTaskID: assessmentTaskID, now: now)
         guard (0...120).contains(now.timeIntervalSince(receivedAt)) else { throw ValidationError("运行时确认已过期，请重新预览") }
         self.key = UUID().uuidString; self.action = .verifyRecipeRuntime; self.payload = runtime.payload
-        self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = catalogRevision
+        self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = catalogRevision; self.runtimePlanVersion = runtime.version
         try validate()
     }
     public func validateRuntimePreview(_ plan: RecipeRuntimePlan, now: Date = Date()) throws {
         try validate(); try plan.validateStructure()
-        guard action == .verifyRecipeRuntime, payload == plan.payload, catalogRevision == plan.assessmentPlan.filePlan.catalogRevision,
+        guard action == .verifyRecipeRuntime, runtimePlanVersion == plan.version, payload == plan.payload, catalogRevision == plan.assessmentPlan.filePlan.catalogRevision,
               now.timeIntervalSince1970 <= plan.expiresAt else { throw ValidationError("原隔离预览、控制权或平台有效期已变化，保留原请求供查询或撤销") }
     }
 }
