@@ -21,7 +21,7 @@ struct ModeListView: View {
             HStack {
                 Text("模式是可调整的运行配置；保存模板后，需单独检查和应用。").foregroundStyle(.secondary)
                 Spacer()
-                Button("新建模式") { newMode = true }.disabled(store.capabilities?.authorModes != true)
+                Button("新建模式") { newMode = true }.disabled(store.capabilities?.allowsModeConfiguration(.modeSave) != true)
             }
             if let error = store.controlError { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
             if store.modes.isEmpty { ContentUnavailableView("尚无模式模板", systemImage: "rectangle.3.group", description: Text("连接管理服务后，可以创建或复制配置模板。已有运行服务不会自动导入或变更。")) }
@@ -37,8 +37,8 @@ struct ModeListView: View {
                     }
                     Text("设备范围：" + mode.scope.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
                     HStack {
-                        Button("编辑") { editing = mode }.disabled(store.capabilities?.authorModes != true)
-                        Button("复制") { Task { await store.cloneMode(mode) } }.disabled(store.capabilities?.authorModes != true)
+                        Button("编辑") { editing = mode }.disabled(store.capabilities?.allowsModeConfiguration(.modeSave) != true)
+                        Button("复制") { let generation = store.controlGeneration; Task { await store.cloneMode(mode, generation: generation) } }.disabled(store.capabilities?.allowsModeConfiguration(.modeClone) != true)
                         Button("历史与差异") { history = ModeHistoryReview(mode: mode, connectionGeneration: store.controlGeneration) }
                         Button("检查变更") {
                             guard !checking else { return }
@@ -59,12 +59,13 @@ struct ModeListView: View {
                             }
                         }.disabled(store.capabilities == nil || checking)
                         Spacer()
-                        Button("归档", role: .destructive) { Task { await store.archiveMode(mode) } }.disabled(store.capabilities?.authorModes != true)
+                        Button("归档", role: .destructive) { let generation = store.controlGeneration; Task { await store.archiveMode(mode, generation: generation) } }.disabled(store.capabilities?.allowsModeConfiguration(.modeArchive) != true)
                     }
                 }.padding(20).background(.background, in: RoundedRectangle(cornerRadius: 14))
             }
             if let error = previewError { Text("检查未通过：" + error).foregroundStyle(.orange) }
             if checking { ProgressView("正在检查实际状态与影响…") }
+            if store.capabilities?.allowsModeConfiguration(.modeSave) != true { Text("当前管理组件未提供持久模式配置任务或编辑权限，配置只读；升级并核对能力后可编辑。").font(.callout).foregroundStyle(.secondary) }
             if store.capabilities?.executeModes != true { Text(store.capabilities?.controlMessage ?? "当前管理服务可管理模板和诊断任务，模型切换尚未接管。").font(.callout).foregroundStyle(.secondary) }
         }
         .sheet(isPresented: $newMode) { ModeEditor(editing: nil).environmentObject(store) }
@@ -149,7 +150,7 @@ struct ModeEditor: View {
                         saving = true; defer { saving = false }
                         do {
                             guard session == store.controlGeneration else { throw ValidationError("管理连接已切换，请重新打开模式编辑") }
-                            guard let prepared, store.capabilities?.authorModes == true else { throw ValidationError("当前草稿或编辑能力已不可用，请重新读取") }
+                            guard let prepared, store.capabilities?.allowsModeConfiguration(.modeSave) == true else { throw ValidationError("当前草稿或持久配置编辑能力已不可用，请重新读取") }
                             guard store.serviceCatalog?.registryRevision == catalog?.registryRevision else { throw ValidationError("登记目录已变化，请重新读取后编辑") }
                             if let editing {
                                 guard store.modes.first(where: { $0.id == editing.id })?.revision == editing.revision else { throw ValidationError("模式已更新或归档，请重新读取后编辑") }
@@ -162,7 +163,7 @@ struct ModeEditor: View {
                             dismiss()
                         } catch { self.error = error.localizedDescription }
                     }
-                }.disabled(saving || prepared == nil || store.capabilities?.authorModes != true).keyboardShortcut(.defaultAction)
+                }.disabled(saving || prepared == nil || store.capabilities?.allowsModeConfiguration(.modeSave) != true).keyboardShortcut(.defaultAction)
             }
         }.padding(24).frame(width: 580)
         .onAppear {
@@ -219,6 +220,7 @@ struct TaskDetails: View {
     let task: ManagedTask
     @ControlState private var events: [TaskEvent] = []
     @ControlState private var result: String?
+    @ControlState private var configurationResult: ModeConfigurationOutcome?
     @ControlState private var weightResult: WeightCheckResult?
     @ControlState private var weightResultLoaded = false
     @ControlState private var assessmentResult: RecipeAssessmentResult?
@@ -253,6 +255,7 @@ struct TaskDetails: View {
                         }
                     }
                     if let result { DisclosureGroup("只读诊断详情") { Text(result).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
+                    if let configurationResult { ModeConfigurationResultView(outcome: configurationResult) }
                     if let weightResult { WeightResultView(result: weightResult) }
                     if let assessmentResult { AssessmentResultView(result: assessmentResult) }
                     if let runtimeResult { RuntimeResultView(result: runtimeResult) }
@@ -291,6 +294,13 @@ struct TaskDetails: View {
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
             guard session == store.controlGeneration else { return }
             events = items; error = nil
+            if ManagedOperation(rawValue: task.action)?.isModeConfiguration == true, configurationResult == nil, items.last?.status == "succeeded" {
+                let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
+                let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                guard session == store.controlGeneration else { return }
+                guard current.id == task.id, current.actor == task.actor, current.action == task.action, current.idemKey == task.idemKey, current.payload == task.payload else { throw ValidationError("配置任务身份或参数已变化") }
+                configurationResult = try ModeConfigurationOutcome(task: current, checkpoints: values)
+            }
             if task.action == "verify_recipe_model", !modelResultLoaded {
                 guard let identity = store.capabilities?.identity, case let .string(recipeID)? = task.payload["recipe_id"], case let .int(revision)? = task.payload["revision"] else { throw ValidationError("原GPU任务缺少配方或认证身份") }
                 let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])

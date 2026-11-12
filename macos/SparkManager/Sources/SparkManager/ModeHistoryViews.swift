@@ -92,7 +92,7 @@ struct ModeHistoryView: View {
     }
     private func restorationIssue(_ selected: ModeRevision) -> String? {
         guard sameConnection else { return "管理连接已变化，请重新读取。" }
-        guard store.capabilities?.authorModes == true else { return "当前身份不能编辑模式。" }
+        guard store.capabilities?.allowsModeConfiguration(.modeSave) == true else { return "当前服务未提供持久模式编辑能力，或当前身份无权编辑。" }
         guard store.modes.first(where: { $0.id == review.mode.id })?.revision == review.mode.revision else { return "模式已更新或归档，请重新打开历史。" }
         guard let catalog = store.serviceCatalog else { return "请先读取当前登记目录。" }
         do { _ = try ModeDraft(restoring: selected, current: review.mode, catalog: catalog); return nil }

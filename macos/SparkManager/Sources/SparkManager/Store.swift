@@ -200,29 +200,35 @@ final class AppStore: ObservableObject {
     }
 
     func saveMode(_ draft: ModeDraft, editing: ModeRevision?, catalog: ServiceCatalog?) async throws {
-        let generation = controlGeneration
         let params = try draft.parameters(editing: editing, catalog: catalog)
-        let _: ModeRevision = try await management().call("modes.save", params)
-        guard generation == controlGeneration else { throw ValidationError("连接已切换，请回到原协调节点核对保存结果") }
-        await refreshControl()
+        guard await submitModeConfiguration(.modeSave, payload: params, generation: controlGeneration) else { throw ValidationError(submissionNotice ?? "模式配置仍待确认，请查询原任务") }
     }
 
-    func cloneMode(_ mode: ModeRevision) async {
-        let generation = controlGeneration
-        do {
-            let _: ModeRevision = try await management().call("modes.clone", ["mode_id": .string(mode.id), "revision": .int(mode.revision), "name": .string(String(mode.name.prefix(72)) + " 副本")])
-            guard generation == controlGeneration else { return }
-            await refreshControl()
-        } catch { if generation == controlGeneration { controlError = error.localizedDescription } }
+    func cloneMode(_ mode: ModeRevision, generation: UUID) async {
+        _ = await submitModeConfiguration(.modeClone, payload: ["mode_id": .string(mode.id), "revision": .int(mode.revision), "name": .string(String(mode.name.prefix(72)) + " 副本")], generation: generation)
     }
 
-    func archiveMode(_ mode: ModeRevision) async {
-        let generation = controlGeneration
+    func archiveMode(_ mode: ModeRevision, generation: UUID) async {
+        _ = await submitModeConfiguration(.modeArchive, payload: ["mode_id": .string(mode.id), "expected_revision": .int(mode.revision)], generation: generation)
+    }
+
+    private func submitModeConfiguration(_ action: ManagedOperation, payload: [String: RPCValue], generation: UUID) async -> Bool {
+        guard !submissionInFlight else { return false }
+        reloadPendingSubmission()
         do {
-            let _: RPCValue = try await management().call("modes.archive", ["mode_id": .string(mode.id)])
-            guard generation == controlGeneration else { return }
-            await refreshControl()
-        } catch { if generation == controlGeneration { controlError = error.localizedDescription } }
+            guard generation == controlGeneration, pendingSubmission == nil, submissionStorageError == nil,
+                  let capabilities, capabilities.allowsModeConfiguration(action) else { throw ValidationError("请先处理原提交，并确认当前服务支持持久模式配置任务") }
+            if case let .string(id)? = payload["mode_id"] {
+                let revision = payload["expected_revision"] ?? payload["revision"]
+                guard let current = modes.first(where: { $0.id == id }), revision == .int(current.revision) else { throw ValidationError("模式已更新或归档，请重新读取") }
+            }
+            let operation = try OperationSubmission(action: action, payload: payload, identity: capabilities.identity, controller: management().node)
+            try operation.validateCatalogRevision(serviceCatalog?.registryRevision)
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch {
+            reloadPendingSubmission(); submissionNotice = "尚未发送模式配置：" + error.localizedDescription; return false
+        }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
     func inspectController() async {
@@ -353,8 +359,14 @@ final class AppStore: ObservableObject {
 
     private func acceptedSubmission(_ submission: PendingSubmission, task: ManagedTask, identity: String, session: UUID) async throws {
         try submission.validateAccepted(task, identity: identity)
+        var configurationNotice: String?
+        if case .operation(let operation) = submission, operation.action.isModeConfiguration {
+            let values: [String: RPCValue] = try await ManagementClient(node: submission.controller).call("tasks.result", ["task_id": .string(task.id)])
+            let outcome = try ModeConfigurationOutcome(task: task, checkpoints: values)
+            configurationNotice = outcome.archived ? "模式配置已归档，运行服务未变" : "模式配置修订\(outcome.revision)已保存，设备运行未变"
+        }
         let cleanup = clearResolvedSubmission(submission)
-        submissionNotice = "协调节点已受理任务，可在任务中心查看进度" + cleanup
+        submissionNotice = (configurationNotice ?? "协调节点已受理任务，可在任务中心查看进度") + cleanup
         if session == controlGeneration { await refreshControl(); await refreshRecipes() }
         else { submissionNotice = "原协调节点已受理任务，请切回“" + submission.controller.label + "”查看进度" + cleanup }
     }
