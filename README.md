@@ -1,6 +1,6 @@
 # Spark 管理中心
 
-按已审阅的完整计划开发 DGX Spark 原生 Mac 管理应用。当前构建包为0.8.0、协调服务为0.8.0，支持真实服务目录、动态模式模板、只读诊断、变更确认、提交记录恢复及已登记模型资产与主机配置查询；协调服务新增模型来源预览接口，原生界面尚未接入该预览。生产模型控制尚未接管，正式验收以实施记录为准。新增资产页已构建，实际GUI验收因Mac锁屏待继续。
+按已审阅的完整计划开发 DGX Spark 原生 Mac 管理应用。当前构建包为0.9.0、协调服务为0.9.0，支持真实服务目录、动态模式模板、只读诊断、变更确认、提交记录恢复及模型资产、主机配置和配方查询。后端已将配方保存、复制、修订和归档接入幂等任务中心；原生当前提供配方读取，编辑提交日志仍待接入。生产模型控制尚未接管，正式验收以实施记录为准。新增页面已构建，实际GUI验收因Mac锁屏待继续。
 
 - [完整计划](设计方案/DGX%20Spark%20管理应用完整实施计划.md)
 - [实施进度](docs/实施进度.md)
@@ -31,7 +31,9 @@ swift run --package-path macos/SparkManager --build-system native SparkCoreCheck
 
 旧Mac CLI及HTTP现已安装持久写入归属保护，准备、撤销、重新准备与三节点控制权往返均已实测。最终仍为legacy归属，协调执行关闭；本次没有提交模式任务。详见[控制权往返与旧Mac入口验收](docs/控制权往返与旧Mac入口保护验收-20261112.md)。
 
-三台只读节点已升级0.6.0，保护策略原字节保留；协调0.8.0已实际读回11个登记容器资产及6组主机模型配置，并按固定服务绑定解析4项模型来源。配置SHA-256不等于权重校验，清单不自动授予管理权限；见[模型来源预览验收](docs/模型来源预览接入与验收-20261112.md)及[模型文件识别与配方规格](设计方案/模型文件识别与配方实施规格.md)。
+三台只读节点已升级0.6.0，保护策略原字节保留；来源预览阶段已实际读回11个登记容器资产及6组主机模型配置，并按固定服务绑定解析4项模型来源。配置SHA-256不等于权重校验，清单不自动授予管理权限；见[模型来源预览验收](docs/模型来源预览接入与验收-20261112.md)及[模型文件识别与配方规格](设计方案/模型文件识别与配方实施规格.md)。
+
+协调0.9.0已登记千问单机、DeepSeek双机两项草稿，实际完成复制、参数修订、差异查询和归档；同编号重试复用原任务。模型均未部署，见[配方修订与任务验收](docs/模型配方修订与任务验收-20261112.md)。
 
 ## 后续增加或调整模式
 
@@ -56,4 +58,10 @@ swift run --package-path macos/SparkManager --build-system native SparkCoreCheck
 
 ```sh
 swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --model-files-live /path/to/connections.local.json
+```
+
+原生配方只读实连检查（要求已有单机和双机草稿，不创建配置或部署模型）：
+
+```sh
+swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --recipes-live /path/to/connections.local.json
 ```
