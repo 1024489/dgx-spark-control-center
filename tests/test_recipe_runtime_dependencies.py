@@ -8,6 +8,7 @@ import test_recipe_runtime as fixture
 
 class RuntimeDependencyTests(unittest.TestCase):
     setUp=fixture.RecipeRuntimeTests.setUp
+    call=fixture.RecipeRuntimeTests.call
     locks=fixture.RecipeRuntimeTests.locks
 
     def declare(self,backend):
