@@ -31,6 +31,7 @@ func registryChecks() throws {
         value["nodes"] = .object(["head_node": .object(n)])
         return try RegistryDraft(snapshot: snapshot(value))
     }
+    rejects("不能精确表示的大整数预算不可由表单静默取整") { _ = try changedNode(["reserved_memory_gib": .int(9_007_199_254_740_993)]) }
     for fields in [["future": RPCValue.bool(true)], ["role": .string("other")], ["reserved_memory_gib": .int(-1)]] {
         rejects("目录节点未知字段角色或非法预留不能静默保存") { _ = try changedNode(fields) }
     }
