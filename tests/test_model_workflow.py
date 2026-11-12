@@ -119,6 +119,17 @@ class ModelWorkflowTests(unittest.TestCase):
         self.models.run(task['id']);self.assertEqual(self.store.get(task['id'])['status'],'cancelled')
         self.assertFalse(self.blocked);self.assertEqual(self.locks(),0);self.assertTrue(self.store.model(task['id'])['inference_confirmed'])
 
+    def test_cancel_during_final_precheck_wins_before_gpu_intent_is_committed(self):
+        task=self.submit();original=self.models.check_current;calls=[0]
+        def check(plan):
+            calls[0]+=1
+            if calls[0]==2:self.store.request_cancel(task['id'])
+            return original(plan)
+        self.models.check_current=check;self.models.run(task['id'])
+        self.assertEqual(self.store.get(task['id'])['status'],'cancelled');self.assertFalse(self.blocked);self.assertEqual(self.locks(),0)
+        self.assertFalse(any(request['method']=='model.probe' for request in self.operations))
+        self.assertNotIn('model-intent:probe',self.store.checkpoints(task['id']))
+
     def test_queued_cancel_has_no_entry_or_model_effect(self):
         task=self.submit();self.store.request_cancel(task['id']);self.models.run(task['id'])
         self.assertEqual(self.store.get(task['id'])['status'],'cancelled');self.assertEqual(self.operations,[])
