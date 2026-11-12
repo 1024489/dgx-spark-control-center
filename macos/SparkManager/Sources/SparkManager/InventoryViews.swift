@@ -14,6 +14,7 @@ struct ModelInventoryView: View {
                 if store.inventoryRefreshing { ProgressView("正在读取已登记资产…") }
                 if let error = store.inventoryError { Text("本次扫描未完成：" + error).foregroundStyle(.orange) }
                 if let snapshot = store.modelInventory {
+                    Text("已读取元数据 \(snapshot.inspectedAssetCount) 项 · 检查未完成 \(snapshot.unresolvedAssetCount) 项").font(.callout).foregroundStyle(.secondary)
                     ForEach(snapshot.nodes.keys.sorted(), id: \.self) { id in
                         if let node = snapshot.nodes[id] { nodeSection(id, node) }
                     }

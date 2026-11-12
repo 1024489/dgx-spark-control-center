@@ -3,6 +3,10 @@ import Foundation
 public struct ModelInventorySnapshot: Codable {
     public let registryRevision: Int?
     public let nodes: [String: InventoryNode]
+
+    private var assetItems: [InventoryAsset] { nodes.values.flatMap { $0.assets.map { Array($0.values) } ?? [] } }
+    public var inspectedAssetCount: Int { assetItems.filter(\.metadataInspected).count }
+    public var unresolvedAssetCount: Int { assetItems.filter { !$0.metadataInspected }.count }
 }
 
 public struct InventoryNode: Codable {
@@ -33,6 +37,10 @@ public struct InventoryAsset: Codable {
     public let modelMount: Mount?
     public let restartCount: Int?
     public let error: String?
+
+    public var metadataInspected: Bool {
+        exists == true && containerId?.isEmpty == false && imageId?.isEmpty == false && identityMatches != nil && error == nil
+    }
 
     public var modelIdentifier: String? {
         guard case let .string(value) = parameters?["model"] else { return nil }

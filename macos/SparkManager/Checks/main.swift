@@ -220,13 +220,13 @@ if CommandLine.arguments.contains("--inventory-live") {
             let inventory: ModelInventorySnapshot = try await client.call("inventory.get")
             expect(Set(inventory.nodes.keys) == Set(catalog.nodes.keys), "实际资产查询限定登记节点")
             expect(inventory.nodes.values.allSatisfy { $0.online }, "实际节点资产通道可读")
-            let count = inventory.nodes.values.reduce(0) { $0 + ($1.assets?.count ?? 0) }
-            expect(count > 0, "已登记真实容器资产非空")
+            let count = inventory.inspectedAssetCount
+            expect(count > 0, "存在已实际读取身份的容器资产，未知占位不计入")
             let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let output = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SparkManager/inventory-verification.local.json")
             try encoder.encode(inventory).write(to: output, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
-            print("真实模型资产查询通过：\(inventory.nodes.count) 个登记节点，\(count) 个容器资产；仅查询。")
+            print("真实模型资产查询通过：\(inventory.nodes.count) 个登记节点，成功读取 \(count) 项，未完成 \(inventory.unresolvedAssetCount) 项；仅查询。")
             exit(0)
         } catch { print("真实模型资产查询未通过：" + error.localizedDescription); exit(1) }
     }
