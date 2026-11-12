@@ -3,9 +3,10 @@ import SparkCore
 
 func resourceHistoryChecks() throws {
     let base = 1_790_000_000.0
-    func sample(_ time: Double, boot: String = "boot", rx: Int = 1_000, gpu: Int = 25) throws -> DeviceSample {
-        try DeviceSample.decode(Data("""
-        {"online":true,"memory":{"total":8589934592,"used":4294967296,"swap_used":1073741824},"services":[],"resources":{"sampled_at":\(time),"boot_id":"\(boot)","uptime_seconds":\(time-base+100),"cpu":{"total":\(Int(time-base)*10+1000),"idle":\(Int(time-base)*5+500)},"gpu":{"utilization_percent":\(gpu),"temperature_c":42,"power_w":35},"disk":{"free":107374182400},"network":{"eth0":{"rx_bytes":\(rx),"tx_bytes":\(rx),"up":true}},"errors":{}}}
+    func sample(_ time: Double, boot: String = "boot", rx: Int = 1_000, gpu: Int = 25, disabled: Bool = false) throws -> DeviceSample {
+        let extra = disabled ? #", "eth1":{"rx_bytes":0,"tx_bytes":0,"up":false}"# : ""
+        return try DeviceSample.decode(Data("""
+        {"online":true,"memory":{"total":8589934592,"used":4294967296,"swap_used":1073741824},"services":[],"resources":{"sampled_at":\(time),"boot_id":"\(boot)","uptime_seconds":\(time-base+100),"cpu":{"total":\(Int(time-base)*10+1000),"idle":\(Int(time-base)*5+500)},"gpu":{"utilization_percent":\(gpu),"temperature_c":42,"power_w":35},"disk":{"free":107374182400},"network":{"eth0":{"rx_bytes":\(rx),"tx_bytes":\(rx),"up":true}\(extra)},"errors":{}}}
         """.utf8))
     }
     let original = node(), firstSample = try sample(base), nextSample = try sample(base+10, rx: 3_000)
@@ -14,6 +15,8 @@ func resourceHistoryChecks() throws {
     expect(first.value(.cpuPercent) == nil && first.value(.rxMiBPerSecond) == nil, "历史首点未知差分不补零")
     expect(next.value(.cpuPercent) == 50 && next.value(.memoryGiB) == 4 && next.value(.swapGiB) == 1, "历史只保留已观察的资源数值并统一单位")
     expect(next.value(.rxMiBPerSecond) == 200.0/1_048_576 && next.sampledAt == base+10, "网络历史按MiB每秒并保留设备采样时间")
+    let withDisabled = try ResourcePoint.capture(node: original, sample: sample(base+10, rx: 3_000, disabled: true), previous: sample(base, disabled: true), receivedAt: base+11)
+    expect(withDisabled.value(.rxMiBPerSecond) == 200.0/1_048_576, "未使用的停用网口不抹掉连续启用物理网口的合计速率")
     let failed = try ResourcePoint.capture(node: original, sample: nil, previous: nextSample, receivedAt: base+21)
     expect(failed.health == .unreachable && ResourceMetric.allCases.allSatisfy { failed.value($0) == nil }, "失联历史点保留缺口而不伪装健康或零值")
     let stale = try ResourcePoint.capture(node: original, sample: firstSample, previous: nil, receivedAt: base+50)
