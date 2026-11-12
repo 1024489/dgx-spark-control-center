@@ -41,7 +41,7 @@ class ProvisionControlTests(unittest.TestCase):
         installs = [request['bundle'] for _, request in self.calls if request['action'] == 'install_control']
         self.assertEqual(len(installs), 3)
         self.assertTrue(all(bundle['policy']['enabled'] is False for bundle in installs))
-        self.assertTrue(all(set(bundle['files']) == {'agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py'} for bundle in installs))
+        self.assertTrue(all(set(bundle['files']) == set(provision.CONTROL_FILES) for bundle in installs))
         authorizations = [(node, request['public_key']) for node, request in self.calls if request['action'] == 'authorize_control']
         self.assertEqual(authorizations, [('worker', 'ssh-ed25519 public-control-only'), ('business', 'ssh-ed25519 public-control-only')])
         self.assertEqual(self.calls[-2], ('head', {'action': 'configure_control', 'control': self.control}))
@@ -82,3 +82,9 @@ class ProvisionControlTests(unittest.TestCase):
         result = provision.provision_controls(self.config, self.control, self.invoke, discover_only=True)
         self.assertEqual(result['stage'], 'discovered')
         self.assertTrue(all(request['action'] in ('control_preflight', 'discover_control') for _, request in self.calls))
+
+    def test_runtime_control_release_contains_fixed_driver_dependencies(self):
+        provision.provision_controls(self.config, self.control, self.invoke)
+        bundles = [request['bundle'] for _, request in self.calls if request['action'] == 'install_control']
+        required = {'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py'}
+        self.assertTrue(all(bundle['version'] == '0.6.0' and required <= set(bundle['files']) for bundle in bundles))

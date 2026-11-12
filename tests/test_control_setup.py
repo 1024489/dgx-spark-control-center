@@ -98,6 +98,37 @@ class ControlSetupTests(unittest.TestCase):
         self.assertEqual(json.loads(self.calls[0][1]['input'])['method'], 'capabilities')
         self.assertTrue(all('systemctl' not in command for command, _ in self.calls))
 
+    def test_unconfirmed_runtime_primary_blocks_component_replacement(self):
+        setup.install_control(self.bundle, self.home, run=self.runner)
+        folder = self.home/'.local/state/sparkmanager-control/runtime'; folder.mkdir(mode=0o700)
+        path = folder/'runtime.sqlite'
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE runtime_probes(result TEXT)'); db.execute('INSERT INTO runtime_probes VALUES (NULL)')
+        path.chmod(0o600)
+        with self.assertRaises(ValueError): setup.install_control(self.bundle, self.home, run=self.runner)
+
+    def test_real_runtime_bundle_reports_closed_feature_and_denies_probe(self):
+        import os
+        root = Path(__file__).resolve().parents[1]; legacy = self.home/'spark-mode'; legacy.mkdir()
+        names = ('remote_agent.py', 'resources.py', 'production_routes.py', 'power_control.py')
+        for name in (*names, 'manifest.json'): (legacy/name).write_text('{}')
+        paths = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py',
+                 'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py')
+        files = {name: (root/name).read_text() for name in paths}
+        policy = dict(self.policy, version=1, legacy_root=str(legacy), files={name: hashlib.sha256((legacy/name).read_bytes()).hexdigest() for name in names},
+                      manifest_sha256=hashlib.sha256((legacy/'manifest.json').read_bytes()).hexdigest())
+        bundle = dict(self.bundle, version='0.6.0', files=files, policy=policy, digest=hashlib.sha256(json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest())
+        def run(command, **kwargs): return subprocess.run(command, env=dict(os.environ, HOME=str(self.home)), **kwargs)
+        setup.install_control(bundle, self.home, run)
+        entry = self.home/'.local/share/sparkmanager-control/current/spark_control.py'
+        request = {'version': 1, 'id': 'runtime-caps', 'method': 'capabilities', 'params': {}}
+        result = json.loads(run([sys.executable, '-B', str(entry)], input=json.dumps(request), capture_output=True, text=True, timeout=10).stdout)['result']
+        self.assertEqual(result['runtime_probe_protocol'], 1); self.assertFalse(result['runtime_probes'])
+        request.update(method='runtime.probe', params={})
+        response = json.loads(run([sys.executable, '-B', str(entry)], input=json.dumps(request), capture_output=True, text=True, timeout=10).stdout)
+        self.assertEqual(response['error']['code'], 'control_rejected')
+        self.assertFalse((self.home/'.local/state/sparkmanager-control/actions.sqlite').exists())
+
     def test_installer_rejects_enabling_policy_and_unknown_code_paths(self):
         self.bundle['policy'] = dict(self.policy, enabled=True)
         with self.assertRaises(ValueError): setup.install_control(self.bundle, self.home, run=self.runner)

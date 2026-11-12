@@ -50,6 +50,14 @@ class TakeoverTests(unittest.TestCase):
         policy = json.loads((self.state / 'policy.json').read_text()); reader = json.loads(self.reader_policy.read_text())
         self.assertFalse(policy['enabled']); self.assertEqual(reader['files'], policy['files'])
         self.assertEqual(policy['manifest_sha256'], hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+
+    def test_unconfirmed_runtime_primary_blocks_writer_preparation(self):
+        folder = self.state/'runtime'; folder.mkdir(mode=0o700)
+        path = folder/'runtime.sqlite'
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE runtime_probes(result TEXT)'); db.execute('INSERT INTO runtime_probes VALUES (NULL)')
+        path.chmod(0o600)
+        with self.assertRaises(ValueError): self.prepare()
         self.assertEqual(self.runner([sys.executable, '-B', str(self.entry), 'status'], capture_output=True, text=True, timeout=5).returncode, 0)
         once = {path: path.read_bytes() for path in self.before}; self.assertTrue(self.prepare()['prepared'])
         self.assertEqual({path: path.read_bytes() for path in self.before}, once)
