@@ -1,1 +1,156 @@
 """旧Mac入口持久保护；由持有原切换锁的引导程序管理。"""
+import ast
+import json
+import os
+import re
+import stat
+from pathlib import Path
+
+FILES = ('spark_modes.py', 'fleet_control.py', 'dashboard.py', 'spark_manager_guard.py', 'runtime/manager-writer.json')
+RECORD = 'runtime/manager-guard-install.json'
+
+
+def write(path, content):
+    if path.is_symlink() or (path.exists() and not path.is_file()): raise ValueError('Mac保护目标不是普通文件')
+    temporary = path.with_name(path.name + '.next')
+    with open(temporary, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+        stream.write(content); stream.flush(); os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    descriptor = os.open(path.parent, os.O_RDONLY)
+    try: os.fsync(descriptor)
+    finally: os.close(descriptor)
+
+
+def private_json(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 512*1024:
+        raise ValueError('Mac保护记录必须私有且归当前账号所有')
+    return json.loads(path.read_text())
+
+
+def record(root, generation):
+    value = private_json(root / RECORD)
+    if value.get('version') != 1 or value.get('generation') != generation or value.get('phase') not in ('preparing', 'prepared', 'restored'):
+        raise ValueError('Mac保护记录身份或阶段不匹配')
+    for key in ('before', 'after'):
+        if not isinstance(value.get(key), dict) or set(value[key]) != set(FILES) or not all(item is None or isinstance(item, str) for item in value[key].values()):
+            raise ValueError('Mac保护快照不完整')
+    if not isinstance(value.get('modes'), dict) or set(value['modes']) != set(FILES) or not all(type(mode) is int and 0 <= mode <= 0o777 for mode in value['modes'].values()):
+        raise ValueError('Mac保护权限快照无效')
+    return value
+
+
+def owner_state(root, generation):
+    value = private_json(root / 'runtime/manager-writer.json')
+    if not isinstance(value, dict) or set(value) != {'version', 'generation', 'owner'} or type(value['version']) is not int or value['version'] != 1 or value['generation'] != generation or value['owner'] not in ('legacy', 'manager', 'handoff'):
+        raise ValueError('Mac写入归属无效')
+    return value
+
+
+def verify(root, generation):
+    root = Path(root); value = record(root, generation)
+    if value['phase'] != 'prepared': raise ValueError('Mac保护未完成，请先恢复安装记录')
+    for name in FILES[:-1]:
+        path = root / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.geteuid() or path.read_text() != value['after'][name]:
+            raise ValueError('Mac CLI或HTTP保护源码已变化')
+    for name in (*FILES, RECORD):
+        pending = (root / name).with_name(Path(name).name + '.next')
+        if pending.exists() or pending.is_symlink(): raise ValueError('Mac保护仍有未完成文件')
+    return owner_state(root, generation)
+
+
+def set_owner(root, generation, owner):
+    if owner not in ('legacy', 'manager', 'handoff'): raise ValueError('Mac写入归属无效')
+    root = Path(root); value = verify(root, generation)
+    write(root / 'runtime/manager-writer.json', json.dumps(dict(value, owner=owner), ensure_ascii=False, sort_keys=True))
+
+
+def guarded_source(source, name):
+    tree = ast.parse(source); lines = source.splitlines(keepends=True)
+    if 'spark_manager_guard' in source: raise ValueError('已有未知Mac保护入口')
+    functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == {'spark_modes.py': 'switch', 'fleet_control.py': 'perform', 'dashboard.py': 'do_POST'}[name]]
+    if len(functions) != 1: raise ValueError('旧Mac操作入口无法识别')
+    function = functions[0]
+    if name == 'dashboard.py':
+        first = function.body[0]
+        if not isinstance(first, ast.If) or not any(isinstance(node, ast.Return) for node in ast.walk(first)):
+            raise ValueError('旧HTTP认证入口无法识别')
+        insertion = first.end_lineno; indent = ' ' * (function.col_offset + 4)
+        code = indent + "try:\n" + indent + "    _spark_require_legacy()\n" + indent + "except Exception:\n" + indent + "    return self.respond(409,json.dumps({'error':'控制权交接中或已由Spark管理中心接管，旧驾驶舱仅供查看'},ensure_ascii=False))\n"
+    else:
+        expression = "LOCK.open('a')" if name == 'spark_modes.py' else "modes.LOCK.open('a')"
+        locks = [node for node in ast.walk(function) if isinstance(node, ast.With) and len(node.items) == 1 and ast.dump(node.items[0].context_expr) == ast.dump(ast.parse(expression, mode='eval').body)]
+        if len(locks) != 1 or not isinstance(locks[0].body[0], ast.Try) or not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'flock' for node in ast.walk(locks[0].body[0])):
+            raise ValueError('旧Mac写操作没有受支持的真实切换锁')
+        insertion = locks[0].body[0].end_lineno; code = ' ' * (locks[0].col_offset + 4) + '_spark_require_legacy()\n'
+    imports_at = tree.body[0].end_lineno if tree.body and isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant) and isinstance(tree.body[0].value.value, str) else 0
+    if any(isinstance(node, ast.ImportFrom) and node.module == '__future__' for node in tree.body): raise ValueError('旧Mac源码含未支持的future布局')
+    lines.insert(insertion, code); lines.insert(imports_at, 'from spark_manager_guard import require_legacy as _spark_require_legacy\n')
+    updated = ''.join(lines); ast.parse(updated)
+    return updated
+
+
+def prepare(root, generation):
+    root = Path(root)
+    if not isinstance(generation, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', generation): raise ValueError('Mac控制权版本无效')
+    runtime = root / 'runtime'; info = runtime.stat()
+    if runtime.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('Mac运行目录必须私有')
+    if (root / RECORD).exists(): return verify(root, generation)
+    before = {}; modes = {}
+    for name in FILES:
+        path = root / name
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_uid != os.geteuid())): raise ValueError('旧Mac源码或保护文件身份无效')
+        before[name] = path.read_text() if path.exists() else None; modes[name] = path.stat().st_mode & 0o777 if path.exists() else 0o600
+        pending = path.with_name(path.name + '.next')
+        if pending.exists() or pending.is_symlink(): raise ValueError('Mac保护目标已有暂存文件')
+    if any(before[name] is None for name in FILES[:3]) or any(before[name] is not None for name in FILES[3:]): raise ValueError('Mac源码缺失或已有未知保护记录')
+    after = {name: guarded_source(before[name], name) for name in FILES[:3]}
+    after['spark_manager_guard.py'] = '''"""旧驾驶舱与CLI在每次提交时核对持久写入归属。"""
+import json,os,stat
+from pathlib import Path
+def require_legacy():
+    runtime=Path(__file__).resolve().parent/'runtime'
+    path=runtime/'manager-writer.json'
+    for item in (runtime,path):
+        info=item.lstat()
+        if item.is_symlink() or info.st_uid!=os.geteuid() or info.st_mode&0o077: raise RuntimeError('旧入口控制权记录不可用')
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>4096: raise RuntimeError('旧入口控制权记录无效')
+    value=json.loads(path.read_text())
+    if not isinstance(value,dict) or set(value)!={'version','generation','owner'} or type(value['version']) is not int or value['version']!=1 or value['generation']!=%r or value['owner']!='legacy': raise RuntimeError('旧入口没有写入权，请使用Spark管理中心')
+''' % generation
+    after['runtime/manager-writer.json'] = json.dumps({'version': 1, 'generation': generation, 'owner': 'legacy'}, ensure_ascii=False, sort_keys=True)
+    value = {'version': 1, 'generation': generation, 'phase': 'preparing', 'before': before, 'after': after, 'modes': modes}
+    write(root / RECORD, json.dumps(value, ensure_ascii=False, sort_keys=True))
+    try:
+        for name in FILES:
+            write(root / name, after[name]); (root / name).chmod(modes[name])
+        value['phase'] = 'prepared'; write(root / RECORD, json.dumps(value, ensure_ascii=False, sort_keys=True))
+        return verify(root, generation)
+    except Exception:
+        restore(root, generation)
+        raise
+
+
+def restore(root, generation):
+    root = Path(root); value = record(root, generation); pending = []
+    marker = root / 'runtime/manager-writer.json'
+    if marker.exists() and owner_state(root, generation)['owner'] != 'legacy': raise ValueError('尚未归还旧入口写入权，拒绝卸除保护')
+    for name in FILES:
+        path = root / name
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_uid != os.geteuid())): raise ValueError('Mac保护文件身份已变化')
+        actual = path.read_text() if path.exists() else None
+        if actual not in (value['before'][name], value['after'][name]): raise ValueError('Mac保护文件有外部变化，拒绝恢复')
+        temporary = path.with_name(path.name + '.next')
+        if temporary.exists() or temporary.is_symlink():
+            info = temporary.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1 or temporary.read_text() not in (value['before'][name], value['after'][name]): raise ValueError('Mac保护暂存内容未知')
+            pending.append(temporary)
+    for path in pending: path.unlink()
+    for name in reversed(FILES):
+        path = root / name
+        if value['before'][name] is None: path.unlink(missing_ok=True)
+        else:
+            write(path, value['before'][name]); path.chmod(value['modes'][name])
+    value['phase'] = 'restored'; write(root / RECORD, json.dumps(value, ensure_ascii=False, sort_keys=True))
