@@ -124,7 +124,7 @@ public struct SSHConfiguration {
                 switch rule {
                 case .option("host", let patterns):
                     let positives = patterns.filter { !$0.hasPrefix("!") }
-                    active = positives.contains { fnmatch($0, alias, 0) == 0 } && !patterns.filter { $0.hasPrefix("!") }.contains { fnmatch(String($0.dropFirst()), alias, 0) == 0 }
+                    active = positives.contains { Self.hostMatches($0, alias) } && !patterns.filter { $0.hasPrefix("!") }.contains { Self.hostMatches(String($0.dropFirst()), alias) }
                     if active && patterns.contains(alias) { declared = true }
                 case .include(let children): if active { for child in children { visit(child) } }
                 case .option(let key, let values):
@@ -141,6 +141,20 @@ public struct SSHConfiguration {
 
     private static func concreteAlias(_ value: String) -> Bool {
         value.range(of: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", options: .regularExpression) != nil
+    }
+
+    private static func hostMatches(_ pattern: String, _ host: String) -> Bool {
+        let characters = Array(host)
+        var previous = Array(repeating: false, count: characters.count + 1); previous[0] = true
+        for token in pattern {
+            var current = Array(repeating: false, count: characters.count + 1)
+            if token == "*" { current[0] = previous[0] }
+            for index in characters.indices {
+                current[index + 1] = token == "*" ? previous[index + 1] || current[index] : previous[index] && (token == "?" || token == characters[index])
+            }
+            previous = current
+        }
+        return previous[characters.count]
     }
 
     private static func sourceData(_ file: URL) throws -> Data {
