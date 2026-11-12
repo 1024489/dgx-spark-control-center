@@ -74,3 +74,14 @@ class ModelInventoryTests(unittest.TestCase):
         (self.root/'manifest.json').write_text(json.dumps({'containers':{'model-one':self.expected}}))
         value=inventory.collect(self.policy,runner=self.runner)['assets']['model-one']
         self.assertIsNone(value['source_model_path']); self.assertEqual(value['parameters'],{})
+
+    def test_node_inventory_deadline_keeps_remaining_assets_unknown_without_long_serial_timeouts(self):
+        (self.root/'manifest.json').write_text(json.dumps({'containers':{'model-one':self.expected,'model-two':self.expected}}))
+        now=[0]; calls=[]
+        def timeout(command,**kwargs):
+            calls.append(command); self.assertLessEqual(kwargs['timeout'],8)
+            now[0]+=8; raise subprocess.TimeoutExpired(command,kwargs['timeout'])
+        value=inventory.collect(self.policy,runner=timeout,clock=lambda:now[0])
+        self.assertEqual(len(calls),1); self.assertFalse(value['complete'])
+        self.assertEqual(value['assets']['model-two']['state'],'unknown')
+        self.assertEqual(value['assets']['model-two']['error'],'deadline_exceeded')
