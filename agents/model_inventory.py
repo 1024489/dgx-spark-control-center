@@ -7,13 +7,19 @@ import shlex
 import subprocess
 import time
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 
 def model_name(value):
-    return isinstance(value, str) and re.fullmatch(r'/?[A-Za-z0-9_][A-Za-z0-9_.:/@+-]{0,1023}', value) and '..' not in PurePosixPath(value).parts
+    if not isinstance(value, str) or not re.fullmatch(r'/?[A-Za-z0-9_][A-Za-z0-9_.:/@+-]{0,1023}', value) or '..' in PurePosixPath(value).parts: return False
+    if '://' in value:
+        parsed = urlsplit(value)
+        if parsed.username is not None or parsed.password is not None: return False
+    return True
 
 
 def parameters(config):
+    if not all(config.get(key) is None or isinstance(config[key], list) for key in ('Entrypoint', 'Cmd')): raise ValueError('容器启动参数不是列表')
     parts = list(config.get('Entrypoint') or []) + list(config.get('Cmd') or [])
     if len(parts) > 512 or not all(isinstance(value, str) and len(value) <= 65536 for value in parts): raise ValueError('容器参数超限或格式无效')
     if len(parts) >= 3 and Path(parts[0]).name in ('sh', 'bash') and parts[1] in ('-c', '-lc'):
@@ -53,6 +59,10 @@ def matches(item, expected):
 
 
 def asset(item, expected, registration):
+    if not isinstance(item, dict) or not all(isinstance(item.get(key), dict) for key in ('Config', 'HostConfig', 'State')) or not isinstance(item.get('Mounts', []), list) or not all(isinstance(mount, dict) for mount in item.get('Mounts', [])):
+        raise ValueError('容器元数据结构无效')
+    if not isinstance(item.get('Id'), str) or not re.fullmatch(r'[0-9a-f]{64}', item['Id']) or not isinstance(item.get('Image'), str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', item['Image']):
+        raise ValueError('容器或镜像身份无效')
     config = item['Config']; values = parameters(config); model = values.get('model'); mounts = []
     if model and model.startswith('/'):
         for mount in item.get('Mounts', []):
@@ -76,7 +86,8 @@ def collect(policy, runner=subprocess.run, clock=time.monotonic):
     if not result['supported']: return result
     manifest = Path(policy['legacy_root']) / 'manifest.json'
     if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 1024*1024: raise ValueError('模型清单来源无效')
-    known = json.loads(manifest.read_text()).get('containers')
+    document = json.loads(manifest.read_text())
+    known = document.get('containers') if isinstance(document, dict) else None
     if not isinstance(known, dict) or len(known) > 128: raise ValueError('模型容器清单格式无效')
     targets = {name: (expected, 'legacy_manifest') for name, expected in known.items()}
     for observer in policy['observers'].values():
