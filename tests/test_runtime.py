@@ -65,6 +65,10 @@ class RuntimeTests(unittest.TestCase):
                 self.defects = {'worker': defect}; self.configure()
                 self.assertFalse(self.service.execute_modes); self.assertIsNone(self.service.control_generation)
 
+    def test_runtime_control_0_6_keeps_existing_mode_handshake_compatible(self):
+        self.defects = {node: {'component_version': '0.6.0'} for node in ('head', 'worker', 'business')}
+        self.configure(); self.assertTrue(self.service.execute_modes)
+
     def test_each_task_has_fresh_adapter_bound_to_generation_cancellation_and_progress(self):
         self.configure(); self.assertTrue(self.service.execute_modes)
         task = self.task(); adapter = self.service.mode_adapter_factory(task['id'])
