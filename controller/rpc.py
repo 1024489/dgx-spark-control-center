@@ -41,7 +41,7 @@ def inspect_local():
 
 
 class RPCService:
-    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'modes.list', 'modes.get', 'modes.preflight',
+    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'modes.list', 'modes.get', 'modes.preflight',
              'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel'}
 
@@ -116,7 +116,7 @@ class RPCService:
                     'execute_modes': self.execute_modes and principal.role in ('admin', 'operator'),
                     'control_generation': self.control_generation if self.execute_modes else None, 'control_message': self.control_message,
                     'inspect': principal.role != 'viewer' and not self.read_only,
-                    'registered_catalog': True,
+                    'registered_catalog': True, 'model_inventory': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
             fields(p)
@@ -124,6 +124,9 @@ class RPCService:
         if method == 'registry.get':
             fields(p)
             return {'document': self.registry.get()}
+        if method == 'inventory.get':
+            fields(p); registry = self.registry.get()
+            return {'registry_revision': registry['revision'] if registry else None, 'nodes': self.fleet.inventory(registry['nodes']) if registry else {}}
         if method == 'registry.save':
             fields(p, ('document', 'expected_revision'))
             return self.registry.save(p['document'], p['expected_revision'])

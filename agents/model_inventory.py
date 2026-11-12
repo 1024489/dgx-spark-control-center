@@ -82,7 +82,7 @@ def asset(item, expected, registration):
 
 
 def collect(policy, runner=subprocess.run, clock=time.monotonic):
-    result = {'node_id': policy['node_id'], 'observed_at': time.time(), 'supported': policy['kind'] == 'spark', 'complete': True, 'assets': {}}
+    result = {'node_id': policy['node_id'], 'online': True, 'observed_at': time.time(), 'supported': policy['kind'] == 'spark', 'complete': True, 'assets': {}}
     if not result['supported']: return result
     manifest = Path(policy['legacy_root']) / 'manifest.json'
     if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 1024*1024: raise ValueError('模型清单来源无效')

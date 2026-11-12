@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 from .readonly_probe import service_probe
+from .model_inventory import collect as collect_inventory
 
 
 def number(value):
@@ -55,10 +56,17 @@ class ReadOnlyNode:
             raise ValueError('固定只读入口返回格式无效')
         return value
 
-    def status(self):
+    def check_pins(self):
         for name, digest in self.policy['files'].items():
-            if hashlib.sha256((self.root / name).read_bytes()).hexdigest() != digest:
+            if (self.root / name).is_symlink() or hashlib.sha256((self.root / name).read_bytes()).hexdigest() != digest:
                 raise ValueError('固定入口源码身份有变化，停止自动采样')
+
+    def inventory(self):
+        self.check_pins()
+        return collect_inventory(self.policy, runner=self.runner)
+
+    def status(self):
+        self.check_pins()
         is_spark = self.policy['kind'] == 'spark'
         script, operation = ('remote_agent.py', 'status') if is_spark else ('dify_agent.py', 'state')
         data = self.invoke([sys.executable, '-B', str(self.root / script), operation])
@@ -120,9 +128,9 @@ class ReadOnlyNode:
 
     def handle(self, request):
         try:
-            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] != 'status' or request['params'] != {}:
-                raise ValueError('此固定入口只允许 status 只读请求')
-            return {'version': 1, 'ok': True, 'result': self.status()}
+            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory') or request['params'] != {}:
+                raise ValueError('此固定入口只允许已定义的只读查询')
+            return {'version': 1, 'ok': True, 'result': self.inventory() if request['method'] == 'inventory' else self.status()}
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             return {'version': 1, 'ok': False, 'error': {'code': 'readonly_status_failed', 'message': '只读请求、源码身份或节点状态未通过校验'}}
 

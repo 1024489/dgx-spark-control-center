@@ -102,6 +102,7 @@ def _install_node(bundle, home, run, control=False):
         raise ValueError('节点组件包字段无效')
     files = bundle['files']
     allowed = {'agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py'} if control else {'agents/node_rpc.py', 'agents/readonly_probe.py'}
+    if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 4, 0): allowed.add('agents/model_inventory.py')
     if not isinstance(files, dict) or set(files) != allowed or not all(isinstance(v, str) and len(v.encode()) <= 200000 for v in files.values()):
         raise ValueError('节点组件包路径或内容无效')
     encoded = json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()

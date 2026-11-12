@@ -1,5 +1,6 @@
 """通过固定本机入口或独立受限 SSH 身份并发读取节点，不执行控制动作。"""
 import json
+import math
 import os
 import re
 import signal
@@ -69,7 +70,11 @@ class FleetReader:
         self.home = Path.home() if home is None else Path(home)
         self.runner = runner
 
-    def collect(self, node_ids):
+    def inventory(self, node_ids):
+        return self.collect(node_ids, method='inventory')
+
+    def collect(self, node_ids, *, method='status'):
+        if method not in ('status', 'inventory'): raise ValueError('不支持的固定只读查询')
         node_ids = list(node_ids)
         if not node_ids: return {}
         try:
@@ -78,9 +83,9 @@ class FleetReader:
         except (OSError, ValueError):
             return {node: {'online': False, 'error': '节点采样连接尚未配置或未通过校验'} for node in node_ids}
         with ThreadPoolExecutor(max_workers=min(32, len(node_ids))) as pool:
-            return dict(zip(node_ids, pool.map(lambda node: self.read(node, config), node_ids)))
+            return dict(zip(node_ids, pool.map(lambda node: self.read(node, config, method=method), node_ids)))
 
-    def read(self, node, config):
+    def read(self, node, config, *, method='status'):
         try:
             if node == config['local_node']:
                 command = [sys.executable, '-B', str(self.home / '.local/share/sparkmanager-node/current/spark_node.py')]
@@ -89,7 +94,8 @@ class FleetReader:
                 peer = config['peers'][node]
                 key = self.root / 'ssh/readonly_ed25519'; hosts = self.root / 'ssh/known_hosts'
                 command = ssh_base(peer, key, hosts) + ['python3 -B .local/share/sparkmanager-node/current/spark_node.py']
-            response = self.runner(command, input=REQUEST, capture_output=True, text=True, timeout=10)
+            request = REQUEST if method == 'status' else json.dumps({'version': 1, 'method': 'inventory', 'params': {}})
+            response = self.runner(command, input=request, capture_output=True, text=True, timeout=10)
             if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024:
                 raise ValueError('节点采样失败或响应超限')
             envelope = json.loads(response.stdout)
@@ -98,6 +104,8 @@ class FleetReader:
             value = envelope.get('result')
             if not isinstance(value, dict) or value.get('node_id') != node or value.get('online') is not True:
                 raise ValueError('节点身份与登记不匹配')
+            if method == 'inventory' and (set(value) != {'node_id', 'online', 'observed_at', 'supported', 'complete', 'assets'} or type(value['supported']) is not bool or type(value['complete']) is not bool or not isinstance(value['assets'], dict) or len(value['assets']) > 128 or type(value['observed_at']) not in (int, float) or not math.isfinite(value['observed_at']) or value['observed_at'] < 0):
+                raise ValueError('节点模型资产结构不完整')
             return value
         except (OSError, ValueError, subprocess.SubprocessError):
             return {'online': False, 'error': '节点只读采样、主机或节点身份未通过校验'}
