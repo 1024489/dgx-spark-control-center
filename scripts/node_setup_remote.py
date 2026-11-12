@@ -308,13 +308,18 @@ def _prepare_identity(home, filename, label, run):
     return {'public_key': public.read_text().strip()}
 
 
-def configure_control(control, home):
+def closed_control(control):
     valid_id = lambda value: isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value)
-    if not isinstance(control, dict) or set(control) != {'version', 'enabled', 'generation', 'roles'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or not valid_id(control['generation']):
+    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or control.get('runtime_probes', False) is not False or not valid_id(control['generation']):
         raise ValueError('控制引导配置必须明确关闭')
     roles = control['roles']
     if not isinstance(roles, dict) or set(roles) != {'head', 'worker', 'business'} or not all(valid_id(value) for value in roles.values()) or len(set(roles.values())) != 3:
         raise ValueError('控制引导角色无效')
+    return dict(control, runtime_probes=False)
+
+
+def configure_control(control, home):
+    normalized = closed_control(control); roles = control['roles']
     state = Path(home).resolve() / '.local/state/sparkmanager'
     with setup_lock(state, 'control-setup.lock'):
         fleet = json.loads((state / 'fleet.json').read_text())
@@ -324,7 +329,7 @@ def configure_control(control, home):
         if path.is_symlink(): raise ValueError('控制连接不能为符号链接')
         if path.exists():
             previous = json.loads(path.read_text())
-            if previous.get('enabled') is not False or any(previous.get(field) != control[field] for field in ('generation', 'roles')):
+            if closed_control(previous) != normalized:
                 raise ValueError('已有控制身份或角色映射不能被初始引导覆盖')
         write_private(path, json.dumps(control, sort_keys=True))
     return {'configured': True, 'enabled': False}
@@ -336,11 +341,14 @@ def control_preflight(home, run=subprocess.run):
         stat = path.stat()
         if path.is_symlink() or stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
             raise ValueError('协调服务数据身份或权限无效')
+    control_path = state / 'control.json'
+    if control_path.is_symlink(): raise ValueError('控制连接不能为符号链接')
+    if control_path.exists(): closed_control(json.loads(control_path.read_text()))
     request = {'version': 1, 'id': 'control-bootstrap-check', 'method': 'system.capabilities', 'params': {}}
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager/current/spark_rpc.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('协调服务未返回有效能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('execute_modes') is not False or caps.get('worker', {}).get('alive') is not True:
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('execute_modes') is not False or caps.get('verify_recipe_runtime', False) is not False or caps.get('worker', {}).get('alive') is not True:
         raise ValueError('协调服务执行能力未关闭或工作线程未就绪')
     try:
         with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=1) as db:
@@ -351,7 +359,7 @@ def control_preflight(home, run=subprocess.run):
     fleet = json.loads(fleet_path.read_text())
     if not isinstance(fleet, dict) or set(fleet) != {'version', 'local_node', 'peers'} or type(fleet['version']) is not int or fleet['version'] != 1 or not isinstance(fleet['peers'], dict):
         raise ValueError('协调端连接目录格式无效')
-    return {'execute_modes': False, 'nonterminal_tasks': count, 'worker_alive': True, 'fleet': fleet,
+    return {'execute_modes': False, 'verify_recipe_runtime': False, 'nonterminal_tasks': count, 'worker_alive': True, 'fleet': fleet,
             'component_digest': caps.get('component_digest'), 'server_version': caps.get('server_version')}
 
 
@@ -374,7 +382,7 @@ def ownership_preflight(home, control, run=subprocess.run):
             raise ValueError('协调控制配置必须为私有普通文件')
         check_pending((path,))
         actual = json.loads(path.read_text())
-        if not isinstance(actual, dict) or set(actual) != {'version', 'enabled', 'generation', 'roles'} or type(actual['version']) is not int or actual['version'] != 1 or actual['enabled'] is not False or actual != control:
+        if closed_control(actual) != closed_control(control):
             raise ValueError('协调控制配置必须明确关闭且匹配本次交接身份')
         return dict(control_preflight(home, run), control=actual)
 
