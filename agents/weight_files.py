@@ -93,6 +93,12 @@ def build_manifest(asset):
         for name in sorted(weights):
             with opened(root, model, name) as (_, info, _): files.append({'name': name, 'size': info['size'], 'identity': info})
         if anchor(asset) != (root, model, source): raise ValueError('清单采集期间登记配置变化')
+        latest = names_in_directory(root, model)
+        if {name for name in latest if name.endswith('.safetensors')} != weights or (INDEX in latest) != (index is not None):
+            raise ValueError('清单采集期间目录成员变化')
+        for member in ([index] if index else []) + files:
+            with opened(root, model, member['name']) as (_, info, _):
+                if info != member['identity']: raise ValueError('清单采集期间索引或分片身份变化')
         result = {'version': 1, 'format': 'safetensors_sharded' if index else 'safetensors_single', 'source': source,
                   'index': index, 'files': files, 'total_bytes': sum(item['size'] for item in files), 'weights_verified': False, 'trusted_source': False}
         return dict(result, manifest_sha256=hashlib.sha256(canonical(result).encode()).hexdigest())
