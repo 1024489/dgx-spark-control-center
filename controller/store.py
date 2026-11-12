@@ -1,0 +1,94 @@
+"""任务持久化及资源互斥；待核查任务保留锁防止重复破坏性操作。"""
+import json
+import time
+import uuid
+from core.database import Database, canonical
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,actor TEXT NOT NULL,idem_key TEXT NOT NULL,
+ action TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,created_at REAL NOT NULL,
+ UNIQUE(actor,idem_key));
+CREATE TABLE IF NOT EXISTS task_events(task_id TEXT NOT NULL REFERENCES tasks(id),seq INTEGER NOT NULL,
+ status TEXT NOT NULL,message TEXT NOT NULL,at REAL NOT NULL,PRIMARY KEY(task_id,seq));
+CREATE TABLE IF NOT EXISTS resource_locks(resource TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id));
+'''
+TRANSITIONS = {
+    'queued': {'cancelled'},
+    'checking': {'running', 'waiting_drain', 'cancelled', 'failed', 'needs_attention'},
+    'waiting_drain': {'running', 'cancelled', 'failed', 'needs_attention'},
+    'running': {'verifying', 'rolling_back', 'needs_attention'},
+    'verifying': {'succeeded', 'rolling_back', 'needs_attention'},
+    'rolling_back': {'rolled_back', 'needs_attention'},
+    'needs_attention': {'verifying', 'rolling_back'},
+}
+TERMINAL = {'succeeded', 'cancelled', 'failed', 'rolled_back'}
+
+
+class TaskStore(Database):
+    def __init__(self, path):
+        super().__init__(path, SCHEMA)
+
+    @staticmethod
+    def _event(db, task_id, status, message):
+        seq = db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM task_events WHERE task_id=?', (task_id,)).fetchone()[0]
+        db.execute('INSERT INTO task_events VALUES (?,?,?,?,?)', (task_id, seq, status, message, time.time()))
+
+    def submit(self, actor, key, action, payload):
+        if not all(isinstance(v, str) and 0 < len(v) <= 200 for v in (actor, key, action)):
+            raise ValueError('任务身份、幂等键或动作无效')
+        encoded = canonical(payload)
+        with self.connect(write=True) as db:
+            prior = db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?', (actor, key)).fetchone()
+            if prior:
+                if prior['action'] != action or prior['payload'] != encoded:
+                    raise ValueError('幂等键已被不同请求使用')
+                task_id = prior['id']
+            else:
+                task_id = uuid.uuid4().hex
+                db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)', (task_id, actor, key, action, encoded, 'queued', time.time()))
+                self._event(db, task_id, 'queued', '任务已持久受理')
+        return self.get(task_id)
+
+    def get(self, task_id):
+        with self.connect() as db:
+            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None:
+                raise ValueError('任务不存在')
+            result = dict(row); result['payload'] = json.loads(result['payload'])
+            return result
+
+    def events(self, task_id, after=0):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute('SELECT seq,status,message,at FROM task_events WHERE task_id=? AND seq>? ORDER BY seq', (task_id, after))]
+
+    def claim(self, task_id, resources):
+        if not resources or not all(isinstance(r, str) and r for r in resources):
+            raise ValueError('资源锁不能为空')
+        with self.connect(write=True) as db:
+            row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None or row['status'] != 'queued':
+                raise ValueError('任务不在可执行状态')
+            for resource in sorted(set(resources)):
+                if db.execute('SELECT 1 FROM resource_locks WHERE resource=?', (resource,)).fetchone():
+                    raise ValueError('资源操作冲突：' + resource)
+            db.executemany('INSERT INTO resource_locks VALUES (?,?)', [(r, task_id) for r in sorted(set(resources))])
+            db.execute('UPDATE tasks SET status=? WHERE id=?', ('checking', task_id))
+            self._event(db, task_id, 'checking', '已取得资源锁，开始检查')
+
+    def transition(self, task_id, status, message):
+        with self.connect(write=True) as db:
+            row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None or status not in TRANSITIONS.get(row['status'], set()):
+                raise ValueError('不允许的任务状态迁移')
+            db.execute('UPDATE tasks SET status=? WHERE id=?', (status, task_id))
+            self._event(db, task_id, status, message)
+            if status in TERMINAL:
+                db.execute('DELETE FROM resource_locks WHERE task_id=?', (task_id,))
+
+    def reconcile_interrupted(self):
+        with self.connect(write=True) as db:
+            rows = db.execute("SELECT id FROM tasks WHERE status IN ('checking','waiting_drain','running','verifying','rolling_back')").fetchall()
+            for row in rows:
+                db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?", (row['id'],))
+                self._event(db, row['id'], 'needs_attention', '协调服务中断，需要核对实际状态；未重新执行')
+            return [row['id'] for row in rows]

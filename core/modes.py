@@ -1,0 +1,151 @@
+"""模式是版本化数据；预检查生成计划，不直接操作设备。"""
+import json
+import math
+import re
+import uuid
+from .database import Database, canonical
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS modes(id TEXT PRIMARY KEY, latest INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS mode_revisions(mode_id TEXT NOT NULL REFERENCES modes(id), revision INTEGER NOT NULL,
+ payload TEXT NOT NULL, PRIMARY KEY(mode_id, revision));
+CREATE TABLE IF NOT EXISTS mode_refs(mode_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
+ ref_id TEXT NOT NULL, PRIMARY KEY(mode_id, revision, kind, ref_id),
+ FOREIGN KEY(mode_id, revision) REFERENCES mode_revisions(mode_id, revision));
+'''
+
+
+def identifier(value):
+    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value) is not None
+
+
+def validate_mode(data):
+    if not isinstance(data, dict) or set(data) != {'name', 'description', 'scope', 'desired'}:
+        raise ValueError('模式字段不完整或包含不支持的字段')
+    for field, maximum in [('name', 80), ('description', 2000)]:
+        value = data[field]
+        if not isinstance(value, str) or len(value) > maximum or any(ord(c) < 32 for c in value):
+            raise ValueError('模式文本无效：' + field)
+    if not data['name'].strip():
+        raise ValueError('模式名称不能为空')
+    scope = data['scope']
+    if not isinstance(scope, list) or not scope or not all(identifier(n) for n in scope) or len(set(scope)) != len(scope):
+        raise ValueError('设备范围为空、重复或无效')
+    desired = data['desired']
+    if not isinstance(desired, dict) or not desired or not all(identifier(k) and v in ('running', 'stopped') for k, v in desired.items()):
+        raise ValueError('服务目标不能为空且只能为 running 或 stopped')
+
+
+class ModeStore(Database):
+    def __init__(self, path):
+        super().__init__(path, SCHEMA)
+
+    def save(self, data, mode_id=None, expected_revision=None):
+        validate_mode(data)
+        with self.connect(write=True) as db:
+            if mode_id is None:
+                mode_id = uuid.uuid4().hex
+                revision = 1
+                db.execute('INSERT INTO modes(id,latest) VALUES (?,?)', (mode_id, revision))
+            else:
+                row = db.execute('SELECT latest,archived FROM modes WHERE id=?', (mode_id,)).fetchone()
+                if row is None or row['archived']:
+                    raise ValueError('模式不存在或已归档')
+                if type(expected_revision) is not int or expected_revision != row['latest']:
+                    raise ValueError('修订冲突，请重新读取后编辑')
+                revision = row['latest'] + 1
+                db.execute('UPDATE modes SET latest=? WHERE id=?', (revision, mode_id))
+            payload = dict(data, id=mode_id, revision=revision)
+            db.execute('INSERT INTO mode_revisions VALUES (?,?,?)', (mode_id, revision, canonical(payload)))
+        return payload
+
+    def get(self, mode_id, revision):
+        with self.connect() as db:
+            row = db.execute('SELECT payload FROM mode_revisions WHERE mode_id=? AND revision=?', (mode_id, revision)).fetchone()
+            if row is None:
+                raise ValueError('模式修订不存在')
+            return json.loads(row['payload'])
+
+    def list(self):
+        with self.connect() as db:
+            rows = db.execute('SELECT r.payload FROM modes m JOIN mode_revisions r ON m.id=r.mode_id AND m.latest=r.revision WHERE m.archived=0 ORDER BY m.id').fetchall()
+            return [json.loads(row['payload']) for row in rows]
+
+    def clone(self, mode_id, revision, name):
+        payload = self.get(mode_id, revision)
+        return self.save({**{k: payload[k] for k in ('name', 'description', 'scope', 'desired')}, 'name': name})
+
+    def reference(self, mode_id, revision, kind, ref_id):
+        with self.connect(write=True) as db:
+            db.execute('INSERT OR IGNORE INTO mode_refs VALUES (?,?,?,?)', (mode_id, revision, kind, ref_id))
+
+    def archive(self, mode_id):
+        with self.connect(write=True) as db:
+            if not db.execute('UPDATE modes SET archived=1 WHERE id=?', (mode_id,)).rowcount:
+                raise ValueError('模式不存在')
+
+    def delete(self, mode_id):
+        with self.connect(write=True) as db:
+            if db.execute('SELECT 1 FROM mode_refs WHERE mode_id=? LIMIT 1', (mode_id,)).fetchone():
+                raise ValueError('模式仍被引用，不能删除')
+            db.execute('DELETE FROM mode_revisions WHERE mode_id=?', (mode_id,))
+            if not db.execute('DELETE FROM modes WHERE id=?', (mode_id,)).rowcount:
+                raise ValueError('模式不存在')
+
+
+def plan_mode(data, catalog):
+    validate_mode({k: v for k, v in data.items() if k not in ('id', 'revision')})
+    nodes, services = catalog['nodes'], catalog['services']
+    scope, desired = data['scope'], data['desired']
+    for node in scope:
+        if node not in nodes or nodes[node].get('online') is not True:
+            raise ValueError('设备离线或状态未知：' + node)
+    final = {key: service.get('state') for key, service in services.items()}
+    for key, state in desired.items():
+        if key not in services or services[key]['node'] not in scope:
+            raise ValueError('服务未登记或不在设备范围：' + key)
+        if state == 'stopped' and services[key].get('protected'):
+            raise ValueError('服务受保护，不能停止：' + key)
+        final[key] = state
+    ordered, visiting, visited = [], set(), set()
+
+    def visit(key):
+        if key in visiting:
+            raise ValueError('服务依赖形成循环')
+        if key in visited:
+            return
+        if key not in services:
+            raise ValueError('服务依赖未登记：' + key)
+        visiting.add(key)
+        for dependency in services[key].get('depends_on', []):
+            visit(dependency)
+            if final[key] == 'running' and final[dependency] != 'running':
+                raise ValueError('服务依赖未运行：' + dependency)
+        visiting.remove(key); visited.add(key); ordered.append(key)
+
+    for key in services:
+        visit(key)
+    estimates = {}
+    for node in scope:
+        total = nodes[node].get('memory_gib')
+        reserved = nodes[node].get('reserved_memory_gib', 0)
+        if any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in (total, reserved)):
+            raise ValueError('节点资源预算未知：' + node)
+        required = reserved
+        for key, service in services.items():
+            if service['node'] != node:
+                continue
+            if service.get('state') not in ('running', 'stopped'):
+                raise ValueError('服务状态未知或正在加载：' + key)
+            if final[key] == 'running':
+                memory = service.get('memory_gib')
+                if type(memory) not in (int, float) or not math.isfinite(memory) or memory < 0:
+                    raise ValueError('服务资源估计未知：' + key)
+                required += memory
+        if required > total:
+            raise ValueError('节点资源预算不足：' + node)
+        estimates[node] = required
+    stopping = [key for key in reversed(ordered) if key in desired and services[key]['state'] != desired[key] and desired[key] == 'stopped']
+    starting = [key for key in ordered if key in desired and services[key]['state'] != desired[key] and desired[key] == 'running']
+    steps = [{'service': key, 'node': services[key]['node'], 'action': 'stop' if key in stopping else 'start'} for key in stopping + starting]
+    return {'steps': steps, 'estimated_memory_gib': estimates, 'scope': list(scope)}
