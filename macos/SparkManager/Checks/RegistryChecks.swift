@@ -1,0 +1,86 @@
+import Foundation
+import SparkCore
+
+func registryChecks() throws {
+    let nodeSpec: RPCValue = .object(["label": .string("主节点"), "role": .string("spark"), "reserved_memory_gib": .int(4)])
+    let service: RPCValue = .object(["label": .string("问答"), "node": .string("head_node"), "driver": .string("legacy_engine"),
+        "members": .object(["head_node": .string("engine_one")]), "allocations": .object(["head_node": .object(["fraction": .number(0.6)])]),
+        "depends_on": .array([]), "protected": .bool(false), "claims": .object(["head.gpu": .string("qwen")]), "actions": .array([.string("start"), .string("stop")])])
+    let document: [String: RPCValue] = ["version": .int(1), "nodes": .object(["head_node": nodeSpec]), "services": .object(["chat_service": service])]
+    func snapshot(_ document: [String: RPCValue], revision: Int = 3) -> RegistrySnapshot {
+        RegistrySnapshot(document: document.merging(["revision": .int(revision)]) { _, new in new })
+    }
+    let original = try RegistryDraft(snapshot: snapshot(document))
+    expect(original.revision == 3 && original.nodes["head_node"]?.label == "主节点" && original.services["chat_service"]?.members["head_node"] == "engine_one", "目录解码保留含下划线的节点服务与实际绑定ID")
+    let params = try original.parameters()
+    expect(params["document"] == .object(document) && params["expected_revision"] == .int(3), "目录编辑完整保留资源依赖保护共享声明及原修订CAS")
+    var edited = original; edited.nodes["head_node"]?.label = "新名称"
+    let diff = edited.changes(from: original)
+    expect(diff.count == 1 && diff.first?.id == "/nodes/head_node/label", "目录差异定位具体节点字段")
+    let encoded = try JSONEncoder().encode(RPCValue.object(["version": .int(1), "id": .string("r"), "ok": .bool(true), "result": .object(["document": .object(document.merging(["revision": .int(3)]) { _, v in v })])]))
+    let decoded: RegistrySnapshot = try RPCCodec.decode(encoded, requestID: "r")
+    let decodedParameters = try RegistryDraft(snapshot: decoded).parameters()
+    expect(decodedParameters == params, "实际RPC蛇形字段策略不重写业务对象ID")
+    rejects("缺少document字段不能当作空目录") { let _: RegistrySnapshot = try RPCCodec.decode(Data(#"{"version":1,"id":"r","ok":true,"result":{}}"#.utf8), requestID: "r") }
+    let empty = try RegistryDraft(snapshot: RegistrySnapshot(document: nil))
+    expect(empty.revision == 0 && empty.nodes.isEmpty, "明确null表示未配置目录")
+    rejects("空目录草稿不能提交") { _ = try empty.parameters() }
+    func changedNode(_ fields: [String: RPCValue]) throws -> RegistryDraft {
+        var value = document
+        guard case .object(var n) = nodeSpec else { fatalError() }; n.merge(fields) { _, v in v }
+        value["nodes"] = .object(["head_node": .object(n)])
+        return try RegistryDraft(snapshot: snapshot(value))
+    }
+    for fields in [["future": RPCValue.bool(true)], ["role": .string("other")], ["reserved_memory_gib": .int(-1)]] {
+        rejects("目录节点未知字段角色或非法预留不能静默保存") { _ = try changedNode(fields) }
+    }
+    func changedService(_ fields: [String: RPCValue]) throws -> RegistryDraft {
+        var value = document
+        guard case .object(var s) = service else { fatalError() }; s.merge(fields) { _, v in v }
+        value["services"] = .object(["chat_service": .object(s)])
+        return try RegistryDraft(snapshot: snapshot(value))
+    }
+    for fields in [["command": RPCValue.string("not allowed")], ["protected": .int(1)], ["driver": .string("future")],
+                   ["members": .object(["outside": .string("engine")])], ["actions": .array([.string("reload")])],
+                   ["allocations": .object(["head_node": .object(["fraction": .number(1.1)])])],
+                   ["allocations": .object(["head_node": .object(["fraction": .number(0.5), "gib": .int(1)])])],
+                   ["allocations": .object(["head_node": .object(["exclusive": .bool(false)])])],
+                   ["depends_on": .array([.string("missing")])]] {
+        rejects("目录服务字段参与者资源依赖及能力按协议校验") { _ = try changedService(fields) }
+    }
+    var duplicate = original; duplicate.services["duplicate"] = original.services["chat_service"]
+    rejects("同一实际节点绑定不能登记成两个服务") { _ = try duplicate.parameters() }
+    var cycle = original
+    var other = cycle.services["chat_service"]!; other.members["head_node"] = "engine_two"; other.dependsOn = ["chat_service"]
+    cycle.services["other"] = other; cycle.services["chat_service"]?.dependsOn = ["other"]
+    rejects("目录依赖环不能提交") { _ = try cycle.parameters() }
+    var wrongRole = original; wrongRole.nodes["head_node"]?.role = "integration"
+    rejects("非Spark节点不能提供模型资源预算") { _ = try wrongRole.parameters() }
+    var future = document; future["future"] = .bool(true)
+    rejects("顶层未来字段不能由旧表单丢弃") { _ = try RegistryDraft(snapshot: snapshot(future)) }
+    var futureVersion = document; futureVersion["version"] = .int(2)
+    rejects("未来目录schema不能编辑") { _ = try RegistryDraft(snapshot: snapshot(futureVersion)) }
+    rejects("目录修订到达协议上限不继续递增") { _ = try RegistryDraft(snapshot: snapshot(document, revision: Int(Int32.max))).parameters() }
+
+    let payload = try edited.parameters()
+    let operation = try OperationSubmission(action: .registrySave, payload: payload, identity: "uid:501", controller: node())
+    let capData = Data(#"{"version":1,"id":"r","ok":true,"result":{"protocol_version":1,"server_version":"0.19.0","identity":"uid:501","role":"admin","author_modes":true,"execute_modes":false,"inspect":true,"configuration_task_actions":["registry_save"]}}"#.utf8)
+    let caps: ControllerCapabilities = try RPCCodec.decode(capData, requestID: "r")
+    expect(operation.permitsSubmit(caps) && operation.permitsWithdrawal(caps), "登记目录统一操作要求明确配置动作能力")
+    try operation.validateCatalogRevision(3)
+    rejects("目录待确认请求不能跟随新版本") { try operation.validateCatalogRevision(4) }
+    let taskData = try JSONEncoder().encode(RPCValue.object(["version": .int(1), "id": .string("r"), "ok": .bool(true), "result": .object([
+        "id": .string("registry-task"), "actor": .string(operation.identity), "idem_key": .string(operation.key), "action": .string("registry_save"),
+        "created_at": .int(100), "status": .string("succeeded"), "payload": .object(operation.payload)])]))
+    let task: ManagedTask = try RPCCodec.decode(taskData, requestID: "r")
+    try operation.validateAccepted(task, identity: operation.identity)
+    func report(_ after: [String: RPCValue], revision: Int) -> [String: RPCValue] {
+        ["configuration": .object(["kind": .string("registry"), "operation": .string("registry_save"),
+            "before": .object(document.merging(["revision": .int(3)]) { _, v in v }), "after": .object(after.merging(["revision": .int(revision)]) { _, v in v })])]
+    }
+    guard case let .object(newDocument)? = payload["document"] else { fatalError() }
+    let outcome = try RegistryConfigurationOutcome(task: task, checkpoints: report(newDocument, revision: 4))
+    expect(outcome.after.revision == 4 && outcome.after.nodes["head_node"]?.label == "新名称", "目录成功结果核对原CAS及完整新正文")
+    rejects("目录错修订回执不显示成功") { _ = try RegistryConfigurationOutcome(task: task, checkpoints: report(newDocument, revision: 5)) }
+    rejects("目录错正文回执不显示成功") { _ = try RegistryConfigurationOutcome(task: task, checkpoints: report(document, revision: 4)) }
+}
