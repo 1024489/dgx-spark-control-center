@@ -255,3 +255,28 @@ class TakeoverTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         value = json.loads(result.stdout); self.assertEqual(value['ready_for_owner'], 'handoff'); self.assertEqual(value['owner'], 'legacy')
         self.assertEqual((self.state / 'writer.json').read_bytes(), before)
+
+    def test_readonly_discovery_preserves_prepared_policy_and_rejects_source_drift(self):
+        self.prepare(); before=json.loads(self.reader_policy.read_text()); original=Path.read_text
+        def read(path,*args,**kwargs):
+            if str(path)=='/etc/ssh/ssh_host_ed25519_key.pub': return 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMTEzQ40H4YTQxKE4sMEXV8RV2RSxowpcGZ1tqrLhGQz'
+            return original(path,*args,**kwargs)
+        with patch.object(Path,'read_text',autospec=True,side_effect=read):
+            found=setup.discover(self.home,'head','spark',{})
+            self.assertEqual(found['policy'],before); self.assertIn('spark_legacy_remote.py',found['policy']['files'])
+            self.entry.write_text('# 外部漂移\n')
+            with self.assertRaises(ValueError): setup.discover(self.home,'head','spark',{})
+
+    def test_readonly_upgrade_must_preserve_prepared_baseline_and_allow_later_transition_restore(self):
+        self.prepare(); baseline=self.reader_policy.read_bytes(); policy=json.loads(baseline)
+        root=Path(__file__).resolve().parents[1]
+        files={name:(root/name).read_text() for name in ('agents/node_rpc.py','agents/readonly_probe.py','agents/model_inventory.py')}
+        bundle={'version':'0.4.0','files':files,'digest':hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'policy':dict(policy,files={k:v for k,v in policy['files'].items() if k!='spark_legacy_remote.py'})}
+        def readonly_ok(command,**kwargs): return subprocess.CompletedProcess(command,0,json.dumps({'version':1,'ok':True,'result':{'node_id':'head','online':True}}),'')
+        with self.assertRaises(ValueError): setup.install_node(bundle,self.home,run=readonly_ok)
+        self.assertEqual(self.reader_policy.read_bytes(),baseline)
+        bundle['policy']=policy; self.assertTrue(setup.install_node(bundle,self.home,run=readonly_ok)['readonly'])
+        self.assertEqual(self.reader_policy.read_bytes(),baseline)
+        self.transition('legacy','handoff'); self.transition('handoff','manager'); self.transition('manager','handoff'); self.transition('handoff','legacy')
+        setup.restore_writer(self.home,'head','owner-one')
+        self.assertEqual(self.reader_policy.read_bytes(),self.before[self.reader_policy])
