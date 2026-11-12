@@ -136,8 +136,8 @@ class TakeoverTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         setup.restore_writer(self.home, 'head', 'owner-one')
 
-    def test_original_writer_already_running_prevents_preparation_success(self):
-        with subprocess.Popen([sys.executable, '-B', str(self.entry), 'hold'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    def check_running_old_writer(self, argument):
+        with subprocess.Popen([sys.executable, '-B', argument, 'hold'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.root,
                               env=dict(os.environ, HOME=str(self.home))) as process:
             try:
                 deadline = time.monotonic() + 3
@@ -149,3 +149,12 @@ class TakeoverTests(unittest.TestCase):
             finally:
                 (self.root / 'release').touch()
                 process.communicate(timeout=3)
+
+    def test_original_writer_already_running_prevents_preparation_success(self):
+        self.check_running_old_writer(str(self.entry))
+
+    def test_relative_old_writer_prevents_preparation_success(self):
+        self.check_running_old_writer('remote_agent.py')
+
+    def test_dot_relative_old_writer_prevents_preparation_success(self):
+        self.check_running_old_writer('./remote_agent.py')
