@@ -72,6 +72,22 @@ func resourceHistoryChecks() throws {
     rejects("历史查询范围不能超过24小时") { _ = try store.query(node: original, from: base, to: base+86_401) }
     let mode = try FileManager.default.attributesOfItem(atPath: store.databaseURL.path)[.posixPermissions] as? NSNumber
     expect(mode?.intValue == 0o600, "资源历史SQLite使用私有权限")
+    let reader = try ResourceHistoryStore.openReadOnly(directory: directory)
+    let readOnlyPoints = try reader.query(node: original, from: base+61, to: base+86_460)
+    expect(readOnlyPoints == [fresh], "只读缓存实例可读取原有资源观察")
+    rejects("只读缓存实例在数据库层拒绝追加") { try reader.append(fresh, now: base+86_460) }
+    let absent = directory.appendingPathComponent("absent")
+    rejects("只读缓存不创建缺失目录和替代数据库") { _ = try ResourceHistoryStore.openReadOnly(directory: absent) }
+    expect(!FileManager.default.fileExists(atPath: absent.path), "只读打开失败后缺失目录保持缺失")
+    let emptyDirectory = directory.appendingPathComponent("empty")
+    try FileManager.default.createDirectory(at: emptyDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    rejects("只读缓存不创建缺失数据库") { _ = try ResourceHistoryStore.openReadOnly(directory: emptyDirectory) }
+    let emptyFile = emptyDirectory.appendingPathComponent("resource-history.sqlite")
+    expect(!FileManager.default.fileExists(atPath: emptyFile.path), "只读打开失败后数据库保持缺失")
+    FileManager.default.createFile(atPath: emptyFile.path, contents: Data(), attributes: [.posixPermissions: 0o600])
+    rejects("只读缓存不迁移既有空文件") { _ = try ResourceHistoryStore.openReadOnly(directory: emptyDirectory) }
+    let emptyBytes = try Data(contentsOf: emptyFile)
+    expect(emptyBytes.isEmpty, "只读验收拒绝空文件后原字节未变")
     let linked = FileManager.default.temporaryDirectory.appendingPathComponent("spark-resource-link-"+UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: linked) }
     try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: directory)
