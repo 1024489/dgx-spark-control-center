@@ -303,6 +303,19 @@ def discover_control(home, node_id, role, generation):
                                          'manifest_sha256': hashlib.sha256(manifest).hexdigest(), 'generation': generation, 'enabled': False}}
 
 
+def ownership_preflight(home, control, run=subprocess.run):
+    state = Path(home).resolve() / '.local/state/sparkmanager'
+    with setup_lock(state, 'control-setup.lock'):
+        path = state / 'control.json'; info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 16384:
+            raise ValueError('协调控制配置必须为私有普通文件')
+        check_pending((path,))
+        actual = json.loads(path.read_text())
+        if not isinstance(actual, dict) or set(actual) != {'version', 'enabled', 'generation', 'roles'} or type(actual['version']) is not int or actual['version'] != 1 or actual['enabled'] is not False or actual != control:
+            raise ValueError('协调控制配置必须明确关闭且匹配本次交接身份')
+        return dict(control_preflight(home, run), control=actual)
+
+
 def writer_context(home, node_id, generation, *, allow_enabled=False):
     state = home / '.local/state/sparkmanager-control'; path = state / 'policy.json'
     info = path.stat()
@@ -621,6 +634,7 @@ def main():
               'install_control': {'bundle'}, 'authorize_control': {'public_key'}, 'control_key': set(), 'configure_control': {'control'}, 'discover_control': {'node_id', 'role', 'generation'}, 'control_preflight': set(),
               'prepare_writer': {'node_id', 'generation', 'component_digest'}, 'restore_writer': {'node_id', 'generation'},
               'transition_writer': {'node_id', 'generation', 'component_digest', 'expected_owner', 'owner'}}
+    fields['ownership_preflight'] = {'control'}
     if action not in fields or set(request) != fields[action]: raise ValueError('不支持的固定引导操作')
     if action == 'install': result = install_node(request['bundle'], home)
     elif action == 'authorize': result = authorize_reader(request['public_key'], home)
@@ -634,6 +648,7 @@ def main():
     elif action == 'prepare_writer': result = prepare_writer(home, request['node_id'], request['generation'], request['component_digest'])
     elif action == 'restore_writer': result = restore_writer(home, request['node_id'], request['generation'])
     elif action == 'transition_writer': result = transition_writer(home, request['node_id'], request['generation'], request['component_digest'], request['expected_owner'], request['owner'])
+    elif action == 'ownership_preflight': result = ownership_preflight(home, request['control'])
     elif action == 'discover_control': result = discover_control(home, request['node_id'], request['role'], request['generation'])
     else: result = discover(home, request['node_id'], request['kind'], request['observers'])
     print(json.dumps(result, ensure_ascii=False))

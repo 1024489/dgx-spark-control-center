@@ -100,7 +100,7 @@ def provision(config, invoke=remote, discover_only=False):
     return {'nodes': [node['id'] for node in nodes], 'digest': digest, 'readonly': True, 'discoveries': discovered, 'authorizations': authorizations}
 
 
-def provision_controls(config, control, invoke=remote, discover_only=False):
+def validate_control(config, control):
     nodes, head = validate_config(config)
     identifier = lambda value: isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value)
     if not isinstance(control, dict) or set(control) != {'version', 'enabled', 'generation', 'roles'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or not identifier(control['generation']):
@@ -110,19 +110,27 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
         raise ValueError('控制角色必须绑定已登记的不同节点及协调节点')
     if any(by_id[node]['kind'] != ('dify' if role == 'business' else 'spark') for role, node in roles.items()):
         raise ValueError('控制角色与节点类型不匹配')
-    nodes = [node for node in nodes if node['id'] in roles.values()]
+    return [node for node in nodes if node['id'] in roles.values()], head
+
+
+def check_controller(status, nodes, head):
+    if status.get('execute_modes') is not False or type(status.get('nonterminal_tasks')) is not int or status['nonterminal_tasks'] != 0 or status.get('worker_alive') is not True:
+        raise ValueError('协调服务未保持关闭、存在未完成任务或工作线程未就绪')
+    fleet = status.get('fleet', {})
+    if fleet.get('local_node') != head['id'] or not isinstance(fleet.get('peers'), dict):
+        raise ValueError('协调端连接目录与引导节点不匹配')
+    for node in nodes:
+        if node['id'] != head['id'] and fleet['peers'].get(node['id']) != {'host': node['host'], 'user': node['user'], 'port': node.get('ssh_port', 22)}:
+            raise ValueError('协调端实际连接与引导地址不同：' + node['id'])
+    return status
+
+
+def provision_controls(config, control, invoke=remote, discover_only=False):
+    nodes, head = validate_control(config, control); roles = control['roles']
 
     def preflight():
         status = invoke(head, {'action': 'control_preflight'})
-        if status.get('execute_modes') is not False or type(status.get('nonterminal_tasks')) is not int or status['nonterminal_tasks'] != 0 or status.get('worker_alive') is not True:
-            raise ValueError('协调服务未保持关闭、存在未完成任务或工作线程未就绪')
-        fleet = status.get('fleet', {})
-        if fleet.get('local_node') != head['id'] or not isinstance(fleet.get('peers'), dict):
-            raise ValueError('协调端连接目录与引导节点不匹配')
-        for node in nodes:
-            if node['id'] != head['id'] and fleet['peers'].get(node['id']) != {'host': node['host'], 'user': node['user'], 'port': node.get('ssh_port', 22)}:
-                raise ValueError('协调端实际连接与引导地址不同：' + node['id'])
-        return status
+        return check_controller(status, nodes, head)
 
     before = preflight(); discovered = {}
     for node in nodes:
@@ -205,17 +213,44 @@ def prepare_writers(config, control, legacy_root, invoke=remote, restore=False):
             'owner': 'legacy', 'legacy_sources': legacy_sources, 'receipts': receipts, 'before': before, 'discoveries': after['discoveries']}
 
 
+def transition_writers(config, control, legacy_root, expected_owner, owner, invoke=remote):
+    if (expected_owner, owner) not in (('legacy', 'handoff'), ('manager', 'handoff'), ('handoff', 'manager'), ('handoff', 'legacy')):
+        raise ValueError('多节点控制权必须显式经过双方禁止写入的交接阶段')
+    nodes, head = validate_control(config, control)
+    def preflight():
+        status = check_controller(invoke(head, {'action': 'ownership_preflight', 'control': control}), nodes, head)
+        actual = status.get('control')
+        if not isinstance(actual, dict) or actual != control or type(actual.get('version')) is not int or actual.get('enabled') is not False:
+            raise ValueError('协调端实际控制配置未关闭或身份不匹配')
+        return status
+    with legacy_switch_lock(legacy_root) as legacy_sources:
+        before = preflight(); _, digest = control_source(); receipts = {}
+        for node in nodes:
+            result = invoke(node, {'action': 'transition_writer', 'node_id': node['id'], 'generation': control['generation'],
+                'component_digest': digest, 'expected_owner': expected_owner, 'owner': owner})
+            if result.get('node_id') != node['id'] or result.get('prepared') is not True or result.get('owner') != owner or result.get('generation') != control['generation'] or result.get('enabled') is not (owner == 'manager') or result.get('component_digest') != digest:
+                raise ValueError('节点交接未确认，请保持协调执行关闭：' + node['id'])
+            receipts[node['id']] = result
+        after = preflight()
+    return {'stage': 'writers-' + owner, 'owner': owner, 'control_enabled': False, 'nodes': list(receipts),
+            'legacy_sources': legacy_sources, 'receipts': receipts, 'before': before, 'after': after}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--receipt', type=Path, required=True)
     parser.add_argument('--discover-only', action='store_true')
     parser.add_argument('--control-config', type=Path, help='显式安装关闭状态的独立控制组件；不启用模型管控')
-    parser.add_argument('--writer-operation', choices=('prepare', 'restore'), help='在旧工具切换锁内准备或撤销固定入口保护，不交接控制权')
+    operations = parser.add_mutually_exclusive_group()
+    operations.add_argument('--writer-operation', choices=('prepare', 'restore'), help='在旧工具切换锁内准备或撤销固定入口保护，不交接控制权')
+    operations.add_argument('--writer-transition', choices=('handoff', 'manager', 'legacy'), help='交接节点控制权，保持协调执行关闭')
+    parser.add_argument('--expected-owner', choices=('handoff', 'manager', 'legacy'), help='节点交接前预期归属；重试同一阶段保留原值')
     parser.add_argument('--legacy-root', type=Path, help='原Mac运行模式工具目录')
     args = parser.parse_args()
-    if args.writer_operation and (not args.control_config or not args.legacy_root or args.discover_only): raise ValueError('保护准备/撤销需要控制配置和旧工具目录，且不能同时只读发现')
-    if args.legacy_root and not args.writer_operation: raise ValueError('旧工具目录仅用于保护准备/撤销')
+    if (args.writer_operation or args.writer_transition) and (not args.control_config or not args.legacy_root or args.discover_only): raise ValueError('保护准备/交接需要控制配置和旧工具目录，且不能同时只读发现')
+    if bool(args.writer_transition) != bool(args.expected_owner): raise ValueError('交接必须指定原归属与目标归属')
+    if args.legacy_root and not (args.writer_operation or args.writer_transition): raise ValueError('旧工具目录仅用于保护准备/交接')
     if args.config.is_symlink() or args.config.stat().st_uid != os.geteuid() or args.config.stat().st_mode & 0o077:
         raise ValueError('引导配置须归当前账号所有且权限为 0600')
     if args.receipt.is_symlink(): raise ValueError('回执路径不能为符号链接')
@@ -224,7 +259,9 @@ def main():
         if args.control_config.is_symlink() or args.control_config.stat().st_uid != os.geteuid() or args.control_config.stat().st_mode & 0o077:
             raise ValueError('控制引导配置须归当前账号所有且权限为 0600')
         control = json.loads(args.control_config.read_text())
-        receipt = prepare_writers(config, control, args.legacy_root, restore=args.writer_operation == 'restore') if args.writer_operation else provision_controls(config, control, discover_only=args.discover_only)
+        if args.writer_transition: receipt = transition_writers(config, control, args.legacy_root, args.expected_owner, args.writer_transition)
+        elif args.writer_operation: receipt = prepare_writers(config, control, args.legacy_root, restore=args.writer_operation == 'restore')
+        else: receipt = provision_controls(config, control, discover_only=args.discover_only)
     else:
         receipt = provision(config, discover_only=args.discover_only)
     args.receipt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -232,7 +269,7 @@ def main():
         json.dump(receipt, stream, ensure_ascii=False, indent=2)
     args.receipt.chmod(0o600)
     stage = receipt.get('stage', 'discovered' if args.discover_only else ('controls-provisioned-disabled' if args.control_config else 'provisioned'))
-    print(json.dumps({'stage': stage, 'nodes': len(receipt['discoveries']), 'receipt': str(args.receipt)}, ensure_ascii=False))
+    print(json.dumps({'stage': stage, 'nodes': len(receipt.get('nodes', receipt.get('discoveries', {}))), 'receipt': str(args.receipt)}, ensure_ascii=False))
 
 
 if __name__ == '__main__':
