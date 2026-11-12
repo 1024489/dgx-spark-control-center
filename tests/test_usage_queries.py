@@ -97,6 +97,12 @@ class UsageQueryTests(unittest.TestCase):
         self.queries=UsageQueries(lambda _:source(self.rows),clock=lambda:self.now)
         self.params={'date_from':'2026-11-10','date_to':'2026-11-11'}
 
+    def test_usage_capability_is_readable_without_enabling_device_control(self):
+        with tempfile.TemporaryDirectory() as folder:
+            service=RPCService(folder,read_only=True)
+            response=service.handle({'version':1,'id':'u','method':'system.capabilities','params':{}},Principal('uid:501','viewer'))
+            self.assertTrue(response['result']['usage_query']); self.assertFalse(response['result']['execute_modes'])
+
     def test_snapshot_pagination_freezes_records_and_orders_equal_times(self):
         result=self.queries.query('uid:501',self.params)
         self.assertEqual(result['total_rows'],205); self.assertEqual(len(result['recent']),100)
