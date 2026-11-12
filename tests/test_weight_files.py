@@ -1,5 +1,6 @@
 """权重清单与本地摘要不得越过登记挂载，也不能把配置摘要当作权重。"""
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 from agents.model_inventory import model_files
 from agents.weight_files import build_manifest, hash_weight_file, hash_busy
+from agents import weight_files
 
 
 class WeightFilesTests(unittest.TestCase):
@@ -113,3 +115,28 @@ class WeightFilesTests(unittest.TestCase):
         self.assertFalse(hash_busy(self.state))
         self.state.joinpath('weights.hash.lock').unlink(); self.state.joinpath('weights.hash.lock').symlink_to(self.root/'foreign')
         with self.assertRaises(ValueError): hash_busy(self.state)
+
+    def test_live_kernel_lock_blocks_a_second_hash_without_reading_content(self):
+        manifest = build_manifest(self.asset); self.state.mkdir(mode=0o700)
+        descriptor = os.open(self.state/'weights.hash.lock', os.O_CREAT|os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self.assertTrue(hash_busy(self.state))
+            with patch.object(os, 'read', side_effect=AssertionError('另一个读取不能开始')), self.assertRaises(ValueError):
+                hash_weight_file(self.asset, manifest['manifest_sha256'], 0, self.state)
+        finally: os.close(descriptor)
+        self.assertFalse(hash_busy(self.state))
+
+    def test_content_reader_applies_a_finite_io_rate_budget(self):
+        manifest = build_manifest(self.asset); pauses = []
+        result = hash_weight_file(self.asset, manifest['manifest_sha256'], 0, self.state, clock=lambda: 0, pause=pauses.append)
+        self.assertEqual(result['bytes_hashed'], manifest['total_bytes']); self.assertGreater(sum(pauses), 0)
+
+    def test_replaced_index_path_does_not_return_old_inode_as_current_manifest(self):
+        self.sharded(); original = weight_files.open_model_config; changed = [False]
+        def replace(root, candidate):
+            descriptor = original(root, candidate)
+            if candidate.name == 'model.safetensors.index.json' and not changed[0]:
+                changed[0] = True; replacement = self.model/'replacement'; replacement.write_bytes(candidate.read_bytes()); os.replace(replacement, candidate)
+            return descriptor
+        with patch.object(weight_files, 'open_model_config', side_effect=replace), self.assertRaises(ValueError): build_manifest(self.asset)
