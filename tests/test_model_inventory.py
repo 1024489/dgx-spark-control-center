@@ -4,6 +4,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+import copy
 from pathlib import Path
 from agents import model_inventory as inventory
 
@@ -85,3 +86,25 @@ class ModelInventoryTests(unittest.TestCase):
         self.assertEqual(len(calls),1); self.assertFalse(value['complete'])
         self.assertEqual(value['assets']['model-two']['state'],'unknown')
         self.assertEqual(value['assets']['model-two']['error'],'deadline_exceeded')
+
+    def test_model_uri_credentials_are_not_projected_from_any_supported_model_argument(self):
+        secret='https://example-user:example-secret@models.example.invalid/repo'
+        self.item['Config']['Cmd']=['serve',secret,'--served-model-name',secret,'--revision',secret]
+        value=inventory.collect(self.policy,runner=self.runner)
+        self.assertNotIn('example-secret',str(value)); self.assertEqual(value['assets']['model-one']['parameters'],{})
+
+    def test_malformed_nested_container_is_unknown_while_other_assets_are_preserved(self):
+        (self.root/'manifest.json').write_text(json.dumps({'containers':{'model-one':self.expected,'model-two':self.expected}}))
+        for changed in ({'State':None},{'HostConfig':None},{'Mounts':[None]},{'Config':{'Cmd':'not-a-list'}}, {'Id':'invalid-id'}):
+            def partial(command,**kwargs):
+                value=dict(copy.deepcopy(self.item),**changed) if command[-1]=='model-one' else self.item
+                return subprocess.CompletedProcess(command,0,json.dumps([value]),'')
+            with self.subTest(changed=changed):
+                value=inventory.collect(self.policy,runner=partial)
+                self.assertFalse(value['complete']); self.assertEqual(value['assets']['model-one']['state'],'unknown')
+                self.assertEqual(value['assets']['model-two']['state'],'running')
+
+    def test_malformed_manifest_rejects_with_explicit_validation(self):
+        (self.root/'manifest.json').write_text('[]')
+        with self.assertRaises(ValueError): inventory.collect(self.policy,runner=self.runner)
+        self.assertEqual(self.commands,[])
