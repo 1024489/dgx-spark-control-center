@@ -46,6 +46,10 @@ func sshConfigurationChecks() throws {
     let bracket = try write(".ssh/bracket", "Host Gpu1\n HostName 192.0.2.19\nHost Gpu[12]\n User wrong\nHost *\n User correct\n")
     let bracketProfile = try SSHConfiguration.read(bracket, home: home).resolve("Gpu1")
     expect(bracketProfile.user == "correct", "SSH Host仅支持星号和问号通配，方括号不能按文件glob解释")
+    let defaults = try write(".ssh/system-defaults", "Host *\n IdentityFile system-reference\n User default-user\n")
+    let unmatched = try write(".ssh/unmatched", "Host target\n HostName 192.0.2.20\nHost other\n User ignored\n")
+    let withDefaults = try SSHConfiguration.read(unmatched, home: home, systemDefaults: defaults).resolve("target")
+    expect(withDefaults.identityFiles == ["system-reference"] && withDefaults.user == "default-user", "系统默认配置独立于用户配置末尾的Host状态")
     let cycle = try write(".ssh/cycle", "Include cycle\n")
     rejects("递归Include环拒绝读取") { _ = try SSHConfiguration.read(cycle, home: home) }
     let match = try write(".ssh/match", "Host a\n HostName 192.0.2.18\nMatch exec \"touch /tmp/never-run\"\n User changed\n")

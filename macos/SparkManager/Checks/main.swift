@@ -134,6 +134,7 @@ func node() -> NodeConnection {
 try connectionEditingChecks()
 try connectionGroupingChecks()
 try sshConfigurationChecks()
+try knownHostsChecks()
 try connectionDiagnosticsChecks()
 try connectionPersistenceChecks()
 let args = try SSHCommand.readOnly(node())
