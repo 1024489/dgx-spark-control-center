@@ -98,6 +98,11 @@ public struct SubmissionJournal {
         guard syncDirectoryDescriptor(descriptor) == 0 else { throw ValidationError("提交记录目录同步未确认") }
     }
 
+    private func syncFile(_ url: URL) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        do { try handle.synchronize(); try handle.close() } catch { try? handle.close(); throw error }
+    }
+
     public func load() throws -> ModeSubmission? { try withLock { try loadUnlocked() } }
 
     public func save(_ submission: ModeSubmission) throws {
@@ -107,14 +112,14 @@ public struct SubmissionJournal {
         try withLock {
             if let existing = try loadUnlocked() {
                 guard existing == submission else { throw ValidationError("已有模式提交待确认，不能创建新的提交") }
+                try syncFile(fileURL); try syncDirectory()
                 return
             }
             let temporary = directory.appendingPathComponent("pending-mode-" + UUID().uuidString + ".tmp")
             defer { try? FileManager.default.removeItem(at: temporary) }
             try encoded.write(to: temporary, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
-            let handle = try FileHandle(forWritingTo: temporary)
-            do { try handle.synchronize(); try handle.close() } catch { try? handle.close(); throw error }
+            try syncFile(temporary)
             guard rename(temporary.path, fileURL.path) == 0 else { throw ValidationError("提交记录原子保存未确认") }
             try syncDirectory()
         }
