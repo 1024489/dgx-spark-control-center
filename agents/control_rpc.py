@@ -57,6 +57,7 @@ class ControlNode:
         return False
 
     def invoke(self, operation, target=''):
+        self.check_pins()
         script = 'dify_agent.py' if self.policy['role'] == 'business' else 'remote_agent.py'
         timeout = 3700 if operation == 'route' else (300 if operation.startswith('probe-') else (180 if operation == 'probe' else (120 if operation in ('start', 'stop') else 30)))
         command = [sys.executable, '-B', str(self.root / script), operation] + ([target] if target else [])
@@ -150,7 +151,8 @@ class ControlNode:
         self.validate_params(params, receipt=True)
         with self.journal().connect() as db:
             row = db.execute('SELECT * FROM node_actions WHERE action_id=?', (params['action_id'],)).fetchone()
-            if row is None or json.loads(row['request'])['task_id'] != params['task_id']: raise ValueError('节点动作回执不存在或任务不匹配')
+            if row is None or any(json.loads(row['request'])[key] != params[key] for key in ('node_id', 'generation', 'task_id')):
+                raise ValueError('节点动作回执不存在或身份、任务不匹配')
             return {'action_id': params['action_id'], 'status': row['status'], 'response': json.loads(row['result']) if row['result'] else None}
 
     def handle(self, request):
@@ -167,6 +169,8 @@ class ControlNode:
             return dict(result, version=1, id=request_id)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': 'control_rejected', 'message': '固定控制请求、能力、身份或策略未通过'}}
+        except Exception:
+            return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': 'internal_error', 'message': '节点动作或回执保存异常，未自动重复执行'}}
 
 
 def main():
