@@ -167,6 +167,10 @@ def plan_mode(data, catalog):
                        for resource in service.get('claims', {})}
     claims = {}
     for key, service in services.items():
+        if not set(service.get('claims', {})) & claim_resources: continue
+        for node in allocations(service): check_node(node)
+        if final[key] not in ('running', 'stopped'):
+            raise ValueError('相关共享资源占用状态未知：' + key)
         if final[key] != 'running': continue
         for resource, value in service.get('claims', {}).items():
             if resource not in claim_resources: continue
