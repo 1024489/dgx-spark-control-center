@@ -203,6 +203,11 @@ struct TaskDetails: View {
     @ControlState private var runtimeReadAt: Date?
     @ControlState private var runtimeController: NodeConnection?
     @ControlState private var cleanupReview: RuntimeCleanupReview?
+    @ControlState private var modelHistory: ModelValidationHistory?
+    @ControlState private var modelContext: AssessmentContext?
+    @ControlState private var modelReadAt: Date?
+    @ControlState private var modelResultLoaded = false
+    @ControlState private var modelCleanupReview: ModelCleanupReview?
     @ControlState private var recoveryRequested = false
     @ControlState private var error: String?
     @ControlState private var session: UUID?
@@ -224,6 +229,16 @@ struct TaskDetails: View {
                     if let weightResult { WeightResultView(result: weightResult) }
                     if let assessmentResult { AssessmentResultView(result: assessmentResult) }
                     if let runtimeResult { RuntimeResultView(result: runtimeResult) }
+                    if let modelHistory {
+                        ModelTaskResultView(history: modelHistory)
+                        if modelHistory.task.status == "needs_attention" {
+                            if recoveryRequested { Text("原GPU恢复请求已受理，请按原任务确认清理及入口结果。").foregroundStyle(.secondary) }
+                            Button("申请恢复原GPU任务") {
+                                guard let modelContext, let modelReadAt else { return }
+                                modelCleanupReview = ModelCleanupReview(history: modelHistory, context: modelContext, receivedAt: modelReadAt)
+                            }.disabled(recoveryRequested || loading || store.capabilities?.recoverRecipeModel != true || store.capabilities?.role != "admin" || store.pendingSubmission != nil || store.submissionInFlight || store.submissionStorageError != nil)
+                        }
+                    }
                     if runtimeTask?.status == "needs_attention" {
                         Text("原隔离动作或清理尚未确认，资源锁仍保留。").foregroundStyle(.orange)
                         if recoveryRequested { Text("原恢复请求已受理；请按原任务确认清理结果。结果仍未知时，可关闭后重新核查。").foregroundStyle(.secondary) }
@@ -239,6 +254,7 @@ struct TaskDetails: View {
         }.padding(24).frame(width: 680, height: 520)
         .task { session = store.controlGeneration; await reload() }.onReceive(timer) { _ in Task { await reload() } }
         .sheet(item: $cleanupReview) { review in RuntimeCleanupReviewView(review: review) { recoveryRequested = true }.environmentObject(store) }
+        .sheet(item: $modelCleanupReview) { review in ModelCleanupReviewView(review: review) { recoveryRequested = true }.environmentObject(store) }
     }
     func reload() async {
         guard let session, session == store.controlGeneration, !loading else { return }
@@ -248,6 +264,17 @@ struct TaskDetails: View {
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
             guard session == store.controlGeneration else { return }
             events = items; error = nil
+            if task.action == "verify_recipe_model", !modelResultLoaded {
+                guard let identity = store.capabilities?.identity, case let .string(recipeID)? = task.payload["recipe_id"], case let .int(revision)? = task.payload["revision"] else { throw ValidationError("原GPU任务缺少配方或认证身份") }
+                let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
+                let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                let recipe: ModelRecipe = try await client.call("recipes.get", ["recipe_id": .string(recipeID), "revision": .int(revision)])
+                guard session == store.controlGeneration, store.capabilities?.identity == identity else { return }
+                guard current.id == task.id, current.action == task.action, current.actor == task.actor, current.idemKey == task.idemKey, current.payload == task.payload else { throw ValidationError("原GPU任务身份或参数变化") }
+                modelHistory = try ModelValidationHistory(task: current, checkpoints: values, recipe: recipe)
+                modelContext = AssessmentContext(recipe: recipe, controller: client.node, session: session, identity: identity); modelReadAt = Date()
+                modelResultLoaded = ["succeeded", "failed", "cancelled"].contains(current.status)
+            }
             if task.action == "verify_recipe_runtime", !runtimeResultLoaded {
                 let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
                 let value: RecipeRuntimeTaskResult = try await client.call("tasks.result", ["task_id": .string(task.id)])

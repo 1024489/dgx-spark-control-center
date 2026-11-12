@@ -304,6 +304,30 @@ final class AppStore: ObservableObject {
         return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
+    func submitModel(_ plan: ModelValidationPlan, context: AssessmentContext, runtimeTaskID: String, receivedAt: Date) async -> Bool {
+        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+        do {
+            guard pendingSubmission == nil, submissionStorageError == nil, context.session == controlGeneration,
+                  sameRecipeController(context.controller), capabilities?.identity == context.identity else { throw ValidationError("请先处理原提交，或重新核对GPU预览连接与身份") }
+            let operation = try OperationSubmission(model: plan, recipe: context.recipe, catalogRevision: serviceCatalog?.registryRevision, runtimeTaskID: runtimeTaskID, identity: context.identity, controller: context.controller, receivedAt: receivedAt)
+            guard let current = capabilities, operation.permitsSubmit(current) else { throw ValidationError("GPU验证能力尚未开放") }
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送GPU验证：" + error.localizedDescription; return false }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
+    func submitModelRecovery(_ review: ModelCleanupReview) async -> Bool {
+        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+        do {
+            guard pendingSubmission == nil, submissionStorageError == nil, review.context.session == controlGeneration,
+                  sameRecipeController(review.context.controller), capabilities?.identity == review.context.identity else { throw ValidationError("请先处理原提交，或重新核对原GPU任务与身份") }
+            let operation = try OperationSubmission(recoveryOfModel: review.history, identity: review.context.identity, controller: review.context.controller, receivedAt: review.receivedAt)
+            guard let current = capabilities, operation.permitsSubmit(current) else { throw ValidationError("原GPU恢复能力尚未开放") }
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送原GPU恢复：" + error.localizedDescription; return false }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
     private func acceptedRuntimeRecovery(_ submission: PendingSubmission, receipt: RuntimeRecoveryReceipt, session: UUID) async throws {
         guard case .operation(let operation) = submission else { throw ValidationError("原恢复提交记录格式不符") }
         try operation.validateRecoveryReceipt(receipt)
@@ -326,8 +350,8 @@ final class AppStore: ObservableObject {
             let client = ManagementClient(node: submission.controller)
             let current: ControllerCapabilities = try await client.call("system.capabilities")
             guard submission.identity == nil || submission.identity == current.identity else { throw ValidationError("认证身份已变化，请切回原身份处理此次提交") }
-            if case .operation(let operation) = submission, operation.action == .recoverRecipeRuntime {
-                let lookup: RuntimeRecoveryLookup = try await client.call("recipes.runtime.recovery.find", operation.parameters)
+            if case .operation(let operation) = submission, let namespace = operation.action.recoveryNamespace {
+                let lookup: RuntimeRecoveryLookup = try await client.call(namespace + ".recovery.find", operation.parameters)
                 try lookup.validate(operation: operation)
                 if let receipt = lookup.recovery { try await acceptedRuntimeRecovery(submission, receipt: receipt, session: session); return lookup.isAccepted }
                 if lookup.withdrawn { submissionNotice = "原恢复请求已撤销，未取消任何已受理任务" + clearResolvedSubmission(submission); return lookup.isAccepted }
@@ -335,7 +359,8 @@ final class AppStore: ObservableObject {
                 guard session == controlGeneration, operation.permitsSubmit(current) else { throw ValidationError("当前连接或权限不允许重发原恢复请求") }
                 try operation.validateForRetry(identity: current.identity)
                 _ = try submissionJournal.loadPending(expected: submission)
-                let receipt: RuntimeRecoveryReceipt = try await client.call("recipes.runtime.recover", operation.parameters)
+                try submissionJournal.confirmPendingDurable(submission)
+                let receipt: RuntimeRecoveryReceipt = try await client.call(namespace + ".recover", operation.parameters)
                 try await acceptedRuntimeRecovery(submission, receipt: receipt, session: session)
                 return true
             }
@@ -358,7 +383,16 @@ final class AppStore: ObservableObject {
                 try operation.validateForRetry(identity: current.identity)
                 _ = try submissionJournal.loadPending(expected: submission)
             }
-            try submissionJournal.saveOperation(operation)
+            if operation.action == .verifyRecipeModel {
+                let reference = operation.payload.filter { ["recipe_id", "revision"].contains($0.key) }
+                let preview: ModelValidationPlan = try await client.call("recipes.model.preview", operation.payload.filter { ["recipe_id", "revision", "runtime_task_id"].contains($0.key) })
+                let recipe: ModelRecipe = try await client.call("recipes.get", reference)
+                try operation.validateModelPreview(preview, recipe: recipe)
+                guard session == controlGeneration else { throw ValidationError("GPU预览复核期间连接已变化") }
+                try operation.validateForRetry(identity: current.identity)
+                _ = try submissionJournal.loadPending(expected: submission)
+            }
+            try submissionJournal.confirmPendingDurable(submission)
             let task: ManagedTask = try await client.call("tasks.submit", submission.parameters)
             try await acceptedSubmission(submission, task: task, identity: current.identity, session: session)
             return true
@@ -380,8 +414,8 @@ final class AppStore: ObservableObject {
             let client = ManagementClient(node: submission.controller)
             let current: ControllerCapabilities = try await client.call("system.capabilities")
             guard session == controlGeneration, submission.permitsWithdrawal(current) else { throw ValidationError("当前身份或记录不能安全撤销，请先查询原任务") }
-            if case .operation(let operation) = submission, operation.action == .recoverRecipeRuntime {
-                let result: RuntimeRecoveryLookup = try await client.call("recipes.runtime.recovery.withdraw", operation.parameters)
+            if case .operation(let operation) = submission, let namespace = operation.action.recoveryNamespace {
+                let result: RuntimeRecoveryLookup = try await client.call(namespace + ".recovery.withdraw", operation.parameters)
                 try result.validate(operation: operation)
                 if let receipt = result.recovery { try await acceptedRuntimeRecovery(submission, receipt: receipt, session: session) }
                 else {

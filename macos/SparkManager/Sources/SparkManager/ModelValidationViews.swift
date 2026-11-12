@@ -12,6 +12,10 @@ struct ModelValidationHistoryView: View {
     @ModelViewState private var loading = false
     @ModelViewState private var loaded = false
     @ModelViewState private var error: String?
+    @ModelViewState private var verification = false
+    @ModelViewState private var cleanupReview: ModelCleanupReview?
+    @ModelViewState private var historyReadAt: Date?
+    @ModelViewState private var recoveryRequestedID: String?
     private var validConnection: Bool {
         context.session == store.controlGeneration && (try? store.management().node) == context.controller && store.capabilities?.identity == context.identity
     }
@@ -19,6 +23,7 @@ struct ModelValidationHistoryView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("GPU验证记录").font(.title2.bold()); Spacer()
+                Button("新建GPU验证") { verification = true }.disabled(!validConnection || loading)
                 Button("刷新记录") { Task { await refresh() } }.disabled(!validConnection || loading)
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -61,6 +66,11 @@ struct ModelValidationHistoryView: View {
                                         Text(history.hasProbeIntent ? "已有原GPU动作意图，不能据此认定模型已加载或生成成功。" : "尚无GPU动作意图记录。").font(.caption).foregroundStyle(.secondary)
                                     }
                                     Text("部署尚未验证。").font(.caption).foregroundStyle(.secondary)
+                                    if history.task.status == "needs_attention", let historyReadAt {
+                                        if recoveryRequestedID == history.task.id { Text("原恢复请求已受理，请刷新原任务确认结果。").foregroundStyle(.secondary) }
+                                        Button("申请恢复原GPU任务") { cleanupReview = ModelCleanupReview(history: history, context: context, receivedAt: historyReadAt) }
+                                            .disabled(loading || recoveryRequestedID == history.task.id || store.capabilities?.recoverRecipeModel != true || store.capabilities?.role != "admin" || store.pendingSubmission != nil || store.submissionStorageError != nil || store.submissionInFlight)
+                                    }
                                 }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
                             }
                         }
@@ -68,10 +78,12 @@ struct ModelValidationHistoryView: View {
                 }
             }
         }.padding(24).frame(width: 800, height: 720).task { await refresh() }
+        .sheet(isPresented: $verification, onDismiss: { Task { await refresh() } }) { ModelVerificationView(context: context).environmentObject(store) }
+        .sheet(item: $cleanupReview) { review in ModelCleanupReviewView(review: review) { recoveryRequestedID = review.history.task.id }.environmentObject(store) }
     }
     private func refresh() async {
         guard validConnection, !loading else { return }; loading = true; defer { loading = false }
-        history = nil; error = nil; loaded = false; tasks = []
+        history = nil; historyReadAt = nil; error = nil; loaded = false; tasks = []
         do {
             let values: [ManagedTask] = try await ManagementClient(node: context.controller).call("tasks.list", ["limit": .int(100)])
             guard validConnection else { return }
@@ -88,6 +100,7 @@ struct ModelValidationHistoryView: View {
             guard validConnection else { return }
             guard task.id == listed.id, task.actor == listed.actor, task.idemKey == listed.idemKey, task.payload == listed.payload else { throw ValidationError("所选GPU原任务身份发生变化") }
             history = try ModelValidationHistory(task: task, checkpoints: values, recipe: context.recipe)
+            historyReadAt = Date()
         } catch { if validConnection { self.error = error.localizedDescription } }
     }
 }

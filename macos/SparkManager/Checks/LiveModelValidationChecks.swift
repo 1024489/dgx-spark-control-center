@@ -20,6 +20,14 @@ func checkLiveModelValidationHistory(node: NodeConnection) async throws {
         let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(listed.id)])
         guard task.id == listed.id, task.actor == listed.actor, task.idemKey == listed.idemKey, task.payload == listed.payload else { throw ValidationError("原GPU任务身份已变化") }
         let history = try ModelValidationHistory(task: task, checkpoints: values, recipe: recipe)
+        if task.status == "needs_attention" {
+            let received = Date()
+            let recovery = try OperationSubmission(recoveryOfModel: history, identity: caps.identity, controller: node, receivedAt: received, now: received)
+            let expected = caps.modelRecoveryRequests == true && caps.recoverRecipeModel == true && caps.role == "admin"
+            guard recovery.permitsSubmit(caps) == expected, recovery.action.recoveryNamespace == "recipes.model",
+                  recovery.payload["task_id"] == .string(task.id), recovery.payload["control_generation"] == .string(history.plan.controlGeneration) else { throw ValidationError("实际独立GPU恢复能力或原代际参数不符") }
+            print("原生GPU恢复能力及原任务参数已核对；未保存或提交恢复请求。")
+        }
         receipts.append(["task_id": .string(task.id), "status": .string(task.status), "identity": .string(caps.identity), "checkpoints": .object(values), "has_report": .bool(history.report != nil), "has_probe_intent": .bool(history.hasProbeIntent)])
         print("原生GPU历史实连：" + task.id + " · " + modelValidationTaskStatus(task.status) + (history.report == nil ? " · 无完成报告" : " · 原报告已核对"))
     }
