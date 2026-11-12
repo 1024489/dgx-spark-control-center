@@ -41,6 +41,7 @@ func registryChecks() throws {
         value["services"] = .object(["chat_service": .object(s)])
         return try RegistryDraft(snapshot: snapshot(value))
     }
+    // 当前Foundation API在原实现上已拒绝这些输入；本组为协议边界回归，不作为RED证据。
     for suffix in ["\n", "\r", "\r\n"] {
         rejects("资源声明标识符须整串匹配，不能带尾随换行") { _ = try changedService(["claims": .object(["head.gpu": .string("qwen"+suffix)])]) }
         rejects("节点绑定不能带尾随换行") { _ = try changedService(["members": .object(["head_node": .string("engine"+suffix)])]) }
