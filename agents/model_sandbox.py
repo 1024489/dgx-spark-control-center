@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 from core.database import canonical
 from core.model_validation import GIB, model_validation_budget, validate_model_validation_profile
 from .model_inference import PREFIX, decode_model_probe_output, model_probe_command
-from .runtime_sandbox import RuntimeImageProbe
+from .runtime_sandbox import RuntimeImageProbe, _DockerAPIError
 
 
 class _ModelAbort(ValueError):
@@ -136,6 +136,7 @@ class ModelInferenceProbe(RuntimeImageProbe):
                     if probe['model_config_sha256']!=context['config_sha256']: raise _ModelAbort('source_changed')
                     self._execution_guard(expected_boot,context)
                 except _ModelAbort as error: candidate['reason']=str(error)
+                except _DockerAPIError as error: candidate.update(reason='probe_unconfirmed',docker_error=error.evidence)
                 except Exception: candidate['reason']='probe_unconfirmed'
                 try: self._save(store,action_id,'candidate',candidate)
                 finally: cleaned,container_id=self._cleanup(store,action_id,body,name,expected_boot,container_id)
@@ -147,7 +148,8 @@ class ModelInferenceProbe(RuntimeImageProbe):
 
     @staticmethod
     def _result(action,image,boot,context,container_id,candidate,cleaned):
-        if not isinstance(candidate,dict) or set(candidate)!={'probe','reason'}: raise ValueError('原模型候选记录无效')
+        if not isinstance(candidate,dict) or set(candidate) not in ({'probe','reason'},{'probe','reason','docker_error'}): raise ValueError('原模型候选记录无效')
+        if 'docker_error' in candidate:_DockerAPIError.validate(candidate['docker_error'])
         probe=candidate['probe']
         if probe is not None:
             raw=PREFIX+canonical(probe)+'\n';encoded=raw.encode()

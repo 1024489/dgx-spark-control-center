@@ -69,6 +69,21 @@ def decode_probe_output(raw):
     return value
 
 
+class _DockerAPIError(ValueError):
+    """完整错误响应仅留状态和摘要；不携带daemon消息，也不证明对象已清理。"""
+    def __init__(self,method,path,status,raw):
+        super().__init__('隔离Docker返回HTTP '+str(status))
+        self.evidence={'version':1,'method':method,'path':path,'status':status,'body_bytes':len(raw),'body_sha256':hashlib.sha256(raw).hexdigest()}
+        self.validate(self.evidence)
+
+    @staticmethod
+    def validate(value):
+        if not isinstance(value,dict) or set(value)!={'version','method','path','status','body_bytes','body_sha256'} or type(value['version']) is not int or value['version']!=1:
+            raise ValueError('Docker诊断摘要字段无效')
+        if value['method'] not in ('GET','POST','DELETE') or not _matches(r'/[A-Za-z0-9_./?=&:-]{1,250}',value['path']) or type(value['status']) is not int or not 400<=value['status']<=599 or type(value['body_bytes']) is not int or not 1<=value['body_bytes']<=65536 or not _matches(r'[0-9a-f]{64}',value['body_sha256']):
+            raise ValueError('Docker诊断摘要内容无效')
+
+
 class _DockerAPI:
     """仅固定本机Unix socket和本驱动所需路径，不跟随重定向。"""
     def __init__(self, connection_factory=DockerConnection, clock=time.monotonic):
@@ -90,7 +105,13 @@ class _DockerAPI:
             transport = connection.sock; response = connection.getresponse()
             if response.status == 404 and method in ('GET', 'DELETE'): return None
             expected = 201 if path.startswith('/containers/create?') else 204 if method == 'DELETE' or path.endswith('/start') else 200
-            if response.status != expected: raise ValueError('隔离Docker请求未确认')
+            if response.status != expected:
+                if type(response.status) is not int or not 400<=response.status<=599: raise ValueError('隔离Docker请求未确认')
+                raw=bounded_body(response,transport,65536,deadline,self.clock)
+                if getattr(response,'length',None) not in (None,0): raise ValueError('隔离Docker错误响应不完整')
+                error=json.loads(raw)
+                if not isinstance(error,dict) or set(error)!={'message'} or not isinstance(error['message'],str): raise ValueError('隔离Docker错误响应无效')
+                raise _DockerAPIError(method,path,response.status,raw)
             raw = bounded_body(response, transport, 65536 if '/logs?' in path else 2*1024*1024, deadline, self.clock)
             if expected == 204: return None
             if '/logs?' in path: return raw
