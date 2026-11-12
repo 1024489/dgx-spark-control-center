@@ -32,7 +32,8 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(receipt['nodes'], ['head', 'worker', 'business'])
         installs = [c for c in self.calls if c[1]['action'] == 'install']
         self.assertEqual(len(installs), 3)
-        self.assertTrue(all(set(c[1]['bundle']['files']) == {'agents/node_rpc.py', 'agents/readonly_probe.py', 'agents/model_inventory.py', 'agents/weight_files.py'} for c in installs))
+        self.assertTrue(all(set(c[1]['bundle']['files']) == {'agents/node_rpc.py', 'agents/readonly_probe.py', 'agents/model_inventory.py', 'agents/weight_files.py', 'agents/model_runtime.py'} for c in installs))
+        self.assertTrue(all(c[1]['bundle']['version'] == '0.8.0' for c in installs))
         self.assertTrue(all(c[1]['bundle']['version']=='0.7.0' for c in installs))
         authorizations = [c for c in self.calls if c[1]['action'] == 'authorize']
         self.assertEqual([c[0] for c in authorizations], ['worker', 'business'])
