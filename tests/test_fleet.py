@@ -97,3 +97,30 @@ class FleetTests(unittest.TestCase):
         value=self.reader(run).inventory(['head','worker']); self.assertTrue(all(item['online'] for item in value.values()))
         self.assertFalse(value['head']['complete'])
         self.assertFalse(self.reader().inventory(['head'])['head']['online'])
+
+    def test_fixed_weight_queries_use_registered_identity_and_bounded_hash_timeout(self):
+        def run(command, **kwargs):
+            request=json.loads(kwargs['input']); self.calls.append((command,kwargs))
+            method=request['method']; field={'weights.manifest':'manifest','weights.hash_file':'hash','weights.busy':'busy'}[method]
+            value={'node_id':'worker','online':True,'observed_at':123,field:False if field=='busy' else {'example':True}}
+            return subprocess.CompletedProcess(command,0,json.dumps({'version':1,'ok':True,'result':value}),'')
+        reader=self.reader(run); expected={'container_id':'c'*64}
+        self.assertEqual(reader.weight_manifest('worker','qwen',expected),{'example':True})
+        self.assertEqual(reader.weight_hash('worker','qwen',expected,'a'*64,1),{'example':True})
+        self.assertFalse(reader.weight_busy('worker'))
+        self.assertEqual(json.loads(self.calls[1][1]['input']),{'version':1,'method':'weights.hash_file','params':{'binding':'qwen','expected':expected,'manifest_sha256':'a'*64,'file_index':1}})
+        self.assertEqual(self.calls[1][1]['timeout'],210); self.assertEqual(self.calls[0][1]['timeout'],15)
+        self.assertIn('IdentitiesOnly=yes',self.calls[1][0]); self.assertNotIn('shell',self.calls[1][1])
+
+    def test_weight_query_rejects_unknown_target_and_malformed_or_wrong_node_response(self):
+        with self.assertRaises(ValueError): self.reader().weight_busy('outside')
+        self.assertEqual(self.calls,[])
+        for value in ({'node_id':'head','online':True,'observed_at':123,'busy':False},
+                      {'node_id':'worker','online':True,'observed_at':123,'busy':None},
+                      {'node_id':'worker','online':False,'observed_at':123,'busy':False}):
+            def run(command, **kwargs): return subprocess.CompletedProcess(command,0,json.dumps({'version':1,'ok':True,'result':value}),'')
+            with self.subTest(value=value), self.assertRaises(ValueError): self.reader(run).weight_busy('worker')
+
+    def test_weight_transport_failure_is_unknown_not_idle(self):
+        def timeout(command, **kwargs): raise subprocess.TimeoutExpired(command,kwargs['timeout'])
+        with self.assertRaises(ValueError): self.reader(timeout).weight_busy('worker')
