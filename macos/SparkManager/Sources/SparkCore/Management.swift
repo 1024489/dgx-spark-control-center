@@ -43,6 +43,46 @@ public struct ModeRevision: Decodable, Identifiable {
     public let scope: [String]
     public let desired: [String: String]
     public let revision: Int
+    public let catalogRevision: Int?
+}
+
+public struct ServiceCatalog: Decodable {
+    public struct Node: Decodable {
+        public let label: String
+        public let role: String
+        public let online: Bool
+        public let memoryGib: Double?
+        public let sampledAt: Double?
+    }
+    public struct Service: Decodable {
+        public let label: String
+        public let node: String
+        public let members: [String: String]
+        public let allocations: [String: Double?]
+        public let state: String
+        public let protected: Bool
+        public let actions: [String]
+        public let dependsOn: [String]
+    }
+    public let registryRevision: Int?
+    public let nodes: [String: Node]
+    public let services: [String: Service]
+
+    public func validateTargets(scope: [String], desired: [String: String]) throws {
+        guard !scope.isEmpty, Set(scope).count == scope.count, scope.allSatisfy({ nodes[$0]?.role == "spark" }) else {
+            throw ValidationError("请选择已登记的 Spark 设备")
+        }
+        guard !desired.isEmpty else { throw ValidationError("请至少选择一个服务目标") }
+        for (id, state) in desired {
+            guard let service = services[id], Set(service.members.keys).isSubset(of: Set(scope)) else {
+                throw ValidationError("服务未登记或参与设备不在作用范围：" + id)
+            }
+            guard ["running", "stopped"].contains(state) else { throw ValidationError("服务目标无效") }
+            if state == "stopped" && service.protected { throw ValidationError("不能停止受保护服务：" + service.label) }
+            let action = state == "running" ? "start" : "stop"
+            if state != service.state && !service.actions.contains(action) { throw ValidationError("服务尚不支持此操作：" + service.label) }
+        }
+    }
 }
 
 public struct ManagedTask: Decodable, Identifiable {
