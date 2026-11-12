@@ -47,6 +47,16 @@ try closedPipe.fileHandleForWriting.close()
 var changed = node(); changed.host = "192.0.2.99"
 expect(ConnectionConfig(nodes: [changed]).unchangedNodeIDs(comparedTo: ConnectionConfig(nodes: [node()])).isEmpty, "同 ID 更换主机必须清空读数")
 expect(ConnectionConfig(nodes: [node()]).unchangedNodeIDs(comparedTo: ConnectionConfig(nodes: [node()])) == ["head"], "未变连接保留读数")
+let rpcArgs = try SSHCommand.control(node())
+expect(rpcArgs.last == "python3 -B .local/share/sparkmanager/current/spark_rpc.py", "管理调用只能到固定入口")
+let capsData = Data(#"{"version":1,"id":"r","ok":true,"result":{"protocol_version":1,"server_version":"0.2.0","identity":"uid:501","role":"admin","author_modes":true,"execute_modes":false,"inspect":true}}"#.utf8)
+let caps: ControllerCapabilities = try RPCCodec.decode(capsData, requestID: "r")
+expect(caps.authorModes && !caps.executeModes, "配置与生产执行能力分开")
+rejects("错误请求关联") { let _: ControllerCapabilities = try RPCCodec.decode(capsData, requestID: "other") }
+let failure = Data(#"{"version":1,"id":"r","ok":false,"error":{"code":"forbidden","message":"服务端拒绝"}}"#.utf8)
+rejects("服务端错误不伪装成功") { let _: ControllerCapabilities = try RPCCodec.decode(failure, requestID: "r") }
+var selected = ConnectionConfig(nodes: [node()]); selected.controllerNodeId = "missing"
+rejects("协调节点须已登记") { try selected.validate() }
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
