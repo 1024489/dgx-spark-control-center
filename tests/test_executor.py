@@ -26,6 +26,7 @@ class Adapter:
     def reopen(self): self.calls.append('reopen'); self.reopened = True
     def open_entries(self, desired): self.desired_opens.append(desired); self.reopen()
     def restore_entries(self, entries): self.entry_restores.append(copy.deepcopy(entries)); self.reopen()
+    def drain_for_recovery(self, plan): self.drain(plan)
 
 
 class ExecutorTests(unittest.TestCase):
@@ -221,3 +222,13 @@ class ExecutorTests(unittest.TestCase):
         self.executor.run(self.task['id'])
         self.assertEqual(self.tasks.get(self.task['id'])['status'], 'needs_attention')
         self.assertFalse(opened[0])
+
+    def test_cancel_interrupts_drain_wait_and_restores_original_entries(self):
+        def interrupted_drain(plan):
+            self.adapter.calls.append('drain')
+            self.tasks.request_cancel(self.task['id'])
+            raise ValueError('排空等待收到取消请求')
+        self.adapter.drain = interrupted_drain
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'cancelled')
+        self.assertEqual(self.adapter.entry_restores, [{'business': {'blocked': False}}])
