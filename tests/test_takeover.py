@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 from pathlib import Path
+from agents.control_rpc import ControlNode
 
 spec = importlib.util.spec_from_file_location('takeover_setup', Path(__file__).resolve().parents[1] / 'scripts/node_setup_remote.py')
 setup = importlib.util.module_from_spec(spec); spec.loader.exec_module(setup)
@@ -184,16 +185,34 @@ class TakeoverTests(unittest.TestCase):
         setup.restore_writer(self.home, 'head', 'owner-one')
         self.assertEqual({path: path.read_bytes() for path in self.before}, self.before)
 
-    def test_interrupted_manager_enable_remains_disabled_and_same_transition_resumes(self):
+    def test_interrupted_manager_enable_remains_handoff_and_same_transition_resumes(self):
         self.prepare(); self.transition('legacy', 'handoff'); original = setup.write_durable_private
         def after_write(path, content):
             original(path, content)
-            if path.name == 'writer.json': raise OSError('模拟写入归属后中断')
+            raise OSError('模拟第一份交接文件落盘后中断')
         with patch.object(setup, 'write_durable_private', side_effect=after_write):
             with self.assertRaises(OSError): self.transition('handoff', 'manager')
-        self.assertEqual(json.loads((self.state / 'writer.json').read_text())['owner'], 'manager')
-        self.assertFalse(json.loads((self.state / 'policy.json').read_text())['enabled'])
+        self.assertEqual(json.loads((self.state / 'writer.json').read_text())['owner'], 'handoff')
         self.assertTrue(self.transition('handoff', 'manager')['enabled'])
+
+    def test_interrupted_manager_revocation_blocks_already_loaded_enabled_policy(self):
+        self.prepare(); self.transition('legacy', 'handoff'); self.transition('handoff', 'manager')
+        policy = json.loads((self.state / 'policy.json').read_text())
+        def device_runner(command, **kwargs):
+            kwargs['env'] = dict(kwargs.get('env', os.environ), HOME=str(self.home))
+            return subprocess.run(command, **kwargs)
+        cached = ControlNode(policy, self.state, runner=device_runner, state_reader=lambda: {'boot_id': 'boot-one', 'blocked': True})
+        original = setup.write_durable_private
+        def after_first_write(path, content):
+            original(path, content); raise OSError('模拟撤回第一份文件落盘后中断')
+        with patch.object(setup, 'write_durable_private', side_effect=after_first_write):
+            with self.assertRaises(OSError): self.transition('manager', 'handoff')
+        response = cached.handle({'version': 1, 'id': 'cached-check', 'method': 'action', 'params': {
+            'node_id': 'head', 'generation': 'owner-one', 'task_id': 'old-task', 'action_id': 'cached-action',
+            'operation': 'stop', 'target': 'qwen', 'expected_boot': 'boot-one', 'require_blocked': True}})
+        self.assertFalse(response['ok'], response); self.assertFalse((self.root / 'effect').exists())
+        self.assertEqual(json.loads((self.state / 'writer.json').read_text())['owner'], 'handoff')
+        self.assertEqual(self.transition('manager', 'handoff')['owner'], 'handoff')
 
     def test_transition_refuses_unknown_temporary_content_and_changed_protected_files(self):
         self.prepare(); pending = self.state / 'writer.json.next'; pending.write_text('external'); pending.chmod(0o600)
