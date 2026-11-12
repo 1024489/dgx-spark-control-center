@@ -34,13 +34,42 @@ public struct RecipeAssessmentPlan: Codable {
     }
 
     public func validate(recipe: ModelRecipe, catalogRevision: Int?, baselineTaskID: String) throws {
+        guard rulesVersion == 2, filePlan.catalogRevision == catalogRevision, baselineTaskId == baselineTaskID else { throw ValidationError("平台预览与目录、所选基线或当前检查规则不符") }
+        try validateHistory(recipe: recipe)
+    }
+
+    public func validateHistory(recipe: ModelRecipe) throws {
         try validateStructure()
-        guard rulesVersion == 2, recipeId == recipe.id, revision == recipe.revision, baselineTaskId == baselineTaskID else { throw ValidationError("平台预览与原配方、基线或当前检查规则不符") }
-        try filePlan.validate(recipe: recipe, catalogRevision: catalogRevision, baselineTaskID: baselineTaskID)
+        guard recipeId == recipe.id, revision == recipe.revision else { throw ValidationError("平台历史与原配方修订不符") }
+        try filePlan.validate(recipe: recipe, catalogRevision: recipe.source.registryRevision, baselineTaskID: baselineTaskId)
         for (node, member) in filePlan.nodes {
             guard let model = recipe.source.members[node]?.model, member.expected["model_config_sha256"] == .string(model.configSha256),
                   member.expected["model_config_file_identity"] == .object(model.fileIdentity.mapValues(RPCValue.int)) else { throw ValidationError("平台预览与原模型配置身份不符") }
         }
+    }
+}
+
+public struct RecipeAssessmentSummary: Codable, Identifiable {
+    public var id: String { taskId }
+    public let taskId: String
+    public let recipeId: String
+    public let revision: Int
+    public let baselineTaskId: String
+    public let status: String
+    public let createdAt: Double
+    public let outcome: String?
+    public let checkedAt: Double?
+    public let expiresAt: Double?
+    public let expired: Bool?
+
+    public func validate(recipe: ModelRecipe) throws {
+        guard assessmentID(taskId), assessmentID(baselineTaskId), recipeId == recipe.id, revision == recipe.revision,
+              ["queued", "checking", "running", "verifying", "needs_attention", "succeeded", "failed", "cancelled"].contains(status),
+              createdAt.isFinite, createdAt >= 0 else { throw ValidationError("平台检查历史身份或状态无效") }
+        if status == "succeeded" {
+            guard let outcome, ["blocked", "requires_validation"].contains(outcome), let checkedAt, checkedAt.isFinite, checkedAt >= 0,
+                  let expiresAt, expiresAt.isFinite, expiresAt - checkedAt == 600, expired != nil else { throw ValidationError("已完成的平台历史缺少结论或有效时间") }
+        } else if outcome != nil || checkedAt != nil || expiresAt != nil || expired != nil { throw ValidationError("未完成的平台历史不能带有成功报告") }
     }
 }
 
