@@ -94,11 +94,42 @@ def prepared_reader_policy(home, node_id):
         yield value['after']['readonly_policy']
 
 
+def control_files(version):
+    if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version): raise ValueError('控制组件版本无效')
+    names = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')
+    if tuple(map(int, version.split('.'))) >= (0, 6, 0):
+        names += ('agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py')
+    return names
+
+
+def check_runtime_idle(state):
+    folder = state/'runtime'; path = folder/'runtime.sqlite'
+    if not folder.exists() and not folder.is_symlink(): return
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('隔离动作目录身份无效')
+    if not path.exists() and not path.is_symlink(): return
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1: raise ValueError('隔离动作主记录身份无效')
+    try:
+        with sqlite3.connect(path.as_uri()+'?mode=ro', uri=True) as db:
+            for row in db.execute('SELECT result FROM runtime_probes'):
+                value = json.loads(row[0]) if row[0] else None
+                if not isinstance(value, dict) or value.get('status') not in ('succeeded', 'failed') or value.get('cleanup_confirmed') is not True:
+                    raise ValueError('隔离动作或清理尚未确认，拒绝升级或变更控制权')
+    except (sqlite3.Error, json.JSONDecodeError, TypeError) as error: raise ValueError('无法核对隔离动作主记录，拒绝变更') from error
+
+
+def installed_control_files(base):
+    meta = json.loads((base/'release.json').read_text())
+    return {name: (base/name).read_text() for name in control_files(meta.get('version'))}
+
+
 def install_control(bundle, home, run=subprocess.run):
     if not isinstance(bundle, dict) or not isinstance(bundle.get('policy'), dict) or bundle['policy'].get('enabled') is not False:
         raise ValueError('控制组件只能安装关闭状态的策略')
     home = Path(home).resolve(); base = home / '.local/share/sparkmanager-control'; state = home / '.local/state/sparkmanager-control'
     with setup_lock(base, 'install.lock'), setup_lock(state, 'operation.lock'):
+        check_runtime_idle(state)
         policy = state / 'policy.json'
         if policy.is_symlink(): raise ValueError('控制策略不能为符号链接')
         if policy.exists():
@@ -128,7 +159,7 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
     if not isinstance(bundle, dict) or set(bundle) != {'version', 'files', 'digest', 'policy'} or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', bundle.get('version', '')):
         raise ValueError('节点组件包字段无效')
     files = bundle['files']
-    allowed = {'agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py'} if control else {'agents/node_rpc.py', 'agents/readonly_probe.py'}
+    allowed = set(control_files(bundle['version'])) if control else {'agents/node_rpc.py', 'agents/readonly_probe.py'}
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 4, 0): allowed.add('agents/model_inventory.py')
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 7, 0): allowed.add('agents/weight_files.py')
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 8, 0): allowed.add('agents/model_runtime.py')
@@ -175,6 +206,8 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
         if control:
             expected_caps = {'enabled': False, 'role': bundle['policy']['role'], 'generation': bundle['policy']['generation'],
                              'component_digest': bundle['digest'], 'component_version': bundle['version']}
+            if tuple(map(int, bundle['version'].split('.'))) >= (0, 6, 0):
+                expected_caps.update(runtime_probes=False, runtime_probe_protocol=1 if bundle['policy']['role'] in ('head', 'worker') else None)
             valid = result.get('id') == request['id'] and caps.get('enabled') is False and all(caps.get(key) == value for key, value in expected_caps.items())
         else:
             valid = caps.get('online') is True
@@ -357,6 +390,7 @@ def writer_context(home, node_id, generation, *, allow_enabled=False):
     if root.is_symlink() or policy.get('legacy_root') != str(root) or root.stat().st_uid != os.geteuid():
         raise ValueError('既有固定入口目录不匹配')
     database = state / 'actions.sqlite'
+    check_runtime_idle(state)
     if database.exists() or database.is_symlink():
         if database.is_symlink(): raise ValueError('节点动作数据库不能为符号链接')
         try:
@@ -436,7 +470,7 @@ def control_caps(home, node_id, generation, digest, run, *, enabled=False):
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager-control/current/spark_control.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('保护准备的控制入口未返回能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') != '0.5.0':
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0'):
         raise ValueError('保护准备的节点、版本或关闭状态未通过')
     return caps
 
@@ -487,8 +521,7 @@ def prepare_writer(home, node_id, generation, component_digest, run=subprocess.r
         if reader.get('node_id') != node_id or reader.get('legacy_root') != policy['legacy_root'] or reader.get('files') != policy['files']:
             raise ValueError('只读与控制策略尚未绑定同一既有源码')
         base = home / '.local/share/sparkmanager-control/current'
-        names = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')
-        files = {name: (base / name).read_text() for name in names}
+        files = installed_control_files(base)
         if hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest() != component_digest: raise ValueError('控制组件源码摘要不匹配')
         helper = base / 'agents/writer_guard.py'; spec = importlib.util.spec_from_file_location('spark_writer_guard_setup', helper)
         guard = importlib.util.module_from_spec(spec); spec.loader.exec_module(guard)
@@ -574,7 +607,7 @@ def transition_writer(home, node_id, generation, component_digest, expected_owne
                 raise ValueError('交接暂存文件不属于当前转换，拒绝清理')
             pending.append(path)
         base = home / '.local/share/sparkmanager-control/current'
-        files = {name: (base / name).read_text() for name in ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')}
+        files = installed_control_files(base)
         if hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest() != component_digest:
             raise ValueError('控制组件源码摘要不匹配')
         caps = control_caps(home, node_id, generation, component_digest, run, enabled=policy['enabled'])
