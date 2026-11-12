@@ -49,10 +49,16 @@ public struct NodeConnection: Codable, Hashable, Identifiable {
 public struct ConnectionConfig: Codable {
     public var version: Int
     public var nodes: [NodeConnection]
-    public init(version: Int = 1, nodes: [NodeConnection] = []) { self.version = version; self.nodes = nodes }
+    public var controllerNodeId: String?
+    public init(version: Int = 1, nodes: [NodeConnection] = [], controllerNodeId: String? = nil) {
+        self.version = version; self.nodes = nodes; self.controllerNodeId = controllerNodeId
+    }
     public func validate() throws {
         guard version == 1, nodes.count <= 32 else { throw ValidationError("不支持的配置版本或设备数量") }
         for node in nodes { try node.validate() }
+        if let controllerNodeId, !nodes.contains(where: { $0.id == controllerNodeId }) {
+            throw ValidationError("协调节点必须是已登记的设备")
+        }
         guard Set(nodes.map(\.id)).count == nodes.count,
               Set(nodes.map { "\($0.host.lowercased()):\($0.sshPort)" }).count == nodes.count else {
             throw ValidationError("设备 ID 或连接目标重复")
@@ -73,6 +79,11 @@ public struct ConnectionConfig: Codable {
 }
 
 public enum SSHCommand {
+    public static func control(_ node: NodeConnection) throws -> [String] {
+        var args = try readOnly(node)
+        args[args.count - 1] = node.python + " -B .local/share/sparkmanager/current/spark_rpc.py"
+        return args
+    }
     public static func readOnly(_ node: NodeConnection) throws -> [String] {
         try node.validate()
         var args = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",

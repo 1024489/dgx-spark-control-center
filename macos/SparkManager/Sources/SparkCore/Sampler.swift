@@ -38,6 +38,13 @@ public enum ReadOnlySampler {
         let config = try encoder.encode(ProbeConfig(diskPath: node.diskPath, probes: node.probes))
         let tail = "\nimport base64\nprint(json.dumps(sample(json.loads(base64.b64decode('" + config.base64EncodedString() + "'))),ensure_ascii=False))\n"
         let payload = Data((program + tail).utf8)
+        return try await DeviceSample.decode(SSHTransport.exchange(arguments: arguments, input: payload))
+    }
+    private struct ProbeConfig: Encodable { let diskPath: String; let probes: [Probe] }
+}
+
+enum SSHTransport {
+    static func exchange(arguments: [String], input payload: Data) async throws -> Data {
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 do {
@@ -62,10 +69,9 @@ public enum ReadOnlySampler {
                         throw ValidationError("SSH 或远端采样失败，不能据此判断设备关机")
                     }
                     if let inputError { throw inputError }
-                    continuation.resume(returning: try DeviceSample.decode(stdout.result()))
+                    continuation.resume(returning: try stdout.result())
                 } catch { continuation.resume(throwing: error) }
             }
         }
     }
-    private struct ProbeConfig: Encodable { let diskPath: String; let probes: [Probe] }
 }
