@@ -1,0 +1,81 @@
+"""受限节点采样、目标身份与未知状态合约。"""
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from controller.fleet import FleetReader
+
+
+class FleetTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.root = self.home / 'state'; self.root.mkdir(mode=0o700)
+        (self.root / 'ssh').mkdir(mode=0o700)
+        for name in ('readonly_ed25519', 'known_hosts'):
+            path = self.root / 'ssh' / name; path.write_text('test-only'); path.chmod(0o600)
+        self.config = {'version': 1, 'local_node': 'head', 'peers': {'worker': {'host': '192.0.2.12', 'user': 'spark', 'port': 22}}}
+        self.write_config()
+        self.calls = []
+        self.wrong_id = False
+
+    def write_config(self):
+        path = self.root / 'fleet.json'; path.write_text(json.dumps(self.config)); path.chmod(0o600)
+
+    def runner(self, command, **kwargs):
+        self.calls.append((command, kwargs))
+        node_id = 'worker' if command[0] == 'ssh' else 'head'
+        result = {'version': 1, 'ok': True, 'result': {'node_id': 'wrong' if self.wrong_id else node_id, 'online': True, 'observed_at': 123, 'services': {}}}
+        return subprocess.CompletedProcess(command, 0, json.dumps(result), '')
+
+    def reader(self, runner=None):
+        return FleetReader(self.root, home=self.home, runner=runner or self.runner)
+
+    def test_fixed_readonly_request_and_strict_ssh_identity(self):
+        observed = self.reader().collect(['head', 'worker', 'unknown'])
+        self.assertTrue(observed['head']['online']); self.assertTrue(observed['worker']['online'])
+        self.assertFalse(observed['unknown']['online'])
+        remote = next(c for c in self.calls if c[0][0] == 'ssh')
+        for option in ('StrictHostKeyChecking=yes', 'IdentitiesOnly=yes', 'ForwardAgent=no', 'ClearAllForwardings=yes'):
+            self.assertIn(option, remote[0])
+        self.assertIn('/dev/null', remote[0])
+        self.assertEqual(json.loads(remote[1]['input']), {'version': 1, 'method': 'status', 'params': {}})
+        self.assertEqual(remote[0][-1], 'python3 -B .local/share/sparkmanager-node/current/spark_node.py')
+        self.assertNotIn('shell', remote[1])
+
+    def test_response_node_mismatch_is_not_an_online_sample(self):
+        self.wrong_id = True
+        observed = self.reader().collect(['worker'])
+        self.assertFalse(observed['worker']['online']); self.assertNotIn('observed_at', observed['worker'])
+
+    def test_timeout_and_bad_json_never_look_stopped_or_idle(self):
+        def timeout(command, **kwargs): raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+        def malformed(command, **kwargs): return subprocess.CompletedProcess(command, 0, 'not json', '')
+        for runner in (timeout, malformed):
+            result = self.reader(runner).collect(['head'])['head']
+            self.assertFalse(result['online']); self.assertNotIn('services', result)
+
+    def test_unsafe_connection_or_private_file_never_invokes_process(self):
+        self.config['peers']['worker']['host'] = '-oProxyCommand=bad'; self.write_config()
+        self.assertFalse(self.reader().collect(['worker'])['worker']['online'])
+        self.assertEqual(self.calls, [])
+        self.config['peers']['worker']['host'] = '192.0.2.12'; self.write_config()
+        key = self.root / 'ssh/readonly_ed25519'; key.chmod(0o644)
+        self.assertFalse(self.reader().collect(['worker'])['worker']['online'])
+        self.assertEqual(self.calls, [])
+
+    def test_nodes_are_sampled_concurrently(self):
+        barrier = threading.Barrier(2)
+        def synchronized(command, **kwargs):
+            barrier.wait(timeout=3)
+            return self.runner(command, **kwargs)
+        observed = self.reader(synchronized).collect(['head', 'worker'])
+        self.assertTrue(all(v['online'] for v in observed.values()))
+
+    def test_missing_fleet_is_explicitly_unconfigured(self):
+        (self.root / 'fleet.json').unlink()
+        self.assertFalse(self.reader().collect(['head'])['head']['online'])
+        self.assertEqual(self.calls, [])
