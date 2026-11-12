@@ -12,7 +12,7 @@ import email.message
 import urllib.request
 import urllib.response
 
-from controller.usage_source import collect_health, collect_legacy, read_policy, read_source
+from controller.usage_source import collect_health, collect_legacy, load_legacy, read_policy, read_source
 from core.usage import UsageSelection, day_bounds
 
 
@@ -94,3 +94,10 @@ def audit_record(value,route): return value
             value,warning=collect_health()
         self.assertEqual(value,{}); self.assertIsNotNone(warning)
         self.assertEqual(calls,['http://127.0.0.1:19084/health'])
+
+    def test_exact_record_limit_does_not_mistake_duplicate_log_rows_for_truncation(self):
+        policy=read_policy(self.path); reader=load_legacy(policy)
+        reader.logs=lambda *args:iter([{'id':'a'*32}])
+        with patch('controller.usage_source.LIMIT',1),patch('controller.usage_source.load_legacy',return_value=reader),patch('controller.usage_source.collect_health',return_value=({'alive':True},None)):
+            value=collect_legacy(policy,self.selection)
+        self.assertEqual(value['status'],'ok'); self.assertEqual(len(value['records']),1); self.assertEqual(value['errors'],[])
