@@ -99,6 +99,21 @@ expect(accepted.idemKey == confirmed.key, "受理结果关联原请求编号")
 var wrongTask = acceptedJSON; var wrongResult = wrongTask["result"] as! [String: Any]; wrongResult["idem_key"] = "another-request"; wrongTask["result"] = wrongResult
 let unrelated: ManagedTask = try RPCCodec.decode(JSONSerialization.data(withJSONObject: wrongTask), requestID: "r")
 rejects("错误关联的任务不能清除待确认记录") { try confirmed.validateAccepted(unrelated) }
+let journalDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("spark-submission-" + UUID().uuidString, isDirectory: true)
+try FileManager.default.createDirectory(at: journalDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+defer { try? FileManager.default.removeItem(at: journalDirectory) }
+let journal = SubmissionJournal(directory: journalDirectory)
+let emptyJournal = try journal.load(); expect(emptyJournal == nil, "没有本地提交记录时保持空状态")
+try journal.save(confirmed); try journal.save(confirmed)
+let recoveredSubmission = try journal.load(); expect(recoveredSubmission?.key == confirmed.key, "原子落盘后可恢复原请求")
+let anotherSubmission = try ModeSubmission(mode: boundMode, plan: boundPlan, controller: node(), receivedAt: Date(timeIntervalSince1970: 100), now: Date(timeIntervalSince1970: 102))
+rejects("尚未确认的请求不能被新编号覆盖") { try journal.save(anotherSubmission) }
+rejects("不匹配的请求不能清除本地记录") { try journal.clear(key: anotherSubmission.key) }
+try journal.clear(key: confirmed.key)
+let clearedJournal = try journal.load(); expect(clearedJournal == nil, "原请求明确解决后可清除记录")
+try Data("invalid-record".utf8).write(to: journal.fileURL)
+try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.fileURL.path)
+rejects("损坏的提交记录不能被当作不存在") { _ = try journal.load() }
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
