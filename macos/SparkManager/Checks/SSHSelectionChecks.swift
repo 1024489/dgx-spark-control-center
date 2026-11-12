@@ -17,4 +17,7 @@ func sshSelectionChecks() throws {
     try ConnectionConfig(nodes: candidates.filter { switched.contains($0.id) }).validate()
     let fresh = SSHImportSelection.selecting(primary, among: candidates, selected: ["stale-id"])
     expect(fresh == [primary.id], "新来源候选不保留失效选择")
+    rejects("SSH实连验收不能仅覆盖一个登记节点") { try requireLiveSSHCoverage(expected: [primary, other], sampled: [primary.id]) }
+    rejects("SSH实连验收不能重复一个节点冒充完整覆盖") { try requireLiveSSHCoverage(expected: [primary, other], sampled: [primary.id, primary.id]) }
+    try requireLiveSSHCoverage(expected: [primary, other], sampled: [primary.id, other.id])
 }
