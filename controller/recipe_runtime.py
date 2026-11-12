@@ -38,7 +38,7 @@ def validate_node_result(value,params):
         if canonical(value[key])!=canonical(params[key]): raise ValueError('隔离回执与原节点意图不符')
     if value['image_id']!=params['source']['image_id'] or value['boot_id']!=params['expected_boot'] or value['container_id'] is not None and (not isinstance(value['container_id'],str) or not re.fullmatch(r'[0-9a-f]{64}',value['container_id'])):
         raise ValueError('隔离回执镜像、启动或容器身份无效')
-    if 'packages' in value:
+    if any(key in value for key in ('python','torch_cuda','packages')):
         fields(value,required|{'python','torch_cuda','packages'})
         if not isinstance(value['python'],str) or not re.fullmatch(r'3\.[0-9]+\.[0-9]+',value['python']) or value['torch_cuda'] is not None and (not isinstance(value['torch_cuda'],str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}',value['torch_cuda'])):
             raise ValueError('隔离包解释器或CUDA声明无效')
