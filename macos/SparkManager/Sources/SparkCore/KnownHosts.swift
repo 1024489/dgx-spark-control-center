@@ -5,6 +5,7 @@ public struct KnownHostLookup {
     public let target: String
     public let files: [String]
     public let notices: [String]
+    public let revocationTarget: String?
 }
 
 public struct KnownHostKey: Identifiable {
@@ -15,6 +16,7 @@ public struct KnownHostKey: Identifiable {
     public let algorithm: String
     public let fingerprint: String
     public let kind: Kind
+    public let lookupTarget: String
 }
 
 public struct KnownHostReport {
@@ -31,11 +33,16 @@ public enum KnownHostInspector {
             let url = URL(fileURLWithPath: file)
             let resolved = url.resolvingSymlinksInPath().path
             guard let before = try fileIdentity(resolved) else { continue }
-            let result = try query(target: lookup.target, file: resolved)
+            let requests = [(lookup.target, false)] + (lookup.revocationTarget.map { [($0, true)] } ?? [])
+            for (target, revokedOnly) in requests {
+                let result = try query(target: target, file: resolved)
+                if result.status == 1 && result.output.isEmpty { continue }
+                guard result.status == 0 else { throw ValidationError("本机指纹查询失败，请核对主机库格式和权限") }
+                for key in try decode(result.output, file: file, target: target) where !revokedOnly || key.kind == .revoked {
+                    if !keys.contains(where: { $0.id == key.id }) { keys.append(key) }
+                }
+            }
             guard url.resolvingSymlinksInPath().path == resolved, try fileIdentity(resolved) == before else { throw ValidationError("指纹库在读取期间变化，请重新查询") }
-            if result.status == 1 && result.output.isEmpty { continue }
-            guard result.status == 0 else { throw ValidationError("本机指纹查询失败，请核对主机库格式和权限") }
-            keys += try decode(result.output, file: file)
             guard keys.count <= 128 else { throw ValidationError("主机指纹记录超过展示上限") }
         }
         return KnownHostReport(target: lookup.target, keys: keys, notices: lookup.notices)
@@ -68,7 +75,7 @@ public enum KnownHostInspector {
         return (process.terminationStatus, text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    private static func decode(_ output: String, file: String) throws -> [KnownHostKey] {
+    private static func decode(_ output: String, file: String, target: String) throws -> [KnownHostKey] {
         var keys: [KnownHostKey] = [], line: Int?
         var kind = KnownHostKey.Kind.host
         for text in output.components(separatedBy: .newlines) where !text.isEmpty {
@@ -83,7 +90,7 @@ public enum KnownHostInspector {
                   fields[index].range(of: "^SHA256:[A-Za-z0-9+/]{43}$", options: .regularExpression) != nil else { throw ValidationError("主机指纹回报未确认") }
             let algorithm = index == 2 ? fields[1] : (fields.last ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "()"))
             guard algorithm.range(of: "^[A-Za-z0-9@._+-]{1,80}$", options: .regularExpression) != nil else { throw ValidationError("主机密钥算法未确认") }
-            keys.append(KnownHostKey(sourceFile: file, line: line, algorithm: algorithm, fingerprint: fields[index], kind: kind))
+            keys.append(KnownHostKey(sourceFile: file, line: line, algorithm: algorithm, fingerprint: fields[index], kind: kind, lookupTarget: target))
         }
         guard !keys.isEmpty else { throw ValidationError("主机指纹未完整返回") }
         return keys

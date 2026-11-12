@@ -10,11 +10,12 @@ public struct SSHImportProfile: Identifiable {
     public let port: Int
     public let identityFiles: [String]
     public let declared: Bool
-    public let configurationFile: String
+    public let configurationFile: String?
+    let representable: Bool
     let options: [String: [String]]
 
     public func connection(id: String = UUID().uuidString, group: String? = nil) throws -> NodeConnection {
-        guard declared else { throw ValidationError("此Host别名的条件Include未生效，请手工核对连接") }
+        guard declared, representable else { throw ValidationError("此SSH预览来源不能表示为实际连接，请手工核对") }
         let value = NodeConnection(id: id, label: alias, host: host, user: user, sshAlias: alias, sshPort: port, group: group, sshConfigFile: configurationFile)
         try value.validate()
         return value
@@ -34,6 +35,9 @@ public struct SSHConfiguration {
     private let directives: [SSHDirective]
     private let sources: [String: (resolved: String, digest: String)]
     private let includeSets: [String: [String]]
+    private let rootPresence: [String: Bool]
+    private let connectionReference: String?
+    private let representable: Bool
 
     public static func read(_ file: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser, systemDefaults: URL? = nil) throws -> SSHConfiguration {
         var sources: [String: (resolved: String, digest: String)] = [:]
@@ -91,15 +95,22 @@ public struct SSHConfiguration {
             return result
         }
         var roots: [[SSHDirective]] = []
-        if FileManager.default.fileExists(atPath: file.path) { roots.append(try readFile(file, system: false, stack: [])) }
+        var rootPresence = [file.path: FileManager.default.fileExists(atPath: file.path)]
+        if rootPresence[file.path] == true { roots.append(try readFile(file, system: false, stack: [])) }
         else if systemDefaults == nil { throw ValidationError("所选SSH配置不存在") }
-        if let systemDefaults, FileManager.default.fileExists(atPath: systemDefaults.path) {
-            roots.append(try readFile(systemDefaults, system: true, stack: []))
+        if let systemDefaults {
+            rootPresence[systemDefaults.path] = FileManager.default.fileExists(atPath: systemDefaults.path)
+            if rootPresence[systemDefaults.path] == true { roots.append(try readFile(systemDefaults, system: true, stack: [])) }
         }
-        return SSHConfiguration(aliases: aliases, notices: Array(Set(notices)).sorted(), file: file, home: home, directives: [.include(roots)], sources: sources, includeSets: includeSets)
+        let standardRoots = file.standardizedFileURL == home.appendingPathComponent(".ssh/config").standardizedFileURL && systemDefaults?.standardizedFileURL.path == "/etc/ssh/ssh_config"
+        return SSHConfiguration(aliases: aliases, notices: Array(Set(notices)).sorted(), file: file, home: home, directives: [.include(roots)], sources: sources, includeSets: includeSets,
+            rootPresence: rootPresence, connectionReference: systemDefaults == nil ? file.standardizedFileURL.path : nil, representable: systemDefaults == nil || standardRoots)
     }
 
     public func validateUnchanged() throws {
+        for (path, present) in rootPresence {
+            guard FileManager.default.fileExists(atPath: path) == present else { throw ValidationError("SSH根配置的存在状态变化，请重新读取") }
+        }
         for (pattern, previous) in includeSets {
             guard try Self.includeMatches(pattern) == previous else { throw ValidationError("SSH Include匹配集合已变化，请重新读取") }
         }
@@ -121,19 +132,25 @@ public struct SSHConfiguration {
         let canonical = options["canonicalizehostname"]?.first?.lowercased() ?? "no"
         guard ["no", "false"].contains(canonical) else { throw ValidationError("动态主机名规范化需要手工核对，未自动导入") }
         try NodeConnection(id: "preview", label: alias, host: host, user: user, sshPort: port).validate()
-        return SSHImportProfile(alias: alias, host: host, user: user, port: port, identityFiles: options["identityfile"] ?? [], declared: declared, configurationFile: file.path, options: options)
+        return SSHImportProfile(alias: alias, host: host, user: user, port: port, identityFiles: options["identityfile"] ?? [], declared: declared, configurationFile: connectionReference, representable: representable, options: options)
     }
 
     public func hostKeyLookup(for node: NodeConnection) throws -> KnownHostLookup {
         try node.validate()
+        let nodeReference = node.sshConfigFile.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL.path }
+        guard representable, nodeReference == connectionReference else { throw ValidationError("指纹查询来源与这台设备实际SSH配置不一致") }
         let alias = node.sshAlias.isEmpty ? node.host : node.sshAlias
         let (options, _) = evaluated(alias)
         guard ["no", "false"].contains(options["canonicalizehostname"]?.first?.lowercased() ?? "no") else { throw ValidationError("动态主机名规范化的指纹来源需要手工核对") }
         let target: String
+        var revocationTarget: String?
         if let keyAlias = options["hostkeyalias"]?.first {
             guard Self.concreteAlias(keyAlias) else { throw ValidationError("此主机密钥别名需要手工核对") }
             target = keyAlias
-        } else { target = node.sshPort == 22 ? node.host.lowercased() : "[" + node.host.lowercased() + "]:\(node.sshPort)" }
+        } else {
+            target = node.sshPort == 22 ? node.host.lowercased() : "[" + node.host.lowercased() + "]:\(node.sshPort)"
+            if node.sshPort != 22 { revocationTarget = node.host.lowercased() }
+        }
         var files: [String] = []
         for (key, defaults) in [("userknownhostsfile", ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"]), ("globalknownhostsfile", ["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"])] {
             let values = options[key] ?? defaults
@@ -147,7 +164,8 @@ public struct SSHConfiguration {
         var warnings = notices
         if let command = options["knownhostscommand"], command != ["none"] { warnings.append("SSH另有主机密钥查询来源；此处只展示文件记录，未运行额外查询命令。") }
         if let dns = options["verifyhostkeydns"]?.first, dns != "no" { warnings.append("SSH另启用了DNS主机密钥验证；此处未查询DNS记录。") }
-        return KnownHostLookup(target: target, files: files, notices: warnings)
+        if let revoked = options["revokedhostkeys"]?.first, revoked.lowercased() != "none" { warnings.append("SSH另有吊销库或KRL；此处未核对该吊销来源，文件记录不代表有效信任。") }
+        return KnownHostLookup(target: target, files: files, notices: warnings, revocationTarget: revocationTarget)
     }
 
     private func hostFilePath(_ text: String, node: NodeConnection, alias: String) throws -> String {
