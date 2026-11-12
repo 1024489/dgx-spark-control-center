@@ -79,9 +79,12 @@ def install_control(bundle, home, run=subprocess.run):
         database = state / 'actions.sqlite'
         if database.exists() or database.is_symlink():
             if database.is_symlink(): raise ValueError('节点动作数据库不能为符号链接')
-            with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
-                if db.execute("SELECT 1 FROM node_actions WHERE status='running' LIMIT 1").fetchone():
-                    raise ValueError('节点存在中断或活动动作，拒绝更换组件')
+            try:
+                with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
+                    if db.execute("SELECT 1 FROM node_actions WHERE status IS NOT 'succeeded' LIMIT 1").fetchone():
+                        raise ValueError('节点存在中断、活动或未确认动作，拒绝更换组件')
+            except sqlite3.Error as exc:
+                raise ValueError('无法核对节点动作记录，拒绝更换组件') from exc
         return _install_node(bundle, home, run, control=True)
 
 
