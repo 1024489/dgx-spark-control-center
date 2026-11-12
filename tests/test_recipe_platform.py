@@ -104,3 +104,12 @@ class RecipePlatformTests(unittest.TestCase):
         member['model']['config_sha256']='d'*64; values={'n1':runtime(),'n2':runtime(member)}
         values['n2']['components']['torch']['sha256']='f'*64
         self.assertEqual(self.assess(values,configuration)['outcome'],'blocked')
+
+    def test_daemon_local_image_ids_do_not_prove_different_platform_image_contents(self):
+        configuration=recipe(); member=copy.deepcopy(configuration['source']['members']['n1']); member['image_id']='sha256:'+'f'*64
+        configuration['source']['members']['n2']=member; configuration['parameters']['n2']=copy.deepcopy(configuration['parameters']['n1'])
+        values={'n1':runtime(),'n2':runtime(member)}
+        report=self.assess(values,configuration)
+        self.assertEqual(report['outcome'],'requires_validation')
+        self.assertEqual(next(check['status'] for check in report['checks'] if check['id']=='distributed_environment'),'unknown')
+        self.assertEqual(values['n2']['source']['image_id'],member['image_id'])
