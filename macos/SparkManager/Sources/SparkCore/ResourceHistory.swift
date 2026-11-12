@@ -89,11 +89,37 @@ public enum ResourceSeries {
             guard point.health == .fresh, let value = point.value(metric), value.isFinite else { previous = nil; continue }
             let continuous = previous.map {
                 $0.connectionKey == point.connectionKey && $0.bootId != nil && $0.bootId == point.bootId &&
-                point.receivedAt > $0.receivedAt && point.receivedAt - $0.receivedAt <= 30
+                point.receivedAt > $0.receivedAt && point.receivedAt - $0.receivedAt <= 15
             } ?? false
             if !result.isEmpty && !continuous { segment += 1 }
             result.append(ResourcePlotPoint(time: point.receivedAt, value: value, segment: segment)); previous = point
         }
         return result
+    }
+}
+
+public struct ResourceWriteBuffer {
+    private var pending: [String: ResourcePoint] = [:]
+    public var count: Int { pending.count }
+    public init() {}
+    public mutating func enqueue(_ points: [ResourcePoint], activeNodes: [NodeConnection]) throws -> Bool {
+        try ConnectionConfig(nodes: activeNodes).validate()
+        let active = Set(try activeNodes.map(ResourcePoint.connectionKey))
+        pending = pending.filter { active.contains($0.key) }
+        var coalesced = false
+        for point in points {
+            try point.validate()
+            guard active.contains(point.connectionKey) else { continue }
+            if let old = pending[point.connectionKey] {
+                guard point.receivedAt > old.receivedAt else { continue }
+                coalesced = coalesced || Int64(point.receivedAt / 10) != Int64(old.receivedAt / 10)
+            }
+            pending[point.connectionKey] = point
+        }
+        return coalesced
+    }
+    public mutating func drain() -> [ResourcePoint] {
+        let points = pending.values.sorted { $0.receivedAt < $1.receivedAt }
+        pending.removeAll(); return points
     }
 }
