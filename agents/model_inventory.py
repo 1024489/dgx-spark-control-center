@@ -2,8 +2,10 @@
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
+import stat
 import subprocess
 import time
 from pathlib import Path, PurePosixPath
@@ -56,6 +58,69 @@ def matches(item, expected):
         if key in item['HostConfig'] and (value is None or (value is False if key == 'OomKillDisable' else isinstance(value, list) and not value)):
             hosts = [dict(host, **{key: alternative}) for host in hosts for alternative in (None, empty)]
     return any(hashlib.sha256(json.dumps([item['Config'], host], sort_keys=True).encode()).hexdigest() == expected.get('config_sha256') for host in hosts)
+
+
+def open_model_config(root, candidate):
+    """解析后再逐级锚定目录，不让读取跟随并发替换的目录符号链接。"""
+    relative = candidate.relative_to(root)
+    directory = os.open(root.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in (*root.parts[1:], *relative.parent.parts):
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory); directory = child
+        return os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally: os.close(directory)
+
+
+def model_files(asset):
+    """读取主机模型配置；不执行模型代码，也不把配置摘要当作权重校验。"""
+    def unavailable(reason): return {'status': 'unavailable', 'origin': 'host_model_config', 'reason': reason, 'weights_verified': False}
+    if asset.get('identity_matches') is not True: return unavailable('deployment_identity_unverified')
+    source = asset.get('source_model_path'); mount = asset.get('model_mount')
+    if not isinstance(source, str) or not isinstance(mount, dict) or not isinstance(mount.get('source'), str): return unavailable('model_path_unknown')
+    try:
+        root = Path(mount['source']).resolve(strict=True); model = Path(source).resolve(strict=True)
+        if root == Path(root.anchor): return unavailable('unregistered_model_mount')
+        if not model.is_relative_to(root): return unavailable('outside_model_mount')
+        if not model.is_dir(): return unavailable('model_path_not_directory')
+        candidate = (model / 'config.json').resolve(strict=True)
+        if not candidate.is_relative_to(root): return unavailable('outside_model_mount')
+        with os.fdopen(open_model_config(root, candidate), 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode): return unavailable('config_not_regular')
+            if not 0 < before.st_size <= 1024*1024: return unavailable('config_size_invalid')
+            data = stream.read(1024*1024+1); after = os.fstat(stream.fileno())
+        identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
+        if identity(before) != identity(after) or len(data) != before.st_size or Path(source).resolve(strict=True) != model or Path(mount['source']).resolve(strict=True) != root or (model/'config.json').resolve(strict=True) != candidate or identity(candidate.stat()) != identity(after):
+            return unavailable('config_changed_during_read')
+        def invalid_number(value): raise ValueError('配置数值不是有限数')
+        document = json.loads(data, parse_constant=invalid_number)
+        if not isinstance(document, dict): return unavailable('config_invalid')
+        def label(value): return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,127}', value) else None
+        def positive(value, maximum): return value if type(value) is int and 0 < value <= maximum else None
+        architectures = document.get('architectures')
+        architectures = [value for value in architectures[:16] if label(value)] if isinstance(architectures, list) else []
+        quant = document.get('quantization_config'); quantization = {}
+        if isinstance(quant, dict):
+            for key, source_key in (('method', 'quant_method'), ('algorithm', 'quant_algo')):
+                value = label(quant.get(source_key))
+                if value is not None: quantization[key] = value
+            for key, maximum in (('bits', 32), ('group_size', 1048576)):
+                value = positive(quant.get(key), maximum)
+                if value is not None: quantization[key] = value
+        dtype = document.get('torch_dtype', document.get('dtype'))
+        revision = document.get('_commit_hash')
+        return {'status': 'read', 'origin': 'host_model_config', 'weights_verified': False,
+            'resolved_model_path': str(model), 'config_sha256': hashlib.sha256(data).hexdigest(),
+            'file_identity': {'device': after.st_dev, 'inode': after.st_ino, 'size': after.st_size, 'mtime_ns': after.st_mtime_ns},
+            'model_type': label(document.get('model_type')), 'architectures': architectures,
+            'dtype': dtype if dtype in ('float16', 'bfloat16', 'float32', 'float64', 'float8_e4m3fn', 'float8_e5m2') else None,
+            'max_position_embeddings': positive(document.get('max_position_embeddings'), 2**31-1),
+            'declared_revision': revision if isinstance(revision, str) and re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', revision) else None,
+            'quantization': quantization or None}
+    except FileNotFoundError: return unavailable('config_not_found')
+    except (OSError, RuntimeError): return unavailable('config_unreadable')
+    except (ValueError, TypeError): return unavailable('config_invalid')
 
 
 def asset(item, expected, registration):
