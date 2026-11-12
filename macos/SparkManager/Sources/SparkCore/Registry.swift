@@ -51,7 +51,13 @@ private func registryFields(_ value: [String: RPCValue], _ keys: Set<String>) th
 }
 private func registryNumber(_ value: RPCValue?) throws -> Double {
     let number: Double
-    switch value { case .int(let v): number = Double(v); case .number(let v): number = v; default: throw ValidationError("目录资源预算须为数字") }
+    switch value {
+    case .int(let v):
+        guard let exact = Double(exactly: v) else { throw ValidationError("预算整数超出当前表单的精确表示范围，不能编辑以免丢失原值") }
+        number = exact
+    case .number(let v): number = v
+    default: throw ValidationError("目录资源预算须为数字")
+    }
     guard number.isFinite, number >= 0 else { throw ValidationError("目录资源预算须为有限非负数字") }
     return number
 }
