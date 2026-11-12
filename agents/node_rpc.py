@@ -17,8 +17,10 @@ def number(value):
 
 class ReadOnlyNode:
     def __init__(self, policy, runner=subprocess.run):
-        if not isinstance(policy, dict) or set(policy) != {'version', 'kind', 'legacy_root', 'files', 'observers'}:
+        if not isinstance(policy, dict) or set(policy) != {'version', 'node_id', 'kind', 'legacy_root', 'files', 'observers'}:
             raise ValueError('节点采样策略字段无效')
+        if not isinstance(policy['node_id'], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', policy['node_id']):
+            raise ValueError('节点身份无效')
         if type(policy['version']) is not int or policy['version'] != 1 or policy['kind'] not in ('spark', 'dify'):
             raise ValueError('节点采样策略版本或类型无效')
         root = policy['legacy_root']
@@ -65,7 +67,7 @@ class ReadOnlyNode:
         if not is_spark:
             if type(data.get('blocked')) is not bool or not isinstance(data.get('boot_id'), str) or not data['boot_id'] or any(type(data.get(k)) is not int or data[k] < 0 for k in ('active_workflows', 'db_running')):
                 raise ValueError('业务入口状态不完整')
-            return {'online': True, 'observed_at': time.time(), 'services': {},
+            return {'node_id': self.policy['node_id'], 'online': True, 'observed_at': time.time(), 'services': {},
                     'guard': {k: data[k] for k in ('blocked', 'boot_id', 'active_workflows', 'db_running')}}
         containers = data.get('containers', {})
         engines = data.get('engines')
@@ -105,7 +107,7 @@ class ReadOnlyNode:
             if observer['probe']['path'] == '/metrics':
                 ready = ready and all(number(probe.get(k)) is not None for k in ('num_requests_running', 'num_requests_waiting'))
             services[key] = {'state': ('running' if running else 'stopped') if valid else 'unknown', 'ready': valid and running and ready}
-        return {'online': True, 'observed_at': time.time(), 'memory': data.get('memory', {}), 'resources': data.get('resources', {}),
+        return {'node_id': self.policy['node_id'], 'online': True, 'observed_at': time.time(), 'memory': data.get('memory', {}), 'resources': data.get('resources', {}),
                 'services': services, 'guard': {'gates': data.get('gates'), 'video': data.get('video'), 'route': data.get('route')},
                 'identity_matches': matched}
 
