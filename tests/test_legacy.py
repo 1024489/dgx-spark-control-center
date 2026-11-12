@@ -8,6 +8,7 @@ from pathlib import Path
 from controller.legacy import LegacyModeAdapter
 from controller.executor import ModeExecutor
 from controller.store import TaskStore
+from controller.errors import UnconfirmedNodeAction
 from core.modes import ModeStore, plan_mode
 
 
@@ -211,3 +212,25 @@ class LegacyTests(unittest.TestCase):
                 with self.assertRaises(ValueError): self.adapter.restore_entries(before)
                 if node == 'head': self.assertEqual(self.reader.values[node]['guard']['gates']['qwen'], 'blocked')
                 else: self.assertTrue(self.reader.values[node]['guard']['blocked'])
+
+    def test_unconfirmed_node_action_is_not_wrapped_into_retryable_recovery(self):
+        for phase in ('drain', 'group-start'):
+            with self.subTest(phase=phase):
+                self.setUp(); call = self.client.call
+                def uncertain(node, operation, target='', **kwargs):
+                    if (phase == 'drain' and node == 'worker' and operation == 'block') or (phase == 'group-start' and node == 'head' and operation == 'start' and target == 'deepseek'):
+                        self.client.calls.append((node, operation, target))
+                        raise UnconfirmedNodeAction('节点动作仍未确认')
+                    return call(node, operation, target, **kwargs)
+                self.client.call = uncertain
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / 'state.sqlite'; tasks = TaskStore(path); modes = ModeStore(path)
+                    document = self.document(['vector', 'pair'] if phase == 'group-start' else ['vector', 'chat']); document.pop('catalog_revision')
+                    item = modes.save(document, catalog_revision=1)
+                    task = tasks.submit('admin', 'unknown', 'apply_mode', {'mode_id': item['id'], 'revision': 1})
+                    result = ModeExecutor(tasks, modes, self.adapter).run(task['id'])
+                    self.assertEqual(result['status'], 'needs_attention', tasks.events(task['id']))
+                    if phase == 'drain': self.assertEqual(self.client.calls, [('worker', 'block', 'all')])
+                    else:
+                        first = next(i for i, value in enumerate(self.client.calls) if value[1:] == ('start', 'deepseek'))
+                        self.assertTrue(all(value[1:] == ('start', 'deepseek') for value in self.client.calls[first:]))
