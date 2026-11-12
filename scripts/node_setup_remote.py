@@ -74,8 +74,8 @@ def install_control(bundle, home, run=subprocess.run):
         if policy.is_symlink(): raise ValueError('控制策略不能为符号链接')
         if policy.exists():
             current = json.loads(policy.read_text())
-            if current.get('enabled') is not False or current.get('generation') != bundle['policy'].get('generation'):
-                raise ValueError('现有控制仍启用或控制权版本不同，拒绝替换')
+            if current.get('enabled') is not False or any(current.get(field) != bundle['policy'].get(field) for field in ('generation', 'node_id', 'role')):
+                raise ValueError('现有控制仍启用或控制身份不同，拒绝替换')
         database = state / 'actions.sqlite'
         if database.exists() or database.is_symlink():
             if database.is_symlink(): raise ValueError('节点动作数据库不能为符号链接')
@@ -130,7 +130,12 @@ def _install_node(bundle, home, run, control=False):
         response = run([sys.executable, '-B', str(current / entry)], input=json.dumps(request), capture_output=True, text=True, timeout=35)
         result = json.loads(response.stdout)
         caps = result.get('result', {})
-        valid = result.get('id') == request.get('id') and caps.get('enabled') is False and caps.get('role') == bundle['policy']['role'] and caps.get('generation') == bundle['policy']['generation'] and caps.get('component_digest') == bundle['digest'] and caps.get('component_version') == bundle['version'] if control else caps.get('online') is True
+        if control:
+            expected_caps = {'enabled': False, 'role': bundle['policy']['role'], 'generation': bundle['policy']['generation'],
+                             'component_digest': bundle['digest'], 'component_version': bundle['version']}
+            valid = result.get('id') == request['id'] and caps.get('enabled') is False and all(caps.get(key) == value for key, value in expected_caps.items())
+        else:
+            valid = caps.get('online') is True
         if response.returncode or result.get('version') != 1 or result.get('ok') is not True or caps.get('node_id') != bundle['policy']['node_id'] or not valid:
             raise ValueError('节点入口身份或关闭保护验证未通过')
     except Exception as exc:
@@ -244,7 +249,8 @@ def configure_control(control, home):
         if path.is_symlink(): raise ValueError('控制连接不能为符号链接')
         if path.exists():
             previous = json.loads(path.read_text())
-            if previous.get('enabled') is not False or previous.get('generation') != control['generation']: raise ValueError('已有控制配置不能被初始引导覆盖')
+            if previous.get('enabled') is not False or any(previous.get(field) != control[field] for field in ('generation', 'roles')):
+                raise ValueError('已有控制身份或角色映射不能被初始引导覆盖')
         write_private(path, json.dumps(control, sort_keys=True))
     return {'configured': True, 'enabled': False}
 
