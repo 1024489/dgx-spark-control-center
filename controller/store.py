@@ -70,6 +70,16 @@ class TaskStore(Database):
             result = dict(row); result['payload'] = json.loads(result['payload'])
             return result
 
+    def list(self, limit=100, status=None):
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError('任务条数超出范围')
+        with self.connect() as db:
+            if status is None:
+                rows = db.execute('SELECT id FROM tasks ORDER BY created_at DESC,id DESC LIMIT ?', (limit,)).fetchall()
+            else:
+                rows = db.execute('SELECT id FROM tasks WHERE status=? ORDER BY created_at,id LIMIT ?', (status, limit)).fetchall()
+        return [self.get(row['id']) for row in rows]
+
     def events(self, task_id, after=0):
         with self.connect() as db:
             return [dict(row) for row in db.execute('SELECT seq,status,message,at FROM task_events WHERE task_id=? AND seq>? ORDER BY seq', (task_id, after))]

@@ -1,0 +1,174 @@
+"""单实例 Unix socket 管理服务；后台任务独立于 SSH 客户端。"""
+import argparse
+import ctypes
+import fcntl
+import json
+import os
+import signal
+import socket
+import socketserver
+import struct
+import sys
+import threading
+from pathlib import Path
+
+from core.database import canonical
+from .executor import ModeExecutor
+from .rpc import Principal, RPCService
+
+MAX_REQUEST = 1024 * 1024
+MAX_RESPONSE = 4 * 1024 * 1024
+
+
+def peer_uid(connection):
+    if sys.platform.startswith('linux'):
+        _, uid, _ = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        return uid
+    uid, gid = ctypes.c_uint(), ctypes.c_uint()
+    if ctypes.CDLL(None, use_errno=True).getpeereid(connection.fileno(), ctypes.byref(uid), ctypes.byref(gid)):
+        raise OSError('无法确认本机连接身份')
+    return uid.value
+
+
+def rpc_exchange(path, request):
+    payload = canonical(request).encode() + b'\n'
+    if len(payload) > MAX_REQUEST:
+        raise ValueError('管理请求超限')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(8)
+        client.connect(str(path))
+        client.sendall(payload)
+        with client.makefile('rb') as stream:
+            response = stream.readline(MAX_RESPONSE + 1)
+        if not response or len(response) > MAX_RESPONSE or not response.endswith(b'\n'):
+            raise ValueError('管理响应缺失或超限')
+        return json.loads(response)
+
+
+class ControllerServer:
+    def __init__(self, root, service, roles=None):
+        self.root, self.service = Path(root), service
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stat = self.root.stat()
+        if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
+            raise ValueError('管理数据目录须归当前账号所有且权限为 0700')
+        self.roles = roles if roles is not None else {os.geteuid(): 'admin'}
+        self.stopping = threading.Event()
+        self._closed = False
+        self.lock = open(self.root / 'daemon.lock', 'a')
+        os.chmod(self.root / 'daemon.lock', 0o600)
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self.lock.close()
+            raise RuntimeError('管理服务已运行，不替换现有套接字或任务状态') from exc
+        self.path = self.root / 'control.sock'
+        try:
+            if self.path.exists() or self.path.is_symlink():
+                if self.path.is_symlink() or not self.path.is_socket():
+                    raise ValueError('管理套接字路径被其他对象占用')
+                self.path.unlink()
+            owner = self
+
+            class Handler(socketserver.StreamRequestHandler):
+                def handle(self):
+                    self.connection.settimeout(5)
+                    try:
+                        uid = peer_uid(self.connection)
+                        role = owner.roles.get(uid)
+                        raw = self.rfile.readline(MAX_REQUEST + 1)
+                        if role is None:
+                            result = RPCService.error(None, 'forbidden', '系统身份未获授权')
+                        elif len(raw) > MAX_REQUEST or not raw.endswith(b'\n'):
+                            result = RPCService.error(None, 'invalid_request', '管理请求缺失或超限')
+                        else:
+                            result = owner.service.handle(json.loads(raw), Principal('uid:' + str(uid), role))
+                        encoded = canonical(result).encode() + b'\n'
+                        if len(encoded) > MAX_RESPONSE:
+                            encoded = canonical(RPCService.error(None, 'response_limit', '响应超限，请缩小查询范围')).encode() + b'\n'
+                        self.wfile.write(encoded)
+                    except (OSError, ValueError):
+                        return
+
+            class Server(socketserver.ThreadingUnixStreamServer):
+                daemon_threads = True
+
+            self.server = Server(str(self.path), Handler)
+            os.chmod(self.path, 0o600)
+            self.service.tasks.reconcile_interrupted()
+            self.worker = threading.Thread(target=self.work, name='spark-worker', daemon=True)
+        except BaseException:
+            self.lock.close()
+            raise
+
+    def serve_forever(self):
+        self.worker.start()
+        self.server.serve_forever(poll_interval=.1)
+
+    def work(self):
+        while not self.stopping.is_set():
+            for task in self.service.tasks.list(status='queued'):
+                if self.stopping.is_set():
+                    break
+                try:
+                    if task['action'] == 'inspect':
+                        self.inspect(task['id'])
+                    elif task['action'] == 'apply_mode' and self.service.execute_modes:
+                        ModeExecutor(self.service.tasks, self.service.modes, self.service.mode_adapter).run(task['id'])
+                    else:
+                        self.service.tasks.fail_if_queued(task['id'], '该任务能力未接管，未执行')
+                except ValueError:
+                    # 排他冲突或取消竞态交给下一轮重新核对。
+                    continue
+                except Exception:
+                    print('后台任务发生异常，请按任务记录核对', file=sys.stderr, flush=True)
+            self.stopping.wait(.2)
+
+    def inspect(self, task_id):
+        tasks = self.service.tasks
+        tasks.claim(task_id, ['controller:inspection'])
+        try:
+            tasks.transition(task_id, 'running', '读取管理节点只读环境与资源')
+            result = self.service.inspector()
+            tasks.checkpoint(task_id, 'inspection', result)
+            tasks.transition(task_id, 'verifying', '只读诊断结果已保存')
+            tasks.transition(task_id, 'succeeded', '只读诊断任务完成')
+        except Exception:
+            tasks.transition(task_id, 'needs_attention', '诊断未完成，需要查看执行环境')
+
+    def shutdown(self):
+        if self._closed:
+            return
+        self.stopping.set()
+        self.server.shutdown()
+        self.worker.join(timeout=10)
+        if self.worker.is_alive():
+            raise RuntimeError('后台任务尚未结束，保留服务锁等待进程退出')
+        self.server.server_close()
+        self.path.unlink(missing_ok=True)
+        self.lock.close()
+        self._closed = True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--data-dir', type=Path, default=Path.home() / '.local/state/sparkmanager')
+    parser.add_argument('--read-only', action='store_true')
+    args = parser.parse_args()
+    args.data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    service = RPCService(args.data_dir, read_only=args.read_only)
+    server = ControllerServer(args.data_dir, service)
+    stopped = threading.Event()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda *_: stopped.set())
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    print('Spark 管理服务已启动；生产模式执行未接管', flush=True)
+    try:
+        stopped.wait()
+    finally:
+        server.shutdown(); thread.join()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,157 @@
+"""版本化固定 RPC；身份由本机套接字的内核凭据决定。"""
+import platform
+from dataclasses import dataclass
+from pathlib import Path
+
+from agents.readonly_probe import sample
+from core.modes import ModeStore, plan_mode
+from .store import TaskStore
+
+
+@dataclass(frozen=True)
+class Principal:
+    identity: str
+    role: str
+
+
+def fields(data, required=(), optional=()):
+    if not isinstance(data, dict) or not set(required) <= set(data) or set(data) - set(required) - set(optional):
+        raise ValueError('请求参数缺失或包含不支持的字段')
+
+
+def positive(value, name):
+    if type(value) is not int or not 1 <= value <= 2 ** 31 - 1:
+        raise ValueError(name + ' 必须为正整数')
+    return value
+
+
+def text(value, name, maximum=200):
+    if not isinstance(value, str) or not value or len(value) > maximum or any(ord(c) < 32 for c in value):
+        raise ValueError(name + ' 格式无效')
+    return value
+
+
+def inspect_local():
+    return {'system': platform.system(), 'architecture': platform.machine(),
+            'sample': sample({'disk_path': '/', 'probes': [], 'diagnostics': True})}
+
+
+class RPCService:
+    READS = {'system.capabilities', 'catalog.get', 'modes.list', 'modes.get', 'modes.preflight',
+             'tasks.list', 'tasks.get', 'tasks.events', 'tasks.result'}
+    WRITES = {'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.cancel'}
+
+    def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter=None):
+        root = Path(root)
+        self.tasks = TaskStore(root / 'control.sqlite')
+        self.modes = ModeStore(root / 'control.sqlite')
+        self.snapshot = snapshot or (lambda: {'nodes': {}, 'services': {}})
+        self.inspector = inspector or inspect_local
+        self.read_only = read_only
+        self.mode_adapter = mode_adapter
+
+    @property
+    def execute_modes(self):
+        return self.mode_adapter is not None and not self.read_only
+
+    def handle(self, request, principal):
+        request_id = request.get('id') if isinstance(request, dict) else None
+        if not isinstance(request_id, str) or len(request_id) > 100:
+            request_id = None
+        try:
+            fields(request, ('version', 'id', 'method', 'params'))
+            if type(request['version']) is not int or request['version'] != 1:
+                return self.error(request_id, 'protocol_mismatch', '管理协议版本不兼容')
+            text(request['id'], '请求 ID', 100)
+            method = text(request['method'], '方法', 80)
+            fields(request['params'], (), tuple(request['params']) if isinstance(request['params'], dict) else ())
+            if method not in self.READS | self.WRITES:
+                raise ValueError('不支持的固定操作')
+            if principal.role not in ('admin', 'operator', 'viewer'):
+                return self.error(request_id, 'forbidden', '当前系统身份未获授权')
+            if method in self.WRITES and (self.read_only or principal.role == 'viewer'):
+                return self.error(request_id, 'forbidden', '观察身份或只读服务禁止写操作')
+            if method.startswith('modes.') and method in self.WRITES and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '模式配置变更需要管理员权限')
+            result = self.dispatch(method, request['params'], principal)
+            return {'version': 1, 'id': request_id, 'ok': True, 'result': result}
+        except NotImplementedError:
+            return self.error(request_id, 'unsupported', '该能力尚未接管或未配置，服务器拒绝执行')
+        except (ValueError, TypeError, KeyError) as exc:
+            message = str(exc) if isinstance(exc, ValueError) else '请求参数类型无效'
+            return self.error(request_id, 'invalid_request', message)
+        except Exception:
+            return self.error(request_id, 'internal_error', '管理服务未能完成请求，请检查服务端运行记录')
+
+    @staticmethod
+    def error(request_id, code, message):
+        return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': code, 'message': message}}
+
+    def dispatch(self, method, p, principal):
+        if method == 'system.capabilities':
+            fields(p)
+            return {'protocol_version': 1, 'server_version': '0.2.0', 'identity': principal.identity,
+                    'role': principal.role, 'author_modes': principal.role == 'admin' and not self.read_only,
+                    'execute_modes': self.execute_modes and principal.role in ('admin', 'operator'),
+                    'inspect': principal.role != 'viewer' and not self.read_only}
+        if method == 'catalog.get':
+            fields(p)
+            return self.snapshot()
+        if method == 'modes.list':
+            fields(p)
+            return self.modes.list()
+        if method in ('modes.get', 'modes.preflight'):
+            fields(p, ('mode_id', 'revision'))
+            document = self.modes.get(text(p['mode_id'], '模式 ID'), positive(p['revision'], '修订'))
+            return document if method == 'modes.get' else plan_mode(document, self.snapshot())
+        if method == 'modes.save':
+            fields(p, ('document',), ('mode_id', 'expected_revision'))
+            if 'mode_id' in p:
+                text(p['mode_id'], '模式 ID'); positive(p.get('expected_revision'), '修订')
+            return self.modes.save(p['document'], p.get('mode_id'), p.get('expected_revision'))
+        if method == 'modes.clone':
+            fields(p, ('mode_id', 'revision', 'name'))
+            return self.modes.clone(text(p['mode_id'], '模式 ID'), positive(p['revision'], '修订'), text(p['name'], '名称', 80))
+        if method in ('modes.archive', 'modes.delete'):
+            fields(p, ('mode_id',))
+            action = self.modes.archive if method == 'modes.archive' else self.modes.delete
+            action(text(p['mode_id'], '模式 ID'))
+            return {'saved': True}
+        if method == 'tasks.submit':
+            fields(p, ('key', 'action', 'payload'))
+            action = p['action']
+            if action == 'inspect':
+                fields(p['payload'])
+            elif action == 'apply_mode':
+                if not self.execute_modes:
+                    raise NotImplementedError()
+                fields(p['payload'], ('mode_id', 'revision'))
+                text(p['payload']['mode_id'], '模式 ID'); positive(p['payload']['revision'], '修订')
+            else:
+                raise ValueError('不支持的任务类型')
+            return self.tasks.submit(principal.identity, text(p['key'], '幂等键'), action, p['payload'])
+        if method == 'tasks.list':
+            fields(p, (), ('limit',))
+            return self.tasks.list(p.get('limit', 100))
+        if method in ('tasks.get', 'tasks.result', 'tasks.cancel', 'tasks.events'):
+            fields(p, ('task_id',), ('after',) if method == 'tasks.events' else ())
+            task_id = text(p['task_id'], '任务 ID')
+            task = self.tasks.get(task_id)
+            if method == 'tasks.get':
+                return task
+            if method == 'tasks.result':
+                return self.tasks.checkpoints(task_id)
+            if method == 'tasks.cancel':
+                if task['actor'] != principal.identity and principal.role != 'admin':
+                    return self._forbidden_cancel()
+                self.tasks.request_cancel(task_id)
+                return self.tasks.get(task_id)
+            after = p.get('after', 0)
+            if type(after) is not int or not 0 <= after <= 2 ** 31 - 1:
+                raise ValueError('事件游标无效')
+            return self.tasks.events(task_id, after)
+        raise ValueError('不支持的固定操作')
+
+    @staticmethod
+    def _forbidden_cancel():
+        raise ValueError('无权取消其他身份提交的任务')
