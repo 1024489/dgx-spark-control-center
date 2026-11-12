@@ -48,6 +48,12 @@ class RuntimeTransportTests(unittest.TestCase):
         self.digest='f'*64
         with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
 
+    def test_gpu_runtime_fix_preserves_cpu_protocol_without_relaxing_component_pin(self):
+        self.component_version='0.8.0';spec=self.spec()
+        self.assertTrue(self.transport.exchange('worker',self.request(),spec)['ok'])
+        self.digest='f'*64
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
+
     def test_context_pins_source_component_and_uses_dedicated_ssh(self):
         context=self.transport.context(['worker'],write=True); self.assertEqual(context['generation'],'owner-one')
         spec=self.spec(); self.assertEqual(spec['component_digest'],'a'*64)
