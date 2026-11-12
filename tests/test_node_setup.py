@@ -64,8 +64,8 @@ class NodeSetupTests(unittest.TestCase):
         legacy.joinpath('manifest.json').write_text('{"containers":{}}')
         policy={'version':1,'node_id':'head','kind':'spark','legacy_root':str(legacy),'observers':{},
             'files':{path.name:hashlib.sha256(path.read_bytes()).hexdigest() for path in legacy.glob('*.py')}}
-        files={name:(root/name).read_text() for name in ('agents/node_rpc.py','agents/readonly_probe.py','agents/model_inventory.py','agents/weight_files.py')}
-        bundle={'version':'0.7.0','files':files,'policy':policy,'digest':hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()}
+        files={name:(root/name).read_text() for name in ('agents/node_rpc.py','agents/readonly_probe.py','agents/model_inventory.py','agents/weight_files.py','agents/model_runtime.py')}
+        bundle={'version':'0.8.0','files':files,'policy':policy,'digest':hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()}
         def run(command,**kwargs): return subprocess.run(command,env=dict(os.environ,HOME=str(self.home)),**kwargs)
         self.assertTrue(setup.install_node(bundle,self.home,run=run)['readonly'])
         entry=self.home/'.local/share/sparkmanager-node/current/spark_node.py'
@@ -73,6 +73,14 @@ class NodeSetupTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr)
         value=json.loads(result.stdout); self.assertTrue(value['ok'],value); self.assertEqual(value['result']['assets'],{})
         self.assertFalse((self.home/'.local/state/sparkmanager-control').exists())
+
+    def test_runtime_release_requires_its_own_fixed_module(self):
+        files=dict(self.bundle['files'],**{'agents/model_inventory.py':'# 固定清单\n','agents/weight_files.py':'# 固定读取\n'})
+        bundle=dict(self.bundle,version='0.8.0',files=files,digest=hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest())
+        with self.assertRaises(ValueError): setup.install_node(bundle,self.home,run=self.runner)
+        files['agents/model_runtime.py']='# 固定运行时元数据\n'
+        bundle['digest']=hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        self.assertTrue(setup.install_node(bundle,self.home,run=self.runner)['readonly'])
 
     def test_foreign_current_symlink_and_arbitrary_bundle_path_are_rejected(self):
         base = self.home / '.local/share/sparkmanager-node'; base.mkdir(parents=True, mode=0o700)

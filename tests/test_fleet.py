@@ -126,6 +126,20 @@ class FleetTests(unittest.TestCase):
         def timeout(command, **kwargs): raise subprocess.TimeoutExpired(command,kwargs['timeout'])
         with self.assertRaises(ValueError): self.reader(timeout).weight_busy('worker')
 
+    def test_runtime_query_pins_transport_and_keeps_unknown_evidence(self):
+        expected={'container_id':'c'*64}
+        def run(command,**kwargs):
+            self.calls.append((command,kwargs)); request=json.loads(kwargs['input'])
+            self.assertEqual(request,{'version':1,'method':'model.runtime','params':{'binding':'qwen','expected':expected}})
+            value={'node_id':'worker','online':True,'observed_at':123,'runtime':{'source':expected,'complete':False,'deployment_verified':False}}
+            return subprocess.CompletedProcess(command,0,json.dumps({'version':1,'ok':True,'result':value}),'')
+        reader=self.reader(run); pin=reader.weight_identity('worker')
+        self.assertFalse(reader.model_runtime('worker','qwen',expected,transport_pin=pin)['complete'])
+        self.assertEqual(self.calls[0][1]['timeout'],30)
+        self.config['peers']['worker']['host']='192.0.2.99'; self.write_config()
+        with self.assertRaises(ValueError): reader.model_runtime('worker','qwen',expected,transport_pin=pin)
+        self.assertEqual(len(self.calls),1)
+
     def test_changed_connection_cannot_settle_old_request_on_replacement_node(self):
         reader=self.reader(); pin=reader.weight_identity('worker')
         self.config['peers']['worker']['host']='192.0.2.99'; self.write_config()

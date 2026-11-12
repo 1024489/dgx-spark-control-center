@@ -136,6 +136,34 @@ class NodeRPCTests(unittest.TestCase):
             self.assertEqual(result['result']['node_id'],'head')
             self.assertFalse(node.handle({'version':1,'method':'weights.busy','params':{}})['result']['busy'])
 
+    def test_runtime_query_uses_only_local_docker_and_exact_registered_source(self):
+        node, params, item = self.weight_node(); calls=[]
+        def docker(kind, identity, **kwargs):
+            calls.append((kind,identity)); return item
+        node.runner=lambda *args,**kwargs: self.fail('运行时查询不得使用环境Docker CLI')
+        evidence={'source':params['expected'],'complete':False,'deployment_verified':False}
+        with patch.object(Path,'home',return_value=self.root), patch('agents.node_rpc.read_docker_json',side_effect=docker,create=True), patch('agents.node_rpc.collect_runtime',return_value=evidence,create=True) as collector:
+            result=node.handle({'version':1,'method':'model.runtime','params':params})
+        self.assertTrue(result['ok'],result)
+        self.assertEqual(result['result']['runtime'],evidence); self.assertEqual(result['result']['node_id'],'head')
+        self.assertEqual(calls,[('container','registered-model')]*2); collector.assert_called_once()
+
+    def test_runtime_source_or_policy_changes_reject_evidence(self):
+        node,params,item=self.weight_node()
+        for changed in (dict(params,path='/private'),dict(params,binding='outside'),dict(params,expected={})):
+            self.assertFalse(node.handle({'version':1,'method':'model.runtime','params':changed})['ok'])
+        def collect(asset):
+            item['Id']='e'*64
+            return {'source':params['expected'],'complete':True,'deployment_verified':False}
+        with patch.object(Path,'home',return_value=self.root), patch('agents.node_rpc.read_docker_json',side_effect=lambda *args,**kwargs:item,create=True), patch('agents.node_rpc.collect_runtime',side_effect=collect,create=True):
+            self.assertFalse(node.handle({'version':1,'method':'model.runtime','params':params})['ok'])
+        item['Id']='c'*64
+        def policy_change(asset):
+            self.root.joinpath('resources.py').write_text('changed')
+            return {'source':params['expected'],'complete':True,'deployment_verified':False}
+        with patch.object(Path,'home',return_value=self.root), patch('agents.node_rpc.read_docker_json',side_effect=lambda *args,**kwargs:item,create=True), patch('agents.node_rpc.collect_runtime',side_effect=policy_change,create=True):
+            self.assertFalse(node.handle({'version':1,'method':'model.runtime','params':params})['ok'])
+
     def test_weight_query_rejects_arbitrary_paths_and_stale_registered_identity(self):
         node, params, _ = self.weight_node()
         for changed in (dict(params,path='/private'),dict(params,binding='outside'),dict(params,expected={}),
