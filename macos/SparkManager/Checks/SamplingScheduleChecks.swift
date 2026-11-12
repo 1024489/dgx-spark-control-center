@@ -69,4 +69,16 @@ func samplingScheduleChecks() throws {
     try replaced.synchronize([renamed])
     let renamedResult = try replaced.finish(fresh[0], succeeded: true, now: 103)
     expect(renamedResult, "仅改名和分组不使真实连接结果失效")
+    var readded = SamplingSchedule(); try readded.synchronize([nodes[0]])
+    let running = try readded.start(now: 0)[0]
+    try readded.synchronize([]); try readded.synchronize([nodes[0]])
+    let duplicateTarget = try readded.start(now: 1, force: true)
+    expect(duplicateTarget.isEmpty, "删除重加同目标也不能重复原在途SSH采样")
+    var newID = nodes[0]; newID.id = "replacement"
+    try readded.synchronize([newID])
+    let duplicateEndpoint = try readded.start(now: 2)
+    expect(duplicateEndpoint.isEmpty, "重新登记同一主机端口的新ID仍等待原在途连接结束")
+    _ = try readded.finish(running, succeeded: true, now: 3)
+    let nextTarget = try readded.start(now: 3)
+    expect(nextTarget.count == 1 && nextTarget[0].node.id == newID.id, "原连接退出后新登记目标可以采样")
 }
