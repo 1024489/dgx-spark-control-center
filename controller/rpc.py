@@ -8,6 +8,7 @@ from pathlib import Path
 from agents.readonly_probe import sample
 from core.modes import ModeStore, plan_mode
 from core.registry import RegistryStore, build_catalog
+from core.database import canonical
 from core.model_sources import digest, resolve_model_source
 from .store import TaskStore
 from .fleet import FleetReader
@@ -221,7 +222,7 @@ class RPCService:
             key = text(p['key'], '幂等键')
             prior = self.tasks.find(principal.identity, key)
             if prior is not None:
-                if prior['action'] != action or prior['payload'] != p['payload']: raise ValueError('幂等键已被不同请求使用')
+                if prior['action'] != action or canonical(prior['payload']) != canonical(p['payload']): raise ValueError('幂等键已被不同请求使用')
                 return prior
             if action in self.RECIPE_ACTIONS:
                 args = (principal.identity, key, p['payload'])
