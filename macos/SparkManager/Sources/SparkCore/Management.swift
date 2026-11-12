@@ -36,6 +36,7 @@ public struct ControllerCapabilities: Decodable {
     public let inspect: Bool
     public let controlGeneration: String?
     public let controlMessage: String?
+    public let modelInventory: Bool?
 }
 
 public struct ModeRevision: Decodable, Identifiable {
