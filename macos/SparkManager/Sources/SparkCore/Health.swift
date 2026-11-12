@@ -10,7 +10,9 @@ public enum SampleHealth: String, Codable {
     public static func resources(online: Bool, sampledAt: Double?, receivedAt: Double?, now: Double) -> Self {
         let received = classify(online: online, sampledAt: receivedAt, now: now)
         guard received == .fresh, let receivedAt else { return received }
-        return classify(online: true, sampledAt: sampledAt, now: receivedAt)
+        let arrival = classify(online: true, sampledAt: sampledAt, now: receivedAt)
+        guard arrival == .fresh else { return arrival }
+        return classify(online: true, sampledAt: sampledAt, now: now)
     }
 }
 
