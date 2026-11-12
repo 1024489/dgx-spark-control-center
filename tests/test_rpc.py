@@ -176,15 +176,18 @@ class RPCServiceTests(unittest.TestCase):
 
     def test_preflight_has_no_task_or_device_side_effect(self):
         item = self.call('modes.save', {'document': mode()})['result']
+        before = self.call('tasks.list')['result']
+        self.assertEqual([task['action'] for task in before], ['mode_save'])
         plan = self.call('modes.preflight', {'mode_id': item['id'], 'revision': 1})['result']
         self.assertEqual(plan['steps'][0]['service'], 'chat2')
-        self.assertEqual(self.call('tasks.list')['result'], [])
+        self.assertEqual(self.call('tasks.list')['result'], before)
 
     def test_mode_execution_is_server_disabled_during_authoring(self):
         item = self.call('modes.save', {'document': mode()})['result']
+        before = self.call('tasks.list')['result']
         result = self.call('tasks.submit', {'key': 'k', 'action': 'apply_mode', 'payload': {'mode_id': item['id'], 'revision': 1}})
         self.assertEqual(result['error']['code'], 'unsupported')
-        self.assertEqual(self.call('tasks.list')['result'], [])
+        self.assertEqual(self.call('tasks.list')['result'], before)
 
     def test_inspection_task_uses_authenticated_identity_and_persists(self):
         task = self.call('tasks.submit', {'key': 'k', 'action': 'inspect', 'payload': {}})['result']

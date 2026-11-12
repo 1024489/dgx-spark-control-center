@@ -182,6 +182,45 @@ class ConfigurationTaskTests(unittest.TestCase):
         value = self.call('system.capabilities')['result']
         self.assertEqual(set(value['configuration_task_actions']), {'mode_save', 'mode_clone', 'mode_archive', 'mode_delete', 'registry_save'})
 
+    def test_all_legacy_configuration_routes_are_audited(self):
+        first = self.call('modes.save', self.payload())['result']
+        clone = self.call('modes.clone', {'mode_id': first['id'], 'revision': 1, 'name': '旧入口副本'})
+        self.assertTrue(clone['ok'], clone)
+        for method, params in [('modes.archive', {'mode_id': first['id']}), ('modes.delete', {'mode_id': clone['result']['id']}),
+                ('registry.save', {'document': document(), 'expected_revision': 1})]:
+            result = self.call(method, params)
+            self.assertTrue(result['ok'], result)
+        tasks = self.service.tasks.list()
+        self.assertEqual({task['action'] for task in tasks}, {'mode_save', 'mode_clone', 'mode_archive', 'mode_delete', 'registry_save'})
+        self.assertTrue(all(task['actor'] == self.admin.identity and task['status'] == 'succeeded' for task in tasks))
+
+    def test_registry_event_failure_rolls_back_revision(self):
+        from controller.configuration_tasks import ConfigurationStore
+        with patch.object(ConfigurationStore, '_event', side_effect=RuntimeError('fixture registry rollback')):
+            result = self.submit('registry_save', {'document': document(), 'expected_revision': 1})
+        self.assertFalse(result['ok'])
+        self.assertEqual(self.service.registry.get()['revision'], 1)
+        self.assertEqual(self.service.tasks.list(), [])
+
+    def test_two_different_edits_with_same_cas_cannot_both_commit(self):
+        _, first = self.saved()
+        def edit(index):
+            payload = self.payload(mode_id=first['id'], expected_revision=1)
+            payload['document']['name'] = '并发编辑' + str(index)
+            return self.submit('mode_save', payload, 'edit-'+str(index), service=self.reopen())
+        with ThreadPoolExecutor(max_workers=2) as pool: results = list(pool.map(edit, range(2)))
+        self.assertEqual(sum(result['ok'] for result in results), 1)
+        self.assertEqual(self.service.modes.list()[0]['revision'], 2)
+        self.assertEqual(len(self.service.tasks.list()), 2)
+
+    def test_cloning_stale_catalog_does_not_create_configuration_or_task(self):
+        _, first = self.saved()
+        self.service.registry.save(document(), 1)
+        result = self.submit('mode_clone', {'mode_id': first['id'], 'revision': 1, 'name': '过期副本'}, 'clone')
+        self.assertFalse(result['ok'])
+        self.assertEqual(len(self.service.modes.list()), 1)
+        self.assertEqual(len(self.service.tasks.list()), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
