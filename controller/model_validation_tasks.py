@@ -32,7 +32,7 @@ def validate_model_result(value,params):
     if value['model_loaded'] is not (probe['model_loaded'] if probe else False) or value['inference_confirmed'] is not (probe['inference_confirmed'] if probe else False):raise ValueError('模型加载和推理声明缺少原程序证据')
     if value['status']=='succeeded':
         if probe is None or probe['status']!='succeeded' or value['reason'] is not None or value['container_id'] is None:raise ValueError('模型成功缺少完整GPU证据')
-    elif value['reason'] not in {'probe_unconfirmed','source_changed','resource_pressure','memory_unconfirmed','driver_not_started'}|({probe['reason']} if probe else set()):raise ValueError('模型失败原因无效')
+    elif value['reason'] not in {'probe_unconfirmed','source_changed','resource_pressure','memory_unconfirmed','driver_not_started','interrupted'}|({probe['reason']} if probe else set()):raise ValueError('模型失败原因无效')
     return value
 
 
