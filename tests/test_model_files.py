@@ -42,6 +42,10 @@ class ModelFileTests(unittest.TestCase):
                 self.assertEqual(self.read()['status'],'unavailable')
             self.asset=original
 
+    def test_relative_model_source_is_not_accepted_as_a_registered_absolute_path(self):
+        self.asset['source_model_path']=os.path.relpath(self.model)
+        value=self.read(); self.assertEqual(value['status'],'unavailable'); self.assertEqual(value['reason'],'model_path_unknown')
+
     def test_model_and_config_symlinks_cannot_escape_registered_mount(self):
         outside=self.root/'outside'; outside.mkdir(); (outside/'config.json').write_text(json.dumps({'model_type':'private-model'}))
         alias=self.mount/'alias'; alias.symlink_to(outside,target_is_directory=True)
