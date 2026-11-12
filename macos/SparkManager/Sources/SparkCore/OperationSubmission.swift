@@ -62,6 +62,12 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         return action == .applyMode ? capabilities.inspect && ["admin", "operator"].contains(capabilities.role) : capabilities.authorRecipes == true && capabilities.role == "admin"
     }
 
+    public func validateCatalogRevision(_ current: Int?) throws {
+        if action == .recipeSave {
+            guard let current, payload["catalog_revision"] == .int(current) else { throw ValidationError("登记目录已变化或未知，请重新核对模型来源") }
+        }
+    }
+
     public func validate() throws {
         try controller.validate()
         func text(_ value: RPCValue?, maximum: Int, empty: Bool = false) throws -> String {
@@ -167,6 +173,9 @@ public enum PendingSubmission: Codable, Equatable {
     }
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         if case .operation(let value) = self { return value.permitsWithdrawal(capabilities) }; return false
+    }
+    public func validateCatalogRevision(_ current: Int?) throws {
+        if case .operation(let value) = self { try value.validateCatalogRevision(current) }
     }
     public func validate() throws { switch self { case .operation(let value): try value.validate(); case .legacyMode(let value): try value.validate() } }
     public func validateForRetry(identity: String, now: Date = Date()) throws {
