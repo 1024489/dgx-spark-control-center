@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS cancel_requests(task_id TEXT PRIMARY KEY REFERENCES t
 TRANSITIONS = {
     'queued': {'cancelled', 'failed'},
     'checking': {'running', 'waiting_drain', 'failed', 'needs_attention'},
-    'waiting_drain': {'running', 'failed', 'needs_attention'},
+    'waiting_drain': {'running', 'failed', 'needs_attention', 'rolling_back'},
     'running': {'verifying', 'rolling_back', 'needs_attention'},
     'verifying': {'succeeded', 'rolling_back', 'needs_attention'},
     'rolling_back': {'rolled_back', 'needs_attention'},
@@ -176,7 +176,7 @@ class TaskStore(Database):
         """仅由持锁执行器在入口恢复成功的安全点调用。"""
         with self.connect(write=True) as db:
             row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row is None or row['status'] not in ('checking', 'waiting_drain'):
+            if row is None or row['status'] not in ('checking', 'waiting_drain', 'rolling_back'):
                 raise ValueError('任务不能完成取消')
             if not db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?', (task_id,)).fetchone():
                 raise ValueError('任务没有取消请求')
