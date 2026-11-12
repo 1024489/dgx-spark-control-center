@@ -65,6 +65,16 @@ class RPCServiceTests(unittest.TestCase):
         self.assertEqual(task['id'], again['id'])
         self.assertEqual(len(self.call('tasks.events', {'task_id': task['id'], 'after': 0})['result']), 1)
 
+    def test_lost_submission_can_be_found_by_same_authenticated_key_when_writes_are_disabled(self):
+        task = self.call('tasks.submit', {'key': 'lost-ack', 'action': 'inspect', 'payload': {}})['result']
+        self.service.read_only = True
+        found = self.call('tasks.find', {'key': 'lost-ack'})
+        self.assertTrue(found['ok'], found); self.assertEqual(found['result']['task']['id'], task['id'])
+        self.assertIsNone(self.call('tasks.find', {'key': 'missing'})['result']['task'])
+        self.assertIsNone(self.call('tasks.find', {'key': 'lost-ack'}, self.viewer)['result']['task'])
+        self.assertFalse(self.call('tasks.find', {'key': 'lost-ack', 'actor': self.admin.identity})['ok'])
+        self.assertEqual(len(self.service.tasks.list()), 1)
+
     def test_observer_server_rejects_admin_writes(self):
         service = RPCService(Path(self.tmp.name), snapshot=catalog, read_only=True)
         result = service.handle({'version': 1, 'id': 'r', 'method': 'modes.save', 'params': {'document': mode()}}, self.admin)
