@@ -20,4 +20,17 @@ func sshSelectionChecks() throws {
     rejects("SSH实连验收不能仅覆盖一个登记节点") { try requireLiveSSHCoverage(expected: [primary, other], sampled: [primary.id]) }
     rejects("SSH实连验收不能重复一个节点冒充完整覆盖") { try requireLiveSSHCoverage(expected: [primary, other], sampled: [primary.id, primary.id]) }
     try requireLiveSSHCoverage(expected: [primary, other], sampled: [primary.id, other.id])
+    var registered = primary; registered.sshAlias = "SparkAlias"
+    var discovery = registered; discovery.host = "spark.local"
+    let matched = try registeredSSHImport(discovery, in: [registered])
+    expect(matched?.id == registered.id, "同别名的主机名与IP连接允许进入实际设备交叉验证")
+    var foreign = discovery; foreign.sshAlias = "ForeignAlias"
+    let unmatched = try registeredSSHImport(foreign, in: [registered])
+    expect(unmatched == nil, "不同别名且不同地址不得假定为同一登记设备")
+    var ambiguous = registered; ambiguous.id = "ambiguous"; ambiguous.host = "other.example"
+    rejects("同一别名指向多个登记设备时不得任选一个") { _ = try registeredSSHImport(discovery, in: [registered, ambiguous]) }
+    let boot = "D97757CD-B6A5-4BD7-A3C5-931CDACAB17C"
+    try requireSameLiveSSHDevice(expected: boot, actual: boot)
+    rejects("同别名但不同实际启动标识不得冒充原登记设备") { try requireSameLiveSSHDevice(expected: boot, actual: "EF035630-AD61-45DA-B6EB-CAEC13F69D8E") }
+    rejects("缺失实际启动标识不能形成设备等价证据") { try requireSameLiveSSHDevice(expected: nil, actual: nil) }
 }
