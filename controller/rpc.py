@@ -43,7 +43,7 @@ def inspect_local():
 class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'modes.list', 'modes.get', 'modes.preflight',
              'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result'}
-    WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.cancel'}
+    WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
         if mode_adapter_factory is not None and not callable(mode_adapter_factory):
@@ -180,6 +180,13 @@ class RPCService:
                     document = self.modes.get(p['payload']['mode_id'], p['payload']['revision'])
                     plan_mode(document, self.snapshot())
             return self.tasks.submit(principal.identity, key, action, p['payload'])
+        if method == 'tasks.withdraw':
+            fields(p, ('key', 'action', 'payload'))
+            if p['action'] != 'apply_mode': raise ValueError('仅支持撤销未受理的模式提交')
+            fields(p['payload'], ('mode_id', 'revision'), ('control_generation',))
+            text(p['payload']['mode_id'], '模式 ID'); positive(p['payload']['revision'], '修订')
+            if 'control_generation' in p['payload']: text(p['payload']['control_generation'], '控制权版本', 128)
+            return self.tasks.withdraw(principal.identity, text(p['key'], '幂等键'), p['action'], p['payload'])
         if method == 'tasks.find':
             fields(p, ('key',))
             return {'task': self.tasks.find(principal.identity, text(p['key'], '幂等键'))}

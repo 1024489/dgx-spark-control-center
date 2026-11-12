@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS resource_locks(resource TEXT PRIMARY KEY,task_id TEXT
 CREATE TABLE IF NOT EXISTS task_checkpoints(task_id TEXT NOT NULL REFERENCES tasks(id),name TEXT NOT NULL,
  payload TEXT NOT NULL,PRIMARY KEY(task_id,name));
 CREATE TABLE IF NOT EXISTS cancel_requests(task_id TEXT PRIMARY KEY REFERENCES tasks(id),at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS submission_withdrawals(actor TEXT NOT NULL,idem_key TEXT NOT NULL,
+ action TEXT NOT NULL,payload TEXT NOT NULL,at REAL NOT NULL,PRIMARY KEY(actor,idem_key));
 '''
 TRANSITIONS = {
     'queued': {'cancelled', 'failed'},
@@ -48,6 +50,10 @@ class TaskStore(Database):
                     raise ValueError('幂等键已被不同请求使用')
                 task_id = prior['id']
             else:
+                blocked = db.execute('SELECT action,payload FROM submission_withdrawals WHERE actor=? AND idem_key=?', (actor, key)).fetchone()
+                if blocked is not None:
+                    if blocked['action'] != action or blocked['payload'] != encoded: raise ValueError('幂等键已被不同请求使用')
+                    raise ValueError('本次提交已撤销，请重新检查后创建新请求')
                 task_id = uuid.uuid4().hex
                 if action == 'apply_mode':
                     if not isinstance(payload, dict) or type(payload.get('revision')) is not int:
@@ -76,6 +82,23 @@ class TaskStore(Database):
             if row is None: return None
             result = dict(row); result['payload'] = json.loads(result['payload'])
             return result
+
+    def withdraw(self, actor, key, action, payload):
+        if not all(isinstance(value, str) and 0 < len(value) <= 200 for value in (actor, key, action)):
+            raise ValueError('请求身份、幂等键或动作无效')
+        encoded = canonical(payload)
+        with self.connect(write=True) as db:
+            task = db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?', (actor, key)).fetchone()
+            if task is not None:
+                if task['action'] != action or task['payload'] != encoded: raise ValueError('幂等键已被不同请求使用')
+                result = dict(task); result['payload'] = json.loads(result['payload'])
+                return {'withdrawn': False, 'task': result}
+            prior = db.execute('SELECT action,payload FROM submission_withdrawals WHERE actor=? AND idem_key=?', (actor, key)).fetchone()
+            if prior is not None:
+                if prior['action'] != action or prior['payload'] != encoded: raise ValueError('幂等键已被不同请求使用')
+            else:
+                db.execute('INSERT INTO submission_withdrawals VALUES (?,?,?,?,?)', (actor, key, action, encoded, time.time()))
+            return {'withdrawn': True, 'task': None}
 
     def list(self, limit=100, status=None, after=None):
         if type(limit) is not int or not 1 <= limit <= 200:
