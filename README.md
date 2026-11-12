@@ -1,6 +1,6 @@
 # Spark 管理中心
 
-按已审阅的完整计划开发 DGX Spark 原生 Mac 管理应用。当前 Mac 应用和协调服务为 0.6.0 开发版本，支持真实服务目录、动态模式模板、只读诊断、变更确认及提交记录恢复；生产模型控制尚未接管，正式验收以实施记录为准。
+按已审阅的完整计划开发 DGX Spark 原生 Mac 管理应用。当前构建包和协调服务为 0.7.0 开发版本，支持真实服务目录、动态模式模板、只读诊断、变更确认、提交记录恢复及已登记模型资产查询；生产模型控制尚未接管，正式验收以实施记录为准。新增资产页已构建，实际GUI验收因Mac锁屏待继续。
 
 - [完整计划](设计方案/DGX%20Spark%20管理应用完整实施计划.md)
 - [实施进度](docs/实施进度.md)
@@ -31,6 +31,8 @@ swift run --package-path macos/SparkManager --build-system native SparkCoreCheck
 
 旧Mac CLI及HTTP现已安装持久写入归属保护，准备、撤销、重新准备与三节点控制权往返均已实测。最终仍为legacy归属，协调执行关闭；本次没有提交模式任务。详见[控制权往返与旧Mac入口验收](docs/控制权往返与旧Mac入口保护验收-20261112.md)。
 
+三台只读节点已升级0.4.0，保护策略原字节保留；协调0.7.0和原生客户端已实际读回11个登记容器资产。清单不自动授予管理权限，也不代表已完成部署配方验证，见[模型资产接入与验收](docs/模型资产清单接入与验收-20261112.md)。
+
 ## 后续增加或调整模式
 
 现有三种模式是初始模板，数量和名称不写死。已有服务的分工调整，可在“运行模式”中复制或新建模板、选择设备与服务目标、保存新修订并检查影响。旧修订和已提交任务保留原配置；保存模板不会改变设备。当前应用已具备模板管理和预检查，真实模型切换仍待接管。
@@ -42,4 +44,10 @@ swift run --package-path macos/SparkManager --build-system native SparkCoreCheck
 
 ```sh
 swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --rpc-live /path/to/connections.local.json
+```
+
+显式实连查询模型资产（只读，不创建任务）：
+
+```sh
+swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --inventory-live /path/to/connections.local.json
 ```
