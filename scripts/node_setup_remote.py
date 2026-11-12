@@ -414,12 +414,14 @@ def active_legacy_writers(entry):
         for line in result.stdout.splitlines():
             fields = line.split(None, 2)
             if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit(): continue
-            if int(fields[0]) == os.getpid() or int(fields[1]) != os.geteuid() or str(entry) not in fields[2]: continue
+            if int(fields[0]) == os.getpid() or int(fields[1]) != os.geteuid() or entry.name not in fields[2]: continue
             try: arguments.append(shlex.split(fields[2]))
             except ValueError as exc: raise ValueError('无法确认旧固定入口进程参数') from exc
     for argv in arguments:
-        if str(entry) not in argv: continue
-        index = argv.index(str(entry))
+        # 同名相对路径也保守视为旧入口；不能把无法确认的旧进程当作不存在。
+        candidates = [index for index, value in enumerate(argv) if Path(value).name == entry.name]
+        if not candidates: continue
+        index = candidates[0]
         if index + 1 >= len(argv) or argv[index + 1] not in ('status', 'state', 'power-check'): return True
     return False
 
