@@ -8,6 +8,7 @@ from pathlib import Path
 from agents.readonly_probe import sample
 from core.modes import ModeStore, plan_mode
 from core.registry import RegistryStore, build_catalog
+from core.model_sources import resolve_model_source
 from .store import TaskStore
 from .fleet import FleetReader
 
@@ -41,7 +42,7 @@ def inspect_local():
 
 
 class RPCService:
-    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'modes.list', 'modes.get', 'modes.preflight',
+    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'modes.list', 'modes.get', 'modes.preflight',
              'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel'}
 
@@ -116,7 +117,7 @@ class RPCService:
                     'execute_modes': self.execute_modes and principal.role in ('admin', 'operator'),
                     'control_generation': self.control_generation if self.execute_modes else None, 'control_message': self.control_message,
                     'inspect': principal.role != 'viewer' and not self.read_only,
-                    'registered_catalog': True, 'model_inventory': True,
+                    'registered_catalog': True, 'model_inventory': True, 'model_source_preview': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
             fields(p)
@@ -127,6 +128,16 @@ class RPCService:
         if method == 'inventory.get':
             fields(p); registry = self.registry.get()
             return {'registry_revision': registry['revision'] if registry else None, 'nodes': self.fleet.inventory(registry['nodes']) if registry else {}}
+        if method == 'models.source':
+            fields(p, ('service_id', 'catalog_revision'))
+            service_id = text(p['service_id'], '服务 ID', 128); revision = positive(p['catalog_revision'], '登记目录修订')
+            registry = self.registry.get()
+            if registry is None or registry['revision'] != revision: raise ValueError('登记目录已变化，请刷新后重新确认模型来源')
+            service = registry['services'].get(service_id)
+            if not service or service['driver'] != 'legacy_engine': raise ValueError('来源服务未登记为支持的模型引擎')
+            nodes = self.fleet.inventory(service['members'])
+            if self.registry.get()['revision'] != revision: raise ValueError('采集期间登记目录已变化，请重新确认模型来源')
+            return resolve_model_source(registry, nodes, service_id)
         if method == 'registry.save':
             fields(p, ('document', 'expected_revision'))
             return self.registry.save(p['document'], p['expected_revision'])
