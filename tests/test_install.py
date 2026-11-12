@@ -26,7 +26,7 @@ class InstallTests(unittest.TestCase):
 
     def run_command(self, args, **kwargs):
         self.calls.append(args)
-        return subprocess.CompletedProcess(args, 3 if 'is-active' in args else 0, '', '')
+        return subprocess.CompletedProcess(args, 3 if 'is-active' in args else 0, 'ActiveState=inactive\nMainPID=0\n' if 'show' in args else '', '')
 
     def test_first_install_is_private_and_only_touches_own_service(self):
         result = installer.install_bundle(payload(), self.home, self.run_command)
@@ -58,7 +58,37 @@ class InstallTests(unittest.TestCase):
     def test_live_existing_service_is_not_replaced(self):
         installer.install_bundle(payload(), self.home, self.run_command)
         previous = (self.home / '.local/share/sparkmanager/current').readlink()
-        def active(args, **kwargs): return subprocess.CompletedProcess(args, 0, '', '')
+        def active(args, **kwargs): return subprocess.CompletedProcess(args, 0, 'ActiveState=active\nMainPID=123\n', '')
         with self.assertRaisesRegex(ValueError, '运行'):
             installer.install_bundle(payload(), self.home, active)
         self.assertEqual((self.home / '.local/share/sparkmanager/current').readlink(), previous)
+
+
+    def test_transitional_or_unknown_service_state_is_not_treated_as_stopped(self):
+        installer.install_bundle(payload(), self.home, self.run_command)
+        for state in ['activating', 'deactivating', 'unknown']:
+            def transitional(args, **kwargs):
+                return subprocess.CompletedProcess(args, 3 if 'is-active' in args else 0, 'ActiveState=' + state + '\nMainPID=123\n', '')
+            with self.assertRaisesRegex(ValueError, '状态'): installer.install_bundle(payload(), self.home, transitional)
+        def bus_failure(args, **kwargs): return subprocess.CompletedProcess(args, 1, '', 'Failed to connect to bus')
+        with self.assertRaisesRegex(ValueError, '状态'): installer.install_bundle(payload(), self.home, bus_failure)
+
+    def test_reload_failure_restores_previous_entry_and_unit_and_allows_retry(self):
+        installer.install_bundle(payload(), self.home, self.run_command)
+        current = self.home / '.local/share/sparkmanager/current'
+        unit = self.home / '.config/systemd/user/spark-manager.service'
+        before = (current.readlink(), unit.read_text())
+        changed = payload(); changed['files']['core/database.py'] += '# 新版\n'
+        changed['digest'] = hashlib.sha256(json.dumps(changed['files'], ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        def failing(args, **kwargs):
+            if 'daemon-reload' in args: raise subprocess.CalledProcessError(1, args)
+            return self.run_command(args, **kwargs)
+        with self.assertRaises((RuntimeError, subprocess.SubprocessError)):
+            installer.install_bundle(changed, self.home, failing)
+        self.assertEqual((current.readlink(), unit.read_text()), before)
+        installer.install_bundle(changed, self.home, self.run_command)
+        self.assertNotEqual(current.readlink(), before[0])
+
+    def test_repeat_stopped_install_reuses_verified_release(self):
+        installer.install_bundle(payload(), self.home, self.run_command)
+        installer.install_bundle(payload(), self.home, self.run_command)
