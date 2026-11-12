@@ -5,6 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from core.registry import build_catalog, validate_registry
+from .errors import UnconfirmedNodeAction
 
 
 def count(value):
@@ -145,6 +146,7 @@ class LegacyModeAdapter:
         # 一处入口失联仍要尝试暂停另一处，不能因第一个错误跳过业务保护。
         for node in (self.roles['worker'], self.roles['business']):
             try: self._call(node, 'block', 'all' if node == self.roles['worker'] else '')
+            except UnconfirmedNodeAction: raise
             except Exception as exc: failures.append(exc)
         if failures: raise RuntimeError('新增业务或视频接入暂停未确认') from failures[0]
         def workflows_idle():
@@ -175,6 +177,8 @@ class LegacyModeAdapter:
                     for future in pending:
                         try: future.result()
                         except Exception as exc: errors.append(exc)
+                for error in errors:
+                    if isinstance(error, UnconfirmedNodeAction): raise error
                 if errors: raise RuntimeError('协同启动未全部确认，按实际状态核查') from errors[0]
             else:
                 for node in [spec['node']] + sorted(set(members) - {spec['node']}):
