@@ -50,6 +50,10 @@ public struct ControllerCapabilities: Decodable {
     public let verifyRecipeRuntime: Bool?
     public let runtimeRecoveryRequests: Bool?
     public let recoverRecipeRuntime: Bool?
+    public let modelVerifications: Bool?
+    public let verifyRecipeModel: Bool?
+    public let modelRecoveryRequests: Bool?
+    public let recoverRecipeModel: Bool?
 }
 
 public struct ModeRevision: Decodable, Identifiable {

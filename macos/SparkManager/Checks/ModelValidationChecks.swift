@@ -63,6 +63,11 @@ func checkModelValidationContracts() throws {
     report["node"] = record; report["model_loaded"] = false; report["inference_confirmed"] = false; report["outcome"] = "not_confirmed"; report["reason"] = "model_error"
     checkpoints["model-result"] = report; changed["checkpoints"] = checkpoints
     rejects("运算失败也必须检查已有GPU设备声明") { _ = try read(changed) }
+    let originalValues = fixture["checkpoints"] as! [String: Any], originalNode = (originalValues["model-node:probe"] as! [String: Any])["value"] as! [String: Any]
+    probe["device"] = (originalNode["probe"] as! [String: Any])["device"]; probe["engine_device"] = 1
+    node["probe"] = probe; record["value"] = node; report["node"] = record
+    checkpoints["model-node:probe"] = record; checkpoints["model-result"] = report; changed["checkpoints"] = checkpoints
+    rejects("失败GPU探针也必须校验引擎设备字段") { _ = try read(changed) }
     changed = fixture; checkpoints = fixture["checkpoints"] as! [String: Any]
     checkpoints.removeValue(forKey: "model-node:block"); changed["checkpoints"] = checkpoints
     rejects("GPU完成报告不得遗漏原暂停回执") { _ = try read(changed) }

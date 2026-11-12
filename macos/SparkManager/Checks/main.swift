@@ -365,6 +365,18 @@ try FileManager.default.removeItem(at: journalDirectory)
 try FileManager.default.removeItem(at: unifiedDirectory)
 print("原生连接与状态合约通过：\(checks) 项")
 
+if CommandLine.arguments.contains("--models-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count >= 2 else { fatalError("请指定连接JSON路径") }
+    let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
+    guard let controller = config.nodes.first(where: { $0.id == config.controllerNodeId }) else { fatalError("未选择协调节点") }
+    Task { @MainActor in
+        do { try await checkLiveModelValidationHistory(node: controller); exit(0) }
+        catch { print("原生GPU历史实连未完成：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
+
 if CommandLine.arguments.contains("--live") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count >= 3 else { fatalError("请指定连接 JSON 路径和探针源码路径") }
