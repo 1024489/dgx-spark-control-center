@@ -191,7 +191,10 @@ class ControlNode:
                 raise ValueError('节点控制协议无效')
             if request['method'] == 'capabilities' and request['params'] == {}:
                 self.check_pins()
-                result = {'ok': True, 'result': {'node_id': self.policy['node_id'], 'role': self.policy['role'], 'enabled': self.policy['enabled'], 'generation': self.policy['generation']}}
+                manifest = Path(__file__).resolve().parents[1] / 'release.json'
+                component = json.loads(manifest.read_text()) if manifest.is_file() else {}
+                result = {'ok': True, 'result': {'node_id': self.policy['node_id'], 'role': self.policy['role'], 'enabled': self.policy['enabled'], 'generation': self.policy['generation'],
+                                                  'component_digest': component.get('digest'), 'component_version': component.get('version')}}
             elif request['method'] == 'action': result = self.action(request['params'])
             elif request['method'] == 'receipt': result = {'ok': True, 'result': self.receipt(request['params'])}
             else: raise ValueError('不支持的固定节点操作')

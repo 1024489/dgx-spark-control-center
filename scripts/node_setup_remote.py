@@ -1,4 +1,4 @@
-"""仅引导本应用只读节点入口及专用公钥，不安装控制器或修改模型服务。"""
+"""引导本应用节点组件及独立受限身份；安装控制组件时强制保持关闭。"""
 import base64
 import fcntl
 import hashlib
@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -64,29 +65,53 @@ def install_node(bundle, home, run=subprocess.run):
         return _install_node(bundle, home, run)
 
 
-def _install_node(bundle, home, run):
+def install_control(bundle, home, run=subprocess.run):
+    if not isinstance(bundle, dict) or not isinstance(bundle.get('policy'), dict) or bundle['policy'].get('enabled') is not False:
+        raise ValueError('控制组件只能安装关闭状态的策略')
+    home = Path(home).resolve(); base = home / '.local/share/sparkmanager-control'; state = home / '.local/state/sparkmanager-control'
+    with setup_lock(base, 'install.lock'), setup_lock(state, 'operation.lock'):
+        policy = state / 'policy.json'
+        if policy.is_symlink(): raise ValueError('控制策略不能为符号链接')
+        if policy.exists():
+            current = json.loads(policy.read_text())
+            if current.get('enabled') is not False or current.get('generation') != bundle['policy'].get('generation'):
+                raise ValueError('现有控制仍启用或控制权版本不同，拒绝替换')
+        database = state / 'actions.sqlite'
+        if database.exists() or database.is_symlink():
+            if database.is_symlink(): raise ValueError('节点动作数据库不能为符号链接')
+            with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
+                if db.execute("SELECT 1 FROM node_actions WHERE status='running' LIMIT 1").fetchone():
+                    raise ValueError('节点存在中断或活动动作，拒绝更换组件')
+        return _install_node(bundle, home, run, control=True)
+
+
+def _install_node(bundle, home, run, control=False):
     if not isinstance(bundle, dict) or set(bundle) != {'version', 'files', 'digest', 'policy'} or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', bundle.get('version', '')):
         raise ValueError('节点组件包字段无效')
     files = bundle['files']
-    if not isinstance(files, dict) or set(files) != {'agents/node_rpc.py', 'agents/readonly_probe.py'} or not all(isinstance(v, str) and len(v.encode()) <= 200000 for v in files.values()):
+    allowed = {'agents/__init__.py', 'agents/control_rpc.py', 'core/__init__.py', 'core/database.py'} if control else {'agents/node_rpc.py', 'agents/readonly_probe.py'}
+    if not isinstance(files, dict) or set(files) != allowed or not all(isinstance(v, str) and len(v.encode()) <= 200000 for v in files.values()):
         raise ValueError('节点组件包路径或内容无效')
     encoded = json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
     if hashlib.sha256(encoded).hexdigest() != bundle['digest'] or not isinstance(bundle['policy'], dict) or not isinstance(bundle['policy'].get('node_id'), str):
         raise ValueError('节点组件身份无效')
-    home = Path(home).resolve(); base = home / '.local/share/sparkmanager-node'; private_dir(base)
+    component = 'sparkmanager-control' if control else 'sparkmanager-node'
+    home = Path(home).resolve(); base = home / '.local/share' / component; private_dir(base)
     releases = base / 'releases'; private_dir(releases)
     current = base / 'current'
     if current.is_symlink():
         if not current.resolve().is_relative_to(releases.resolve()): raise ValueError('原节点入口超出本应用版本目录')
     elif current.exists(): raise ValueError('原节点入口不是本应用符号链接')
     previous = current.readlink() if current.is_symlink() else None
-    state = home / '.local/state/sparkmanager-node'; private_dir(state)
+    state = home / '.local/state' / component; private_dir(state)
     policy = state / 'policy.json'
     if policy.is_symlink(): raise ValueError('策略文件不能为符号链接')
     old_policy = policy.read_text() if policy.exists() else None
     check_pending((current, policy))
     release = releases / (bundle['version'] + '-' + bundle['digest'][:16])
-    expected = dict(files, **{'spark_node.py': 'from agents.node_rpc import main\nmain()\n', 'release.json': json.dumps({'version': bundle['version'], 'digest': bundle['digest']})})
+    entry = 'spark_control.py' if control else 'spark_node.py'
+    module = 'agents.control_rpc' if control else 'agents.node_rpc'
+    expected = dict(files, **{entry: 'from ' + module + ' import main\nmain()\n', 'release.json': json.dumps({'version': bundle['version'], 'digest': bundle['digest']})})
     if release.exists() or release.is_symlink():
         if release.is_symlink() or any(p.is_symlink() for p in release.rglob('*')): raise ValueError('节点组件包含符号链接')
         if any(not (release / name).is_file() or (release / name).read_text() != content for name, content in expected.items()):
@@ -100,11 +125,14 @@ def _install_node(bundle, home, run):
         write_private(policy, json.dumps(bundle['policy'], ensure_ascii=False, sort_keys=True))
         switch_current(base, release.relative_to(base))
         switched = True
-        request = json.dumps({'version': 1, 'method': 'status', 'params': {}})
-        response = run([sys.executable, '-B', str(current / 'spark_node.py')], input=request, capture_output=True, text=True, timeout=35)
+        request = {'version': 1, 'method': 'capabilities' if control else 'status', 'params': {}}
+        if control: request['id'] = 'node-installation-check'
+        response = run([sys.executable, '-B', str(current / entry)], input=json.dumps(request), capture_output=True, text=True, timeout=35)
         result = json.loads(response.stdout)
-        if response.returncode or result.get('version') != 1 or result.get('ok') is not True or result.get('result', {}).get('node_id') != bundle['policy']['node_id'] or result['result'].get('online') is not True:
-            raise ValueError('节点入口只读验证未通过')
+        caps = result.get('result', {})
+        valid = result.get('id') == request.get('id') and caps.get('enabled') is False and caps.get('role') == bundle['policy']['role'] and caps.get('generation') == bundle['policy']['generation'] and caps.get('component_digest') == bundle['digest'] and caps.get('component_version') == bundle['version'] if control else caps.get('online') is True
+        if response.returncode or result.get('version') != 1 or result.get('ok') is not True or caps.get('node_id') != bundle['policy']['node_id'] or not valid:
+            raise ValueError('节点入口身份或关闭保护验证未通过')
     except Exception as exc:
         failures = []
         if switched:
@@ -117,7 +145,7 @@ def _install_node(bundle, home, run):
             else: write_private(policy, old_policy)
         except (OSError, ValueError): failures.append('节点策略恢复未确认')
         raise RuntimeError('节点安装未通过验证；' + ('；'.join(failures) if failures else '已恢复原入口和策略')) from exc
-    return {'node_id': bundle['policy']['node_id'], 'digest': bundle['digest'], 'version': bundle['version'], 'readonly': True}
+    return dict(node_id=bundle['policy']['node_id'], digest=bundle['digest'], version=bundle['version'], **({'control_enabled': False} if control else {'readonly': True}))
 
 
 def public_parts(public):
@@ -128,7 +156,13 @@ def public_parts(public):
     return ' '.join(parts[:2])
 
 
-def authorize_reader(public, home):
+def authorize_reader(public, home): return _authorize(public, home, control=False)
+
+
+def authorize_control(public, home): return _authorize(public, home, control=True)
+
+
+def _authorize(public, home, control):
     public = public_parts(public)
     home = Path(home).resolve(); ssh = home / '.ssh'
     if any(path.is_symlink() for path in (ssh, *ssh.parents)): raise ValueError('SSH 目录不能经过符号链接')
@@ -138,9 +172,10 @@ def authorize_reader(public, home):
     ssh.chmod(0o700)
     keys = ssh / 'authorized_keys'
     if keys.is_symlink() or (keys.exists() and not keys.is_file()): raise ValueError('拒绝改写非普通授权文件')
-    command = shlex.join([sys.executable, '-B', str(home / '.local/share/sparkmanager-node/current/spark_node.py')])
+    entry = '.local/share/sparkmanager-control/current/spark_control.py' if control else '.local/share/sparkmanager-node/current/spark_node.py'
+    command = shlex.join([sys.executable, '-B', str(home / entry)])
     command = command.replace('\\', '\\\\').replace('"', '\\"')
-    line = 'restrict,command="' + command + '" ' + public + ' sparkmanager-readonly'
+    line = 'restrict,command="' + command + '" ' + public + (' sparkmanager-control' if control else ' sparkmanager-readonly')
     def matching(content):
         return [value for value in content.splitlines()
                 if any(match.group(1) == public.split()[1] for match in re.finditer(r'(?<!\S)ssh-ed25519[ \t]+([A-Za-z0-9+/=]+)(?=\s|$)', value))]
@@ -168,17 +203,61 @@ def authorize_reader(public, home):
 
 
 def prepare_reader(home, run=subprocess.run):
+    return _prepare_identity(home, 'readonly_ed25519', 'sparkmanager-readonly', run)
+
+
+def prepare_control(home, run=subprocess.run):
+    result = _prepare_identity(home, 'control_ed25519', 'sparkmanager-control', run)
+    readonly = Path(home).resolve() / '.local/state/sparkmanager/ssh/readonly_ed25519.pub'
+    if readonly.exists() and public_parts(readonly.read_text().strip()) == public_parts(result['public_key']):
+        raise ValueError('控制身份不能复用只读身份')
+    return result
+
+
+def _prepare_identity(home, filename, label, run):
     state = Path(home).resolve() / '.local/state/sparkmanager'; private_dir(state)
     ssh = state / 'ssh'; private_dir(ssh)
-    key = ssh / 'readonly_ed25519'; public = key.with_suffix('.pub')
+    key = ssh / filename; public = key.with_suffix('.pub')
     if key.is_symlink() or public.is_symlink() or key.exists() != public.exists(): raise ValueError('只读身份文件状态不完整')
     if not key.exists():
-        run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'sparkmanager-readonly', '-f', str(key)], check=True, capture_output=True, text=True, timeout=10)
+        run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', label, '-f', str(key)], check=True, capture_output=True, text=True, timeout=10)
     if key.stat().st_uid != os.geteuid() or key.stat().st_mode & 0o077: raise ValueError('只读私钥权限无效')
     result = run(['ssh-keygen', '-y', '-f', str(key)], check=True, capture_output=True, text=True, timeout=10)
     if public_parts(result.stdout.strip()) != public_parts(public.read_text().strip()): raise ValueError('只读公私钥不匹配')
     public.chmod(0o600)
     return {'public_key': public.read_text().strip()}
+
+
+def configure_control(control, home):
+    valid_id = lambda value: isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value)
+    if not isinstance(control, dict) or set(control) != {'version', 'enabled', 'generation', 'roles'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or not valid_id(control['generation']):
+        raise ValueError('控制引导配置必须明确关闭')
+    roles = control['roles']
+    if not isinstance(roles, dict) or set(roles) != {'head', 'worker', 'business'} or not all(valid_id(value) for value in roles.values()) or len(set(roles.values())) != 3:
+        raise ValueError('控制引导角色无效')
+    state = Path(home).resolve() / '.local/state/sparkmanager'
+    with setup_lock(state, 'control-setup.lock'):
+        fleet = json.loads((state / 'fleet.json').read_text())
+        if roles['head'] != fleet['local_node'] or not set(roles.values()) <= {fleet['local_node'], *fleet['peers']}:
+            raise ValueError('控制角色不在已验证的节点连接中')
+        path = state / 'control.json'
+        if path.is_symlink(): raise ValueError('控制连接不能为符号链接')
+        if path.exists():
+            previous = json.loads(path.read_text())
+            if previous.get('enabled') is not False or previous.get('generation') != control['generation']: raise ValueError('已有控制配置不能被初始引导覆盖')
+        write_private(path, json.dumps(control, sort_keys=True))
+    return {'configured': True, 'enabled': False}
+
+
+def discover_control(home, node_id, role, generation):
+    if role not in ('head', 'worker', 'business') or not isinstance(generation, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', generation):
+        raise ValueError('控制发现角色或版本无效')
+    found = discover(home, node_id, 'dify' if role == 'business' else 'spark', {})
+    source = found['policy']; path = Path(source['legacy_root']) / 'manifest.json'
+    manifest = path.read_bytes()
+    if role != 'business' and json.loads(manifest).get('role') != role: raise ValueError('实际部署角色与控制角色不匹配')
+    return {'node_id': node_id, 'policy': {'version': 1, 'node_id': node_id, 'role': role, 'legacy_root': source['legacy_root'], 'files': source['files'],
+                                         'manifest_sha256': hashlib.sha256(manifest).hexdigest(), 'generation': generation, 'enabled': False}}
 
 
 def configure_reader(fleet, host_lines, home):
@@ -250,12 +329,18 @@ def main():
     raw = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
     if len(raw) > 4 * 1024 * 1024: raise ValueError('节点引导请求超限')
     request = json.loads(raw); action = request.pop('action'); home = Path.home()
-    fields = {'install': {'bundle'}, 'authorize': {'public_key'}, 'reader_key': set(), 'configure': {'fleet', 'host_lines'}, 'discover': {'node_id', 'kind', 'observers'}}
+    fields = {'install': {'bundle'}, 'authorize': {'public_key'}, 'reader_key': set(), 'configure': {'fleet', 'host_lines'}, 'discover': {'node_id', 'kind', 'observers'},
+              'install_control': {'bundle'}, 'authorize_control': {'public_key'}, 'control_key': set(), 'configure_control': {'control'}, 'discover_control': {'node_id', 'role', 'generation'}}
     if action not in fields or set(request) != fields[action]: raise ValueError('不支持的固定引导操作')
     if action == 'install': result = install_node(request['bundle'], home)
     elif action == 'authorize': result = authorize_reader(request['public_key'], home)
     elif action == 'reader_key': result = prepare_reader(home)
     elif action == 'configure': result = configure_reader(request['fleet'], request['host_lines'], home)
+    elif action == 'install_control': result = install_control(request['bundle'], home)
+    elif action == 'authorize_control': result = authorize_control(request['public_key'], home)
+    elif action == 'control_key': result = prepare_control(home)
+    elif action == 'configure_control': result = configure_control(request['control'], home)
+    elif action == 'discover_control': result = discover_control(home, request['node_id'], request['role'], request['generation'])
     else: result = discover(home, request['node_id'], request['kind'], request['observers'])
     print(json.dumps(result, ensure_ascii=False))
 
