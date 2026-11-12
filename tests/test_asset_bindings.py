@@ -67,6 +67,14 @@ class AssetBindingsTests(unittest.TestCase):
                 self.pin('remote_agent.py', source)
                 self.assertEqual(self.read()['first-model']['bindings'], ['container.first-model'])
 
+    def test_import_definition_exception_and_dynamic_namespace_rebindings_are_not_guessed(self):
+        for suffix in ("from config import QWEN\n", "import config as QWEN\n", "def QWEN():\n pass\n",
+                       "class QWEN:\n pass\n", "try:\n pass\nexcept Exception as QWEN:\n pass\n",
+                       "from config import *\n", "globals()['QWEN'] = 'second-model'\n", "exec('QWEN = other')\n"):
+            with self.subTest(suffix=suffix):
+                self.pin('remote_agent.py', "QWEN = 'first-model'\n" + suffix)
+                self.assertEqual(self.read()['first-model']['bindings'], ['container.first-model'])
+
     def test_unpinned_source_and_unregistered_container_never_add_logical_binding(self):
         self.root.joinpath('remote_agent.py').write_text("QWEN = 'first-model'\n")
         self.assertEqual(self.read()['first-model']['bindings'], ['container.first-model'])
