@@ -155,6 +155,29 @@ var missingIdentityPayload = filePayload; missingIdentityPayload.removeValue(for
 let missingIdentityEnvelope = try JSONSerialization.data(withJSONObject: ["version": 1, "id": "files", "ok": true, "result": missingIdentityPayload])
 let missingFileIdentity: ModelFileMetadata = try RPCCodec.decode(missingIdentityEnvelope, requestID: "files")
 expect(!missingFileIdentity.configurationRead, "缺少实际文件身份的read标签不充当已核验配置")
+expect(caps.modelRecipes == nil && caps.authorRecipes == nil && caps.deployModels == nil, "旧协调组件缺少配方能力时保持未知")
+let recipeSource: [String: Any] = ["registry_revision": 4, "service_id": "chat", "fingerprint": String(repeating: "a", count: 64),
+    "protected": false, "observations": ["head": 100], "weights_verified": false, "deployable": false,
+    "members": ["head": ["binding": "qwen", "container": "actual-model", "container_id": String(repeating: "c", count: 64),
+                         "image_id": "sha256:" + String(repeating: "d", count: 64), "container_config_sha256": String(repeating: "e", count: 64),
+                         "parameters": ["model": "/models/actual", "max_model_len": 65536]]]]
+let recipePayload: [String: Any] = ["id": "recipe-one", "revision": 2, "name": "单机配方", "description": "", "service_id": "chat",
+    "source_id": "source-one", "source_revision": 1, "source": recipeSource, "source_confirmed_at": 101,
+    "protected": false, "status": "draft", "weights_verified": false, "deployable": false,
+    "parameters": ["head": ["model": "/models/actual", "max_model_len": 32768, "gpu_memory_utilization": 0.7]]]
+let recipeEnvelope = try JSONSerialization.data(withJSONObject: ["version": 1, "id": "recipe", "ok": true, "result": recipePayload])
+let recipe: ModelRecipe = try RPCCodec.decode(recipeEnvelope, requestID: "recipe")
+expect(recipe.revision == 2 && recipe.sourceRevision == 1 && recipe.source.registryRevision == 4, "配方修订与来源及目录修订分别保留")
+expect(recipe.parameters["head"]?["max_model_len"] == .int(32768) && recipe.source.members["head"]?.parameters["max_model_len"] == .int(65536), "配方目标参数与原部署参数分开")
+expect(recipe.requiresValidation && !recipe.deployable && !recipe.weightsVerified, "配方草稿不被显示为已验证部署")
+var invalidReadyRecipe = recipePayload; invalidReadyRecipe["status"] = "usable"; invalidReadyRecipe["deployable"] = true
+let invalidReadyEnvelope = try JSONSerialization.data(withJSONObject: ["version": 1, "id": "recipe", "ok": true, "result": invalidReadyRecipe])
+let invalidReady: ModelRecipe = try RPCCodec.decode(invalidReadyEnvelope, requestID: "recipe")
+expect(invalidReady.requiresValidation, "仅有可用标签不能替代权重校验条件")
+var recipeTaskPayload = acceptedJSON; var recipeTaskResult = recipeTaskPayload["result"] as! [String: Any]
+recipeTaskResult["action"] = "recipe_save"; recipeTaskPayload["result"] = recipeTaskResult
+let recipeTask: ManagedTask = try RPCCodec.decode(JSONSerialization.data(withJSONObject: recipeTaskPayload), requestID: "r")
+expect(recipeTask.displayName == "保存模型配方", "配方配置任务不误标为运行模式切换")
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {

@@ -90,6 +90,7 @@ class RPCServiceTests(unittest.TestCase):
     def test_recipe_read_authoring_permissions_and_server_observer_mode(self):
         payload = self.recipe_payload()
         self.assertEqual(self.call('recipes.list', principal=self.viewer)['result'], [])
+        self.assertTrue(self.call('system.capabilities', principal=self.viewer)['result']['model_recipes'])
         request = {'key': 'recipe', 'action': 'recipe_save', 'payload': payload}
         for principal in (self.viewer, Principal('uid:503', 'operator')):
             self.assertEqual(self.call('tasks.submit', request, principal)['error']['code'], 'forbidden')
