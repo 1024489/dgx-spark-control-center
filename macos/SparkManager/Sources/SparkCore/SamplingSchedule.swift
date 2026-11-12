@@ -49,7 +49,8 @@ public struct SamplingSchedule {
         if force {
             for id in entries.keys where entries[id]?.lease == nil { entries[id]?.next = now }
         }
-        let due = entries.values.filter { $0.lease == nil && $0.next <= now }.sorted {
+        let busyTargets = Set(active.values.map { target($0.node) })
+        let due = entries.values.filter { $0.lease == nil && $0.next <= now && !busyTargets.contains(target($0.node)) }.sorted {
             if $0.next != $1.next { return $0.next < $1.next }
             if $0.lastStarted != $1.lastStarted { return $0.lastStarted < $1.lastStarted }
             return $0.node.id < $1.node.id
@@ -81,4 +82,5 @@ public struct SamplingSchedule {
     private func clock(_ now: Double) throws {
         guard now.isFinite, now >= 0 else { throw ValidationError("采样调度需要有效单调时钟") }
     }
+    private func target(_ node: NodeConnection) -> String { node.host.lowercased() + ":\(node.sshPort)" }
 }
