@@ -1,12 +1,16 @@
 """GPU模型验证的不可变计划与持久受理；任务保存本身不执行设备动作。"""
 import json
 import math
+import re
 import time
 import uuid
 
 from core.database import canonical
 from core.model_validation import model_validation_profile
+from core.model_validation import model_validation_budget
 from core.modes import identifier
+from agents.model_inference import PREFIX,decode_model_probe_output
+from .errors import UnconfirmedNodeAction
 from .file_checks import expected_source,sha
 from .recipe_runtime import RuntimeStore,dependency_check,validate_node_result
 from .recipes import RecipeStore,fields,text,positive
@@ -14,6 +18,22 @@ from .recipes import RecipeStore,fields,text,positive
 SCHEMA='''CREATE TABLE IF NOT EXISTS model_validation_refs(
  task_id TEXT PRIMARY KEY REFERENCES tasks(id),runtime_task_id TEXT NOT NULL REFERENCES recipe_runtime_refs(task_id));'''
 PAYLOAD=('recipe_id','revision','runtime_task_id','control_generation','plan_sha256')
+
+
+def validate_model_result(value,params):
+    fields(value,('version','origin','status','reason','action_id','image_id','boot_id','container_id','cleanup_confirmed','profile_sha256','manifest_sha256','probe','model_loaded','inference_confirmed','deployment_verified','deployable','node_id','generation','task_id','source'))
+    if type(value['version']) is not int or value['version']!=1 or value['origin']!='isolated_model_validation' or value['status'] not in ('succeeded','failed') or value['cleanup_confirmed'] is not True or any(value[key] is not False for key in ('deployment_verified','deployable')) or any(type(value[key]) is not bool for key in ('model_loaded','inference_confirmed')):raise ValueError('模型节点回执边界或清理未确认')
+    if any(canonical(value[key])!=canonical(params[key]) for key in ('node_id','generation','task_id','action_id','source','manifest_sha256')) or value['image_id']!=params['source']['image_id'] or value['boot_id']!=params['expected_boot'] or value['profile_sha256']!=sha(params['profile']):raise ValueError('模型回执与原任务来源目标不符')
+    if value['container_id'] is not None and (not isinstance(value['container_id'],str) or not re.fullmatch(r'[0-9a-f]{64}',value['container_id'])):raise ValueError('模型容器身份无效')
+    probe=value['probe']
+    if probe is not None:
+        raw=(PREFIX+canonical(probe)+'\n').encode();probe=decode_model_probe_output(b'\x01\x00\x00\x00'+len(raw).to_bytes(4,'big')+raw)
+        if probe['model_config_sha256']!=params['source']['model_config_sha256']:raise ValueError('模型程序配置摘要不符')
+    if value['model_loaded'] is not (probe['model_loaded'] if probe else False) or value['inference_confirmed'] is not (probe['inference_confirmed'] if probe else False):raise ValueError('模型加载和推理声明缺少原程序证据')
+    if value['status']=='succeeded':
+        if probe is None or probe['status']!='succeeded' or value['reason'] is not None or value['container_id'] is None:raise ValueError('模型成功缺少完整GPU证据')
+    elif value['reason'] not in {'probe_unconfirmed','source_changed','resource_pressure','memory_unconfirmed','driver_not_started'}|({probe['reason']} if probe else set()):raise ValueError('模型失败原因无效')
+    return value
 
 
 def check_payload(payload):
@@ -85,9 +105,83 @@ class ModelValidationStore(RuntimeStore):
                 self._event(db,task_id,'queued','GPU模型验证已持久受理；尚未暂停入口、加载或部署模型')
         return self.get(task_id)
 
+    def save_model(self,task_id,name,value):
+        encoded=canonical(value)
+        with self.connect(write=True) as db:
+            prior=db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(task_id,name)).fetchone()
+            if prior is not None:
+                if prior[0]!=encoded:raise ValueError('原模型检查点不能改写')
+            else:db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,name,encoded))
+
+    def record_model_intent(self,task_id,phase,request):
+        fields(request,('version','id','method','params'));params=request['params']
+        if phase not in ('block','open','probe') or type(request['version']) is not int or request['version']!=1 or not isinstance(params.get('action_id'),str) or not re.fullmatch(r'[0-9a-f]{32}',params['action_id']):raise ValueError('模型节点意图无效')
+        with self.connect(write=True) as db:
+            task=db.execute('SELECT action,status,payload FROM tasks WHERE id=?',(task_id,)).fetchone()
+            if task is None or task['action']!='verify_recipe_model' or task['status'] not in ('checking','waiting_drain','running','verifying','needs_attention') or phase=='probe' and task['status']!='running':raise ValueError('模型任务不在可写入意图阶段')
+            plan=json.loads(db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='model-plan'",(task_id,)).fetchone()[0]);self.validate_model_plan(db,json.loads(task['payload']),plan,fresh=False)
+            resources={'entry:managed','node:'+plan['node_id'],'source:'+plan['source_id']}
+            actual={row[0] for row in db.execute('SELECT resource FROM resource_locks WHERE task_id=?',(task_id,))}
+            if not resources<=actual:raise ValueError('模型任务缺少原设备和入口锁')
+            spec=plan['spec'];expected={'node_id':plan['node_id'],'generation':plan['control_generation'],'task_id':task_id,'action_id':params['action_id'],'expected_boot':spec['expected_boot']}
+            if phase=='probe':expected.update({key:spec[key] for key in ('source','manifest_sha256','profile')})
+            else:expected.update(operation=phase,target='all',require_blocked=phase=='open')
+            if request['method']!=('model.probe' if phase=='probe' else 'action') or canonical(params)!=canonical(expected):raise ValueError('模型节点意图与原计划不符')
+            if phase=='open':
+                saved={row['name']:json.loads(row['payload']) for row in db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?',(task_id,))}
+                if saved.get('model-entry-before',{}).get('blocked') is not False or saved.get('model-node:block',{}).get('kind')!='accepted' or 'model-intent:probe' in saved and 'model-node:probe' not in saved:raise ValueError('原入口或GPU清理未确认，禁止恢复入口')
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'model-intent:'+phase,canonical({'request':request,'started_at':time.time()})))
+
+    def attention_model(self,task_id):
+        with self.connect(write=True) as db:
+            if db.execute("UPDATE tasks SET status='needs_attention' WHERE id=? AND action='verify_recipe_model' AND status NOT IN ('succeeded','failed','cancelled','rolled_back')",(task_id,)).rowcount:self._event(db,task_id,'needs_attention','原GPU或入口动作未确认，保留锁与暂停状态；未重新加载模型')
+
+    def request_cancel(self,task_id):
+        if self.get(task_id)['action']!='verify_recipe_model':return super().request_cancel(task_id)
+        with self.connect(write=True) as db:
+            status=db.execute('SELECT status FROM tasks WHERE id=?',(task_id,)).fetchone()[0]
+            if status=='queued':db.execute("UPDATE tasks SET status='cancelled' WHERE id=?",(task_id,));self._event(db,task_id,'cancelled','GPU执行前取消')
+            elif status in ('checking','waiting_drain','running','verifying','needs_attention'):
+                db.execute('INSERT OR IGNORE INTO cancel_requests VALUES (?,?)',(task_id,time.time()));self._event(db,task_id,status,'已请求取消，等待当前GPU调用结束、清理及原入口恢复')
+            else:raise ValueError('当前模型任务阶段不能取消')
+
+    def finish_model(self,task_id,reason=None):
+        with self.connect(write=True) as db:
+            task=db.execute('SELECT action,status,payload FROM tasks WHERE id=?',(task_id,)).fetchone()
+            if task is None or task['action']!='verify_recipe_model' or task['status'] not in ('checking','waiting_drain','running','verifying','needs_attention'):raise ValueError('模型任务不在可结束阶段')
+            saved={row['name']:json.loads(row['payload']) for row in db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?',(task_id,))};plan=saved['model-plan']
+            self.validate_model_plan(db,json.loads(task['payload']),plan,fresh=False)
+            for phase in ('block','open','probe'):
+                if 'model-intent:'+phase in saved and 'model-node:'+phase not in saved:raise UnconfirmedNodeAction('原模型或入口意图没有确认结果')
+            before=saved.get('model-entry-before');block=saved.get('model-node:block');restored=saved.get('model-entry-restored')
+            if before is not None and (before['blocked'] is True or block is not None and block['kind']=='accepted'):
+                if restored!={'blocked':before['blocked'],'boot_id':plan['spec']['expected_boot']} or before['blocked'] is False and saved.get('model-node:open',{}).get('kind')!='accepted':raise UnconfirmedNodeAction('原入口恢复尚未确认')
+            record=saved.get('model-node:probe');value=None
+            if record is not None:
+                if record['kind']=='result':value=validate_model_result(record['value'],saved['model-intent:probe']['request']['params'])
+                elif record['kind']!='rejected':raise UnconfirmedNodeAction('模型清理尚未确认')
+            cancelled=db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone() is not None
+            passed=reason is None and value is not None and value['status']=='succeeded'
+            status='cancelled' if cancelled else 'succeeded' if passed else 'failed'
+            checked=saved.get('model-intent:probe',{}).get('started_at',time.time())
+            report={'version':1,'plan_sha256':plan['plan_sha256'],'recipe_id':plan['recipe_id'],'revision':plan['revision'],'runtime_task_id':plan['runtime_task_id'],
+                'outcome':'cancelled' if cancelled else 'model_inference_confirmed' if passed else 'not_confirmed','reason':reason if reason else value['reason'] if value else 'model_not_started',
+                'checked_at':checked,'completed_at':time.time(),'expires_at':checked+600,'node':record,'model_loaded':value['model_loaded'] if value else False,
+                'inference_confirmed':value['inference_confirmed'] if value else False,'cleanup_confirmed':True,'entry_restored':True,'deployment_verified':False,'deployable':False}
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'model-result',canonical(report)))
+            db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
+            self._event(db,task_id,status,'GPU动作及原入口收尾已确认；此结果不授予部署资格')
+
+    def model(self,task_id):
+        result=self.checkpoints(task_id).get('model-result')
+        if result is None:raise ValueError('模型任务尚无完成报告')
+        return dict(result,task_id=task_id,expired=time.time()>result['expires_at'])
+
 
 class ModelValidations:
-    def __init__(self,store,runtimes,transport):self.store,self.runtimes,self.transport=store,runtimes,transport
+    def __init__(self,store,runtimes,transport,*,state_reader=None,clock=time.monotonic,pause=time.sleep,drain_timeout=120):
+        self.store,self.runtimes,self.transport=store,runtimes,transport
+        self.state_reader=state_reader or self._read_state;self.clock,self.pause,self.drain_timeout=clock,pause,drain_timeout
 
     def preview(self,recipe_id,revision,runtime_task_id):
         if self.transport is None:raise ValueError('GPU模型控制连接尚未配置')
@@ -108,3 +202,110 @@ class ModelValidations:
         if canonical(self.preview(plan['recipe_id'],plan['revision'],plan['runtime_task_id']))!=canonical(plan):raise ValueError('模型验证来源或控制连接已变化')
         context=self.transport.context([plan['node_id']],write=True)
         if context['generation']!=plan['control_generation'] or canonical(context['nodes'][plan['node_id']])!=canonical({key:plan['spec'][key] for key in ('transport_pin','component_digest')}):raise ValueError('模型执行授权与原计划不符')
+
+    def _read_state(self,plan):
+        fleet=self.runtimes.assessments.files.fleet;node=plan['node_id'];pin=plan['runtime_plan']['assessment_plan']['file_plan']['nodes'][node]['transport_pin']
+        if fleet.weight_identity(node)!=pin:raise ValueError('原只读状态连接已变化')
+        value=fleet.collect([node])[node]
+        if fleet.weight_identity(node)!=pin:raise ValueError('状态读取期间原连接变化')
+        return value
+
+    def state(self,plan,admit=False):
+        value=self.state_reader(plan);video=value.get('guard',{}).get('video');resources=value.get('resources')
+        sampled=value.get('observed_at')
+        if value.get('node_id')!=plan['node_id'] or value.get('online') is not True or value.get('identity_matches') is not True or type(sampled) not in (int,float) or not math.isfinite(sampled) or not -5<=time.time()-sampled<=30 or not isinstance(resources,dict) or resources.get('boot_id')!=plan['spec']['expected_boot']:raise ValueError('工作节点身份、启动或新鲜状态未知')
+        if not isinstance(video,dict) or type(video.get('blocked')) is not bool or video.get('error') or video.get('service_state') not in ('active','inactive') or video.get('active') is not (video['service_state']=='active'):raise ValueError('原视频入口状态未知')
+        if video['active'] and (video.get('gate_loaded') is not True or any(type(video.get(key)) not in (int,float) or not math.isfinite(video[key]) or video[key]<0 for key in ('running','waiting'))):raise ValueError('视频队列未知')
+        if admit:
+            if value.get('services',{}).get('qwen',{}).get('state')!='stopped':raise ValueError('工作节点问答模型仍在运行或未知')
+            model_validation_budget(plan['spec']['profile'],value.get('memory'))
+        return value,video
+
+    def receipt(self,plan,intent):
+        params=intent['request']['params'];query={key:params[key] for key in ('node_id','generation','task_id','action_id')}
+        response=self.transport.exchange(plan['node_id'],{'version':1,'id':uuid.uuid4().hex,'method':'receipt','params':query},plan['spec'])
+        record=response.get('result')
+        if response.get('ok') is not True or not isinstance(record,dict) or record.get('action_id')!=params['action_id'] or record.get('status')!='succeeded' or not isinstance(record.get('response'),dict) or record['response'].get('ok') is not True:raise UnconfirmedNodeAction('原GPU或入口回执未确认')
+        return record['response']
+
+    def save_response(self,task_id,phase,intent,response):
+        if response.get('ok') is True:
+            value=response['result']
+            if phase=='probe':value=validate_model_result(value,intent['request']['params'])
+            elif value!={'ok':True}:raise ValueError('原入口回执结构无效')
+            record={'kind':'result' if phase=='probe' else 'accepted','value':value}
+        elif response.get('error',{}).get('code')=='control_rejected':record={'kind':'rejected'}
+        else:raise UnconfirmedNodeAction('原模型或入口动作未确认')
+        self.store.save_model(task_id,'model-node:'+phase,record)
+
+    def perform(self,task_id,plan,phase):
+        saved=self.store.checkpoints(task_id)
+        if 'model-node:'+phase in saved:return saved['model-node:'+phase]
+        intent=saved.get('model-intent:'+phase)
+        if intent is None:
+            spec=plan['spec'];params={'node_id':plan['node_id'],'generation':plan['control_generation'],'task_id':task_id,'action_id':uuid.uuid4().hex,'expected_boot':spec['expected_boot']}
+            if phase=='probe':params.update({key:spec[key] for key in ('source','manifest_sha256','profile')})
+            else:params.update(operation=phase,target='all',require_blocked=phase=='open')
+            request={'version':1,'id':uuid.uuid4().hex,'method':'model.probe' if phase=='probe' else 'action','params':params}
+            self.store.record_model_intent(task_id,phase,request);intent=self.store.checkpoints(task_id)['model-intent:'+phase]
+            try:
+                response=(self.transport.exchange if phase=='probe' else self.transport.entry)(plan['node_id'],request,spec)
+                self.save_response(task_id,phase,intent,response)
+                return self.store.checkpoints(task_id)['model-node:'+phase]
+            except Exception:pass
+        try:self.save_response(task_id,phase,intent,self.receipt(plan,intent))
+        except Exception as error:raise UnconfirmedNodeAction('原动作回执未知，未重发加载或入口请求') from error
+        return self.store.checkpoints(task_id)['model-node:'+phase]
+
+    def restore(self,task_id,plan):
+        saved=self.store.checkpoints(task_id);before=saved.get('model-entry-before')
+        if before is None or saved.get('model-node:block',{}).get('kind')=='rejected':return
+        if 'model-intent:probe' in saved and 'model-node:probe' not in saved:raise UnconfirmedNodeAction('GPU清理未知，保持入口暂停')
+        if before['blocked'] is False:
+            if saved.get('model-node:block',{}).get('kind')!='accepted':raise UnconfirmedNodeAction('原暂停动作未知')
+            if self.perform(task_id,plan,'open')['kind']!='accepted':raise UnconfirmedNodeAction('原入口恢复请求被拒绝')
+        _,video=self.state(plan)
+        if video['blocked'] is not before['blocked']:raise UnconfirmedNodeAction('原入口状态未恢复')
+        self.store.save_model(task_id,'model-entry-restored',{'blocked':before['blocked'],'boot_id':plan['spec']['expected_boot']})
+
+    def run(self,task_id):
+        task=self.store.get(task_id)
+        if task['action']!='verify_recipe_model' or task['status']!='queued':return
+        plan=self.store.checkpoints(task_id)['model-plan']
+        try:self.store.claim(task_id,['entry:managed','node:'+plan['node_id'],'source:'+plan['source_id']])
+        except ValueError:return
+        try:
+            self.check_current(plan);state,video=self.state(plan,admit=True)
+            self.store.save_model(task_id,'model-entry-before',{'blocked':video['blocked'],'boot_id':plan['spec']['expected_boot'],'observed_at':state['observed_at']})
+            if not video['blocked'] and self.perform(task_id,plan,'block')['kind']=='rejected':self.store.finish_model(task_id,'entry_pause_rejected');return
+            self.store.transition(task_id,'waiting_drain','原入口已暂停，等待视频队列排空');deadline=self.clock()+self.drain_timeout
+            while True:
+                _,video=self.state(plan,admit=True)
+                if not video['blocked']:raise UnconfirmedNodeAction('工作节点入口不再暂停')
+                if self.store.cancel_requested(task_id) or not video['active'] or video['running']==video['waiting']==0:break
+                if self.clock()>=deadline:raise ValueError('视频队列在期限内未排空')
+                self.pause(2)
+            if not self.store.cancel_requested(task_id):
+                self.check_current(plan);self.store.save_model(task_id,'model-admitted',{'at':time.time(),'plan_sha256':plan['plan_sha256']})
+                self.store.transition(task_id,'running','开始固定来源GPU模型加载与最小生成');self.perform(task_id,plan,'probe')
+            self.restore(task_id,plan);self.store.finish_model(task_id)
+        except UnconfirmedNodeAction:self.store.attention_model(task_id)
+        except Exception:
+            try:self.restore(task_id,plan);self.store.finish_model(task_id,'模型准入或原来源检查未完成')
+            except Exception:self.store.attention_model(task_id)
+
+    def recover(self,task_id):
+        task=self.store.get(task_id)
+        if task['action']!='verify_recipe_model' or task['status']!='needs_attention':raise ValueError('原模型任务不在可恢复阶段')
+        plan=self.store.checkpoints(task_id)['model-plan']
+        try:
+            saved=self.store.checkpoints(task_id)
+            if 'model-intent:block' in saved and 'model-node:block' not in saved:self.perform(task_id,plan,'block')
+            if 'model-intent:probe' in saved and 'model-node:probe' not in saved:
+                intent=saved['model-intent:probe']
+                try:self.save_response(task_id,'probe',intent,self.receipt(plan,intent))
+                except Exception:
+                    request=dict(intent['request'],id=uuid.uuid4().hex,method='model.recover')
+                    self.save_response(task_id,'probe',intent,self.transport.exchange(plan['node_id'],request,plan['spec']))
+            self.restore(task_id,plan);self.store.finish_model(task_id)
+        except Exception:self.store.attention_model(task_id)
