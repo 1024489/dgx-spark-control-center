@@ -182,6 +182,9 @@ class ControlNode:
                     if row['result'] is None: return {'ok': False, 'error': {'code': 'needs_attention', 'message': '上次动作中断或回执未落库，未重复执行'}}
                     return json.loads(row['result'])
                 self.require_writer()
+                if params['operation'] not in ('block','stop') and ((self.state_dir/'runtime').exists() or (self.state_dir/'runtime').is_symlink()):
+                    from .runtime_sandbox import require_settled
+                    require_settled(self.state_dir/'runtime')
                 db.execute('INSERT INTO node_actions VALUES (?,?,?,?)', (params['action_id'], canonical(params), 'running', None))
             try:
                 result = {'ok': True, 'result': self.perform(params)}; status = 'succeeded'

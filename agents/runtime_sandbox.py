@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 import time
 from contextlib import contextmanager
@@ -100,6 +101,25 @@ class _DockerAPI:
         finally:
             if response is not None: response.close()
             connection.close()
+
+
+def require_settled(root):
+    """调用方须持共享操作锁；未知隔离对象未清理时禁止新增负载。"""
+    root=Path(root)
+    if not root.exists() and not root.is_symlink(): return
+    info=root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077: raise ValueError('隔离动作目录身份无效')
+    path=root/'runtime.sqlite'
+    if not path.exists() and not path.is_symlink(): return
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1: raise ValueError('隔离动作主记录身份无效')
+    try:
+        with sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1) as db:
+            for row in db.execute('SELECT result FROM runtime_probes'):
+                value=json.loads(row[0]) if row[0] else None
+                if not isinstance(value,dict) or value.get('status') not in ('succeeded','failed') or value.get('cleanup_confirmed') is not True:
+                    raise ValueError('隔离动作清理未确认，禁止新增负载')
+    except (sqlite3.Error,TypeError,json.JSONDecodeError) as error: raise ValueError('隔离动作主记录无法核对，禁止新增负载') from error
 
 
 class RuntimeImageProbe:

@@ -10,7 +10,7 @@ from pathlib import Path
 from core.database import canonical
 from .model_inventory import matches
 from .model_runtime import read_boot_id
-from .runtime_sandbox import RuntimeImageProbe, _DockerAPI
+from .runtime_sandbox import RuntimeImageProbe, _DockerAPI, require_settled
 
 
 def available_memory():
@@ -83,6 +83,7 @@ def run(node, params, *, recover=False):
             if not recover:
                 return json.loads(row['result']) if row['result'] else {'ok': False, 'error': {'code': 'needs_attention', 'message': '原隔离动作尚未确认，只能查询或恢复清理'}}
         elif recover: raise ValueError('原隔离节点意图不存在，未创建容器')
+        if row is None: require_settled(node.state_dir/'runtime')
         api = _DockerAPI()
         guard(node, params, api)
         probe = RuntimeImageProbe(node.state_dir/'runtime', images=[params['source']['image_id']],

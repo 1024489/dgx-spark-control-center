@@ -14,7 +14,7 @@ from .model_inventory import asset, model_files, declared_engine_bindings
 from .model_runtime import read_boot_id
 from .model_sandbox import ModelInferenceProbe
 from .runtime_control import operation_lock, available_memory
-from .runtime_sandbox import _DockerAPI
+from .runtime_sandbox import _DockerAPI, require_settled
 from .weight_files import build_manifest, hash_busy
 
 
@@ -101,6 +101,7 @@ def run(node,params,*,recover=False):
             if row['status']=='succeeded': return json.loads(row['result'])
             if not recover:return json.loads(row['result']) if row['result'] else {'ok':False,'error':{'code':'needs_attention','message':'原模型动作未确认，仅可查询或显式清理'}}
         elif recover:raise ValueError('原模型节点意图不存在，未创建或启动')
+        if row is None:require_settled(node.state_dir/'runtime')
         api=_DockerAPI()
         def execution_guard():
             authority(node,params)
