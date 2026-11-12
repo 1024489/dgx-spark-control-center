@@ -41,3 +41,22 @@ expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "b", time: 110, to
 expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "a", time: 200, total: 1200, idle: 600)) == nil, "过期丢弃差分")
 expect(CPURate.percent(previous: a, current: CPUPoint(bootId: "a", time: 110, total: 900, idle: 600)) == nil, "计数回退")
 print("原生连接与状态合约通过：\(checks) 项")
+
+if CommandLine.arguments.contains("--live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count >= 3 else { fatalError("请指定连接 JSON 路径和探针源码路径") }
+    let config = try ConnectionConfig.decode(Data(contentsOf: URL(fileURLWithPath: paths[1])))
+    let program = try String(contentsOfFile: paths[2], encoding: .utf8)
+    Task {
+        var failures = 0
+        for node in config.nodes {
+            do {
+                let s = try await ReadOnlySampler.sample(node: node, program: program)
+                expect(s.online && (s.memory.total ?? 0) > 0, "真实设备内存采样")
+                print("\(node.label)：资源采样通过；\(s.services.filter(\.healthy).count)/\(s.services.count) 个已配置 GET 探针通过")
+            } catch { failures += 1; print("\(node.label)：\(error.localizedDescription)") }
+        }
+        exit(failures == 0 ? 0 : 1)
+    }
+    dispatchMain()
+}

@@ -1,0 +1,57 @@
+import Foundation
+
+private final class ProcessOutput {
+    private let lock = NSLock()
+    private var storage = Data()
+    private var exceeded = false
+    func read(_ handle: FileHandle) {
+        while true {
+            let data = handle.readData(ofLength: 16384)
+            if data.isEmpty { break }
+            lock.lock()
+            if storage.count + data.count <= 2 * 1024 * 1024 { storage.append(data) } else { exceeded = true }
+            lock.unlock()
+        }
+    }
+    func result() throws -> Data {
+        lock.lock(); defer { lock.unlock() }
+        if exceeded { throw ValidationError("设备响应超过限制") }
+        return storage
+    }
+}
+
+public enum ReadOnlySampler {
+    public static func sample(node: NodeConnection, program: String) async throws -> DeviceSample {
+        let arguments = try SSHCommand.readOnly(node)
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        let config = try encoder.encode(ProbeConfig(diskPath: node.diskPath, probes: node.probes))
+        let tail = "\nimport base64\nprint(json.dumps(sample(json.loads(base64.b64decode('" + config.base64EncodedString() + "'))),ensure_ascii=False))\n"
+        let payload = Data((program + tail).utf8)
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh"); process.arguments = arguments
+                    let output = Pipe(), errors = Pipe(), input = Pipe()
+                    process.standardOutput = output; process.standardError = errors; process.standardInput = input
+                    let stdout = ProcessOutput(), stderr = ProcessOutput(), readers = DispatchGroup()
+                    try process.run()
+                    readers.enter(); DispatchQueue.global().async { stdout.read(output.fileHandleForReading); readers.leave() }
+                    readers.enter(); DispatchQueue.global().async { stderr.read(errors.fileHandleForReading); readers.leave() }
+                    let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 25, execute: timeout)
+                    do { try input.fileHandleForWriting.write(contentsOf: payload); try input.fileHandleForWriting.close() }
+                    catch { if process.isRunning { process.terminate() }; throw error }
+                    process.waitUntilExit(); timeout.cancel(); readers.wait()
+                    guard process.terminationStatus == 0 else {
+                        let message = String(data: try stderr.result(), encoding: .utf8) ?? ""
+                        if message.contains("Host key verification failed") { throw ValidationError("SSH 主机指纹未信任或有变化，请先核对") }
+                        if message.contains("Permission denied") { throw ValidationError("SSH 认证未通过，请检查用户和密钥授权") }
+                        throw ValidationError("SSH 或远端采样失败，不能据此判断设备关机")
+                    }
+                    continuation.resume(returning: try DeviceSample.decode(stdout.result()))
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+    private struct ProbeConfig: Encodable { let diskPath: String; let probes: [Probe] }
+}

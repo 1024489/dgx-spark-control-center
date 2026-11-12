@@ -1,0 +1,84 @@
+import Foundation
+
+public struct ValidationError: LocalizedError {
+    public let message: String
+    public var errorDescription: String? { message }
+    public init(_ message: String) { self.message = message }
+}
+
+public struct Probe: Codable, Hashable {
+    public var name: String
+    public var port: Int
+    public var path: String
+    public init(name: String, port: Int, path: String) { self.name = name; self.port = port; self.path = path }
+}
+
+public struct NodeConnection: Codable, Hashable, Identifiable {
+    public var id: String
+    public var label: String
+    public var host: String
+    public var user: String
+    public var sshAlias: String
+    public var sshPort: Int
+    public var identityFile: String
+    public var python: String
+    public var diskPath: String
+    public var probes: [Probe]
+
+    public init(id: String, label: String, host: String, user: String, sshAlias: String = "", sshPort: Int = 22,
+                identityFile: String = "", python: String = "python3", diskPath: String = "/", probes: [Probe] = []) {
+        self.id = id; self.label = label; self.host = host; self.user = user; self.sshAlias = sshAlias
+        self.sshPort = sshPort; self.identityFile = identityFile; self.python = python; self.diskPath = diskPath; self.probes = probes
+    }
+
+    public func validate() throws {
+        func matches(_ value: String, _ pattern: String) -> Bool { value.range(of: pattern, options: .regularExpression) != nil }
+        guard matches(id, "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"), !label.trimmingCharacters(in: .whitespaces).isEmpty, label.count <= 80,
+              matches(host, "^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$"), matches(user, "^[A-Za-z_][A-Za-z0-9_-]{0,63}$"),
+              sshAlias.isEmpty || matches(sshAlias, "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"), (1...65535).contains(sshPort),
+              matches(python, "^(python3(\\.[0-9]+)?|(/[A-Za-z0-9_.-]+)+)$"), diskPath.hasPrefix("/"),
+              ![label, identityFile, diskPath].contains(where: { $0.unicodeScalars.contains(where: { $0.value < 32 }) }) else {
+            throw ValidationError("设备连接字段无效，请检查地址、用户、端口及路径")
+        }
+        guard probes.count <= 8, probes.allSatisfy({ !$0.name.isEmpty && $0.name.count <= 80 && (1...65535).contains($0.port) && ["/health", "/metrics"].contains($0.path) }) else {
+            throw ValidationError("探针仅支持本机 /health 或 /metrics GET")
+        }
+    }
+}
+
+public struct ConnectionConfig: Codable {
+    public var version: Int
+    public var nodes: [NodeConnection]
+    public init(version: Int = 1, nodes: [NodeConnection] = []) { self.version = version; self.nodes = nodes }
+    public func validate() throws {
+        guard version == 1, nodes.count <= 32 else { throw ValidationError("不支持的配置版本或设备数量") }
+        for node in nodes { try node.validate() }
+        guard Set(nodes.map(\.id)).count == nodes.count,
+              Set(nodes.map { "\($0.host.lowercased()):\($0.sshPort)" }).count == nodes.count else {
+            throw ValidationError("设备 ID 或连接目标重复")
+        }
+    }
+    public static func decode(_ data: Data) throws -> ConnectionConfig {
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let config = try decoder.decode(Self.self, from: data); try config.validate(); return config
+    }
+    public func encoded() throws -> Data {
+        try validate()
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(self)
+    }
+}
+
+public enum SSHCommand {
+    public static func readOnly(_ node: NodeConnection) throws -> [String] {
+        try node.validate()
+        var args = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
+                    "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1",
+                    "-o", "Hostname=" + node.host, "-p", String(node.sshPort), "-l", node.user]
+        if !node.identityFile.isEmpty {
+            args += ["-i", (node.identityFile as NSString).expandingTildeInPath, "-o", "IdentitiesOnly=yes"]
+        }
+        args += [node.sshAlias.isEmpty ? node.host : node.sshAlias, node.python + " -B -"]
+        return args
+    }
+}
