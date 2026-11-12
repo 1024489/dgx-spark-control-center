@@ -12,6 +12,8 @@ from test_modes import catalog, mode
 class Adapter:
     def __init__(self):
         self.catalog = catalog(); self.calls = []; self.busy = False; self.fail = None; self.reopened = False
+        self.catalog['entries'] = {'business': {'blocked': False}}
+        self.entry_restores = []; self.desired_opens = []
     def snapshot(self): return copy.deepcopy(self.catalog)
     def drain(self, plan):
         self.calls.append('drain')
@@ -22,6 +24,8 @@ class Adapter:
         self.catalog['services'][step['service']]['state'] = 'running' if step['action'] == 'start' else 'stopped'
     def verify(self, desired): return all(self.catalog['services'][key]['state'] == state for key, state in desired.items())
     def reopen(self): self.calls.append('reopen'); self.reopened = True
+    def open_entries(self, desired): self.desired_opens.append(desired); self.reopen()
+    def restore_entries(self, entries): self.entry_restores.append(copy.deepcopy(entries)); self.reopen()
 
 
 class ExecutorTests(unittest.TestCase):
@@ -135,3 +139,73 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.tasks.get(self.task['id'])['status'], 'cancelled')
         self.assertTrue(self.adapter.reopened)
         self.assertNotIn('stop:chat2', self.adapter.calls)
+
+    def add_route(self):
+        self.adapter.catalog['services']['route'] = {'node': 'n1', 'state': 'running', 'memory_gib': 0, 'depends_on': ['chat1']}
+        document = mode(); document['desired']['route'] = 'running'
+        self.mode = self.modes.save(document)
+        self.task = self.tasks.submit('admin', 'with-route', 'apply_mode', {'mode_id': self.mode['id'], 'revision': 1})
+
+    def test_success_opens_target_entries_and_checkpoint_keeps_original_flags(self):
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.adapter.desired_opens, [self.mode['desired']])
+        self.assertEqual(self.tasks.checkpoints(self.task['id'])['before_apply']['entries'], {'business': {'blocked': False}})
+
+    def test_plan_is_rebuilt_after_drain_changes_route(self):
+        self.add_route(); drain = self.adapter.drain
+        def changing_drain(plan):
+            drain(plan); self.adapter.catalog['services']['route']['state'] = 'stopped'
+        self.adapter.drain = changing_drain
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'succeeded')
+        self.assertIn('start:route', self.adapter.calls)
+        self.assertIn('after_drain', self.tasks.checkpoints(self.task['id']))
+
+    def test_cancel_restores_drain_route_change_and_original_entry_flags(self):
+        self.add_route(); drain = self.adapter.drain
+        def cancel_first_drain(plan):
+            drain(plan)
+            if self.adapter.calls.count('drain') == 1:
+                self.adapter.catalog['services']['route']['state'] = 'stopped'
+                self.adapter.catalog['entries']['business']['blocked'] = True
+                self.tasks.request_cancel(self.task['id'])
+        self.adapter.drain = cancel_first_drain
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'cancelled')
+        self.assertEqual(self.adapter.catalog['services']['route']['state'], 'running')
+        self.assertEqual(self.adapter.entry_restores, [{'business': {'blocked': False}}])
+
+    def test_rollback_plan_is_rebuilt_after_second_drain(self):
+        self.add_route(); drain = self.adapter.drain; verify = self.adapter.verify; checks = [0]
+        def changing_second_drain(plan):
+            drain(plan)
+            if self.adapter.calls.count('drain') == 2: self.adapter.catalog['services']['route']['state'] = 'stopped'
+        def fail_target_once(desired):
+            checks[0] += 1
+            return False if checks[0] == 1 else verify(desired)
+        self.adapter.drain = changing_second_drain; self.adapter.verify = fail_target_once
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'rolled_back')
+        self.assertEqual(self.adapter.catalog['services']['route']['state'], 'running')
+        self.assertEqual(self.adapter.entry_restores, [{'business': {'blocked': False}}])
+
+    def test_catalog_revision_change_during_drain_stops_before_unload(self):
+        self.mode = self.modes.save(mode(), catalog_revision=1)
+        self.task = self.tasks.submit('admin', 'catalog-drift', 'apply_mode', {'mode_id': self.mode['id'], 'revision': 1})
+        self.adapter.catalog['registry_revision'] = 1; drain = self.adapter.drain
+        def drift(plan):
+            drain(plan); self.adapter.catalog['registry_revision'] = 2
+        self.adapter.drain = drift
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'failed')
+        self.assertNotIn('stop:chat2', self.adapter.calls)
+
+    def test_cancel_entry_restore_failure_keeps_locks_and_requires_attention(self):
+        drain = self.adapter.drain
+        def cancel(plan): drain(plan); self.tasks.request_cancel(self.task['id'])
+        def failed_restore(entries): raise RuntimeError('入口恢复失败')
+        self.adapter.drain = cancel; self.adapter.restore_entries = failed_restore
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'needs_attention')
+        other = self.tasks.submit('admin', 'other', 'apply_mode', {'mode_id': self.mode['id'], 'revision': 1})
+        with self.assertRaises(ValueError): self.tasks.claim(other['id'], ['entry:managed'])
