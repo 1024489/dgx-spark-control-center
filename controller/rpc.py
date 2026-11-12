@@ -42,7 +42,7 @@ def inspect_local():
 
 class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'modes.list', 'modes.get', 'modes.preflight',
-             'tasks.list', 'tasks.get', 'tasks.events', 'tasks.result'}
+             'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.cancel'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -174,6 +174,9 @@ class RPCService:
             else:
                 raise ValueError('不支持的任务类型')
             return self.tasks.submit(principal.identity, text(p['key'], '幂等键'), action, p['payload'])
+        if method == 'tasks.find':
+            fields(p, ('key',))
+            return {'task': self.tasks.find(principal.identity, text(p['key'], '幂等键'))}
         if method == 'tasks.list':
             fields(p, (), ('limit',))
             return self.tasks.list(p.get('limit', 100))

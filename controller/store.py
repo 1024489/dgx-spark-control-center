@@ -70,6 +70,13 @@ class TaskStore(Database):
             result = dict(row); result['payload'] = json.loads(result['payload'])
             return result
 
+    def find(self, actor, key):
+        with self.connect() as db:
+            row = db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?', (actor, key)).fetchone()
+            if row is None: return None
+            result = dict(row); result['payload'] = json.loads(result['payload'])
+            return result
+
     def list(self, limit=100, status=None, after=None):
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError('任务条数超出范围')
