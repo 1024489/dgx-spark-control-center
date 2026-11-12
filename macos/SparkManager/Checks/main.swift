@@ -123,6 +123,16 @@ try journal.clear(key: confirmed.key)
 try Data("invalid-record".utf8).write(to: journal.fileURL)
 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.fileURL.path)
 rejects("损坏的提交记录不能被当作不存在") { _ = try journal.load() }
+expect(caps.modelInventory == nil, "旧服务缺少模型资产能力时不假定已支持")
+let inventoryData = Data(#"{"version":1,"id":"inventory","ok":true,"result":{"registry_revision":4,"nodes":{"head":{"node_id":"head","online":true,"observed_at":123,"supported":true,"complete":false,"assets":{"model-one":{"registration":"legacy_manifest","exists":true,"state":"running","identity_matches":true,"container_id":"example-container","image_id":"sha256:example-image","image_ref":"engine:fixed","parameters":{"model":"org/Model","max_model_len":65536},"source_model_path":null,"model_mount":null,"restart_count":0,"error":null},"missing":{"registration":"observer","exists":null,"state":"unknown","identity_matches":null,"error":"inspect_failed"}}},"worker":{"online":false,"error":"unavailable"},"dify":{"node_id":"dify","online":true,"observed_at":123,"supported":false,"complete":true,"assets":{}}}}}"#.utf8)
+let inventory: ModelInventorySnapshot = try RPCCodec.decode(inventoryData, requestID: "inventory")
+expect(inventory.registryRevision == 4 && inventory.nodes.count == 3, "模型资产按动态登记节点读取")
+expect(inventory.nodes["head"]?.assets?["model-one"]?.modelIdentifier == "org/Model", "模型身份从已过滤参数读取")
+expect(inventory.nodes["head"]?.assets?["model-one"]?.parameters?["max_model_len"] == .int(65536), "模型参数字典保留协议字段")
+expect(inventory.nodes["head"]?.assets?["missing"]?.state == "unknown" && inventory.nodes["head"]?.assets?["missing"]?.identityMatches == nil, "资产检查失败保持未知身份与状态")
+expect(inventory.nodes["worker"]?.online == false && inventory.nodes["worker"]?.assets == nil, "离线资产不是空清单")
+expect(inventory.nodes["dify"]?.supported == false && inventory.nodes["dify"]?.assets?.isEmpty == true, "业务节点不支持资产扫描与扫描失败分开")
+expect(inventory.nodes["head"]?.assets?["model-one"]?.sourceModelPath == nil, "未识别模型路径不从名称猜测")
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
