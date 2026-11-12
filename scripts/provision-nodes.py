@@ -105,6 +105,12 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
         status = invoke(head, {'action': 'control_preflight'})
         if status.get('execute_modes') is not False or type(status.get('nonterminal_tasks')) is not int or status['nonterminal_tasks'] != 0 or status.get('worker_alive') is not True:
             raise ValueError('协调服务未保持关闭、存在未完成任务或工作线程未就绪')
+        fleet = status.get('fleet', {})
+        if fleet.get('local_node') != head['id'] or not isinstance(fleet.get('peers'), dict):
+            raise ValueError('协调端连接目录与引导节点不匹配')
+        for node in nodes:
+            if node['id'] != head['id'] and fleet['peers'].get(node['id']) != {'host': node['host'], 'user': node['user'], 'port': node.get('ssh_port', 22)}:
+                raise ValueError('协调端实际连接与引导地址不同：' + node['id'])
         return status
 
     before = preflight(); discovered = {}

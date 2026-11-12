@@ -259,8 +259,8 @@ def configure_control(control, home):
 
 
 def control_preflight(home, run=subprocess.run):
-    home = Path(home).resolve(); state = home / '.local/state/sparkmanager'; database = state / 'control.sqlite'
-    for path in (state, database):
+    home = Path(home).resolve(); state = home / '.local/state/sparkmanager'; database = state / 'control.sqlite'; fleet_path = state / 'fleet.json'
+    for path in (state, database, fleet_path):
         stat = path.stat()
         if path.is_symlink() or stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
             raise ValueError('协调服务数据身份或权限无效')
@@ -276,7 +276,10 @@ def control_preflight(home, run=subprocess.run):
     except sqlite3.Error as exc:
         raise ValueError('无法核对全部任务，拒绝安装控制组件') from exc
     if count: raise ValueError('仍有未完成或待核查任务，拒绝安装控制组件')
-    return {'execute_modes': False, 'nonterminal_tasks': count, 'worker_alive': True,
+    fleet = json.loads(fleet_path.read_text())
+    if not isinstance(fleet, dict) or set(fleet) != {'version', 'local_node', 'peers'} or type(fleet['version']) is not int or fleet['version'] != 1 or not isinstance(fleet['peers'], dict):
+        raise ValueError('协调端连接目录格式无效')
+    return {'execute_modes': False, 'nonterminal_tasks': count, 'worker_alive': True, 'fleet': fleet,
             'component_digest': caps.get('component_digest'), 'server_version': caps.get('server_version')}
 
 
