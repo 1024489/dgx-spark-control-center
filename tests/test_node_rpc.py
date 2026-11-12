@@ -77,3 +77,11 @@ class NodeRPCTests(unittest.TestCase):
     def test_spark_policy_must_pin_imported_legacy_helpers(self):
         self.policy['files'] = {'remote_agent.py': self.policy['files']['remote_agent.py']}
         with self.assertRaises(ValueError): ReadOnlyNode(self.policy, runner=self.runner)
+
+    def test_distributed_worker_container_has_explicit_participant_state(self):
+        self.data['containers']['spark-deepseek-v4-flash'] = {'running': False, 'identity_matches': True}
+        value = self.call()['result']['services']['container.spark-deepseek-v4-flash']
+        self.assertEqual(value['state'], 'stopped'); self.assertFalse(value['ready'])
+        self.data['containers']['spark-deepseek-v4-flash']['running'] = True
+        value = self.call()['result']['services']['container.spark-deepseek-v4-flash']
+        self.assertEqual(value['state'], 'running'); self.assertTrue(value['ready'])

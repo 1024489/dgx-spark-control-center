@@ -78,3 +78,13 @@ class FleetTests(unittest.TestCase):
         (self.root / 'fleet.json').unlink()
         self.assertFalse(self.reader().collect(['head'])['head']['online'])
         self.assertEqual(self.calls, [])
+
+    def test_more_than_eight_nodes_start_in_one_bounded_sampling_round(self):
+        self.config['peers'] = {'worker' + str(i): {'host': '192.0.2.' + str(20 + i), 'user': 'spark', 'port': 22} for i in range(9)}
+        self.write_config(); barrier = threading.Barrier(9)
+        ids = {peer['host']: node for node, peer in self.config['peers'].items()}
+        def synchronized(command, **kwargs):
+            barrier.wait(timeout=3)
+            response = {'version': 1, 'ok': True, 'result': {'node_id': ids[command[-2]], 'online': True}}
+            return subprocess.CompletedProcess(command, 0, json.dumps(response), '')
+        self.assertTrue(all(v['online'] for v in self.reader(synchronized).collect(ids.values()).values()))
