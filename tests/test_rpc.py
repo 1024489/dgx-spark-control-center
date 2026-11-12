@@ -75,6 +75,17 @@ class RPCServiceTests(unittest.TestCase):
         self.assertFalse(self.call('tasks.find', {'key': 'lost-ack', 'actor': self.admin.identity})['ok'])
         self.assertEqual(len(self.service.tasks.list()), 1)
 
+    def test_unaccepted_mode_request_can_be_withdrawn_without_enabling_execution(self):
+        item = self.service.modes.save(mode()); payload = {'mode_id': item['id'], 'revision': 1, 'control_generation': 'owner-one'}
+        request = {'key': 'uncertain', 'action': 'apply_mode', 'payload': payload}
+        result = self.call('tasks.withdraw', request)
+        self.assertTrue(result['ok'], result); self.assertTrue(result['result']['withdrawn'])
+        self.assertEqual(self.service.tasks.list(), [])
+        self.assertFalse(self.call('tasks.withdraw', request, self.viewer)['ok'])
+        self.assertFalse(self.call('tasks.withdraw', dict(request, actor=self.admin.identity))['ok'])
+        self.service.mode_adapter_factory = lambda task_id: None
+        self.assertFalse(self.call('tasks.submit', request)['ok']); self.assertEqual(self.service.tasks.list(), [])
+
     def test_observer_server_rejects_admin_writes(self):
         service = RPCService(Path(self.tmp.name), snapshot=catalog, read_only=True)
         result = service.handle({'version': 1, 'id': 'r', 'method': 'modes.save', 'params': {'document': mode()}}, self.admin)
