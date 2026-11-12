@@ -57,6 +57,7 @@ class ControllerServer:
         self.roles = roles if roles is not None else {os.geteuid(): 'admin'}
         self.stopping = threading.Event()
         self._closed = False
+        self.pending_inspection_cleanup = set()
         self.lock = open(self.root / 'daemon.lock', 'a')
         os.chmod(self.root / 'daemon.lock', 0o600)
         try:
@@ -113,6 +114,12 @@ class ControllerServer:
         cursor = None
         while not self.stopping.is_set():
             try:
+                # 这里只重试已结束只读调用的落库清理，不重新执行采样或核对其他活动操作。
+                for task_id in list(self.pending_inspection_cleanup):
+                    task = self.service.tasks.get(task_id)
+                    if task['status'] not in ('failed', 'cancelled', 'succeeded'):
+                        self.service.tasks.fail_inspection(task_id)
+                    self.pending_inspection_cleanup.discard(task_id)
                 batch = self.service.tasks.list(status='queued', after=cursor)
                 if not batch:
                     cursor = None
@@ -149,7 +156,9 @@ class ControllerServer:
             tasks.transition(task_id, 'verifying', '只读诊断结果已保存')
             tasks.transition(task_id, 'succeeded', '只读诊断任务完成')
         except Exception:
+            self.pending_inspection_cleanup.add(task_id)
             tasks.fail_inspection(task_id)
+            self.pending_inspection_cleanup.discard(task_id)
 
     def shutdown(self):
         if self._closed:

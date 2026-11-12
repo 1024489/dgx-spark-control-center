@@ -50,11 +50,11 @@ public struct ConnectionConfig: Codable {
     public var version: Int
     public var nodes: [NodeConnection]
     public var controllerNodeId: String?
-    public init(version: Int = 1, nodes: [NodeConnection] = [], controllerNodeId: String? = nil) {
+    public init(version: Int = 2, nodes: [NodeConnection] = [], controllerNodeId: String? = nil) {
         self.version = version; self.nodes = nodes; self.controllerNodeId = controllerNodeId
     }
     public func validate() throws {
-        guard version == 1, nodes.count <= 32 else { throw ValidationError("不支持的配置版本或设备数量") }
+        guard [1, 2].contains(version), nodes.count <= 32 else { throw ValidationError("不支持的配置版本或设备数量") }
         for node in nodes { try node.validate() }
         if let controllerNodeId, !nodes.contains(where: { $0.id == controllerNodeId }) {
             throw ValidationError("协调节点必须是已登记的设备")
@@ -66,7 +66,13 @@ public struct ConnectionConfig: Codable {
     }
     public static func decode(_ data: Data) throws -> ConnectionConfig {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let config = try decoder.decode(Self.self, from: data); try config.validate(); return config
+        var config = try decoder.decode(Self.self, from: data)
+        try config.validate()
+        if config.version == 1 {
+            config.controllerNodeId = config.controllerNodeId ?? config.nodes.first?.id
+            config.version = 2
+        }
+        return config
     }
     public func encoded() throws -> Data {
         try validate()
@@ -75,6 +81,13 @@ public struct ConnectionConfig: Codable {
     }
     public func unchangedNodeIDs(comparedTo previous: ConnectionConfig) -> Set<String> {
         Set(nodes.filter { node in previous.nodes.first(where: { $0.id == node.id }) == node }.map(\.id))
+    }
+    public func removingNode(_ id: String) -> ConnectionConfig {
+        var updated = self
+        updated.nodes.removeAll { $0.id == id }
+        if updated.controllerNodeId == id { updated.controllerNodeId = nil }
+        updated.version = 2
+        return updated
     }
 }
 

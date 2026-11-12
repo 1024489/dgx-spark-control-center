@@ -35,9 +35,17 @@ struct ModeListView: View {
                         Button("编辑") { editing = mode }.disabled(store.capabilities?.authorModes != true)
                         Button("复制") { Task { await store.cloneMode(mode) } }.disabled(store.capabilities?.authorModes != true)
                         Button("检查变更") {
+                            let generation = store.controlGeneration
                             Task {
-                                do { preview = try await store.management().call("modes.preflight", ["mode_id": .string(mode.id), "revision": .int(mode.revision)]); previewError = nil }
-                                catch { preview = nil; previewError = error.localizedDescription }
+                                do {
+                                    let result: ModePlan = try await store.management().call("modes.preflight", ["mode_id": .string(mode.id), "revision": .int(mode.revision)])
+                                    guard generation == store.controlGeneration else { return }
+                                    preview = result; previewError = nil
+                                }
+                                catch {
+                                    guard generation == store.controlGeneration else { return }
+                                    preview = nil; previewError = error.localizedDescription
+                                }
                             }
                         }.disabled(store.capabilities == nil)
                         Spacer()
@@ -76,6 +84,7 @@ struct ModeEditor: View {
     @ControlState private var scope = Set<String>()
     @ControlState private var targets: [ServiceTarget] = []
     @ControlState private var error: String?
+    @ControlState private var session: UUID?
     @ControlState private var saving = false
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -106,6 +115,7 @@ struct ModeEditor: View {
                     Task {
                         saving = true; defer { saving = false }
                         do {
+                            guard session == store.controlGeneration else { throw ValidationError("管理连接已切换，请重新打开模式编辑") }
                             let names = targets.map { $0.service.trimmingCharacters(in: .whitespaces) }
                             guard !names.isEmpty, !names.contains(""), Set(names).count == names.count else { throw ValidationError("服务目标不能为空或重复") }
                             let desired = Dictionary(uniqueKeysWithValues: zip(names, targets.map(\.state)))
@@ -119,6 +129,7 @@ struct ModeEditor: View {
         .onAppear {
             name = editing?.name ?? ""; description = editing?.description ?? ""
             scope = Set(editing?.scope ?? store.config.nodes.map(\.id))
+            session = store.controlGeneration
             targets = editing?.desired.keys.sorted().map { ServiceTarget(service: $0, state: editing?.desired[$0] ?? "running") } ?? [ServiceTarget(service: "", state: "running")]
         }
     }
@@ -159,6 +170,8 @@ struct TaskDetails: View {
     @ControlState private var events: [TaskEvent] = []
     @ControlState private var result: String?
     @ControlState private var error: String?
+    @ControlState private var session: UUID?
+    @ControlState private var loading = false
     let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -177,18 +190,25 @@ struct TaskDetails: View {
             }
             if let error { Text(error).foregroundStyle(.orange) }
         }.padding(24).frame(width: 680, height: 520)
-        .task { await reload() }.onReceive(timer) { _ in Task { await reload() } }
+        .task { session = store.controlGeneration; await reload() }.onReceive(timer) { _ in Task { await reload() } }
     }
     func reload() async {
+        guard let session, session == store.controlGeneration, !loading else { return }
+        loading = true; defer { loading = false }
         do {
             let client = try store.management()
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
+            guard session == store.controlGeneration else { return }
             events = items; error = nil
             if items.last?.status == "succeeded", task.action == "inspect", result == nil {
                 let value: RPCValue = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                guard session == store.controlGeneration else { return }
                 let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
                 result = String(data: try encoder.encode(value), encoding: .utf8)
             }
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            guard session == store.controlGeneration else { return }
+            self.error = error.localizedDescription
+        }
     }
 }

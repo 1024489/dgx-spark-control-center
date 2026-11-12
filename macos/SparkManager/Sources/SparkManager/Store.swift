@@ -23,7 +23,7 @@ final class AppStore: ObservableObject {
     @Published var tasks: [ManagedTask] = []
     @Published var controlError: String?
     @Published var controlRefreshing = false
-    private var controlGeneration = UUID()
+    @Published private(set) var controlGeneration = UUID()
     private let directory: URL
     var connectionURL: URL { directory.appendingPathComponent("connections.local.json") }
 
@@ -40,8 +40,8 @@ final class AppStore: ObservableObject {
         try data.write(to: connectionURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: connectionURL.path)
         let unchanged = proposed.unchangedNodeIDs(comparedTo: config)
-        let previousController = config.nodes.first { $0.id == (config.controllerNodeId ?? config.nodes.first?.id) }
-        let nextController = proposed.nodes.first { $0.id == (proposed.controllerNodeId ?? proposed.nodes.first?.id) }
+        let previousController = config.nodes.first { $0.id == config.controllerNodeId }
+        let nextController = proposed.nodes.first { $0.id == proposed.controllerNodeId }
         if previousController != nextController {
             controlGeneration = UUID(); capabilities = nil; modes = []; tasks = []; controlError = nil
         }
@@ -51,7 +51,7 @@ final class AppStore: ObservableObject {
     }
 
     func management() throws -> ManagementClient {
-        guard let node = config.nodes.first(where: { $0.id == (config.controllerNodeId ?? config.nodes.first?.id) }) else {
+        guard let node = config.nodes.first(where: { $0.id == config.controllerNodeId }) else {
             throw ValidationError("请先登记并选择管理协调节点")
         }
         return ManagementClient(node: node)
@@ -87,31 +87,39 @@ final class AppStore: ObservableObject {
     }
 
     func cloneMode(_ mode: ModeRevision) async {
+        let generation = controlGeneration
         do {
             let _: ModeRevision = try await management().call("modes.clone", ["mode_id": .string(mode.id), "revision": .int(mode.revision), "name": .string(String(mode.name.prefix(72)) + " 副本")])
+            guard generation == controlGeneration else { return }
             await refreshControl()
-        } catch { controlError = error.localizedDescription }
+        } catch { if generation == controlGeneration { controlError = error.localizedDescription } }
     }
 
     func archiveMode(_ mode: ModeRevision) async {
+        let generation = controlGeneration
         do {
             let _: RPCValue = try await management().call("modes.archive", ["mode_id": .string(mode.id)])
+            guard generation == controlGeneration else { return }
             await refreshControl()
-        } catch { controlError = error.localizedDescription }
+        } catch { if generation == controlGeneration { controlError = error.localizedDescription } }
     }
 
     func inspectController() async {
+        let generation = controlGeneration
         do {
             let _: ManagedTask = try await management().call("tasks.submit", ["key": .string(UUID().uuidString), "action": .string("inspect"), "payload": .object([:])])
+            guard generation == controlGeneration else { return }
             await refreshControl()
-        } catch { controlError = error.localizedDescription }
+        } catch { if generation == controlGeneration { controlError = error.localizedDescription } }
     }
 
     func cancelTask(_ task: ManagedTask) async {
+        let generation = controlGeneration
         do {
             let _: ManagedTask = try await management().call("tasks.cancel", ["task_id": .string(task.id)])
+            guard generation == controlGeneration else { return }
             await refreshControl()
-        } catch { controlError = error.localizedDescription }
+        } catch { if generation == controlGeneration { controlError = error.localizedDescription } }
     }
 
     func importConfig() {

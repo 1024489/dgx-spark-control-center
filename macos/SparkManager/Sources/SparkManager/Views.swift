@@ -40,8 +40,8 @@ struct ContentView: View {
                     }
                     if let message = store.message { Text(message).foregroundStyle(.orange).textSelection(.enabled) }
                     if page == "连接设置" { connections }
-                    else if page == "运行模式" { ModeListView().environmentObject(store) }
-                    else if page == "任务中心" { TaskListView().environmentObject(store) }
+                    else if page == "运行模式" { ModeListView().environmentObject(store).id(store.controlGeneration) }
+                    else if page == "任务中心" { TaskListView().environmentObject(store).id(store.controlGeneration) }
                     else { overview }
                 }.padding(28)
             }
@@ -78,6 +78,13 @@ struct ContentView: View {
     var connections: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack { Button("导入现有 JSON 配置") { store.importConfig() }; Button("添加设备") { showEditor = true } }
+            Picker("管理协调节点", selection: Binding(get: { store.config.controllerNodeId ?? "" }, set: { selected in
+                var proposed = store.config; proposed.controllerNodeId = selected.isEmpty ? nil : selected
+                do { try store.save(proposed) } catch { store.message = error.localizedDescription }
+            })) {
+                Text("请选择").tag("")
+                ForEach(store.config.nodes) { node in Text(node.label).tag(node.id) }
+            }.frame(maxWidth: 440)
             if let caps = store.capabilities { Text("管理服务 \(caps.serverVersion) · \(caps.role) · \(caps.identity)").font(.callout) }
             if let error = store.controlError { Text(error).foregroundStyle(.orange) }
             Text("仅保存连接参数和密钥文件引用，不复制私钥。初次连接的主机指纹需要事先核对；移除登记不会卸载设备上的服务。").foregroundStyle(.secondary)
@@ -86,7 +93,7 @@ struct ContentView: View {
                     VStack(alignment: .leading) { Text(node.label).font(.headline); Text("\(node.user)@\(node.host):\(node.sshPort) · \(node.probes.count) 个 GET 探针").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
                     Button("移除登记", role: .destructive) {
-                        do { try store.save(ConnectionConfig(nodes: store.config.nodes.filter { $0.id != node.id })) }
+                        do { try store.save(store.config.removingNode(node.id)) }
                         catch { store.message = error.localizedDescription }
                     }
                 }.padding().background(.background, in: RoundedRectangle(cornerRadius: 12))
@@ -158,7 +165,8 @@ struct ConnectionEditor: View {
             HStack { Spacer(); Button("取消") { dismiss() }; Button("保存") {
                 do {
                     let node = NodeConnection(id: UUID().uuidString, label: label, host: host, user: user, sshAlias: alias, sshPort: Int(port) ?? 0)
-                    try store.save(ConnectionConfig(nodes: store.config.nodes + [node])); dismiss()
+                    var proposed = store.config; proposed.nodes.append(node)
+                    try store.save(proposed); dismiss()
                 } catch { self.error = error.localizedDescription }
             }.keyboardShortcut(.defaultAction) }
         }.padding(24).frame(width: 440)
