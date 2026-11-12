@@ -1,4 +1,15 @@
 import Foundation
+import Darwin
+
+public enum SafePipeWriter {
+    public static func write(_ data: Data, to handle: FileHandle) throws {
+        // 仅对当前管道禁用 SIGPIPE，断管由 write 抛错，不改全局信号策略。
+        guard fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw ValidationError("无法设置安全的子进程输入管道")
+        }
+        try handle.write(contentsOf: data)
+    }
+}
 
 private final class ProcessOutput {
     private let lock = NSLock()
@@ -39,8 +50,10 @@ public enum ReadOnlySampler {
                     readers.enter(); DispatchQueue.global().async { stderr.read(errors.fileHandleForReading); readers.leave() }
                     let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
                     DispatchQueue.global().asyncAfter(deadline: .now() + 25, execute: timeout)
-                    do { try input.fileHandleForWriting.write(contentsOf: payload); try input.fileHandleForWriting.close() }
-                    catch { if process.isRunning { process.terminate() }; throw error }
+                    var inputError: Error?
+                    do { try SafePipeWriter.write(payload, to: input.fileHandleForWriting) }
+                    catch { inputError = error; if process.isRunning { process.terminate() } }
+                    try? input.fileHandleForWriting.close()
                     process.waitUntilExit(); timeout.cancel(); readers.wait()
                     guard process.terminationStatus == 0 else {
                         let message = String(data: try stderr.result(), encoding: .utf8) ?? ""
@@ -48,6 +61,7 @@ public enum ReadOnlySampler {
                         if message.contains("Permission denied") { throw ValidationError("SSH 认证未通过，请检查用户和密钥授权") }
                         throw ValidationError("SSH 或远端采样失败，不能据此判断设备关机")
                     }
+                    if let inputError { throw inputError }
                     continuation.resume(returning: try DeviceSample.decode(stdout.result()))
                 } catch { continuation.resume(throwing: error) }
             }

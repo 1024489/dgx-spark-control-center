@@ -33,8 +33,9 @@ final class AppStore: ObservableObject {
         let data = try proposed.encoded()
         try data.write(to: connectionURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: connectionURL.path)
+        let unchanged = proposed.unchangedNodeIDs(comparedTo: config)
         config = proposed
-        readings = readings.filter { id, _ in config.nodes.contains(where: { $0.id == id }) }
+        readings = readings.filter { id, _ in unchanged.contains(id) }
         message = nil
     }
 

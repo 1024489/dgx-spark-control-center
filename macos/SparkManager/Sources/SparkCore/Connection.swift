@@ -67,6 +67,9 @@ public struct ConnectionConfig: Codable {
         let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(self)
     }
+    public func unchangedNodeIDs(comparedTo previous: ConnectionConfig) -> Set<String> {
+        Set(nodes.filter { node in previous.nodes.first(where: { $0.id == node.id }) == node }.map(\.id))
+    }
 }
 
 public enum SSHCommand {
