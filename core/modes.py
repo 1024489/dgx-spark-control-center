@@ -63,6 +63,10 @@ class ModeStore(Database):
             if catalog_revision is not None:
                 if type(catalog_revision) is not int or catalog_revision < 1:
                     raise ValueError('登记目录修订无效')
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_revisions'").fetchone():
+                    latest = db.execute('SELECT MAX(revision) FROM registry_revisions').fetchone()[0]
+                    if latest is not None and latest != catalog_revision:
+                        raise ValueError('登记目录已变化，请刷新目录后再保存模式修订')
                 payload['catalog_revision'] = catalog_revision
             db.execute('INSERT INTO mode_revisions VALUES (?,?,?)', (mode_id, revision, canonical(payload)))
         return payload
@@ -103,6 +107,8 @@ class ModeStore(Database):
 
 def plan_mode(data, catalog):
     validate_mode({k: v for k, v in data.items() if k not in ('id', 'revision', 'catalog_revision')})
+    if catalog.get('registry_revision') is not None and data.get('catalog_revision') is None:
+        raise ValueError('模式尚未绑定登记目录，请编辑并保存新修订')
     if data.get('catalog_revision') is not None and data['catalog_revision'] != catalog.get('registry_revision'):
         raise ValueError('登记目录已变化，请创建绑定新目录的模式修订')
     nodes, services = catalog['nodes'], catalog['services']

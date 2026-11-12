@@ -6,6 +6,7 @@ from pathlib import Path
 
 from agents.readonly_probe import sample
 from core.modes import ModeStore, plan_mode
+from core.registry import RegistryStore, build_catalog
 from .store import TaskStore
 
 
@@ -38,21 +39,26 @@ def inspect_local():
 
 
 class RPCService:
-    READS = {'system.capabilities', 'catalog.get', 'modes.list', 'modes.get', 'modes.preflight',
+    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'modes.list', 'modes.get', 'modes.preflight',
              'tasks.list', 'tasks.get', 'tasks.events', 'tasks.result'}
-    WRITES = {'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.cancel'}
+    WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.cancel'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter=None):
         root = Path(root)
         self.tasks = TaskStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
-        self.snapshot = snapshot or (lambda: {'nodes': {}, 'services': {}})
+        self.registry = RegistryStore(root / 'control.sqlite')
+        self.snapshot = snapshot or self.registered_snapshot
         self.inspector = inspector or inspect_local
         self.read_only = read_only
         self.mode_adapter = mode_adapter
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         self.component_digest = json.loads(manifest.read_text()).get('digest') if manifest.is_file() else None
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
+
+    def registered_snapshot(self):
+        registry = self.registry.get()
+        return build_catalog(registry, {}) if registry else {'nodes': {}, 'services': {}}
 
     @property
     def execute_modes(self):
@@ -76,8 +82,8 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
             if method in self.WRITES and (self.read_only or principal.role == 'viewer'):
                 return self.error(request_id, 'forbidden', '观察身份或只读服务禁止写操作')
-            if method.startswith('modes.') and method in self.WRITES and principal.role != 'admin':
-                return self.error(request_id, 'forbidden', '模式配置变更需要管理员权限')
+            if method.startswith(('modes.', 'registry.')) and method in self.WRITES and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '模式或登记配置变更需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
             return {'version': 1, 'id': request_id, 'ok': True, 'result': result}
         except NotImplementedError:
@@ -99,10 +105,17 @@ class RPCService:
                     'role': principal.role, 'author_modes': principal.role == 'admin' and not self.read_only,
                     'execute_modes': self.execute_modes and principal.role in ('admin', 'operator'),
                     'inspect': principal.role != 'viewer' and not self.read_only,
+                    'registered_catalog': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
             fields(p)
             return self.snapshot()
+        if method == 'registry.get':
+            fields(p)
+            return {'document': self.registry.get()}
+        if method == 'registry.save':
+            fields(p, ('document', 'expected_revision'))
+            return self.registry.save(p['document'], p['expected_revision'])
         if method == 'modes.list':
             fields(p)
             return self.modes.list()
@@ -111,10 +124,17 @@ class RPCService:
             document = self.modes.get(text(p['mode_id'], '模式 ID'), positive(p['revision'], '修订'))
             return document if method == 'modes.get' else plan_mode(document, self.snapshot())
         if method == 'modes.save':
-            fields(p, ('document',), ('mode_id', 'expected_revision'))
+            fields(p, ('document',), ('mode_id', 'expected_revision', 'catalog_revision'))
             if 'mode_id' in p:
                 text(p['mode_id'], '模式 ID'); positive(p.get('expected_revision'), '修订')
-            return self.modes.save(p['document'], p.get('mode_id'), p.get('expected_revision'))
+            registry = self.registry.get()
+            revision = p.get('catalog_revision')
+            if registry is not None:
+                if positive(revision, '登记目录修订') != registry['revision']:
+                    raise ValueError('登记目录已变化，请刷新目录后再保存模式修订')
+            elif revision is not None:
+                raise ValueError('登记目录尚未配置')
+            return self.modes.save(p['document'], p.get('mode_id'), p.get('expected_revision'), catalog_revision=revision)
         if method == 'modes.clone':
             fields(p, ('mode_id', 'revision', 'name'))
             return self.modes.clone(text(p['mode_id'], '模式 ID'), positive(p['revision'], '修订'), text(p['name'], '名称', 80))
