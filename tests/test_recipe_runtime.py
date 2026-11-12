@@ -2,6 +2,7 @@
 import copy
 import time
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from controller.recipe_runtime import RuntimeStore, RecipeRuntimes
@@ -146,3 +147,16 @@ class RecipeRuntimeTests(unittest.TestCase):
     def test_cancel_during_probe_stops_at_cleanup_boundary(self):
         task=self.submit(); self.transport.on_probe=lambda:self.store.request_cancel(task['id'])
         self.checks.run(task['id']); self.assertEqual(self.store.get(task['id'])['status'],'cancelled'); self.assertEqual(self.locks(),0)
+
+    def test_stale_recovery_batch_cannot_execute_an_already_completed_request(self):
+        task=self.submit(); self.transport.unknown=True; self.checks.run(task['id']); self.transport.recover_unknown=True
+        self.store.request_recovery(task['id'],self.admin.identity,'cleanup','owner-one')
+        other=RecipeRuntimes(RuntimeStore(self.root/'control.sqlite'),self.service.recipe_assessments,self.transport)
+        original=self.store.connect; triggered=[False]
+        @contextmanager
+        def stale_snapshot(write=False):
+            with original(write) as db: yield db
+            if not triggered[0]:
+                triggered[0]=True; other.reconcile()
+        with patch.object(self.store,'connect',stale_snapshot): self.checks.reconcile()
+        self.assertEqual(sum(request['method']=='runtime.recover' for _,request in self.transport.calls),1)
