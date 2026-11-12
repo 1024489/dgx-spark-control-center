@@ -69,6 +69,12 @@ class RuntimeTests(unittest.TestCase):
         self.defects = {node: {'component_version': '0.6.0'} for node in ('head', 'worker', 'business')}
         self.configure(); self.assertTrue(self.service.execute_modes)
 
+    def test_gpu_control_0_7_keeps_existing_mode_handshake_compatible(self):
+        self.defects = {node: {'component_version': '0.7.0'} for node in ('head', 'worker', 'business')}
+        self.configure(); self.assertTrue(self.service.execute_modes)
+        self.defects['worker']['writer']={'prepared':True,'owner':'legacy','generation':'owner-one'}
+        self.configure();self.assertFalse(self.service.execute_modes)
+
     def test_each_task_has_fresh_adapter_bound_to_generation_cancellation_and_progress(self):
         self.configure(); self.assertTrue(self.service.execute_modes)
         task = self.task(); adapter = self.service.mode_adapter_factory(task['id'])
