@@ -14,6 +14,18 @@ from pathlib import Path, PurePosixPath
 
 MARKER = '# Spark 管理中心自有服务'
 
+
+def confirm_control_closed(home):
+    path = Path(home) / '.local/state/sparkmanager/control.json'
+    if not path.exists() and not path.is_symlink(): return
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+        raise ValueError('安装控制配置必须为私有普通文件')
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict) or value.get('enabled') is not False or value.get('runtime_probes', False) is not False:
+        raise ValueError('模式和运行时执行必须均已关闭')
+
+
 @contextmanager
 def installation_lock(home):
     state = Path(home) / '.local/state/sparkmanager'
@@ -42,6 +54,7 @@ def stopped_idle_service(home, run=subprocess.run):
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
                 raise ValueError('停机所需文件身份或权限无效')
+        confirm_control_closed(home)
         if not unit.read_text().startswith(MARKER + '\n') or json.loads((state / 'control.json').read_text()).get('enabled') is not False:
             raise ValueError('必须确认本应用自有服务且设备控制已关闭')
         db = sqlite3.connect(database, timeout=5, isolation_level=None)
@@ -133,7 +146,7 @@ def verify_started(release, bundle, run):
             result = {}
         if result.get('ok') is True:
             caps = result.get('result', {})
-            if result.get('version') != 1 or result.get('id') != 'installation-check' or caps.get('component_digest') != bundle['digest'] or caps.get('server_version') != bundle['version'] or caps.get('execute_modes') is not False:
+            if result.get('version') != 1 or result.get('id') != 'installation-check' or caps.get('component_digest') != bundle['digest'] or caps.get('server_version') != bundle['version'] or caps.get('execute_modes') is not False or caps.get('verify_recipe_runtime', False) is not False:
                 raise ValueError('已启动服务的组件身份或保护状态不匹配')
             if caps.get('worker', {}).get('alive') is True:
                 return
@@ -145,6 +158,7 @@ def verify_started(release, bundle, run):
 def install_bundle(bundle, home, run=subprocess.run):
     validate_bundle(bundle)
     home = Path(home)
+    confirm_control_closed(home)
     base = home / '.local/share/sparkmanager'
     unit = home / '.config/systemd/user/spark-manager.service'
     if base.is_symlink() or unit.is_symlink():
