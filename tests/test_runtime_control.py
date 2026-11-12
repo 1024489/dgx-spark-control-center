@@ -134,6 +134,13 @@ class RuntimeControlTests(unittest.TestCase):
         self.assertEqual(result['result']['status'], 'failed'); self.assertTrue(result['result']['cleanup_confirmed'])
         self.assertEqual(self.receipt()['result']['status'], 'succeeded')
 
+    def test_unsettled_other_isolation_blocks_new_cpu_probe(self):
+        self.enable();self.docker.delete_unavailable=True;self.assertFalse(self.call()['ok'])
+        response=self.call(params=dict(self.params(),action_id='b'*32,task_id='other-task'))
+        self.assertFalse(response['ok']);self.assertEqual(response['error']['code'],'control_rejected')
+        self.assertEqual(self.docker.count('/create?'),1)
+        self.docker.delete_unavailable=False;self.assertTrue(self.call('runtime.recover')['ok'])
+
     def test_policy_change_after_instantiation_denies_runtime_guard(self):
         self.enable(); (self.state/'policy.json').write_text(json.dumps(dict(self.policy, enabled=False)))
         self.assertFalse(self.call()['ok']); self.assertEqual(self.docker.count('/create?'), 0)

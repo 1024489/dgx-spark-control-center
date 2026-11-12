@@ -88,6 +88,21 @@ class ControlNodeTests(unittest.TestCase):
         command, kwargs = self.calls[0]
         self.assertEqual(command[-2:], ['stop', 'qwen']); self.assertNotIn('shell', kwargs)
 
+    def test_unsettled_isolation_blocks_new_load_but_allows_closing_and_old_receipts(self):
+        from agents.runtime_sandbox import SCHEMA as RUNTIME_SCHEMA
+        self.enable();original=self.call();self.assertTrue(original['ok'])
+        folder=self.root/'state/runtime';folder.mkdir(mode=0o700)
+        store=Database(folder/'runtime.sqlite',RUNTIME_SCHEMA)
+        with store.connect(write=True) as db:db.execute('INSERT INTO runtime_probes VALUES (?,?,NULL,NULL,NULL)',('b'*32,'{}'))
+        count=len(self.calls);self.assertEqual(self.call(),original);self.assertEqual(len(self.calls),count)
+        for operation,target in (('start','qwen'),('open','all'),('route','head'),('probe','qwen')):
+            with self.subTest(operation=operation):
+                response=self.call(params=dict(self.params(),action_id='new-'+operation,operation=operation,target=target))
+                self.assertFalse(response['ok']);self.assertEqual(response['error']['code'],'control_rejected')
+        self.assertEqual(len(self.calls),count)
+        for operation,target in (('block','all'),('stop','qwen')):
+            self.assertTrue(self.call(params=dict(self.params(),action_id='safe-'+operation,operation=operation,target=target))['ok'])
+
     def test_unconfirmed_response_is_persisted_and_never_retried_as_new_action(self):
         self.enable(); self.bad_output = True
         self.assertFalse(self.call()['ok']); self.bad_output = False

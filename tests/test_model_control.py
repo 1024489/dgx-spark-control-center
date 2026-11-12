@@ -156,6 +156,27 @@ class ModelControlTests(unittest.TestCase):
         self.assertFalse(self.call('model.recover')['ok'])
         self.assertFalse(any(method=='DELETE' for method,_,_ in self.docker.calls));self.assertEqual(self.docker.count('/create?'),0)
 
+    def test_unknown_original_gpu_blocks_new_action_until_original_cleanup(self):
+        self.enable();self.docker.delete_unavailable=True;self.assertFalse(self.call()['ok'])
+        second=dict(self.params(),action_id='b'*32,task_id='other-gpu-task')
+        response=self.call(params=second);self.assertFalse(response['ok']);self.assertEqual(response['error']['code'],'control_rejected')
+        self.assertEqual(self.docker.count('/create?'),1)
+        self.docker.delete_unavailable=False;self.assertTrue(self.call('model.recover')['ok'])
+        with patch.object(model_control.ModelInferenceProbe,'run',side_effect=ValueError('允许通过门禁后模拟预检中断')) as run:
+            self.call(params=second);run.assert_called_once()
+
+    def test_unsettled_or_corrupt_runtime_records_deny_new_gpu_intent(self):
+        self.enable();probe=model_control.ModelInferenceProbe(self.state/'runtime',images=[IMAGE],guard=lambda:True,
+            source_guard=lambda:True,memory_reader=lambda:114*GIB)
+        for index,result in enumerate((None,'{}','not-json',json.dumps({'status':'succeeded','cleanup_confirmed':False}))):
+            with self.subTest(result=result):
+                with probe._locked() as store,store.connect(write=True) as db:
+                    db.execute('INSERT OR REPLACE INTO runtime_probes VALUES (?,?,NULL,NULL,?)',('b'*32,'{}',result))
+                response=self.call(params=dict(self.params(),action_id=format(index+100,'032x')))
+                self.assertFalse(response['ok']);self.assertEqual(response['error']['code'],'control_rejected')
+        self.assertEqual(self.docker.count('/create?'),0)
+        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM node_actions').fetchone()[0],0)
+
     def test_source_or_manifest_change_after_start_still_cleans_own_object(self):
         self.enable();self.docker.on_start=lambda:(self.model_root/'main/config.json').write_text('{}')
         value=self.call();self.assertTrue(value['ok'],value);self.assertEqual(value['result']['status'],'failed');self.assertTrue(value['result']['cleanup_confirmed']);self.assertIsNone(self.docker.record)
