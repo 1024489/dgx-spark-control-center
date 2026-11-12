@@ -21,9 +21,11 @@ class FakeWeightFleet:
     def __init__(self, sources):
         self.members = {node: member for source in sources.values() for node, member in source['members'].items()}
         self.data = {node: b'original-weights' for node in self.members}
-        self.busy = False; self.error = False; self.after_hash = lambda: None; self.bad_bytes = False
+        self.busy = False; self.error = False; self.after_hash = lambda: None; self.bad_bytes = False; self.settled=set()
 
-    def weight_manifest(self, node, binding, expected):
+    def weight_identity(self,node): return '0'*64
+
+    def weight_manifest(self, node, binding, expected, **kwargs):
         member = self.members[node]
         self.assert_expected(member, binding, expected)
         file = {'name': 'model.safetensors', 'size': len(self.data[node]),
@@ -35,7 +37,8 @@ class FakeWeightFleet:
     def assert_expected(self, member, binding, expected):
         if binding != member['binding'] or expected['container_id'] != member['container_id']: raise ValueError('测试来源不符')
 
-    def weight_hash(self, node, binding, expected, manifest_sha256, file_index):
+    def weight_hash(self, node, binding, expected, manifest_sha256, file_index, request_id=None, **kwargs):
+        if (node,request_id) in self.settled: raise ValueError('晚到请求已关闭')
         if self.error: raise ValueError('模拟远端回执未确认')
         manifest=self.weight_manifest(node,binding,expected)
         if manifest['manifest_sha256'] != manifest_sha256 or file_index != 0: raise ValueError('测试清单不符')
@@ -47,6 +50,11 @@ class FakeWeightFleet:
     def weight_busy(self, node):
         if self.busy is None: raise ValueError('状态未知')
         return self.busy
+
+    def weight_settle(self,node,request_id,**kwargs):
+        busy=self.weight_busy(node)
+        if not busy: self.settled.add((node,request_id))
+        return busy
 
 
 class FileCheckTests(unittest.TestCase):
@@ -161,3 +169,10 @@ class FileCheckTests(unittest.TestCase):
         self.store.complete_check=cancel; self.checks.run(task['id'])
         self.assertEqual(self.store.get(task['id'])['status'],'cancelled')
         with self.assertRaises(ValueError): self.store.baseline(task['id'])
+
+    def test_idle_after_unknown_call_closes_every_planned_request_before_releasing_locks(self):
+        task=self.submit(); self.fleet.error=True; self.fleet.busy=False
+        self.checks.run(task['id'])
+        self.assertEqual(self.store.get(task['id'])['status'],'failed')
+        self.assertEqual(len(self.fleet.settled),1)
+        node,request_id=next(iter(self.fleet.settled)); self.assertEqual(node,'n1'); self.assertEqual(len(request_id),64)

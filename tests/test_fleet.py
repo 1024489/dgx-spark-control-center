@@ -101,14 +101,15 @@ class FleetTests(unittest.TestCase):
     def test_fixed_weight_queries_use_registered_identity_and_bounded_hash_timeout(self):
         def run(command, **kwargs):
             request=json.loads(kwargs['input']); self.calls.append((command,kwargs))
-            method=request['method']; field={'weights.manifest':'manifest','weights.hash_file':'hash','weights.busy':'busy'}[method]
+            method=request['method']; field={'weights.manifest':'manifest','weights.hash_file':'hash','weights.busy':'busy','weights.settle':'busy'}[method]
             value={'node_id':'worker','online':True,'observed_at':123,field:False if field=='busy' else {'example':True}}
             return subprocess.CompletedProcess(command,0,json.dumps({'version':1,'ok':True,'result':value}),'')
         reader=self.reader(run); expected={'container_id':'c'*64}
         self.assertEqual(reader.weight_manifest('worker','qwen',expected),{'example':True})
-        self.assertEqual(reader.weight_hash('worker','qwen',expected,'a'*64,1),{'example':True})
+        self.assertEqual(reader.weight_hash('worker','qwen',expected,'a'*64,1,'b'*64),{'example':True})
         self.assertFalse(reader.weight_busy('worker'))
-        self.assertEqual(json.loads(self.calls[1][1]['input']),{'version':1,'method':'weights.hash_file','params':{'binding':'qwen','expected':expected,'manifest_sha256':'a'*64,'file_index':1}})
+        self.assertEqual(json.loads(self.calls[1][1]['input']),{'version':1,'method':'weights.hash_file','params':{'binding':'qwen','expected':expected,'manifest_sha256':'a'*64,'file_index':1,'request_id':'b'*64}})
+        self.assertFalse(reader.weight_settle('worker','b'*64))
         self.assertEqual(self.calls[1][1]['timeout'],210); self.assertEqual(self.calls[0][1]['timeout'],15)
         self.assertIn('IdentitiesOnly=yes',self.calls[1][0]); self.assertNotIn('shell',self.calls[1][1])
 
@@ -124,3 +125,16 @@ class FleetTests(unittest.TestCase):
     def test_weight_transport_failure_is_unknown_not_idle(self):
         def timeout(command, **kwargs): raise subprocess.TimeoutExpired(command,kwargs['timeout'])
         with self.assertRaises(ValueError): self.reader(timeout).weight_busy('worker')
+
+    def test_changed_connection_cannot_settle_old_request_on_replacement_node(self):
+        reader=self.reader(); pin=reader.weight_identity('worker')
+        self.config['peers']['worker']['host']='192.0.2.99'; self.write_config()
+        with self.assertRaises(ValueError): reader.weight_settle('worker','a'*64,transport_pin=pin)
+        self.assertEqual(self.calls,[])
+
+    def test_changed_host_pins_during_response_is_unknown(self):
+        def changed(command,**kwargs):
+            self.root.joinpath('ssh/known_hosts').write_text('replacement-host-pin')
+            return subprocess.CompletedProcess(command,0,json.dumps({'version':1,'ok':True,'result':{'node_id':'worker','online':True,'observed_at':123,'busy':False}}),'')
+        reader=self.reader(changed); pin=reader.weight_identity('worker')
+        with self.assertRaises(ValueError): reader.weight_settle('worker','a'*64,transport_pin=pin)

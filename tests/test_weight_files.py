@@ -157,3 +157,22 @@ class WeightFilesTests(unittest.TestCase):
             try:
                 with self.assertRaises(BlockingIOError): fcntl.flock(descriptor,fcntl.LOCK_EX|fcntl.LOCK_NB)
             finally: os.close(descriptor)
+
+    def test_hash_kernel_lock_covers_manifest_preparation_before_any_content_read(self):
+        manifest=build_manifest(self.asset); original=weight_files.build_manifest; observations=[]
+        def collect(asset):
+            observations.append(hash_busy(self.state)); return original(asset)
+        with patch.object(weight_files,'build_manifest',side_effect=collect):
+            hash_weight_file(self.asset,manifest['manifest_sha256'],0,self.state)
+        self.assertTrue(all(observations))
+
+    def test_settle_fences_a_late_request_and_busy_does_not_claim_it_is_closed(self):
+        request='a'*64
+        with weight_files.hash_request(self.state,request):
+            self.assertTrue(weight_files.settle_request(self.state,request))
+        self.assertFalse(weight_files.settle_request(self.state,request))
+        with self.assertRaises(ValueError):
+            with weight_files.hash_request(self.state,request): self.fail('已关闭的晚到请求不能读取')
+        self.assertFalse(hash_busy(self.state))
+        for token in ('../outside','a'*63,True):
+            with self.subTest(token=token), self.assertRaises(ValueError): weight_files.settle_request(self.state,token)

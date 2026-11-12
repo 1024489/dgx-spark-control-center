@@ -129,7 +129,7 @@ class NodeRPCTests(unittest.TestCase):
         with patch.object(Path,'home',return_value=self.root):
             manifest = node.handle({'version':1,'method':'weights.manifest','params':params})
             self.assertTrue(manifest['ok'],manifest); value=manifest['result']
-            result = node.handle({'version':1,'method':'weights.hash_file','params':dict(params,manifest_sha256=value['manifest']['manifest_sha256'],file_index=0)})
+            result = node.handle({'version':1,'method':'weights.hash_file','params':dict(params,manifest_sha256=value['manifest']['manifest_sha256'],file_index=0,request_id='a'*64)})
             self.assertTrue(result['ok'],result)
             self.assertEqual(result['result']['hash']['sha256'],hashlib.sha256(b'local-node-weights').hexdigest())
             self.assertNotIn('local-node-weights',str(result))
@@ -146,11 +146,27 @@ class NodeRPCTests(unittest.TestCase):
     def test_deployment_replacement_during_weight_read_rejects_result(self):
         node, params, item = self.weight_node()
         called = []
-        def changed(asset, manifest_sha256, file_index, state):
+        def changed(asset, manifest_sha256, file_index):
             called.append(True)
             item['Id']='e'*64
             return {'sha256':'f'*64}
-        with patch('agents.node_rpc.hash_weight_file',side_effect=changed):
-            result=node.handle({'version':1,'method':'weights.hash_file','params':dict(params,manifest_sha256='0'*64,file_index=0)})
+        with patch.object(Path,'home',return_value=self.root), patch('agents.node_rpc.hash_weight_file',side_effect=changed):
+            result=node.handle({'version':1,'method':'weights.hash_file','params':dict(params,manifest_sha256='0'*64,file_index=0,request_id='a'*64)})
         self.assertFalse(result['ok'])
         self.assertEqual(called,[True])
+
+    def test_hash_preparation_is_busy_and_settle_prevents_a_late_hash(self):
+        node,params,_=self.weight_node(); original=node.weight_asset; observations=[]
+        def asset(p):
+            observations.append(node.handle({'version':1,'method':'weights.busy','params':{}})['result']['busy'])
+            return original(p)
+        with patch.object(Path,'home',return_value=self.root):
+            manifest=node.handle({'version':1,'method':'weights.manifest','params':params})['result']['manifest']
+            node.weight_asset=asset
+            request=dict(params,manifest_sha256=manifest['manifest_sha256'],file_index=0,request_id='a'*64)
+            result=node.handle({'version':1,'method':'weights.hash_file','params':request})
+            self.assertTrue(result['ok'],result); self.assertTrue(all(observations))
+            settled=node.handle({'version':1,'method':'weights.settle','params':{'request_id':'b'*64}})
+            self.assertTrue(settled['ok'],settled); self.assertFalse(settled['result']['busy'])
+            request['request_id']='b'*64
+            self.assertFalse(node.handle({'version':1,'method':'weights.hash_file','params':request})['ok'])
