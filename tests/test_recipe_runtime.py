@@ -5,8 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from controller.recipe_runtime import RuntimeStore, RecipeRuntimes
-from controller.errors import UnconfirmedNodeAction
-from test_assessment_rpc import AssessmentRPCTests
+import test_assessment_rpc as assessment_fixture
 from test_runtime_sandbox import imports
 
 
@@ -51,10 +50,10 @@ class RuntimeTransport:
 
 
 class RecipeRuntimeTests(unittest.TestCase):
-    call=AssessmentRPCTests.call
+    call=assessment_fixture.AssessmentRPCTests.call
 
     def setUp(self):
-        AssessmentRPCTests.setUp(self)
+        assessment_fixture.AssessmentRPCTests.setUp(self)
         plan=self.service.recipe_assessments.preview(self.recipe['id'],1,self.baseline_id)
         payload={key:plan[key] for key in ('recipe_id','revision','baseline_task_id','plan_sha256')}
         task=self.service.assessment_store.submit_assessment(self.admin.identity,'platform',payload,plan)
