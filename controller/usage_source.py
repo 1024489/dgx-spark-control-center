@@ -105,9 +105,10 @@ def collect_legacy(policy,selection):
                 count=0
                 for value in reader.logs(container,max(first,coverage),min(last,now+1)):
                     count+=1
-                    if count>LIMIT or len(records)>=LIMIT: raise ValueError('入口日志超过查询上限')
+                    if count>LIMIT: raise ValueError('入口日志超过查询上限')
                     record=reader.audit_record(value,route)
                     if not record or record['id'] in records: continue
+                    if len(records)>=LIMIT: raise ValueError('入口记录超过查询上限')
                     stored=None
                     if db is not None:
                         stored=db.execute('SELECT '+','.join(COLUMNS)+' FROM requests WHERE id=?',(record['id'],)).fetchone()
