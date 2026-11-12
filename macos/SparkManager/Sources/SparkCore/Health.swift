@@ -41,6 +41,7 @@ public struct DeviceSample: Decodable {
         public let cpu: CPU?
         public let gpu: GPU?
         public let disk: Disk?
+        public let network: [String: NetworkCounters]?
         public let errors: [String: String]
     }
     public struct Service: Decodable, Identifiable {
@@ -58,6 +59,10 @@ public struct DeviceSample: Decodable {
     public var cpuPoint: CPUPoint? {
         guard let id = resources.bootId, let cpu = resources.cpu else { return nil }
         return CPUPoint(bootId: id, time: resources.sampledAt, total: cpu.total, idle: cpu.idle)
+    }
+    public var networkPoint: NetworkPoint? {
+        guard let boot = resources.bootId, let uptime = resources.uptimeSeconds, let interfaces = resources.network else { return nil }
+        return NetworkPoint(bootId: boot, uptimeSeconds: uptime, interfaces: interfaces)
     }
     public static func decode(_ data: Data) throws -> Self {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
