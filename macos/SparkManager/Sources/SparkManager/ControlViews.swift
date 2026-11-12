@@ -121,6 +121,9 @@ struct ModeEditor: View {
                             }.labelsHidden().frame(width: 90)
                             Button { targets.removeAll { $0.id == target.id } } label: { Image(systemName: "minus.circle") }.help("移除此目标")
                         }
+                        .onChange(of: target.service, initial: true) { _, id in
+                            if catalog?.services[id]?.protected == true { target.state = "running" }
+                        }
                     }
                 }
             }.frame(minHeight: 100, maxHeight: 220)
