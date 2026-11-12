@@ -303,6 +303,8 @@ let unifiedJournal = SubmissionJournal(directory: unifiedDirectory)
 try unifiedJournal.saveOperation(operation)
 let unifiedRecovered = try SubmissionJournal(directory: unifiedDirectory).loadPending()
 expect(unifiedRecovered?.key == operation.key && unifiedRecovered?.payload == operation.payload, "重启统一提交记录保留原编号和完整参数")
+let requiredRecovered = try unifiedJournal.loadPending(expected: .operation(operation))
+expect(requiredRecovered == .operation(operation), "恢复验收必须实际读取完整原始持久记录")
 rejects("旧模式写入口不能覆盖待确认配方") { try unifiedJournal.save(confirmed) }
 rejects("旧模式读取入口不能把待确认配方当作无记录") { _ = try unifiedJournal.load() }
 rejects("身份变化后不能重发同编号") { try operation.validateForRetry(identity: "uid:502", now: Date(timeIntervalSince1970: 102)) }
@@ -318,7 +320,9 @@ rejects("回执身份不匹配不能清除提交") { try operation.validateAccep
 let wrongOperation = try OperationSubmission(action: .recipeArchive, payload: ["recipe_id": .string("recipe-one"), "expected_revision": .int(2)], identity: "uid:501", controller: node())
 rejects("其他操作不能清除同一提交槽位") { try unifiedJournal.clearPending(.operation(wrongOperation)) }
 if let unifiedRecovered { try unifiedJournal.clearPending(unifiedRecovered) }
+rejects("主提交记录丢失时不能凭旁证声称恢复成功") { _ = try unifiedJournal.loadPending(expected: .operation(operation)) }
 try unifiedJournal.save(confirmed)
+rejects("另一个提交记录不能作为原请求恢复证据") { _ = try unifiedJournal.loadPending(expected: .operation(operation)) }
 let legacyPending = try unifiedJournal.loadPending()
 expect(legacyPending?.identity == nil && legacyPending?.key == confirmed.key, "旧格式记录可读取且不编造认证身份")
 rejects("旧格式缺少认证身份时不自动重发") { try legacyPending?.validateForRetry(identity: "uid:501", now: Date(timeIntervalSince1970: 102)) }
@@ -343,10 +347,14 @@ rejects("配方表单不能扩大参与设备") { _ = try unknownNodeDraft.paylo
 var protectedSourcePayload = recipeSource; protectedSourcePayload["protected"] = true
 let protectedSource: ModelSourceSnapshot = try RPCCodec.decode(JSONSerialization.data(withJSONObject: ["version": 1, "id": "r", "ok": true, "result": protectedSourcePayload]), requestID: "r")
 rejects("受保护来源在表单阶段即拒绝参数覆盖") { _ = try recipeDraft.payload(source: protectedSource) }
+let clearedProtectedPayload = try RecipeDraft(name: "保留部署参数", description: "", overrides: [:]).payload(source: protectedSource)
+expect(clearedProtectedPayload["document"] == .object(["name": .string("保留部署参数"), "description": .string(""), "overrides": .object([:])]), "用户明确清除覆盖后可保存受保护来源草稿")
 try operation.validateCatalogRevision(4)
 rejects("已知目录变化时配方保存不得落盘或重发") { try operation.validateCatalogRevision(5) }
 rejects("当前目录未知时不得创建配方保存意图") { try operation.validateCatalogRevision(nil) }
 try wrongOperation.validateCatalogRevision(nil)
+try FileManager.default.removeItem(at: journalDirectory)
+try FileManager.default.removeItem(at: unifiedDirectory)
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
