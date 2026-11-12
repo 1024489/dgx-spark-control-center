@@ -74,6 +74,20 @@ class RegistryTests(unittest.TestCase):
         env = dict(catalog(), registry_revision=2)
         with self.assertRaisesRegex(ValueError, '登记'): plan_mode(item, env)
 
+    def test_unbound_legacy_mode_cannot_use_live_registered_catalog(self):
+        with self.assertRaisesRegex(ValueError, '登记'):
+            plan_mode(mode(), dict(catalog(), registry_revision=1))
+
+    def test_mode_save_checks_catalog_revision_inside_write_transaction(self):
+        self.store.save(document(), expected_revision=0)
+        modes = ModeStore(self.path)
+        saved = modes.save(mode(), catalog_revision=1)
+        self.store.save(document(), expected_revision=1)
+        with self.assertRaisesRegex(ValueError, '登记'):
+            modes.save(mode('新名称'), saved['id'], expected_revision=1, catalog_revision=1)
+        self.assertEqual(modes.get(saved['id'], 1)['name'], saved['name'])
+        self.assertEqual(modes.list()[0]['revision'], 1)
+
     def test_distributed_budget_is_checked_on_each_node(self):
         env = catalog()
         env['services']['pair'] = {'node': 'n1', 'state': 'stopped', 'allocations': {'n1': 40, 'n2': 100}, 'depends_on': []}

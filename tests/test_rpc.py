@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from controller.rpc import Principal, RPCService
 from test_modes import mode, catalog
+from test_registry import document
 
 
 class RPCServiceTests(unittest.TestCase):
@@ -74,3 +75,38 @@ class RPCServiceTests(unittest.TestCase):
         self.assertEqual(result['error']['code'], 'protocol_mismatch')
         self.assertEqual(self.call('modes.get', {'mode_id': 'missing', 'revision': True})['error']['code'], 'invalid_request')
         self.assertNotIn('Traceback', str(result))
+
+    def test_registered_modes_require_explicit_current_catalog_revision(self):
+        saved = self.call('registry.save', {'document': document(), 'expected_revision': 0})
+        self.assertTrue(saved['ok'], saved)
+        self.assertEqual(saved['result']['revision'], 1)
+        self.assertFalse(self.call('modes.save', {'document': mode()})['ok'])
+        item = self.call('modes.save', {'document': mode(), 'catalog_revision': 1})['result']
+        self.assertEqual(item['catalog_revision'], 1)
+        self.call('registry.save', {'document': document(), 'expected_revision': 1})
+        self.assertFalse(self.call('modes.save', {'document': mode(), 'catalog_revision': 1})['ok'])
+        edited = self.call('modes.save', {'document': mode('调整'), 'mode_id': item['id'], 'expected_revision': 1, 'catalog_revision': 2})['result']
+        self.assertEqual(edited['revision'], 2)
+        self.assertEqual(edited['catalog_revision'], 2)
+        self.assertEqual(self.call('modes.get', {'mode_id': item['id'], 'revision': 1})['result']['catalog_revision'], 1)
+
+    def test_registry_reads_and_authorization_and_stale_edits(self):
+        params = {'document': document(), 'expected_revision': 0}
+        for role in ('viewer', 'operator'):
+            self.assertEqual(self.call('registry.save', params, Principal('uid:502', role))['error']['code'], 'forbidden')
+        self.assertTrue(self.call('registry.save', params)['ok'])
+        self.assertEqual(self.call('registry.get', principal=self.viewer)['result']['document']['revision'], 1)
+        self.assertFalse(self.call('registry.save', params)['ok'])
+        service = RPCService(Path(self.tmp.name), read_only=True)
+        result = service.handle({'version': 1, 'id': 'r', 'method': 'registry.save', 'params': params}, self.admin)
+        self.assertEqual(result['error']['code'], 'forbidden')
+
+    def test_registered_catalog_without_observation_keeps_state_unknown(self):
+        service = RPCService(Path(self.tmp.name))
+        self.service = service
+        self.assertTrue(self.call('registry.save', {'document': document(), 'expected_revision': 0})['ok'])
+        result = self.call('catalog.get')['result']
+        self.assertEqual(result['registry_revision'], 1)
+        self.assertEqual(result['services']['pair']['state'], 'unknown')
+        self.assertIsNone(result['nodes']['n1']['sampled_at'])
+        self.assertIsNone(result['services']['pair']['allocations']['n2'])
