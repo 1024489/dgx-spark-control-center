@@ -3,11 +3,13 @@ import hashlib
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('takeover_setup', Path(__file__).resolve().parents[1] / 'scripts/node_setup_remote.py')
@@ -158,3 +160,70 @@ class TakeoverTests(unittest.TestCase):
 
     def test_dot_relative_old_writer_prevents_preparation_success(self):
         self.check_running_old_writer('./remote_agent.py')
+
+    def transition(self, expected, owner):
+        return setup.transition_writer(self.home, 'head', 'owner-one', self.digest, expected, owner, self.runner)
+
+    def test_ownership_cycle_blocks_both_during_handoff_and_restores_exact_prepared_files(self):
+        self.prepare(); prepared = {path: path.read_bytes() for path in self.before}
+        with self.assertRaises(ValueError): self.transition('legacy', 'manager')
+        self.assertEqual(self.transition('legacy', 'handoff')['owner'], 'handoff')
+        command = [sys.executable, '-B', str(self.entry), 'write']
+        for generation in (None, 'owner-one'):
+            env = dict(os.environ, HOME=str(self.home))
+            if generation: env['SPARK_MANAGER_GENERATION'] = generation
+            self.assertNotEqual(subprocess.run(command, env=env, capture_output=True, text=True, timeout=5).returncode, 0)
+        self.assertFalse((self.root / 'effect').exists())
+        value = self.transition('handoff', 'manager'); self.assertTrue(value['enabled'])
+        self.assertEqual(self.transition('handoff', 'manager'), value)
+        self.assertNotEqual(self.runner(command, capture_output=True, text=True, timeout=5).returncode, 0)
+        result = subprocess.run(command, env=dict(os.environ, HOME=str(self.home), SPARK_MANAGER_GENERATION='owner-one'), capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout); self.assertTrue((self.root / 'effect').exists())
+        self.transition('manager', 'handoff'); self.assertFalse(self.transition('handoff', 'legacy')['enabled'])
+        self.assertEqual({path: path.read_bytes() for path in self.before}, prepared)
+        setup.restore_writer(self.home, 'head', 'owner-one')
+        self.assertEqual({path: path.read_bytes() for path in self.before}, self.before)
+
+    def test_interrupted_manager_enable_remains_disabled_and_same_transition_resumes(self):
+        self.prepare(); self.transition('legacy', 'handoff'); original = setup.write_durable_private
+        def after_write(path, content):
+            original(path, content)
+            if path.name == 'writer.json': raise OSError('模拟写入归属后中断')
+        with patch.object(setup, 'write_durable_private', side_effect=after_write):
+            with self.assertRaises(OSError): self.transition('handoff', 'manager')
+        self.assertEqual(json.loads((self.state / 'writer.json').read_text())['owner'], 'manager')
+        self.assertFalse(json.loads((self.state / 'policy.json').read_text())['enabled'])
+        self.assertTrue(self.transition('handoff', 'manager')['enabled'])
+
+    def test_transition_refuses_unknown_temporary_content_and_changed_protected_files(self):
+        self.prepare(); pending = self.state / 'writer.json.next'; pending.write_text('external'); pending.chmod(0o600)
+        before = (self.state / 'writer.json').read_bytes()
+        with self.assertRaises(ValueError): self.transition('legacy', 'handoff')
+        self.assertEqual(pending.read_text(), 'external'); self.assertEqual((self.state / 'writer.json').read_bytes(), before)
+        pending.unlink(); self.entry.write_text('# 外部入口\n')
+        with self.assertRaises(ValueError): self.transition('legacy', 'handoff')
+        self.assertEqual((self.state / 'writer.json').read_bytes(), before)
+
+    def test_transition_recovers_only_known_private_temporary_state(self):
+        self.prepare(); path = self.state / 'writer.json'; value = json.loads(path.read_text())
+        pending = self.state / 'writer.json.next'; pending.write_text(json.dumps(dict(value, owner='handoff'), sort_keys=True)); pending.chmod(0o600)
+        self.assertEqual(self.transition('legacy', 'handoff')['owner'], 'handoff'); self.assertFalse(pending.exists())
+
+    def test_transition_refuses_active_locks_unconfirmed_actions_and_wrong_identity(self):
+        self.prepare()
+        for name in ('operation.lock', 'writer.lock'):
+            with setup.setup_lock(self.state, name):
+                with self.assertRaises(ValueError): self.transition('legacy', 'handoff')
+        for generation, digest in (('another-owner', self.digest), ('owner-one', '0'*64)):
+            with self.assertRaises(ValueError): setup.transition_writer(self.home, 'head', generation, digest, 'legacy', 'handoff', self.runner)
+        with sqlite3.connect(self.state / 'actions.sqlite') as db:
+            db.execute('CREATE TABLE node_actions(status TEXT)'); db.execute("INSERT INTO node_actions VALUES ('needs_attention')")
+        with self.assertRaises(ValueError): self.transition('legacy', 'handoff')
+        self.assertEqual(json.loads((self.state / 'writer.json').read_text())['owner'], 'legacy')
+
+    def test_fixed_bootstrap_protocol_transitions_only_prepared_ownership(self):
+        self.prepare(); program = Path(__file__).resolve().parents[1] / 'scripts/node_setup_remote.py'
+        request = {'action': 'transition_writer', 'node_id': 'head', 'generation': 'owner-one', 'component_digest': self.digest,
+                   'expected_owner': 'legacy', 'owner': 'handoff'}
+        result = self.runner([sys.executable, '-B', str(program)], input=json.dumps(request), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr); self.assertEqual(json.loads(result.stdout)['owner'], 'handoff')
