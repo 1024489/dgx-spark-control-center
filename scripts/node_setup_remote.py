@@ -303,12 +303,12 @@ def discover_control(home, node_id, role, generation):
                                          'manifest_sha256': hashlib.sha256(manifest).hexdigest(), 'generation': generation, 'enabled': False}}
 
 
-def writer_context(home, node_id, generation):
+def writer_context(home, node_id, generation, *, allow_enabled=False):
     state = home / '.local/state/sparkmanager-control'; path = state / 'policy.json'
     info = path.stat()
     if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('控制策略身份或权限无效')
     policy = json.loads(path.read_text())
-    if policy.get('node_id') != node_id or policy.get('generation') != generation or policy.get('enabled') is not False or policy.get('role') not in ('head', 'worker', 'business'):
+    if policy.get('node_id') != node_id or policy.get('generation') != generation or type(policy.get('enabled')) is not bool or (not allow_enabled and policy['enabled'] is not False) or policy.get('role') not in ('head', 'worker', 'business'):
         raise ValueError('保护准备只能针对当前关闭的控制策略')
     business = policy['role'] == 'business'; root = home / ('spark-mode-dify' if business else 'spark-mode')
     if root.is_symlink() or policy.get('legacy_root') != str(root) or root.stat().st_uid != os.geteuid():
@@ -388,12 +388,12 @@ def restore_writer_record(state, paths, record):
     record['phase'] = 'restored'; write_private(state / 'takeover.json', json.dumps(record, ensure_ascii=False, sort_keys=True))
 
 
-def control_caps(home, node_id, generation, digest, run):
+def control_caps(home, node_id, generation, digest, run, *, enabled=False):
     request = {'version': 1, 'id': 'writer-prepare-check', 'method': 'capabilities', 'params': {}}
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager-control/current/spark_control.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('保护准备的控制入口未返回能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not False or caps.get('component_digest') != digest or caps.get('component_version') != '0.5.0':
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') != '0.5.0':
         raise ValueError('保护准备的节点、版本或关闭状态未通过')
     return caps
 
@@ -484,6 +484,69 @@ def restore_writer(home, node_id, generation):
     return {'node_id': node_id, 'restored': True, 'generation': generation}
 
 
+def write_durable_private(path, text):
+    """交接文件逐个落盘，保证写入归属与启用开关的顺序。"""
+    if path.is_symlink() or (path.exists() and not path.is_file()): raise ValueError('交接文件不是普通文件')
+    temporary = path.with_name(path.name + '.next')
+    with open(temporary, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+        stream.write(text); stream.flush(); os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    descriptor = os.open(path.parent, os.O_RDONLY)
+    try: os.fsync(descriptor)
+    finally: os.close(descriptor)
+
+
+def transition_writer(home, node_id, generation, component_digest, expected_owner, owner, run=subprocess.run):
+    """固定管理操作；调用方须先关闭协调执行并持有旧Mac切换锁。"""
+    if (expected_owner, owner) not in (('legacy', 'handoff'), ('manager', 'handoff'), ('handoff', 'manager'), ('handoff', 'legacy')):
+        raise ValueError('控制权必须经过双方禁止写入的交接状态')
+    home = Path(home).resolve(); state = home / '.local/state/sparkmanager-control'
+    with setup_lock(state, 'operation.lock'), setup_lock(state, 'writer.lock'):
+        state, policy, paths = writer_context(home, node_id, generation, allow_enabled=True)
+        record = load_takeover(state, policy, paths)
+        if record['phase'] != 'prepared': raise ValueError('控制权保护尚未准备完成')
+        base_policy = json.loads(record['after']['control_policy']); base_owner = json.loads(record['after']['writer'])
+        if base_policy.get('enabled') is not False or base_owner != {'version': 1, 'node_id': node_id, 'generation': generation, 'owner': 'legacy'}:
+            raise ValueError('保护准备基线不匹配')
+
+        def snapshot(value):
+            return dict(record['after'], writer=json.dumps(dict(base_owner, owner=value), sort_keys=True),
+                        control_policy=json.dumps(dict(base_policy, enabled=value == 'manager'), ensure_ascii=False, sort_keys=True))
+
+        before, after = snapshot(expected_owner), snapshot(owner)
+        # 每次最多改变两个文件；中断后只接受这条固定转换已知的中间状态。
+        middle = dict(before, control_policy=after['control_policy']) if owner == 'handoff' else dict(after, control_policy=before['control_policy'])
+        allowed = (before, middle, after); actual = writer_snapshot(paths)
+        if actual not in allowed: raise ValueError('控制权、保护文件或策略有外部变化，拒绝交接')
+        for name in ('writer', 'control_policy'):
+            info = paths[name].stat()
+            if info.st_mode & 0o077 or info.st_nlink != 1: raise ValueError('控制权与策略文件必须私有且不能硬链接')
+        check_pending([state / 'takeover.json', *(path for name, path in paths.items() if name not in ('writer', 'control_policy'))])
+        pending = []
+        for name in ('writer', 'control_policy'):
+            path = paths[name].with_name(paths[name].name + '.next')
+            if not path.exists() and not path.is_symlink(): continue
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1 or path.read_text() not in {value[name] for value in allowed}:
+                raise ValueError('交接暂存文件不属于当前转换，拒绝清理')
+            pending.append(path)
+        base = home / '.local/share/sparkmanager-control/current'
+        files = {name: (base / name).read_text() for name in ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')}
+        if hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest() != component_digest:
+            raise ValueError('控制组件源码摘要不匹配')
+        caps = control_caps(home, node_id, generation, component_digest, run, enabled=policy['enabled'])
+        current_owner = json.loads(actual['writer'])['owner']
+        if caps.get('writer') != {'prepared': True, 'owner': current_owner, 'generation': generation} or active_legacy_writers(paths['entry']):
+            raise ValueError('保护能力未通过或仍有固定写进程')
+        for path in pending: path.unlink()
+        order = ('control_policy', 'writer') if owner == 'handoff' else ('writer', 'control_policy')
+        for name in order: write_durable_private(paths[name], after[name])
+        if writer_snapshot(paths) != after: raise RuntimeError('交接文件写入未确认，请保持协调执行关闭')
+        caps = control_caps(home, node_id, generation, component_digest, run, enabled=owner == 'manager')
+        if caps.get('writer') != {'prepared': True, 'owner': owner, 'generation': generation}: raise RuntimeError('交接能力未确认，请保持协调执行关闭')
+    return {'node_id': node_id, 'prepared': True, 'owner': owner, 'generation': generation, 'enabled': owner == 'manager', 'component_digest': component_digest}
+
+
 def configure_reader(fleet, host_lines, home):
     identifier = lambda value: isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value)
     if not isinstance(fleet, dict) or set(fleet) != {'version', 'local_node', 'peers'} or type(fleet['version']) is not int or fleet['version'] != 1 or not identifier(fleet['local_node']) or not isinstance(fleet['peers'], dict) or len(fleet['peers']) > 31 or fleet['local_node'] in fleet['peers']:
@@ -555,7 +618,8 @@ def main():
     request = json.loads(raw); action = request.pop('action'); home = Path.home()
     fields = {'install': {'bundle'}, 'authorize': {'public_key'}, 'reader_key': set(), 'configure': {'fleet', 'host_lines'}, 'discover': {'node_id', 'kind', 'observers'},
               'install_control': {'bundle'}, 'authorize_control': {'public_key'}, 'control_key': set(), 'configure_control': {'control'}, 'discover_control': {'node_id', 'role', 'generation'}, 'control_preflight': set(),
-              'prepare_writer': {'node_id', 'generation', 'component_digest'}, 'restore_writer': {'node_id', 'generation'}}
+              'prepare_writer': {'node_id', 'generation', 'component_digest'}, 'restore_writer': {'node_id', 'generation'},
+              'transition_writer': {'node_id', 'generation', 'component_digest', 'expected_owner', 'owner'}}
     if action not in fields or set(request) != fields[action]: raise ValueError('不支持的固定引导操作')
     if action == 'install': result = install_node(request['bundle'], home)
     elif action == 'authorize': result = authorize_reader(request['public_key'], home)
@@ -568,6 +632,7 @@ def main():
     elif action == 'control_preflight': result = control_preflight(home)
     elif action == 'prepare_writer': result = prepare_writer(home, request['node_id'], request['generation'], request['component_digest'])
     elif action == 'restore_writer': result = restore_writer(home, request['node_id'], request['generation'])
+    elif action == 'transition_writer': result = transition_writer(home, request['node_id'], request['generation'], request['component_digest'], request['expected_owner'], request['owner'])
     elif action == 'discover_control': result = discover_control(home, request['node_id'], request['role'], request['generation'])
     else: result = discover(home, request['node_id'], request['kind'], request['observers'])
     print(json.dumps(result, ensure_ascii=False))
