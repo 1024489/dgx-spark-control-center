@@ -122,6 +122,13 @@ public struct SubmissionJournal {
     }
     public func saveOperation(_ submission: OperationSubmission) throws { try savePending(.operation(submission)) }
 
+    public func confirmPendingDurable(_ expected: PendingSubmission) throws {
+        try withLock {
+            guard let current = try loadUnlocked(), current == expected else { throw ValidationError("原提交记录已变化，未确认发送") }
+            try syncFile(fileURL); try syncDirectory()
+        }
+    }
+
     private func savePending(_ submission: PendingSubmission) throws {
         try submission.validate()
         let encoded = try JSONEncoder().encode(submission)
