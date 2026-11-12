@@ -79,7 +79,19 @@ public struct WeightCheckPlan: Codable {
     public let planSha256: String
     public var fileCount: Int { nodes.values.reduce(0) { $0 + $1.manifest.files.count } }
 
+    public func validateStructure() throws {
+        guard version == 1, !recipeId.isEmpty, revision > 0, !sourceId.isEmpty, sourceRevision > 0, !serviceId.isEmpty,
+              weightDigest(sourceFingerprint), catalogRevision > 0, !trustedSource, weightDigest(planSha256), (1...32).contains(nodes.count),
+              (mode == "capture" && baselineTaskId == nil) || (mode == "compare" && baselineTaskId?.isEmpty == false) else { throw ValidationError("完整文件计划的身份或范围无效") }
+        for (node, spec) in nodes {
+            guard !node.isEmpty, !spec.binding.isEmpty, weightDigest(spec.transportPin) else { throw ValidationError("文件参与节点或连接身份无效") }
+            try spec.manifest.validate(expected: spec.expected)
+        }
+        guard try weightTotal(nodes.values.map { $0.manifest.totalBytes }) == totalBytes else { throw ValidationError("所有节点文件合计不符") }
+    }
+
     public func validate(recipe: ModelRecipe, catalogRevision current: Int?, baselineTaskID: String?) throws {
+        try validateStructure()
         guard version == 1, recipeId == recipe.id, revision == recipe.revision, sourceId == recipe.sourceId,
               sourceRevision == recipe.sourceRevision, serviceId == recipe.serviceId, sourceFingerprint == recipe.source.fingerprint,
               catalogRevision == current, catalogRevision == recipe.source.registryRevision, !trustedSource, weightDigest(planSha256),
@@ -89,9 +101,7 @@ public struct WeightCheckPlan: Codable {
             guard let source = recipe.source.members[node], spec.binding == source.binding, weightDigest(spec.transportPin),
                   spec.expected["container_id"] == .string(source.containerId), spec.expected["image_id"] == .string(source.imageId),
                   spec.expected["container_config_sha256"] == .string(source.containerConfigSha256) else { throw ValidationError("文件预览参与节点或部署身份不符") }
-            try spec.manifest.validate(expected: spec.expected)
         }
-        guard try weightTotal(nodes.values.map { $0.manifest.totalBytes }) == totalBytes else { throw ValidationError("所有节点文件合计不符") }
     }
 }
 
@@ -143,6 +153,7 @@ public struct WeightCheckResult: Codable {
     public var fileCount: Int { nodes.values.reduce(0) { $0 + $1.count } }
 
     public func validate(plan: WeightCheckPlan) throws {
+        try plan.validateStructure()
         guard version == 1, complete, !trustedSource, completedAt.isFinite, completedAt >= 0,
               planSha256 == plan.planSha256, recipeId == plan.recipeId, revision == plan.revision, sourceId == plan.sourceId,
               sourceRevision == plan.sourceRevision, sourceFingerprint == plan.sourceFingerprint, mode == plan.mode,
