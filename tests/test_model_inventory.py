@@ -1,0 +1,76 @@
+"""模型资产清单不能泄露环境变量、命令凭据，也不能将未知当成已停止。"""
+import hashlib
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from agents import model_inventory as inventory
+
+
+class ModelInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.item = {'Id': 'c'*64, 'Image': 'sha256:'+'a'*64, 'Name': '/model-one', 'RestartCount': 2,
+            'Config': {'Image': 'example/vllm:fixed', 'Env': ['HF_TOKEN=must-not-return'],
+                'Entrypoint': ['vllm'], 'Cmd': ['serve','/models/Qwen','--max-model-len','65536','--gpu-memory-utilization','0.7','--hf-token','must-not-return','--trust-remote-code']},
+            'HostConfig': {'Dns': []}, 'State': {'Running': True},
+            'Mounts': [{'Type':'bind','Source':'/srv/models','Destination':'/models','RW':False},
+                       {'Type':'bind','Source':'/private/business','Destination':'/data','RW':True}]}
+        self.expected = {'id':self.item['Id'], 'image':self.item['Image'], 'config_sha256':self.config_digest(self.item)}
+        (self.root / 'manifest.json').write_text(json.dumps({'containers': {'model-one':self.expected}}))
+        self.policy = {'node_id':'head','kind':'spark','legacy_root':str(self.root),'observers':{}}
+        self.commands=[]
+
+    def config_digest(self,item):
+        return hashlib.sha256(json.dumps([item['Config'],item['HostConfig']],sort_keys=True).encode()).hexdigest()
+
+    def runner(self,command,**kwargs):
+        self.commands.append(command)
+        return subprocess.CompletedProcess(command,0,json.dumps([self.item]),'')
+
+    def test_fixed_registered_inventory_filters_secrets_and_unrelated_mounts(self):
+        result=inventory.collect(self.policy,runner=self.runner); item=result['assets']['model-one']
+        self.assertTrue(result['complete']); self.assertTrue(item['identity_matches']); self.assertEqual(item['state'],'running')
+        self.assertEqual(item['parameters'],{'model':'/models/Qwen','max_model_len':65536,'gpu_memory_utilization':0.7})
+        self.assertEqual(item['source_model_path'],'/srv/models/Qwen')
+        self.assertNotIn('must-not-return',json.dumps(result)); self.assertNotIn('/private/business',json.dumps(result))
+        self.assertEqual(self.commands,[['docker','inspect','model-one']])
+        self.assertNotIn('managed',item)
+
+    def test_missing_or_failed_inspect_is_unknown_and_partial(self):
+        def failed(command,**kwargs): return subprocess.CompletedProcess(command,1,'','private-error-detail')
+        value=inventory.collect(self.policy,runner=failed)
+        self.assertFalse(value['complete']); self.assertEqual(value['assets']['model-one']['state'],'unknown')
+        self.assertNotIn('private-error-detail',str(value))
+
+    def test_identity_drift_preserves_observation_but_does_not_claim_matching_deployment(self):
+        self.item['Config']['Cmd'] += ['--dtype','float16']
+        value=inventory.collect(self.policy,runner=self.runner)['assets']['model-one']
+        self.assertFalse(value['identity_matches']); self.assertEqual(value['parameters']['dtype'],'float16')
+        self.item['HostConfig']['Dns']=None
+        self.item['Config']['Cmd']=self.item['Config']['Cmd'][:-2]
+        self.assertTrue(inventory.collect(self.policy,runner=self.runner)['assets']['model-one']['identity_matches'])
+
+    def test_shell_wrapped_command_keeps_only_bounded_vllm_parameters(self):
+        self.item['Config']['Entrypoint']=['/bin/bash','-lc']
+        self.item['Config']['Cmd']=['exec vllm serve org/Model --max-model-len=32768 --tensor-parallel-size 2 --revision abcdef0123 --api-key must-not-return']
+        value=inventory.collect(self.policy,runner=self.runner)['assets']['model-one']
+        self.assertEqual(value['parameters'],{'model':'org/Model','max_model_len':32768,'tensor_parallel_size':2,'revision':'abcdef0123'})
+        self.assertIsNone(value['source_model_path']); self.assertNotIn('must-not-return',str(value))
+
+    def test_observed_only_container_is_listed_without_implicitly_granting_management(self):
+        self.policy['observers']={'protected.embedding':{'container':'vector-one','identity':self.expected,'probe':{'port':8005,'path':'/metrics'}}}
+        value=inventory.collect(self.policy,runner=self.runner)
+        self.assertEqual(value['assets']['vector-one']['registration'],'observer')
+        self.assertEqual(value['assets']['model-one']['registration'],'legacy_manifest')
+
+    def test_unsafe_binding_and_nonfinite_or_out_of_range_arguments_are_not_exported(self):
+        (self.root/'manifest.json').write_text(json.dumps({'containers':{'--all':self.expected}}))
+        with self.assertRaises(ValueError): inventory.collect(self.policy,runner=self.runner)
+        self.assertEqual(self.commands,[])
+        self.item['Config']['Cmd']=['serve','/models/../private','--gpu-memory-utilization','nan','--max-model-len','-1','--dtype','must-not-return']
+        (self.root/'manifest.json').write_text(json.dumps({'containers':{'model-one':self.expected}}))
+        value=inventory.collect(self.policy,runner=self.runner)['assets']['model-one']
+        self.assertIsNone(value['source_model_path']); self.assertEqual(value['parameters'],{})
