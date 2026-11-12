@@ -1,13 +1,15 @@
 """GPU任务暂停、排空、原对象验证/清理与原入口恢复的持久闭环。"""
 import copy
+import sqlite3
 import time
 import uuid
 import unittest
 
 from controller.errors import UnconfirmedNodeAction
 from controller.file_checks import sha
-from controller.model_validation_tasks import ModelValidationStore,ModelValidations
+from controller.model_validation_tasks import ModelValidationStore,ModelValidations,validate_model_result
 import test_model_validation_tasks as fixture
+import test_model_control as node_fixture
 from test_model_sandbox import program_result
 
 
@@ -148,6 +150,26 @@ class ModelWorkflowTests(unittest.TestCase):
         self.transport.exchange=rejected;self.models.recover(task['id'])
         self.assertEqual(self.store.get(task['id'])['status'],'needs_attention');self.assertTrue(self.blocked)
         self.assertGreater(self.locks(),0);self.assertNotIn('model-node:probe',self.store.checkpoints(task['id']))
+
+    def test_interrupted_original_cleanup_can_finish_without_new_gpu_load(self):
+        self.unknown=True;task=self.submit();self.models.run(task['id']);original=self.node_result
+        def interrupted(params,**kwargs):
+            value=original(params,**kwargs)
+            if kwargs.get('recovered'):value['reason']='interrupted'
+            return value
+        self.node_result=interrupted;self.models.recover(task['id'])
+        self.assertEqual(self.store.get(task['id'])['status'],'failed');self.assertEqual(self.locks(),0);self.assertFalse(self.blocked)
+        self.assertEqual(sum(request['method']=='model.probe' for request in self.operations),1)
+
+    def test_original_node_driver_without_candidate_recovers_known_interruption(self):
+        case=node_fixture.ModelControlTests();case.setUp();self.addCleanup(case.doCleanups);case.enable()
+        case.docker.delayed_create=True;self.assertFalse(case.call()['ok']);case.docker.create_record()
+        database=case.state/'runtime/runtime.sqlite'
+        with sqlite3.connect(database) as db:db.execute('UPDATE runtime_probes SET candidate=NULL,result=NULL')
+        response=case.call('model.recover');self.assertTrue(response['ok'],response)
+        self.assertEqual(response['result']['reason'],'interrupted')
+        validate_model_result(response['result'],case.params())
+        self.assertEqual(case.docker.count('/create?'),1);self.assertEqual(case.docker.count('/start'),0)
 
     def test_new_gpu_intent_requires_fresh_admission_and_known_paused_entry(self):
         task=self.submit();plan=self.plan();self.store.claim(task['id'],['entry:managed','node:n1','source:'+plan['source_id']])
