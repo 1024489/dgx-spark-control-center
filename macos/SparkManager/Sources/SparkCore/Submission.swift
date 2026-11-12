@@ -103,6 +103,12 @@ public struct SubmissionJournal {
     }
 
     public func loadPending() throws -> PendingSubmission? { try withLock { try loadUnlocked() } }
+    public func loadPending(expected: PendingSubmission) throws -> PendingSubmission {
+        try withLock {
+            guard let actual = try loadUnlocked(), actual == expected else { throw ValidationError("原持久提交记录缺失或不匹配，不能用其他回执替代") }
+            return actual
+        }
+    }
     public func load() throws -> ModeSubmission? {
         try withLock {
             guard let pending = try loadUnlocked() else { return nil }
