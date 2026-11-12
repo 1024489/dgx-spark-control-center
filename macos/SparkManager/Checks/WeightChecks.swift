@@ -54,4 +54,10 @@ func checkWeightContracts(recipe: ModelRecipe) throws {
     let taskDocument: [String: Any] = ["id": "weight-task", "actor": "uid:501", "idem_key": operation.key, "action": "verify_model_files", "status": "running", "created_at": 100, "payload": try JSONSerialization.jsonObject(with: JSONEncoder().encode(operation.payload))]
     let task: ManagedTask = try decode(taskDocument, as: ManagedTask.self)
     expect(task.displayName == "校验模型文件" && task.canRequestCancel, "运行中的文件校验可在任务中心请求边界取消")
+    let checkpoints: WeightTaskResult = try decode(["weight-plan": document, "weight-result": resultDocument], as: WeightTaskResult.self)
+    let verified = try checkpoints.validatedResult(for: task)
+    expect(verified?.fileCount == 1, "原任务的连字符回执字段按真实协议读取")
+    var otherTaskDocument = taskDocument; otherTaskDocument["payload"] = ["recipe_id": "other", "revision": 2, "plan_sha256": fingerprint]
+    let otherTask: ManagedTask = try decode(otherTaskDocument, as: ManagedTask.self)
+    rejects("其他任务的结果不能显示为原文件校验成功") { _ = try checkpoints.validatedResult(for: otherTask) }
 }
