@@ -36,7 +36,8 @@ class TaskTests(unittest.TestCase):
         a = self.submit(); b = self.submit('request-2')
         self.store.claim(a['id'], ['node:n1', 'route:production'])
         with self.assertRaisesRegex(ValueError, '冲突'): self.store.claim(b['id'], ['route:production'])
-        self.store.transition(a['id'], 'cancelled', '检查期间取消')
+        self.store.request_cancel(a['id'])
+        self.store.finish_cancel(a['id'])
         self.store.claim(b['id'], ['route:production'])
         self.assertEqual(self.store.get(b['id'])['status'], 'checking')
 
@@ -76,3 +77,18 @@ class TaskTests(unittest.TestCase):
             ids = list(pool.map(submit, range(8)))
         self.assertEqual(len(set(ids)), 1)
         self.assertEqual(len(self.store.events(ids[0])), 1)
+
+    def test_direct_active_cancel_cannot_bypass_safe_point(self):
+        task = self.submit(); self.store.claim(task['id'], ['node:n1'])
+        with self.assertRaises(ValueError):
+            self.store.transition(task['id'], 'cancelled', '绕过执行器取消')
+
+    def test_cancel_request_retains_locks_until_worker_confirms_cleanup(self):
+        task = self.submit(); self.store.claim(task['id'], ['node:n1'])
+        self.store.transition(task['id'], 'waiting_drain', '排空')
+        self.store.request_cancel(task['id'])
+        self.assertFalse(self.store.begin_running(task['id']))
+        other = self.submit('another')
+        with self.assertRaises(ValueError): self.store.claim(other['id'], ['node:n1'])
+        self.store.finish_cancel(task['id'])
+        self.store.claim(other['id'], ['node:n1'])
