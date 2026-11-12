@@ -26,6 +26,7 @@ struct ContentView: View {
                 Label("服务目录", systemImage: "square.stack.3d.up").tag("服务目录")
                 Label("运行模式", systemImage: "rectangle.3.group").tag("运行模式")
                 Label("任务中心", systemImage: "checklist").tag("任务中心")
+                Label("API用量", systemImage: "chart.bar.xaxis").tag("API用量")
                 Label("连接设置", systemImage: "network").tag("连接设置")
                 Section("开发进度") { Label("完整管控模块开发中", systemImage: "hammer").foregroundStyle(.secondary) }
             }
@@ -47,6 +48,7 @@ struct ContentView: View {
                     else if page == "任务中心" { TaskListView().environmentObject(store).id(store.controlGeneration) }
                     else if page == "服务目录" { ServiceCatalogView().environmentObject(store) }
                     else if page == "模型资产" { ModelInventoryView().environmentObject(store).id(store.controlGeneration) }
+                    else if page == "API用量" { APIUsageView().environmentObject(store).id(store.controlGeneration) }
                     else { overview }
                 }.padding(28)
             }
