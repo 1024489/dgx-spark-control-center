@@ -1,10 +1,12 @@
 """模型资产清单不能泄露环境变量、命令凭据，也不能将未知当成已停止。"""
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 import copy
+from unittest.mock import patch
 from pathlib import Path
 from agents import model_inventory as inventory
 
@@ -13,11 +15,13 @@ class ModelInventoryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.model_root=self.root/'models'; self.model_path=self.model_root/'Qwen'; self.model_path.mkdir(parents=True)
+        self.model_path.joinpath('config.json').write_text('{"model_type":"example","torch_dtype":"bfloat16"}')
         self.item = {'Id': 'c'*64, 'Image': 'sha256:'+'a'*64, 'Name': '/model-one', 'RestartCount': 2,
             'Config': {'Image': 'example/vllm:fixed', 'Env': ['HF_TOKEN=must-not-return'],
                 'Entrypoint': ['vllm'], 'Cmd': ['serve','/models/Qwen','--max-model-len','65536','--gpu-memory-utilization','0.7','--hf-token','must-not-return','--trust-remote-code']},
             'HostConfig': {'Dns': []}, 'State': {'Running': True},
-            'Mounts': [{'Type':'bind','Source':'/srv/models','Destination':'/models','RW':False},
+            'Mounts': [{'Type':'bind','Source':str(self.model_root),'Destination':'/models','RW':False},
                        {'Type':'bind','Source':'/private/business','Destination':'/data','RW':True}]}
         self.expected = {'id':self.item['Id'], 'image':self.item['Image'], 'config_sha256':self.config_digest(self.item)}
         (self.root / 'manifest.json').write_text(json.dumps({'containers': {'model-one':self.expected}}))
@@ -35,7 +39,7 @@ class ModelInventoryTests(unittest.TestCase):
         result=inventory.collect(self.policy,runner=self.runner); item=result['assets']['model-one']
         self.assertTrue(result['complete']); self.assertTrue(item['identity_matches']); self.assertEqual(item['state'],'running')
         self.assertEqual(item['parameters'],{'model':'/models/Qwen','max_model_len':65536,'gpu_memory_utilization':0.7})
-        self.assertEqual(item['source_model_path'],'/srv/models/Qwen')
+        self.assertEqual(item['source_model_path'],str(self.model_path))
         self.assertNotIn('must-not-return',json.dumps(result)); self.assertNotIn('/private/business',json.dumps(result))
         self.assertEqual(self.commands,[['docker','inspect','model-one']])
         self.assertNotIn('managed',item)
@@ -108,3 +112,24 @@ class ModelInventoryTests(unittest.TestCase):
         (self.root/'manifest.json').write_text('[]')
         with self.assertRaises(ValueError): inventory.collect(self.policy,runner=self.runner)
         self.assertEqual(self.commands,[])
+
+    def test_inventory_includes_filtered_host_config_and_keeps_container_when_file_is_unavailable(self):
+        value=inventory.collect(self.policy,runner=self.runner)
+        self.assertEqual(value['assets']['model-one']['model_files']['status'],'read'); self.assertTrue(value['complete'])
+        self.model_path.joinpath('config.json').unlink()
+        value=inventory.collect(self.policy,runner=self.runner); item=value['assets']['model-one']
+        self.assertFalse(value['complete']); self.assertEqual(item['state'],'running'); self.assertTrue(item['identity_matches'])
+        self.assertEqual(item['model_files']['reason'],'config_not_found')
+
+    def test_file_scan_does_not_open_unverified_deployment_or_start_after_node_deadline(self):
+        self.item['Config']['Cmd'] += ['--dtype','float16']
+        with patch.object(os,'open',side_effect=AssertionError('不应读取模型文件')):
+            value=inventory.collect(self.policy,runner=self.runner)
+        self.assertEqual(value['assets']['model-one']['model_files']['reason'],'deployment_identity_unverified')
+        self.item['Config']['Cmd']=self.item['Config']['Cmd'][:-2]; now=[0]
+        def delayed(command,**kwargs):
+            now[0]=8; return self.runner(command,**kwargs)
+        with patch.object(os,'open',side_effect=AssertionError('超时后不应读取模型文件')):
+            value=inventory.collect(self.policy,runner=delayed,clock=lambda:now[0])
+        self.assertEqual(value['assets']['model-one']['model_files']['reason'],'deadline_exceeded')
+        self.assertFalse(value['complete'])
