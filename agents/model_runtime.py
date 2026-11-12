@@ -7,14 +7,18 @@ import http.client
 import io
 import json
 import math
+import os
 import platform
 import re
+import selectors
+import signal
 import socket
 import subprocess
 import tarfile
 import time
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
+from contextlib import contextmanager
 
 FILE_LIMIT = 256 * 1024
 ARCHIVE_LIMIT = FILE_LIMIT + 20 * 1024
@@ -24,6 +28,8 @@ ROOTS = tuple(prefix + '/lib/python' + version + '/' + packages
                                        ('/usr/local', 'site-packages'), ('/venv', 'site-packages')))
 SUFFIXES = ('vllm/_version.py', 'vllm/version.py', 'torch/version.py', 'transformers/__init__.py', 'ray/_version.py')
 VERSION = r'[0-9][A-Za-z0-9.!+_-]{0,95}'
+JSON_LIMIT = 4 * 1024 * 1024
+QUERY_LIMIT = 65536
 
 
 class DockerConnection(http.client.HTTPConnection):
@@ -42,6 +48,65 @@ def remaining(deadline, clock):
     return seconds
 
 
+@contextmanager
+def docker_response(method, target, deadline, clock, connection_factory):
+    connection = connection_factory(timeout=remaining(deadline, clock)); response = None
+    try:
+        connection.request(method, target)
+        transport = connection.sock
+        response = connection.getresponse()
+        yield response, transport
+    finally:
+        if response is not None: response.close()
+        connection.close()
+
+
+def bounded_body(response, transport, limit, deadline, clock):
+    raw = bytearray()
+    while True:
+        transport.settimeout(remaining(deadline, clock))
+        data = response.read1(min(32768, limit+1-len(raw)))
+        if not data: return bytes(raw)
+        raw.extend(data)
+        if len(raw) > limit: raise ValueError('运行时元数据超过读取上限')
+
+
+def read_docker_json(kind, identity, *, deadline, clock=time.monotonic, connection_factory=DockerConnection):
+    pattern = r'sha256:[0-9a-f]{64}' if kind == 'image' else r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}'
+    if kind not in ('image', 'container') or not isinstance(identity, str) or not re.fullmatch(pattern, identity):
+        raise ValueError('只允许固定本机容器或镜像元数据')
+    target = ('/images/' if kind == 'image' else '/containers/') + identity + '/json'
+    with docker_response('GET', target, deadline, clock, connection_factory) as (response, transport):
+        if response.status != 200: raise ValueError('固定本机Docker元数据请求未通过')
+        value = json.loads(bounded_body(response, transport, JSON_LIMIT, deadline, clock))
+        if not isinstance(value, dict): raise ValueError('固定本机Docker元数据格式无效')
+        return value
+
+
+def run_query(args, *, capture_output, text, timeout):
+    if capture_output is not True or text is not True: raise ValueError('固定查询只支持有界文本输出')
+    deadline = time.monotonic()+timeout; output = bytearray()
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          start_new_session=True) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    if not selector.select(remaining(deadline, time.monotonic)): raise ValueError('运行时查询超时')
+                    part = os.read(process.stdout.fileno(), min(32768, QUERY_LIMIT+1-len(output)))
+                    if not part: break
+                    output.extend(part)
+                    if len(output) > QUERY_LIMIT: raise ValueError('运行时查询输出超限')
+            process.wait(timeout=remaining(deadline, time.monotonic))
+            return subprocess.CompletedProcess(args, process.returncode, output.decode('utf-8'), '')
+        except BaseException:
+            # 只清理本次创建的进程组，避免超时后仍有查询占用资源。
+            try: os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            process.wait()
+            raise
+
+
 def archive_stat(response, name):
     header = response.getheader('X-Docker-Container-Path-Stat')
     if not isinstance(header, str) or len(header) > 8192: raise ValueError('固定文件身份头缺失或超限')
@@ -57,25 +122,16 @@ def read_archive(container, path, *, deadline, clock=time.monotonic, connection_
     if not isinstance(container, str) or not re.fullmatch(r'[0-9a-f]{64}', container) or path not in {root+'/'+suffix for root in ROOTS for suffix in SUFFIXES}:
         raise ValueError('只允许登记容器ID及固定运行时文件')
     target = '/containers/' + container + '/archive?path=' + quote(path, safe='')
-    before = None; raw = bytearray()
+    before = None; raw = b''
     for method in ('GET', 'HEAD'):
-        connection = connection_factory(timeout=remaining(deadline, clock))
-        try:
-            connection.request(method, target); response = connection.getresponse()
+        with docker_response(method, target, deadline, clock, connection_factory) as (response, transport):
             if response.status == 404 and method == 'GET': return None
             if response.status != 200: raise ValueError('固定运行时文件请求未通过，不跟随其他入口')
             info = archive_stat(response, PurePosixPath(path).name)
             if method == 'GET':
                 before = info
-                while True:
-                    connection.sock.settimeout(remaining(deadline, clock))
-                    data = response.read1(min(32768, ARCHIVE_LIMIT+1-len(raw)))
-                    if not data: break
-                    raw.extend(data)
-                    if len(raw) > ARCHIVE_LIMIT: raise ValueError('运行时归档超过读取上限')
+                raw = bounded_body(response, transport, ARCHIVE_LIMIT, deadline, clock)
             elif info != before: raise ValueError('运行时文件读取期间身份变化')
-        finally:
-            connection.close()
     try:
         with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
             members = archive.getmembers()
@@ -155,7 +211,7 @@ def read_boot_id():
     return value
 
 
-def collect(asset, runner=subprocess.run, archive_reader=read_archive, clock=time.monotonic):
+def collect(asset, runner=run_query, archive_reader=read_archive, clock=time.monotonic, docker_reader=read_docker_json):
     if asset.get('exists') is not True or asset.get('identity_matches') is not True or asset.get('state') not in ('running', 'stopped'):
         raise ValueError('运行时来源部署身份尚未核对')
     container, image = asset.get('container_id'), asset.get('image_id')
@@ -163,11 +219,8 @@ def collect(asset, runner=subprocess.run, archive_reader=read_archive, clock=tim
     if not isinstance(container, str) or not re.fullmatch(r'[0-9a-f]{64}', container) or not isinstance(image, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', image) or not isinstance(asset.get('container_config_sha256'), str) or not re.fullmatch(r'[0-9a-f]{64}', asset['container_config_sha256']) or not isinstance(model_files.get('config_sha256'), str) or not re.fullmatch(r'[0-9a-f]{64}', model_files['config_sha256']) or not isinstance(identity, dict) or set(identity) != {'device', 'inode', 'size', 'mtime_ns'} or any(type(value) is not int or value < 0 for value in identity.values()) or not 0 < identity['size'] <= 1024*1024:
         raise ValueError('运行时容器或镜像身份无效')
     deadline = clock() + 8; boot = read_boot_id()
-    response = runner(['docker', 'image', 'inspect', image], capture_output=True, text=True, timeout=remaining(deadline, clock))
-    if response.returncode or len(response.stdout.encode()) > 4*1024*1024: raise ValueError('运行时镜像元数据未读取')
-    images = json.loads(response.stdout)
-    if not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict) or images[0].get('Id') != image: raise ValueError('运行时镜像身份不符')
-    record = images[0]
+    record = docker_reader('image', image, deadline=deadline, clock=clock)
+    if not isinstance(record, dict) or record.get('Id') != image: raise ValueError('运行时镜像身份不符')
     repo_digests = record.get('RepoDigests') or []
     if not isinstance(repo_digests, list) or len(repo_digests) > 512: raise ValueError('镜像分发摘要列表无效')
     image_info = {'id': image, 'architecture': record.get('Architecture') if record.get('Architecture') in ('arm64', 'amd64', 'aarch64', 'x86_64') else None,
