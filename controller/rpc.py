@@ -76,7 +76,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.15.0')
+        self.server_version = metadata.get('version', '0.16.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -230,7 +230,12 @@ class RPCService:
             return self.runtime_store.runtime(text(p['task_id'],'隔离任务 ID',128))
         if method == 'recipes.runtime.recover':
             fields(p, ('task_id','key','control_generation'))
-            return self.runtime_store.request_recovery(text(p['task_id'],'隔离任务 ID',128),principal.identity,text(p['key'],'恢复请求编号'),text(p['control_generation'],'控制权版本',128))
+            args=(text(p['task_id'],'隔离任务 ID',128),principal.identity,text(p['key'],'恢复请求编号'),text(p['control_generation'],'控制权版本',128))
+            prior=self.runtime_store.find_recovery(*args)
+            if prior['recovery'] is not None: return prior['recovery']
+            if prior['withdrawn']: raise ValueError('原恢复请求已撤销')
+            if not self.verify_recipe_runtime: raise NotImplementedError()
+            return self.runtime_store.request_recovery(*args)
         if method in ('recipes.runtime.recovery.find','recipes.runtime.recovery.withdraw'):
             fields(p, ('task_id','key','control_generation'))
             operation=self.runtime_store.find_recovery if method.endswith('.find') else self.runtime_store.withdraw_recovery

@@ -183,7 +183,7 @@ class RuntimeStore(AssessmentStore):
         return dict(result,task_id=task_id,expired=time.time()>result['expires_at'])
 
     def request_recovery(self,task_id,actor,key,generation):
-        payload=self.recovery_payload(task_id,actor,key,generation)
+        self.recovery_payload(task_id,actor,key,generation)
         with self.connect(write=True) as db:
             prior=db.execute('SELECT * FROM runtime_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone()
             if prior is not None:
