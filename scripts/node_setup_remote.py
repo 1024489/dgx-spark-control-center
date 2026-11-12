@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -77,6 +78,13 @@ def install_control(bundle, home, run=subprocess.run):
             current = json.loads(policy.read_text())
             if current.get('enabled') is not False or any(current.get(field) != bundle['policy'].get(field) for field in ('generation', 'node_id', 'role')):
                 raise ValueError('现有控制仍启用或控制身份不同，拒绝替换')
+        writer = state / 'writer.json'; takeover = state / 'takeover.json'
+        if writer.exists() or writer.is_symlink(): raise ValueError('仍有控制权保护，请先按记录撤销，再更换组件')
+        check_pending((takeover,))
+        if takeover.exists() or takeover.is_symlink():
+            info = takeover.lstat()
+            if takeover.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077 or json.loads(takeover.read_text()).get('phase') != 'restored':
+                raise ValueError('仍有未恢复的控制权准备记录，拒绝更换组件')
         database = state / 'actions.sqlite'
         if database.exists() or database.is_symlink():
             if database.is_symlink(): raise ValueError('节点动作数据库不能为符号链接')
@@ -336,7 +344,9 @@ def write_writer_snapshot(paths, snapshot, modes, reverse=False):
 
 
 def load_takeover(state, policy, paths):
-    path = state / 'takeover.json'; info = path.stat()
+    path = state / 'takeover.json'
+    if not path.exists() and not path.is_symlink(): path = state / 'takeover.json.next'
+    info = path.lstat()
     if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('保护恢复记录必须私有')
     record = json.loads(path.read_text())
     if record.get('version') != 1 or any(record.get(key) != policy[key] for key in ('node_id', 'generation', 'role')) or record.get('phase') not in ('preparing', 'prepared', 'restored', 'needs_attention'):
@@ -349,11 +359,30 @@ def load_takeover(state, policy, paths):
     return record
 
 
+def clear_known_writer_pending(state, paths, record):
+    pending = []
+    for name, path in dict(paths, transaction=state / 'takeover.json').items():
+        temporary = path.with_name(path.name + '.next')
+        if not temporary.exists() and not temporary.is_symlink(): continue
+        info = temporary.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise ValueError('待恢复暂存文件身份无效')
+        content = temporary.read_text()
+        if name == 'transaction':
+            candidate = json.loads(content)
+            valid = isinstance(candidate, dict) and candidate.get('phase') in ('preparing', 'prepared', 'restored', 'needs_attention') and dict(candidate, phase=record['phase']) == record
+        else:
+            valid = content in (record['before'][name], record['after'][name])
+        if not valid: raise ValueError('暂存内容不属于本次保护准备，拒绝清理')
+        pending.append(temporary)
+    for path in pending: path.unlink()
+
+
 def restore_writer_record(state, paths, record):
     actual = writer_snapshot(paths)
     if any(actual[name] not in (record['before'][name], record['after'][name]) for name in paths):
         raise ValueError('保护文件或控制权有外部变化，拒绝覆盖恢复')
-    check_pending(paths.values())
+    clear_known_writer_pending(state, paths, record)
     write_writer_snapshot(paths, record['before'], record['modes'], reverse=True)
     if writer_snapshot(paths) != record['before']: raise RuntimeError('保护文件恢复未确认')
     record['phase'] = 'restored'; write_private(state / 'takeover.json', json.dumps(record, ensure_ascii=False, sort_keys=True))
