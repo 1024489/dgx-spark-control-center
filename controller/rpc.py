@@ -8,9 +8,10 @@ from pathlib import Path
 from agents.readonly_probe import sample
 from core.modes import ModeStore, plan_mode
 from core.registry import RegistryStore, build_catalog
-from core.model_sources import resolve_model_source
+from core.model_sources import digest, resolve_model_source
 from .store import TaskStore
 from .fleet import FleetReader
+from .recipes import RecipeStore
 
 
 @dataclass(frozen=True)
@@ -42,9 +43,10 @@ def inspect_local():
 
 
 class RPCService:
-    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'modes.list', 'modes.get', 'modes.preflight',
+    READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'recipes.list', 'recipes.get', 'recipes.diff', 'modes.list', 'modes.get', 'modes.preflight',
              'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel'}
+    RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
         if mode_adapter_factory is not None and not callable(mode_adapter_factory):
@@ -53,6 +55,7 @@ class RPCService:
         self.tasks = TaskStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
+        self.recipes = RecipeStore(root / 'control.sqlite')
         self.fleet = FleetReader(root)
         self.snapshot = snapshot or self.registered_snapshot
         self.inspector = inspector or inspect_local
@@ -69,6 +72,32 @@ class RPCService:
     def registered_snapshot(self):
         registry = self.registry.get()
         return build_catalog(registry, self.fleet.collect(registry['nodes'])) if registry else {'nodes': {}, 'services': {}}
+
+    def model_source(self, service_id, revision):
+        service_id = text(service_id, '服务 ID', 128); revision = positive(revision, '登记目录修订')
+        registry = self.registry.get()
+        if registry is None or registry['revision'] != revision: raise ValueError('登记目录已变化，请刷新后重新确认模型来源')
+        service = registry['services'].get(service_id)
+        if not service or service['driver'] != 'legacy_engine': raise ValueError('来源服务未登记为支持的模型引擎')
+        nodes = self.fleet.inventory(service['members'])
+        if self.registry.get()['revision'] != revision: raise ValueError('采集期间登记目录已变化，请重新确认模型来源')
+        return resolve_model_source(registry, nodes, service_id)
+
+    @staticmethod
+    def recipe_payload(action, payload):
+        if action == 'recipe_save':
+            fields(payload, ('service_id', 'catalog_revision', 'source_fingerprint', 'document'), ('recipe_id', 'expected_revision'))
+            text(payload['service_id'], '服务 ID', 128); positive(payload['catalog_revision'], '登记目录修订')
+            if not digest(payload['source_fingerprint']): raise ValueError('来源预览指纹无效')
+            fields(payload['document'], ('name', 'description', 'overrides'))
+            if ('recipe_id' in payload) != ('expected_revision' in payload): raise ValueError('编辑配方需要明确ID及修订')
+            if 'recipe_id' in payload: text(payload['recipe_id'], '配方 ID', 128); positive(payload['expected_revision'], '修订')
+        elif action == 'recipe_clone':
+            fields(payload, ('recipe_id', 'revision', 'name'))
+            text(payload['recipe_id'], '配方 ID', 128); positive(payload['revision'], '修订'); text(payload['name'], '名称', 80)
+        elif action == 'recipe_archive':
+            fields(payload, ('recipe_id', 'expected_revision'))
+            text(payload['recipe_id'], '配方 ID', 128); positive(payload['expected_revision'], '修订')
 
     @property
     def execute_modes(self):
@@ -95,6 +124,8 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '观察身份或只读服务禁止写操作')
             if method.startswith(('modes.', 'registry.')) and method in self.WRITES and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '模式或登记配置变更需要管理员权限')
+            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in tuple(self.RECIPE_ACTIONS) and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '配方配置变更需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
             return {'version': 1, 'id': request_id, 'ok': True, 'result': result}
         except NotImplementedError:
@@ -118,6 +149,7 @@ class RPCService:
                     'control_generation': self.control_generation if self.execute_modes else None, 'control_message': self.control_message,
                     'inspect': principal.role != 'viewer' and not self.read_only,
                     'registered_catalog': True, 'model_inventory': True, 'model_source_preview': True,
+                    'author_recipes': principal.role == 'admin' and not self.read_only, 'deploy_models': False,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
             fields(p)
@@ -130,14 +162,16 @@ class RPCService:
             return {'registry_revision': registry['revision'] if registry else None, 'nodes': self.fleet.inventory(registry['nodes']) if registry else {}}
         if method == 'models.source':
             fields(p, ('service_id', 'catalog_revision'))
-            service_id = text(p['service_id'], '服务 ID', 128); revision = positive(p['catalog_revision'], '登记目录修订')
-            registry = self.registry.get()
-            if registry is None or registry['revision'] != revision: raise ValueError('登记目录已变化，请刷新后重新确认模型来源')
-            service = registry['services'].get(service_id)
-            if not service or service['driver'] != 'legacy_engine': raise ValueError('来源服务未登记为支持的模型引擎')
-            nodes = self.fleet.inventory(service['members'])
-            if self.registry.get()['revision'] != revision: raise ValueError('采集期间登记目录已变化，请重新确认模型来源')
-            return resolve_model_source(registry, nodes, service_id)
+            return self.model_source(p['service_id'], p['catalog_revision'])
+        if method == 'recipes.list':
+            fields(p)
+            return self.recipes.list_recipes()
+        if method == 'recipes.get':
+            fields(p, ('recipe_id', 'revision'))
+            return self.recipes.get_recipe(text(p['recipe_id'], '配方 ID', 128), positive(p['revision'], '修订'))
+        if method == 'recipes.diff':
+            fields(p, ('recipe_id', 'before_revision', 'after_revision'))
+            return self.recipes.diff_recipe(text(p['recipe_id'], '配方 ID', 128), positive(p['before_revision'], '修订'), positive(p['after_revision'], '修订'))
         if method == 'registry.save':
             fields(p, ('document', 'expected_revision'))
             return self.registry.save(p['document'], p['expected_revision'])
@@ -176,6 +210,8 @@ class RPCService:
             action = p['action']
             if action == 'inspect':
                 fields(p['payload'])
+            elif action in self.RECIPE_ACTIONS:
+                self.recipe_payload(action, p['payload'])
             elif action == 'apply_mode':
                 fields(p['payload'], ('mode_id', 'revision'), ('control_generation',))
                 text(p['payload']['mode_id'], '模式 ID'); positive(p['payload']['revision'], '修订')
@@ -187,6 +223,12 @@ class RPCService:
             if prior is not None:
                 if prior['action'] != action or prior['payload'] != p['payload']: raise ValueError('幂等键已被不同请求使用')
                 return prior
+            if action in self.RECIPE_ACTIONS:
+                args = (principal.identity, key, p['payload'])
+                if action == 'recipe_save':
+                    source = self.model_source(p['payload']['service_id'], p['payload']['catalog_revision'])
+                    return self.recipes.save_recipe(*args, source)
+                return getattr(self.recipes, self.RECIPE_ACTIONS[action])(*args)
             if action == 'apply_mode':
                 if not self.execute_modes: raise NotImplementedError()
                 if self.control_generation is not None:
@@ -196,6 +238,9 @@ class RPCService:
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
             fields(p, ('key', 'action', 'payload'))
+            if p['action'] in self.RECIPE_ACTIONS:
+                self.recipe_payload(p['action'], p['payload'])
+                return self.tasks.withdraw(principal.identity, text(p['key'], '幂等键'), p['action'], p['payload'])
             if p['action'] != 'apply_mode': raise ValueError('仅支持撤销未受理的模式提交')
             fields(p['payload'], ('mode_id', 'revision'), ('control_generation',))
             text(p['payload']['mode_id'], '模式 ID'); positive(p['payload']['revision'], '修订')
