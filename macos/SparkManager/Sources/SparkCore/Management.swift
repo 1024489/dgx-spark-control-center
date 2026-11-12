@@ -40,6 +40,7 @@ public struct ControllerCapabilities: Decodable {
     public let modelRecipes: Bool?
     public let authorRecipes: Bool?
     public let deployModels: Bool?
+    public let verifyModelFiles: Bool?
 }
 
 public struct ModeRevision: Decodable, Identifiable {
@@ -108,8 +109,12 @@ public struct ManagedTask: Decodable, Identifiable {
         case "recipe_save": return "保存模型配方"
         case "recipe_clone": return "复制模型配方"
         case "recipe_archive": return "归档模型配方"
+        case "verify_model_files": return "校验模型文件"
         default: return "管理操作"
         }
+    }
+    public var canRequestCancel: Bool {
+        ["queued", "checking", "waiting_drain"].contains(status) || (action == "verify_model_files" && ["running", "verifying", "needs_attention"].contains(status))
     }
 }
 

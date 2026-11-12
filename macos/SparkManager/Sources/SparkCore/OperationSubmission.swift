@@ -5,6 +5,7 @@ public enum ManagedOperation: String, Codable {
     case recipeSave = "recipe_save"
     case recipeClone = "recipe_clone"
     case recipeArchive = "recipe_archive"
+    case verifyModelFiles = "verify_model_files"
 
     public var displayName: String {
         switch self {
@@ -12,6 +13,7 @@ public enum ManagedOperation: String, Codable {
         case .recipeSave: return "保存模型配方"
         case .recipeClone: return "复制模型配方"
         case .recipeArchive: return "归档模型配方"
+        case .verifyModelFiles: return "校验模型文件"
         }
     }
 }
@@ -29,20 +31,31 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public let identity: String
     public let controller: NodeConnection
     public let createdAt: Date
+    public let catalogRevision: Int?
 
     public init(action: ManagedOperation, payload: [String: RPCValue], identity: String, controller: NodeConnection, now: Date = Date()) throws {
-        guard action != .applyMode else { throw ValidationError("运行模式提交须从已核对的预览创建") }
+        guard action != .applyMode && action != .verifyModelFiles else { throw ValidationError("运行模式或文件校验须从已核对的预览创建") }
         self.key = UUID().uuidString; self.action = action
         // 固定与落盘、网络传输及服务端回执一致的数值表示。
         self.payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(payload))
-        self.identity = identity; self.controller = controller; self.createdAt = now
+        self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = nil
         try validate()
     }
 
     public init(mode: ModeSubmission, identity: String) throws {
         try mode.validate()
         self.key = mode.key; self.action = .applyMode; self.payload = mode.payload; self.identity = identity
-        self.controller = mode.controller; self.createdAt = mode.createdAt
+        self.controller = mode.controller; self.createdAt = mode.createdAt; self.catalogRevision = nil
+        try validate()
+    }
+
+    public init(weights: WeightCheckPlan, recipe: ModelRecipe, catalogRevision: Int?, baselineTaskID: String?, identity: String, controller: NodeConnection, receivedAt: Date, now: Date = Date()) throws {
+        try weights.validate(recipe: recipe, catalogRevision: catalogRevision, baselineTaskID: baselineTaskID)
+        guard (0...120).contains(now.timeIntervalSince(receivedAt)) else { throw ValidationError("文件校验确认已过期，请重新预览") }
+        self.key = UUID().uuidString; self.action = .verifyModelFiles
+        var payload: [String: RPCValue] = ["recipe_id": .string(weights.recipeId), "revision": .int(weights.revision), "plan_sha256": .string(weights.planSha256)]
+        if let baselineTaskID { payload["baseline_task_id"] = .string(baselineTaskID) }
+        self.payload = payload; self.identity = identity; self.controller = controller; self.createdAt = now; self.catalogRevision = catalogRevision
         try validate()
     }
 
@@ -54,15 +67,20 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         if action == .applyMode {
             return capabilities.executeModes && payload["control_generation"] == capabilities.controlGeneration.map(RPCValue.string)
         }
+        if action == .verifyModelFiles { return capabilities.verifyModelFiles == true && capabilities.role == "admin" }
         return capabilities.authorRecipes == true && capabilities.role == "admin"
     }
 
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
+        if action == .verifyModelFiles { return capabilities.verifyModelFiles == true && capabilities.role == "admin" }
         return action == .applyMode ? capabilities.inspect && ["admin", "operator"].contains(capabilities.role) : capabilities.authorRecipes == true && capabilities.role == "admin"
     }
 
     public func validateCatalogRevision(_ current: Int?) throws {
+        if action == .verifyModelFiles {
+            guard let current, catalogRevision == current else { throw ValidationError("登记目录已变化或未知，请重新预览文件校验") }
+        }
         if action == .recipeSave {
             guard let current, payload["catalog_revision"] == .int(current) else { throw ValidationError("登记目录已变化或未知，请重新核对模型来源") }
         }
@@ -88,6 +106,12 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         try identifier(.string(key)); _ = try text(.string(identity), maximum: 200)
         guard createdAt.timeIntervalSince1970.isFinite, createdAt.timeIntervalSince1970 >= 0 else { throw ValidationError("提交记录时间无效") }
         switch action {
+        case .verifyModelFiles:
+            try fields(payload, required: ["recipe_id", "revision", "plan_sha256"], optional: ["baseline_task_id"])
+            try identifier(payload["recipe_id"]); try revision(payload["revision"])
+            let fingerprint = try text(payload["plan_sha256"], maximum: 64)
+            guard fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil, let catalogRevision, catalogRevision > 0 else { throw ValidationError("文件校验指纹或目录修订无效") }
+            if payload["baseline_task_id"] != nil { try identifier(payload["baseline_task_id"]) }
         case .applyMode:
             try fields(payload, required: ["mode_id", "revision", "control_generation"])
             try identifier(payload["mode_id"]); try revision(payload["revision"]); try identifier(payload["control_generation"])
