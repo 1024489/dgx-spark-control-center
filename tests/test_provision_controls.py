@@ -41,7 +41,7 @@ class ProvisionControlTests(unittest.TestCase):
         installs = [request['bundle'] for _, request in self.calls if request['action'] == 'install_control']
         self.assertEqual(len(installs), 3)
         self.assertTrue(all(bundle['policy']['enabled'] is False for bundle in installs))
-        self.assertTrue(all(set(bundle['files']) == {'agents/__init__.py', 'agents/control_rpc.py', 'core/__init__.py', 'core/database.py'} for bundle in installs))
+        self.assertTrue(all(set(bundle['files']) == {'agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py'} for bundle in installs))
         authorizations = [(node, request['public_key']) for node, request in self.calls if request['action'] == 'authorize_control']
         self.assertEqual(authorizations, [('worker', 'ssh-ed25519 public-control-only'), ('business', 'ssh-ed25519 public-control-only')])
         self.assertEqual(self.calls[-2], ('head', {'action': 'configure_control', 'control': self.control}))

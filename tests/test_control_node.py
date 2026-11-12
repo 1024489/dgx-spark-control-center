@@ -12,6 +12,7 @@ from pathlib import Path
 from agents.control_rpc import ControlNode
 from core.database import canonical
 from core.database import Database
+from writer_fixture import prepare_writer
 
 
 class ControlNodeTests(unittest.TestCase):
@@ -42,7 +43,23 @@ class ControlNodeTests(unittest.TestCase):
 
     def enable(self):
         self.policy['enabled'] = True
+        prepare_writer(self.policy, self.root / 'state')
         self.node = ControlNode(self.policy, self.root / 'state', runner=self.runner, state_reader=lambda: dict(self.state))
+
+    def test_enabled_policy_without_writer_handoff_does_not_run_a_command(self):
+        self.policy['enabled'] = True
+        self.node = ControlNode(self.policy, self.root / 'state', runner=self.runner, state_reader=lambda: dict(self.state))
+        self.assertFalse(self.call()['ok'])
+        self.assertEqual(self.calls, [])
+
+    def test_current_writer_and_prepared_wrapper_are_required_even_when_enabled(self):
+        self.enable(); path = self.root / 'state/writer.json'; owner = json.loads(path.read_text())
+        for change in ({'owner': 'legacy'}, {'owner': 'handoff'}, {'generation': 'old-owner'}):
+            path.write_text(json.dumps(dict(owner, **change)))
+            self.assertFalse(self.call()['ok'])
+        self.assertEqual(self.calls, [])
+        path.write_text(json.dumps(owner)); self.assertTrue(self.call()['ok'])
+        self.assertEqual(self.calls[0][1]['env']['SPARK_MANAGER_GENERATION'], 'owner-one')
 
     def test_default_closed_capabilities_and_action_rejection(self):
         caps = self.call('capabilities', {})['result']
@@ -188,6 +205,7 @@ class ControlNodeTests(unittest.TestCase):
     def test_business_legacy_state_and_provider_shapes_are_normalised_without_private_fields(self):
         legacy = Path(self.policy['legacy_root']); path = legacy / 'dify_agent.py'; path.write_text('# 固定业务入口\n')
         self.policy.update(node_id='business', role='business', enabled=True, files={'dify_agent.py': hashlib.sha256(path.read_bytes()).hexdigest()})
+        prepare_writer(self.policy, self.root / 'state')
         def business(command, **kwargs):
             self.calls.append((command, kwargs)); operation = command[-1]
             if operation == 'open': self.state['blocked'] = False
@@ -203,6 +221,7 @@ class ControlNodeTests(unittest.TestCase):
 
     def test_worker_uses_video_protection_and_cannot_probe_distributed_rank(self):
         self.policy.update(node_id='worker', role='worker', enabled=True)
+        prepare_writer(self.policy, self.root / 'state')
         def worker(command, **kwargs):
             self.calls.append((command, kwargs))
             value = {'resources': {'boot_id': 'boot-one'}, 'video': {'blocked': self.state['blocked']}} if command[-1] == 'status' else {'ok': True}

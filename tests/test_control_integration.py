@@ -13,6 +13,7 @@ from controller.node_client import NodeController
 from controller.store import TaskStore
 from core.modes import ModeStore
 from test_legacy import Client, Reader, registry
+from writer_fixture import prepare_writer
 
 
 class ControlIntegrationTests(unittest.TestCase):
@@ -37,6 +38,7 @@ class ControlIntegrationTests(unittest.TestCase):
             policy = {'version': 1, 'node_id': role, 'role': role, 'legacy_root': str(legacy), 'enabled': True, 'generation': 'test-owner',
                       'files': {name: hashlib.sha256((legacy / name).read_bytes()).hexdigest() for name in names},
                       'manifest_sha256': hashlib.sha256((legacy / 'manifest.json').read_bytes()).hexdigest()}
+            prepare_writer(policy, self.home / role / 'state')
             self.nodes[role] = ControlNode(policy, self.home / role / 'state', runner=self.legacy_runner(role), state_reader=lambda node=role: self.state(node))
 
     @staticmethod

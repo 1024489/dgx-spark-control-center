@@ -18,7 +18,7 @@ class ControlSetupTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
         self.policy = {'node_id': 'worker', 'role': 'worker', 'generation': 'owner-one', 'enabled': False}
-        files = {'agents/__init__.py': '', 'agents/control_rpc.py': '# 固定控制入口\n', 'core/__init__.py': '', 'core/database.py': '# 私有动作记录\n'}
+        files = {'agents/__init__.py': '', 'agents/control_rpc.py': '# 固定控制入口\n', 'agents/writer_guard.py': '# 控制权保护\n', 'core/__init__.py': '', 'core/database.py': '# 私有动作记录\n'}
         digest = hashlib.sha256(json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         self.bundle = {'version': '0.4.0', 'files': files, 'digest': digest, 'policy': self.policy}
         self.bad_capability = False; self.calls = []
@@ -62,7 +62,7 @@ class ControlSetupTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]; legacy = self.home / 'spark-mode'; legacy.mkdir()
         names = ('remote_agent.py', 'resources.py', 'production_routes.py', 'power_control.py')
         for name in (*names, 'manifest.json'): (legacy / name).write_text('{}')
-        files = {name: (root / name).read_text() for name in ('agents/__init__.py', 'agents/control_rpc.py', 'core/__init__.py', 'core/database.py')}
+        files = {name: (root / name).read_text() for name in ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')}
         policy = dict(self.policy, version=1, legacy_root=str(legacy), files={name: hashlib.sha256((legacy / name).read_bytes()).hexdigest() for name in names},
                       manifest_sha256=hashlib.sha256((legacy / 'manifest.json').read_bytes()).hexdigest())
         bundle = dict(self.bundle, policy=policy, files=files, digest=hashlib.sha256(json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest())
