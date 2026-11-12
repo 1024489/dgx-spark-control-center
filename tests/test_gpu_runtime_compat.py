@@ -1,8 +1,11 @@
 """新GPU请求使用Docker设备选择；旧执行体仍按原指纹清理和重放。"""
 import hashlib
+import io
 import json
 import unittest
+from types import SimpleNamespace
 
+from agents.runtime_sandbox import _DockerAPI
 from core.database import canonical
 import test_model_sandbox as fixtures
 from test_runtime_sandbox import ACTION, BOOT, CONTAINER, IMAGE
@@ -68,6 +71,34 @@ class GPUDriverCompatibilityTests(unittest.TestCase):
                 with self.assertRaises(ValueError):self.probe(context=False).recover(ACTION,IMAGE,BOOT)
                 self.assertEqual(self.api.calls,[])
                 with self.probe()._locked() as store,store.connect(write=True) as db:db.execute('DELETE FROM runtime_probes')
+
+    def test_complete_create_error_is_private_diagnostic_and_does_not_prove_cleanup(self):
+        raw=b'{"message":"private-token-never-persist"}'
+        response=io.BytesIO(raw);response.status=400
+        connection=SimpleNamespace(sock=SimpleNamespace(settimeout=lambda _:None),getresponse=lambda:response,close=lambda:None,request=lambda *args,**kwargs:None)
+        api=_DockerAPI(connection_factory=lambda **kwargs:connection)
+        original=self.api.request
+        def request(method,path,body=None,timeout=30):
+            if path.startswith('/containers/create?'):
+                self.api.calls.append((method,path,body));self.api.body=body
+                return api.request(method,path,body,timeout)
+            return original(method,path,body,timeout)
+        self.api.request=request
+        result=self.run_probe()
+        self.assertEqual(result['status'],'needs_attention');self.assertFalse(result['cleanup_confirmed'])
+        self.assertFalse(result['model_loaded']);self.assertFalse(result['inference_confirmed'])
+        with self.probe()._locked() as store,store.connect() as db:
+            candidate=json.loads(db.execute('SELECT candidate FROM runtime_probes').fetchone()[0])
+        diagnostic=candidate.get('docker_error')
+        self.assertIsInstance(diagnostic,dict)
+        self.assertEqual(diagnostic['status'],400);self.assertEqual(diagnostic['body_sha256'],hashlib.sha256(raw).hexdigest())
+        self.assertNotIn('private-token',canonical(candidate));self.assertNotIn('docker_error',result)
+        recovered=self.probe(context=False).recover(ACTION,IMAGE,BOOT)
+        self.assertFalse(recovered['cleanup_confirmed']);self.assertEqual(self.api.count('/create?'),1)
+        self.api.create_record()
+        final=self.probe(context=False).recover(ACTION,IMAGE,BOOT)
+        self.assertEqual(final['status'],'failed');self.assertTrue(final['cleanup_confirmed'])
+        self.assertEqual(self.api.count('/start'),0);self.assertEqual(self.api.count('/create?'),1)
 
 
 if __name__=='__main__':unittest.main()

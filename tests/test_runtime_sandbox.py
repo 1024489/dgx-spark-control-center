@@ -1,5 +1,6 @@
 """隔离导入使用固定镜像和独立容器；中断恢复只清理原对象。"""
 import copy
+import hashlib
 import json
 import io
 import os
@@ -362,3 +363,26 @@ class DockerAPITests(unittest.TestCase):
         api = self.make_api(200, b'x'*65537)
         with self.assertRaises(ValueError): api.request('GET', '/containers/'+CONTAINER+'/logs?stdout=1&stderr=0&tail=all')
         self.assertEqual(self.closed, [True])
+
+    def test_complete_error_preserves_status_and_digest_without_daemon_message(self):
+        raw=b'{"message":"credential=never-expose local runtime rejected"}'
+        api=self.make_api(400,raw)
+        path='/containers/create?name=spark-manager-runtime-'+ACTION
+        with self.assertRaises(ValueError) as caught:api.request('POST',path,{'Image':IMAGE})
+        self.assertEqual(getattr(caught.exception,'evidence',None),{
+            'version':1,'method':'POST','path':path,'status':400,'body_bytes':len(raw),'body_sha256':hashlib.sha256(raw).hexdigest()})
+        self.assertNotIn('never-expose',str(caught.exception));self.assertEqual(self.closed,[True])
+
+    def test_incomplete_malformed_redirect_or_oversized_error_has_no_complete_evidence(self):
+        for status,raw in ((400,b'{"message":'),(500,b'x'*65537),(302,b'{"message":"redirect"}'),(400,b'{"message":NaN}')):
+            with self.subTest(status=status,raw_size=len(raw)):
+                api=self.make_api(status,raw)
+                with self.assertRaises(ValueError) as caught:api.request('POST','/containers/create?name=spark-manager-runtime-'+ACTION,{})
+                self.assertIsNone(getattr(caught.exception,'evidence',None));self.assertEqual(self.closed,[True])
+
+    def test_eof_before_content_length_never_yields_complete_error_evidence(self):
+        response=io.BytesIO(b'{"message":"short response"}');response.status=400;response.length=20
+        connection=SimpleNamespace(sock=SimpleNamespace(settimeout=lambda _:None),getresponse=lambda:response,close=lambda:None,request=lambda *args,**kwargs:None)
+        api=_DockerAPI(connection_factory=lambda **kwargs:connection)
+        with self.assertRaises(ValueError) as caught:api.request('POST','/containers/create?name=spark-manager-runtime-'+ACTION,{})
+        self.assertIsNone(getattr(caught.exception,'evidence',None))
