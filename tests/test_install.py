@@ -92,3 +92,12 @@ class InstallTests(unittest.TestCase):
     def test_repeat_stopped_install_reuses_verified_release(self):
         installer.install_bundle(payload(), self.home, self.run_command)
         installer.install_bundle(payload(), self.home, self.run_command)
+
+    def test_started_service_must_report_the_installed_component_digest(self):
+        def wrong_component(args, **kwargs):
+            if args[-1].endswith('spark_rpc.py'):
+                return subprocess.CompletedProcess(args, 0, '{"version":1,"id":"installation-check","ok":true,"result":{"component_digest":"wrong","server_version":"0.2.0","execute_modes":false,"worker":{"alive":true}}}', '')
+            return self.run_command(args, **kwargs)
+        with self.assertRaisesRegex(RuntimeError, '安装未完成'):
+            installer.install_bundle(payload(), self.home, wrong_component)
+        self.assertFalse((self.home / '.local/share/sparkmanager/current').exists())
