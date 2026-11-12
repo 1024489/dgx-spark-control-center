@@ -227,7 +227,7 @@ def transition_writers(config, control, legacy_root, expected_owner, owner, invo
         status = check_controller(invoke(head, {'action': 'ownership_preflight', 'control': control}), nodes, head)
         actual = status.get('control')
         validate_control(config, actual)
-        if dict(actual, runtime_probes=False) != dict(control, runtime_probes=False):
+        if dict(actual, runtime_probes=False, model_probes=False) != dict(control, runtime_probes=False, model_probes=False):
             raise ValueError('协调端实际控制配置未关闭或身份不匹配')
         return status
     with legacy_switch_lock(legacy_root) as legacy_sources:
