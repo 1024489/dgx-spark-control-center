@@ -128,6 +128,35 @@ class ModelControlTests(unittest.TestCase):
         with patch.object(model_control,'system_memory',return_value={'total':120*GIB,'available':90*GIB}):self.assertFalse(self.call()['ok'])
         self.assertEqual(self.docker.count('/create?'),0)
 
+    def test_unknown_resource_structure_is_known_rejection_before_node_intent(self):
+        self.enable()
+        for resource in (None,[],'unavailable'):
+            with self.subTest(resource=resource):
+                self.status['resources']=resource
+                response=self.call();self.assertEqual(response['error']['code'],'control_rejected')
+        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM node_actions').fetchone()[0],0)
+        self.assertEqual(self.docker.count('/create?'),0)
+
+    def test_recovery_after_driver_precheck_failure_confirms_no_gpu_was_started(self):
+        self.enable()
+        with patch.object(model_control.ModelInferenceProbe,'_execution_guard',side_effect=ValueError('预检变化')):
+            self.assertFalse(self.call()['ok'])
+        (self.model_root/'main/config.json').unlink();self.status['video']['waiting']=1
+        with patch.object(model_control,'available_memory',return_value=1):response=self.call('model.recover')
+        self.assertTrue(response['ok'],response);value=response['result']
+        self.assertEqual(value['status'],'failed');self.assertEqual(value['reason'],'driver_not_started')
+        self.assertTrue(value['cleanup_confirmed']);self.assertIsNone(value['container_id']);self.assertFalse(value['model_loaded'])
+        self.assertEqual(self.call()['result'],value)
+        self.assertEqual(self.docker.count('/create?'),0);self.assertEqual(self.docker.count('/start'),0)
+
+    def test_unstarted_recovery_never_adopts_or_deletes_existing_object(self):
+        self.enable()
+        with patch.object(model_control.ModelInferenceProbe,'_execution_guard',side_effect=ValueError('预检变化')):
+            self.assertFalse(self.call()['ok'])
+        self.docker.record={'Id':'f'*64}
+        self.assertFalse(self.call('model.recover')['ok'])
+        self.assertEqual(self.docker.count('DELETE'),0);self.assertEqual(self.docker.count('/create?'),0)
+
     def test_source_or_manifest_change_after_start_still_cleans_own_object(self):
         self.enable();self.docker.on_start=lambda:(self.model_root/'main/config.json').write_text('{}')
         value=self.call();self.assertTrue(value['ok'],value);self.assertEqual(value['result']['status'],'failed');self.assertTrue(value['result']['cleanup_confirmed']);self.assertIsNone(self.docker.record)
