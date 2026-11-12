@@ -75,9 +75,6 @@ struct RecipeEditorView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         if source.protected {
                             Label("受保护来源，只能保留原参数", systemImage: "lock.shield").foregroundStyle(.secondary)
-                            if !backend.isEmpty || contexts.values.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) || fractions.values.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
-                                Button("清除覆盖，沿用当前部署") { clearOverrides() }.disabled(loading || saving)
-                            }
                         }
                         Picker("目标执行后端", selection: $backend) {
                             Text("沿用来源，不新增后端覆盖").tag("")
@@ -88,7 +85,9 @@ struct RecipeEditorView: View {
                         }.disabled(source.protected || loading || saving || store.capabilities?.recipeExecutionBackends == nil)
                         if !backend.isEmpty, !availableBackends.contains(backend) {
                             Text("当前来源或管理服务不支持原目标后端；可升级服务或明确清除目标覆盖。").font(.caption).foregroundStyle(.orange)
-                            Button("清除全部目标覆盖，沿用来源") { clearOverrides() }.disabled(loading || saving)
+                        }
+                        if !backend.isEmpty || contexts.values.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) || fractions.values.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) || (!originalOverridesCleared && context.editing?.overrides?.values.contains(where: { !$0.isEmpty }) == true) {
+                            Button("清除全部目标覆盖，重新核对来源") { clearOverrides(); Task { await loadSource() } }.disabled(loading || saving)
                         }
                         Text("执行后端用于确定目标配方的依赖条件；保存后仍需验证实际运行。").font(.caption).foregroundStyle(.secondary)
                         ForEach(source.members.keys.sorted(), id: \.self) { node in
@@ -122,7 +121,7 @@ struct RecipeEditorView: View {
         .onChange(of: selectedService) { _, _ in source = nil; receivedAt = nil; contexts = [:]; fractions = [:]; backend = ""; error = nil; originalOverridesCleared = false }
     }
 
-    private func clearOverrides() { originalOverridesCleared = true; contexts = [:]; fractions = [:]; backend = "" }
+    private func clearOverrides() { originalOverridesCleared = true; contexts = [:]; fractions = [:]; backend = ""; receivedAt = nil }
 
     private func binding(_ values: Binding<[String: String]>, _ node: String) -> Binding<String> {
         Binding(get: { values.wrappedValue[node] ?? "" }, set: { values.wrappedValue[node] = $0 })
