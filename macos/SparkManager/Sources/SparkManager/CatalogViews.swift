@@ -20,7 +20,7 @@ struct ServiceCatalogView: View {
                         }
                     }
                 }
-                ForEach(catalog.services.keys.sorted(), id: \.self) { id in
+                ForEach(catalog.services.keys.filter { store.matchesSearch(.service, objectId: $0) }.sorted(), id: \.self) { id in
                     if let service = catalog.services[id] {
                         GroupBox {
                             VStack(alignment: .leading, spacing: 10) {

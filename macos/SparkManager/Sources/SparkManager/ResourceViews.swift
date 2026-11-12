@@ -41,7 +41,10 @@ struct ResourceHistoryView: View {
     @ResourceViewState private var error: String?
     @ResourceViewState private var session = UUID()
     private struct Request: Hashable { let node: NodeConnection?; let hours: Double; let revision: Int }
-    private var node: NodeConnection? { store.config.nodes.first(where: { $0.id == nodeID }) ?? store.config.nodes.first }
+    private var node: NodeConnection? {
+        let selected = store.searchSelection?.kind == .device ? store.searchSelection?.objectId : nodeID
+        return store.config.nodes.first(where: { $0.id == selected }) ?? store.config.nodes.first
+    }
     private var request: Request { Request(node: node, hours: hours, revision: store.resourceHistoryRevision) }
     private var plot: [ResourcePlotPoint] { ResourceSeries.plot(points, metric: metric) }
 
@@ -50,7 +53,7 @@ struct ResourceHistoryView: View {
             Text("本机观察历史").font(.title2.bold()).accessibilityAddTraits(.isHeader)
             Text("保存这台Mac实际收到的最近24小时资源采样。应用关闭、连接中断和未回报的指标保留缺口；这里不代表设备端连续历史。").foregroundStyle(.secondary)
             HStack {
-                Picker("设备", selection: Binding(get: { node?.id ?? "" }, set: { nodeID = $0 })) {
+                Picker("设备", selection: Binding(get: { node?.id ?? "" }, set: { nodeID = $0; if store.searchSelection?.kind == .device { store.clearSearchSelection() } })) {
                     ForEach(store.config.nodes) { node in Text(node.label).tag(node.id) }
                 }.frame(maxWidth: 250)
                 Picker("区间", selection: $hours) { Text("30分钟").tag(0.5); Text("2小时").tag(2.0); Text("24小时").tag(24.0) }.frame(maxWidth: 180)

@@ -24,7 +24,7 @@ struct ModeListView: View {
             }
             if let error = store.controlError { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
             if store.modes.isEmpty { ContentUnavailableView("尚无模式模板", systemImage: "rectangle.3.group", description: Text("连接管理服务后，可以创建或复制配置模板。已有运行服务不会自动导入或变更。")) }
-            ForEach(store.modes) { mode in
+            ForEach(store.modes.filter { store.matchesSearch(.mode, objectId: $0.id) }) { mode in
                 VStack(alignment: .leading, spacing: 12) {
                     HStack { Text(mode.name).font(.title3.bold()); Text("修订 \(mode.revision)").font(.caption).foregroundStyle(.secondary); Spacer(); Text("配置模板").font(.caption) }
                     if let revision = mode.catalogRevision {
@@ -169,7 +169,7 @@ struct TaskListView: View {
             }
             if let error = store.controlError { Text(error).foregroundStyle(.orange) }
             if store.tasks.isEmpty { ContentUnavailableView("暂无任务", systemImage: "checklist", description: Text("已受理的操作及执行结果将在这里保留。")) }
-            ForEach(store.tasks) { task in
+            ForEach(store.tasks.filter { store.matchesSearch(.task, objectId: $0.id) }) { task in
                 HStack {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(task.displayName).font(.headline)

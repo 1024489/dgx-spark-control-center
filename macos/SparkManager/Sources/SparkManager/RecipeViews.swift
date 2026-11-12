@@ -39,7 +39,7 @@ struct ModelRecipesView: View {
                 if let received = store.recipesReceivedAt {
                     Text("上次读取 " + received.formatted(date: .abbreviated, time: .standard)).font(.caption).foregroundStyle(.secondary)
                     if store.recipes.isEmpty { Text("尚无未归档配方。").foregroundStyle(.secondary) }
-                    ForEach(store.recipes) { recipe in recipeCard(recipe) }
+                    ForEach(store.recipes.filter { store.matchesSearch(.recipe, objectId: $0.id) }) { recipe in recipeCard(recipe) }
                 } else if !store.recipesRefreshing && store.recipesError == nil {
                     Text("尚无配方读取记录。").foregroundStyle(.secondary)
                 }

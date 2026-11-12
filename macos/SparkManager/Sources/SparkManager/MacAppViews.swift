@@ -50,6 +50,9 @@ struct SparkCommands: Commands {
     @Environment(\.openWindow) private var openWindow
     var body: some Commands {
         CommandMenu("前往") {
+            Button("全局搜索…") { store.searchPresented = true; openWindow(id: "management"); NSApp.activate(ignoringOtherApps: true) }
+                .keyboardShortcut("k", modifiers: .command)
+            Divider()
             ForEach(AppPage.allCases) { page in
                 Button(page.rawValue) { show(page) }.keyboardShortcut(page.key, modifiers: .command)
             }
@@ -91,6 +94,7 @@ struct SparkMenuBarView: View {
                 }.frame(height: min(320, CGFloat(store.config.nodes.count)*52))
                 Divider()
                 HStack { Button("设备资源") { show(.resources) }; Button("任务中心") { show(.tasks) }; Button("连接设置") { show(.connections) } }
+                Button("全局搜索…") { store.searchPresented = true; openWindow(id: "management"); NSApp.activate(ignoringOtherApps: true) }
                 HStack {
                     Button("立即刷新") { Task { await store.refresh(force: true); await store.refreshControl() } }.disabled(store.refreshing || store.controlRefreshing)
                     SettingsLink { Text("设置…") }
@@ -129,7 +133,7 @@ struct SparkSettingsView: View {
             }
             Section("窗口与监控") {
                 Text("关闭管理窗口后，应用继续运行并采样，可从菜单栏重新打开。退出应用停止本机监控，已受理的远端任务继续由协调服务处理。")
-                Text("快捷键：⌘R刷新，⌘1至⌘8切换页面，⌘,打开设置，⌘Q退出。").font(.caption).foregroundStyle(.secondary)
+                Text("快捷键：⌘K全局搜索，⌘R刷新，⌘1至⌘8切换页面，⌘,打开设置，⌘Q退出。").font(.caption).foregroundStyle(.secondary)
             }
             Section("应用信息") {
                 Text("版本 " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知") + " · 构建 " + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "未知"))

@@ -17,6 +17,13 @@ struct ModelInventoryView: View {
             else { ModelRecipesView() }
         }
         .task(id: store.capabilities?.modelInventory) { await store.refreshInventory() }
+        .task(id: store.searchSelection?.id) {
+            if store.searchSelection?.kind == .recipe { section = "recipes" }
+            else if store.searchSelection?.kind == .asset { section = "assets" }
+        }
+        .onChange(of: section) { _, value in
+            if value == "assets" && store.searchSelection?.kind == .recipe || value == "recipes" && store.searchSelection?.kind == .asset { store.clearSearchSelection() }
+        }
     }
 
     private var assets: some View {
@@ -31,7 +38,7 @@ struct ModelInventoryView: View {
                 if let snapshot = store.modelInventory {
                     Text("容器元数据已读取 \(snapshot.inspectedAssetCount) 项 · 容器检查未完成 \(snapshot.unresolvedAssetCount) 项").font(.callout).foregroundStyle(.secondary)
                     Text("模型配置已读取 \(snapshot.configurationReadCount) 组 · 未提供或未读取 \(snapshot.configurationUnavailableCount) 组").font(.callout).foregroundStyle(.secondary)
-                    ForEach(snapshot.nodes.keys.sorted(), id: \.self) { id in
+                    ForEach(snapshot.nodes.keys.filter { store.searchSelection?.kind != .asset || store.searchSelection?.parentId == $0 }.sorted(), id: \.self) { id in
                         if let node = snapshot.nodes[id] { nodeSection(id, node) }
                     }
                     if snapshot.nodes.isEmpty { Text("尚无登记设备，请先配置服务目录。").foregroundStyle(.secondary) }
@@ -55,7 +62,7 @@ struct ModelInventoryView: View {
                 if let time = node.observedAt { Text("扫描时间 " + Date(timeIntervalSince1970: time).formatted(date: .abbreviated, time: .standard)).font(.caption).foregroundStyle(.secondary) }
                 if node.complete == false { Text("部分对象检查未完成，请刷新后核对。").foregroundStyle(.orange) }
                 if let assets = node.assets {
-                    ForEach(assets.keys.sorted(), id: \.self) { name in
+                    ForEach(assets.keys.filter { store.matchesSearch(.asset, objectId: $0, parentId: id) }.sorted(), id: \.self) { name in
                         if let asset = assets[name] { assetCard(name, asset) }
                     }
                     if assets.isEmpty { Text("已登记范围内未发现容器资产。").foregroundStyle(.secondary) }

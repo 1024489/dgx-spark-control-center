@@ -437,6 +437,15 @@ if CommandLine.arguments.contains("--ssh-cancellation-live") {
     }
     dispatchMain()
 }
+if CommandLine.arguments.contains("--search-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 2 else { fatalError("请指定原连接JSON") }
+    Task { @MainActor in
+        do { try await liveSearchChecks(configurationURL: URL(fileURLWithPath: paths[1])); exit(0) }
+        catch { print("全局搜索实连未完成："+error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
 if CommandLine.arguments.contains("--resources-reopen") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count == 3 else { fatalError("请指定原连接JSON与资源验收证据") }

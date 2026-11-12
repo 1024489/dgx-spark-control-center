@@ -41,6 +41,12 @@ struct ContentView: View {
                         Button { Task { await store.refresh(force: true); await store.refreshControl(); if page == "模型资产" { await store.refreshInventory() } } } label: { Label("刷新", systemImage: "arrow.clockwise") }.disabled(store.refreshing || store.controlRefreshing || store.inventoryRefreshing)
                     }
                     if let message = store.message { Text(message).foregroundStyle(.orange).textSelection(.enabled) }
+                    if let selection = store.searchSelection {
+                        HStack {
+                            Text((store.searchDocuments().contains(where: { $0.id == selection.id }) ? "已定位：" : "当前目录未找到原对象：") + selection.kind.title + " · " + selection.title).font(.callout).lineLimit(2)
+                            Spacer(); Button("显示全部") { store.clearSearchSelection() }
+                        }
+                    }
                     SubmissionRecoveryView().environmentObject(store)
                     if page == "连接设置" { connections }
                     else if page == "运行模式" { ModeListView().environmentObject(store).id(store.controlGeneration) }
@@ -53,10 +59,14 @@ struct ContentView: View {
                 }.padding(28)
             }
             .background(Color(nsColor: .windowBackgroundColor))
-            .toolbar { Button { showEditor = true } label: { Label("添加设备", systemImage: "plus") } }
+            .toolbar {
+                Button { store.searchPresented = true } label: { Label("全局搜索", systemImage: "magnifyingglass") }
+                Button { showEditor = true } label: { Label("添加设备", systemImage: "plus") }
+            }
         }
         .frame(minWidth: 900, minHeight: 650)
         .sheet(isPresented: $showEditor) { ConnectionEditor().environmentObject(store) }
+        .sheet(isPresented: $store.searchPresented) { GlobalSearchView().environmentObject(store) }
         .sheet(item: $editingNode) { node in ConnectionEditor(editing: node).environmentObject(store) }
         .sheet(isPresented: $showSSHImport) { SSHImportView().environmentObject(store) }
         .sheet(item: $inspectingNode) { node in HostFingerprintView(node: node).environmentObject(store) }
@@ -83,7 +93,7 @@ struct ContentView: View {
                 ContentUnavailableView { Label("添加你的 Spark", systemImage: "network") } description: { Text("导入现有只读连接配置，或添加设备。连接密钥继续由系统 SSH 管理。") } actions: { Button("导入连接配置") { store.importConfig() } }
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 350), spacing: 18)], spacing: 18) {
-                ForEach(store.config.nodes) { node in NodeCard(node: node, reading: store.readings[node.id], sampling: store.samplingStates[node.id]) }
+                ForEach(store.config.nodes.filter { store.matchesSearch(.device, objectId: $0.id) }) { node in NodeCard(node: node, reading: store.readings[node.id], sampling: store.samplingStates[node.id]) }
             }
         }
     }

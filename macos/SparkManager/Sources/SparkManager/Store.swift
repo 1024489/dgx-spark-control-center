@@ -19,7 +19,9 @@ struct NodeReading: Identifiable {
 @MainActor
 final class AppStore: ObservableObject {
     @Published var config = ConnectionConfig()
-    @Published var page = "运行总览"
+    @Published var page = "运行总览" { didSet { searchSelection = nil } }
+    @Published var searchPresented = false
+    @Published private(set) var searchSelection: SearchDocument?
     @Published private(set) var samplingStates: [String: SamplingState] = [:]
     @Published var readings: [String: NodeReading] = [:]
     @Published var refreshing = false
@@ -92,6 +94,7 @@ final class AppStore: ObservableObject {
         let previousController = config.nodes.first { $0.id == config.controllerNodeId }
         let nextController = proposed.nodes.first { $0.id == proposed.controllerNodeId }
         if previousController != nextController {
+            searchSelection = nil
             controlGeneration = UUID(); capabilities = nil; modes = []; tasks = []; serviceCatalog = nil; controlError = nil
             modelInventory = nil; inventoryRefreshing = false; inventoryError = nil
             recipes = []; recipesRefreshing = false; recipesError = nil; recipesReceivedAt = nil
@@ -108,6 +111,42 @@ final class AppStore: ObservableObject {
             throw ValidationError("请先登记并选择管理协调节点")
         }
         return ManagementClient(node: node)
+    }
+
+    func searchDocuments() -> [SearchDocument] {
+        let pages = AppPage.allCases.enumerated().map { offset, item in
+            SearchDocument(kind: .page, objectId: item.rawValue, title: item.rawValue, subtitle: "打开页面 · ⌘\(offset+1)")
+        }
+        return GlobalSearchCatalog.documents(config: config, catalog: serviceCatalog, inventory: modelInventory, recipes: recipes, modes: modes, tasks: tasks, pages: pages)
+    }
+
+    func refreshSearchData() async {
+        let generation = controlGeneration
+        if controlRefreshing {
+            let deadline = ProcessInfo.processInfo.systemUptime+30
+            while controlRefreshing, ProcessInfo.processInfo.systemUptime < deadline, !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            }
+        } else { await refreshControl() }
+        guard !Task.isCancelled, generation == controlGeneration else { return }
+        await refreshInventory()
+        guard !Task.isCancelled, generation == controlGeneration else { return }
+        await refreshRecipes()
+    }
+
+    func chooseSearchResult(_ document: SearchDocument, generation: UUID) -> Bool {
+        guard generation == controlGeneration, let current = searchDocuments().first(where: { $0.id == document.id }), let destination = current.destination else {
+            message = "搜索对象或连接已变化，请重新读取后再选择"; return false
+        }
+        page = destination.rawValue
+        searchSelection = current.kind == .page ? nil : current
+        searchPresented = false; return true
+    }
+
+    func clearSearchSelection() { searchSelection = nil }
+    func matchesSearch(_ kind: SearchKind, objectId: String, parentId: String? = nil) -> Bool {
+        guard let selection = searchSelection, selection.kind == kind else { return true }
+        return selection.objectId == objectId && selection.parentId == parentId
     }
 
     func refreshControl() async {
