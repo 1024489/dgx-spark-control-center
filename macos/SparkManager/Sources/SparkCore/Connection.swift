@@ -168,6 +168,8 @@ public enum SSHCommand {
         try node.validate()
         var args = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
                     "-o", "UpdateHostKeys=no", "-o", "CheckHostIP=no",
+                    "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
+                    "-o", "ForkAfterAuthentication=no", "-o", "StdinNull=no",
                     "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1",
                     "-o", "Hostname=" + node.host, "-p", String(node.sshPort), "-l", node.user]
         if let config = node.sshConfigFile { args += ["-F", (config as NSString).expandingTildeInPath] }
