@@ -91,9 +91,8 @@ class ModeExecutor:
                 restore['catalog_revision'] = target['catalog_revision']
             restore['desired'] = original
             # 回执丢失不能证明动作没执行，重新采样后只补偿实际差异。
-            plan, _ = self._plan(restore, before['lock_resources'])
-            # reopen 可能部分放行后失败；补偿前重新关闭入口并确认排空。
-            self.adapter.drain(plan)
+            # 入口可能部分放行后失败；即使状态未知，也先关闭受管入口再检查补偿计划。
+            self.adapter.drain(before['plan'])
             plan, _ = self._plan(restore, before['lock_resources'])
             self.tasks.checkpoint(task_id, 'rollback_after_drain', {'plan': plan})
             for step in plan['steps']:
