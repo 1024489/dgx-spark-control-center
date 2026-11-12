@@ -41,6 +41,7 @@ public struct ControllerCapabilities: Decodable {
     public let authorRecipes: Bool?
     public let deployModels: Bool?
     public let verifyModelFiles: Bool?
+    public let usageQuery: Bool?
 }
 
 public struct ModeRevision: Decodable, Identifiable {
