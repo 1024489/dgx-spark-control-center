@@ -1,0 +1,67 @@
+"""受限节点入口只读、源码身份核对和状态归一化。"""
+import hashlib
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from agents.node_rpc import ReadOnlyNode
+
+
+class NodeRPCTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        path = self.root / 'remote_agent.py'; path.write_text('# 既有固定入口\n')
+        self.policy = {'version': 1, 'kind': 'spark', 'legacy_root': str(self.root),
+                       'files': {'remote_agent.py': hashlib.sha256(path.read_bytes()).hexdigest()}, 'observers': {}}
+        self.calls = []
+        self.data = {'files_match': True, 'containers': {'model': {'identity_matches': True}},
+                     'memory': {'total': 120 * 1024 ** 3},
+                     'engines': {'qwen': {'running': True, 'ready': True, 'models': [{'id': 'example-model', 'max_model_len': 65536}]},
+                                 'deepseek': {'running': False, 'ready': False}},
+                     'gates': {'qwen': 'open'}, 'route': {'verified': True, 'mode': 'head'}}
+
+    def runner(self, args, **kwargs):
+        self.calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 0, json.dumps(self.data), '')
+
+    def call(self, method='status', params=None):
+        return ReadOnlyNode(self.policy, runner=self.runner).handle({'version': 1, 'method': method, 'params': params or {}})
+
+    def test_status_is_fixed_readonly_and_model_metadata_is_filtered(self):
+        result = self.call()['result']
+        self.assertTrue(result['online'])
+        self.assertEqual(result['services']['qwen']['state'], 'running')
+        self.assertEqual(result['services']['qwen']['model']['id'], 'example-model')
+        self.assertEqual(self.calls[0][0][-1], 'status')
+        self.assertFalse(self.calls[0][1].get('shell', False))
+
+    def test_control_and_arbitrary_params_never_invoke_legacy_agent(self):
+        for method in ['start', 'block', 'service.apply', 'shell.exec']:
+            self.assertFalse(self.call(method)['ok'])
+        self.assertFalse(self.call(params={'command': 'touch forbidden'})['ok'])
+        self.assertEqual(self.calls, [])
+
+    def test_changed_agent_hash_blocks_execution(self):
+        (self.root / 'remote_agent.py').write_text('changed')
+        self.assertFalse(self.call()['ok'])
+        self.assertEqual(self.calls, [])
+
+    def test_identity_drift_or_loading_never_looks_ready(self):
+        self.data['containers']['model']['identity_matches'] = False
+        self.assertEqual(self.call()['result']['services']['qwen']['state'], 'unknown')
+        self.data['containers']['model']['identity_matches'] = True
+        self.data['engines']['qwen']['ready'] = False
+        result = self.call()['result']['services']['qwen']
+        self.assertEqual(result['state'], 'running')
+        self.assertFalse(result['ready'])
+
+    def test_dify_state_only_returns_counts_not_unexpected_private_fields(self):
+        path = self.root / 'dify_agent.py'; path.write_text('# 入口保护\n')
+        self.policy.update(kind='dify', files={'dify_agent.py': hashlib.sha256(path.read_bytes()).hexdigest()})
+        self.data = {'blocked': False, 'boot_id': 'boot', 'active_workflows': 0, 'db_running': 0, 'private': 'must-not-return'}
+        result = self.call()['result']
+        self.assertEqual(self.calls[0][0][-1], 'state')
+        self.assertNotIn('must-not-return', str(result))
+        self.assertEqual(result['guard']['db_running'], 0)
