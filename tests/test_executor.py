@@ -81,3 +81,41 @@ class ExecutorTests(unittest.TestCase):
         self.modes.save(changed, self.mode['id'], expected_revision=1)
         self.executor.run(self.task['id'])
         self.assertIn('stop:chat2', self.adapter.calls)
+
+    def test_late_precheck_failure_cannot_end_another_worker(self):
+        def competing_snapshot():
+            self.tasks.claim(self.task['id'], ['entry:managed'])
+            self.tasks.transition(self.task['id'], 'waiting_drain', '另一 worker 排空中')
+            raise RuntimeError('迟到的采样失败')
+        self.adapter.snapshot = competing_snapshot
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'waiting_drain')
+        other = self.tasks.submit('admin', 'apply-2', 'apply_mode', {'mode_id': self.mode['id'], 'revision': 1})
+        with self.assertRaises(ValueError): self.tasks.claim(other['id'], ['entry:managed'])
+
+    def test_partial_reopen_failure_redrains_before_compensation(self):
+        opened = [False]; unsafe = []; attempts = [0]
+        apply = self.adapter.apply; drain = self.adapter.drain
+        def checked_apply(step):
+            if opened[0]: unsafe.append(step)
+            apply(step)
+        def checked_drain(plan):
+            opened[0] = False; drain(plan)
+        def partial_reopen():
+            opened[0] = True; attempts[0] += 1
+            if attempts[0] == 1: raise RuntimeError('一部分入口恢复失败')
+        self.adapter.apply = checked_apply; self.adapter.drain = checked_drain; self.adapter.reopen = partial_reopen
+        self.executor.run(self.task['id'])
+        self.assertEqual(unsafe, [])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'rolled_back')
+
+    def test_cancel_during_drain_restores_ingress_before_releasing_lock(self):
+        drain = self.adapter.drain
+        def cancelling_drain(plan):
+            drain(plan); self.tasks.request_cancel(self.task['id'])
+            self.assertEqual(self.tasks.get(self.task['id'])['status'], 'waiting_drain')
+        self.adapter.drain = cancelling_drain
+        self.executor.run(self.task['id'])
+        self.assertEqual(self.tasks.get(self.task['id'])['status'], 'cancelled')
+        self.assertTrue(self.adapter.reopened)
+        self.assertNotIn('stop:chat2', self.adapter.calls)
