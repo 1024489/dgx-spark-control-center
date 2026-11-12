@@ -18,7 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 _guard_spec = importlib.util.spec_from_file_location('spark_mac_legacy_guard', ROOT / 'scripts/legacy_guard.py')
 mac_guard = importlib.util.module_from_spec(_guard_spec); _guard_spec.loader.exec_module(mac_guard)
 CONTROL_FILES = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py',
-                 'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py')
+                 'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py',
+                 'agents/model_control.py', 'agents/model_sandbox.py', 'agents/model_inference.py', 'agents/weight_files.py',
+                 'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py')
 
 
 def control_source():
@@ -148,7 +150,7 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
     files, digest = control_source()
     installed = {}
     for node in nodes:
-        bundle = {'version': '0.6.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
+        bundle = {'version': '0.7.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
         receipt = invoke(node, {'action': 'install_control', 'bundle': bundle})
         if receipt.get('node_id') != node['id'] or receipt.get('control_enabled') is not False or receipt.get('digest') != digest or receipt.get('version') != bundle['version']:
             raise ValueError('控制组件安装身份或关闭状态未通过')

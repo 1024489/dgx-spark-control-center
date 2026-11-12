@@ -61,7 +61,9 @@ class ModelControlReleaseTests(unittest.TestCase):
                 def runner(command,**kwargs):
                     result=self.run_entry(command,**kwargs);value=json.loads(result.stdout);value['result'].update(change)
                     return subprocess.CompletedProcess(command,result.returncode,json.dumps(value),result.stderr)
-                with self.assertRaises(ValueError):installation.setup.install_control(self.bundle,self.home,runner)
+                with self.assertRaises(RuntimeError):installation.setup.install_control(self.bundle,self.home,runner)
+                self.assertFalse((self.home/'.local/share/sparkmanager-control/current').is_symlink())
+                self.assertFalse((self.home/'.local/state/sparkmanager-control/policy.json').exists())
 
 
 if __name__=='__main__':unittest.main()

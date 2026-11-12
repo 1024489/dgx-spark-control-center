@@ -99,6 +99,9 @@ def control_files(version):
     names = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py')
     if tuple(map(int, version.split('.'))) >= (0, 6, 0):
         names += ('agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py')
+    if tuple(map(int, version.split('.'))) >= (0, 7, 0):
+        names += ('agents/model_control.py', 'agents/model_sandbox.py', 'agents/model_inference.py', 'agents/weight_files.py',
+                  'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py')
     return names
 
 
@@ -208,6 +211,9 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
                              'component_digest': bundle['digest'], 'component_version': bundle['version']}
             if tuple(map(int, bundle['version'].split('.'))) >= (0, 6, 0):
                 expected_caps.update(runtime_probes=False, runtime_probe_protocol=1 if bundle['policy']['role'] in ('head', 'worker') else None)
+            if tuple(map(int, bundle['version'].split('.'))) >= (0, 7, 0):
+                worker = bundle['policy']['role'] == 'worker'
+                expected_caps.update(model_probes=False, model_probe_protocol=1 if worker else None, model_validation_bindings=['qwen'] if worker else [])
             valid = result.get('id') == request['id'] and caps.get('enabled') is False and all(caps.get(key) == value for key, value in expected_caps.items())
         else:
             valid = caps.get('online') is True
@@ -478,7 +484,7 @@ def control_caps(home, node_id, generation, digest, run, *, enabled=False):
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager-control/current/spark_control.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('保护准备的控制入口未返回能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0'):
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0'):
         raise ValueError('保护准备的节点、版本或关闭状态未通过')
     return caps
 
