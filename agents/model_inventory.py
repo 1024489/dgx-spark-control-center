@@ -71,7 +71,7 @@ def asset(item, expected, registration):
         'restart_count': restarts if type(restarts) is int and restarts >= 0 else None, 'error': None}
 
 
-def collect(policy, runner=subprocess.run):
+def collect(policy, runner=subprocess.run, clock=time.monotonic):
     result = {'node_id': policy['node_id'], 'observed_at': time.time(), 'supported': policy['kind'] == 'spark', 'complete': True, 'assets': {}}
     if not result['supported']: return result
     manifest = Path(policy['legacy_root']) / 'manifest.json'
@@ -84,9 +84,15 @@ def collect(policy, runner=subprocess.run):
         if name in targets and targets[name][0] != observer['identity']: raise ValueError('同一容器登记身份冲突')
         targets.setdefault(name, (observer['identity'], 'observer'))
     if len(targets) > 128 or not all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', name) for name in targets): raise ValueError('模型容器绑定无效')
+    deadline = clock() + 8
     for name, (expected, registration) in targets.items():
+        remaining = deadline - clock()
+        if remaining <= 0:
+            result['complete'] = False
+            result['assets'][name] = {'registration': registration, 'exists': None, 'state': 'unknown', 'identity_matches': None, 'error': 'deadline_exceeded'}
+            continue
         try:
-            response = runner(['docker', 'inspect', name], capture_output=True, text=True, timeout=15)
+            response = runner(['docker', 'inspect', name], capture_output=True, text=True, timeout=remaining)
             if response.returncode or len(response.stdout.encode()) > 4*1024*1024: raise ValueError('容器检查未完成')
             items = json.loads(response.stdout)
             if not isinstance(items, list) or len(items) != 1: raise ValueError('容器检查数量无效')
