@@ -53,4 +53,16 @@ func checkUsageContracts() throws {
     expect(FileManager.default.fileExists(atPath: output.appendingPathComponent("requests.csv").path) && FileManager.default.fileExists(atPath: output.appendingPathComponent("coverage.json").path), "导出同时保留标准CSV和覆盖范围说明")
     let permissions = try FileManager.default.attributesOfItem(atPath: output.appendingPathComponent("requests.csv").path)[.posixPermissions] as? Int
     expect(permissions == 0o600, "导出明细默认仅当前账号可读写")
+    var many = document; var manySummary = metrics
+    manySummary.merge(["requests": 101, "success": 101, "duration_known": 101, "input_tokens": 1010, "input_tokens_known": 101, "output_tokens": 2020, "output_tokens_known": 101, "total_tokens": 3030, "total_tokens_known": 101]) { _, new in new }
+    many["summary"] = manySummary; many["total_rows"] = 101; many["next_offset"] = 100
+    many["recent"] = (0..<100).map { index -> [String: Any] in var value = record; value["id"] = "req-\(index)"; return value }
+    let manySnapshot: UsageSnapshot = try decode(many, as: UsageSnapshot.self)
+    var paginated = try UsageExport(snapshot: manySnapshot)
+    var firstPage = chunkDocument; firstPage["rows"] = 100; firstPage["next_offset"] = 100
+    try paginated.append(decode(firstPage, as: UsageCSVPage.self))
+    expect(!paginated.isComplete && paginated.rowCount == 100, "原生导出以100行预算获取，首批不能提前发布")
+    var lastPage = chunkDocument; lastPage["offset"] = 100
+    try paginated.append(decode(lastPage, as: UsageCSVPage.self))
+    expect(paginated.isComplete && paginated.rowCount == 101, "后续导出页严格接续同快照位置")
 }
