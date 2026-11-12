@@ -390,6 +390,16 @@ if CommandLine.arguments.contains("--models-live") {
     dispatchMain()
 }
 
+if CommandLine.arguments.contains("--ssh-import-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 3 else { fatalError("请指定原连接JSON和只读探针源码") }
+    Task { @MainActor in
+        do { try await liveSSHImportChecks(configurationURL: URL(fileURLWithPath: paths[1]), programURL: URL(fileURLWithPath: paths[2])); exit(0) }
+        catch { print("SSH导入与指纹实连未完成：" + error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
+
 if CommandLine.arguments.contains("--live") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count >= 3 else { fatalError("请指定连接 JSON 路径和探针源码路径") }
