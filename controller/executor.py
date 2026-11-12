@@ -1,6 +1,7 @@
 """通用模式执行；设备操作由经过验证的服务适配器提供。"""
 from core.modes import plan_mode
 from .store import TERMINAL
+from .errors import UnconfirmedNodeAction
 
 
 class ModeExecutor:
@@ -46,6 +47,8 @@ class ModeExecutor:
                 raise RuntimeError('目标服务验证未通过')
             self.adapter.open_entries(target['desired'])
             self.tasks.transition(task_id, 'succeeded', '目标配置与服务验证通过')
+        except UnconfirmedNodeAction as exc:
+            self.tasks.transition(task_id, 'needs_attention', str(exc))
         except Exception as exc:
             status = self.tasks.get(task_id)['status']
             if status in ('checking', 'waiting_drain'):
