@@ -1,5 +1,6 @@
 import Foundation
 import SparkCore
+import Darwin
 
 func checkModelOperationContracts() throws {
     let fixture = try JSONSerialization.jsonObject(with: Data(modelValidationFixtureJSON.utf8)) as! [String: Any]
@@ -63,4 +64,21 @@ func checkModelOperationContracts() throws {
     try journal.saveOperation(recovery)
     let recovered = try SubmissionJournal(directory: directory).loadPending(expected: .operation(recovery))
     expect(recovered.key == recovery.key && recovered.parameters == recovery.parameters, "GPU恢复请求共用主槽位并持久原编号")
+    let failedDirectory = directory.appendingPathComponent("failed-sync")
+    try FileManager.default.createDirectory(at: failedDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    var attempts = 0
+    let uncertain = SubmissionJournal(directory: failedDirectory, syncDirectoryDescriptor: { _ in attempts += 1; return -1 })
+    rejects("恢复首次rename后目录同步失败不能报告持久成功") { try uncertain.saveOperation(recovery) }
+    let readableUncertain = try uncertain.loadPending()
+    expect(readableUncertain == .operation(recovery), "目录同步失败后仍能读到原恢复记录")
+    var sent = false
+    do { try uncertain.confirmPendingDurable(.operation(recovery)); sent = true } catch { }
+    expect(!sent && attempts == 2, "可读的恢复记录仍须重新同步成功才能发送")
+    var resynced = 0
+    let durable = SubmissionJournal(directory: failedDirectory, syncDirectoryDescriptor: { descriptor in resynced += 1; return Darwin.fsync(descriptor) })
+    try durable.confirmPendingDurable(.operation(recovery))
+    let readableDurable = try durable.loadPending()
+    expect(resynced == 1 && readableDurable?.key == recovery.key, "发送前重新同步保留原key和完整请求")
+    try durable.clearPending(.operation(recovery))
+    rejects("已被另一进程清除的原记录不得重新创建并发送") { try durable.confirmPendingDurable(.operation(recovery)) }
 }
