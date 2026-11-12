@@ -13,7 +13,6 @@ from agents import model_control
 from agents.control_rpc import ControlNode
 from agents.model_inventory import asset, model_files
 from agents.weight_files import build_manifest
-from core.database import canonical
 from core.model_validation import model_validation_profile
 from test_model_sandbox import ModelDocker, program_result
 from test_runtime_sandbox import ACTION, BOOT, IMAGE
@@ -155,7 +154,7 @@ class ModelControlTests(unittest.TestCase):
             self.assertFalse(self.call()['ok'])
         self.docker.record={'Id':'f'*64}
         self.assertFalse(self.call('model.recover')['ok'])
-        self.assertEqual(self.docker.count('DELETE'),0);self.assertEqual(self.docker.count('/create?'),0)
+        self.assertFalse(any(method=='DELETE' for method,_,_ in self.docker.calls));self.assertEqual(self.docker.count('/create?'),0)
 
     def test_source_or_manifest_change_after_start_still_cleans_own_object(self):
         self.enable();self.docker.on_start=lambda:(self.model_root/'main/config.json').write_text('{}')

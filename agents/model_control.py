@@ -78,7 +78,8 @@ def source_context(node,params,api):
 
 def idle(node,params,names):
     value=node.invoke('status')
-    if value.get('files_match') is not True or value.get('resources',{}).get('boot_id')!=params['expected_boot']: raise ValueError('模型验证状态身份未知')
+    resources=value.get('resources')
+    if value.get('files_match') is not True or not isinstance(resources,dict) or resources.get('boot_id')!=params['expected_boot']: raise ValueError('模型验证状态身份未知')
     containers=value.get('containers');engines=value.get('engines');video=value.get('video')
     if not isinstance(containers,dict) or set(containers)!=names or any(not isinstance(item,dict) or item.get('identity_matches') is not True or item.get('running') is not False for item in containers.values()): raise ValueError('工作节点已有模型运行或状态未知')
     if not isinstance(engines,dict) or not engines or any(not isinstance(item,dict) or item.get('running') is not False for item in engines.values()): raise ValueError('工作节点引擎未空闲')
@@ -120,7 +121,13 @@ def run(node,params,*,recover=False):
             if probe.record_exists(action):raise ValueError('存在原驱动记录但没有节点意图，不能重新绑定')
             with store.connect(write=True) as db:db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',(action,encoded,'running'))
         try:
-            value=(probe.recover if recover else probe.run)(action,params['source']['image_id'],params['expected_boot'])
+            if recover and not probe.record_exists(action):
+                authority(node,params)
+                if api.request('GET','/containers/spark-manager-runtime-'+action+'/json') is not None: raise ValueError('没有原驱动记录但出现同名对象，不能接管或删除')
+                authority(node,params)
+                value=probe._result(action,params['source']['image_id'],params['expected_boot'],
+                    {'profile':params['profile'],'manifest_sha256':params['manifest_sha256']},None,{'probe':None,'reason':'driver_not_started'},True)
+            else:value=(probe.recover if recover else probe.run)(action,params['source']['image_id'],params['expected_boot'])
             if value.get('origin')!='isolated_model_validation' or value.get('action_id')!=action or value.get('image_id')!=params['source']['image_id'] or value.get('boot_id')!=params['expected_boot'] or value.get('profile_sha256')!=hashlib.sha256(canonical(params['profile']).encode()).hexdigest() or value.get('manifest_sha256')!=params['manifest_sha256'] or value.get('deployment_verified') is not False or value.get('deployable') is not False: raise ValueError('模型驱动回执与原请求不符')
             complete=value.get('status') in ('succeeded','failed') and value.get('cleanup_confirmed') is True
             response={'ok':complete,'result':dict(value,node_id=params['node_id'],generation=params['generation'],task_id=params['task_id'],source=params['source'])}
