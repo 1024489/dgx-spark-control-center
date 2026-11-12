@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 import copy
+from unittest.mock import patch
 from pathlib import Path
 from test_mac_guard import guard, fixture as mac_fixture
 
@@ -139,3 +140,20 @@ class WriterWorkflowTests(unittest.TestCase):
         mac_fixture(self.root)
         with self.assertRaises(ValueError): provision.transition_writers(self.config, self.control, self.root, 'legacy', 'handoff', self.ownership_invoke)
         self.assertEqual(self.calls, [])
+
+    def test_workflow_resumes_same_final_mac_ownership_intent_before_rechecking_nodes(self):
+        self.change_owners('legacy', 'handoff')
+        for expected, owner in (('handoff', 'manager'), ('manager', 'handoff'), ('handoff', 'legacy')):
+            if owner == 'handoff':
+                self.change_owners(expected, owner); continue
+            original = provision.mac_guard.os.replace; marker = self.root / 'runtime/manager-writer.json'
+            def interrupt(source, destination):
+                if Path(destination) == marker and json.loads(Path(source).read_text())['owner'] == owner:
+                    raise OSError('模拟最终Mac归属替换中断')
+                return original(source, destination)
+            with patch.object(provision.mac_guard.os, 'replace', side_effect=interrupt):
+                with self.assertRaises(OSError): self.change_owners(expected, owner)
+            self.assertTrue(all(value == owner for value in self.owners.values()))
+            self.assertEqual(json.loads(marker.read_text())['owner'], 'handoff')
+            self.change_owners(expected, owner)
+            self.assertEqual(guard.verify(self.root, 'owner-one')['owner'], owner)
