@@ -39,6 +39,25 @@ func checkUsageContracts() throws {
     var absentOne = unknown; absentOne["date"] = "2026-11-10"; var absentTwo = unknown; absentTwo["date"] = "2026-11-11"; unavailable["daily"] = [absentOne, absentTwo]
     let absent: UsageSnapshot = try decode(unavailable, as: UsageSnapshot.self); try absent.validate(expected: filter, now: now)
     expect(absent.summary.requests == nil && !absent.canExport, "统计不可用显示未知并禁止空导出")
+    var referenceDays: [String: [String: Any]] = [:]
+    for day in ["2026-11-10", "2026-11-11"] {
+        for kind in ["all", "chat", "embedding"] {
+            var value = unavailable, selected = selection; selected["date_from"] = day; selected["date_to"] = day; selected["kind"] = kind
+            value["selection"] = selected
+            let start = try UsageFilter(dateFrom: day, dateTo: day).startMs
+            value["hourly"] = (0..<24).map { index -> [String: Any] in var row = unknown; row["timestamp_ms"] = start + index*3_600_000; return row }
+            var dayRow = unknown; dayRow["date"] = day; value["daily"] = [dayRow]
+            referenceDays[day + ":" + kind] = value
+        }
+    }
+    let referenceDocument: [String: Any] = ["days": referenceDays, "period": unavailable]
+    let references = try LiveUsageReferences(document: referenceDocument)
+    expect(references.days.count == 6, "实连验收参考必须覆盖两日各三种筛选")
+    var duplicateSelections = referenceDays; duplicateSelections["2026-11-10:chat"] = referenceDays["2026-11-10:all"]
+    rejects("复制同一筛选不能冒充六组独立对账") { _ = try LiveUsageReferences(document: ["days": duplicateSelections, "period": unavailable]) }
+    var renamed = referenceDays; renamed["other"] = renamed.removeValue(forKey: "2026-11-10:chat")
+    rejects("六个任意标签不能冒充要求的日期与类型") { _ = try LiveUsageReferences(document: ["days": renamed, "period": unavailable]) }
+    rejects("单日不能冒充两日区间参考") { _ = try LiveUsageReferences(document: ["days": referenceDays, "period": referenceDays["2026-11-10:all"]!]) }
     for status in ["unavailable", "not_configured"] {
         for bucket in ["hourly", "daily", "callers", "models"] {
             var invalid = unavailable; invalid["source"] = ["id": "spark", "status": status]
@@ -73,6 +92,13 @@ func checkUsageContracts() throws {
     expect(FileManager.default.fileExists(atPath: output.appendingPathComponent("requests.csv").path) && FileManager.default.fileExists(atPath: output.appendingPathComponent("coverage.json").path), "导出同时保留标准CSV和覆盖范围说明")
     let permissions = try FileManager.default.attributesOfItem(atPath: output.appendingPathComponent("requests.csv").path)[.posixPermissions] as? Int
     expect(permissions == 0o600, "导出明细默认仅当前账号可读写")
+    let referenceURL = directory.appendingPathComponent("reference.csv"); try Data(csv.utf8).write(to: referenceURL)
+    let priorFiles = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+    rejects("正式验收CSV不匹配时不能先发布成果目录") { _ = try publishLiveUsageEvidence(exported: export, csv: Data("mismatch".utf8), reference: referenceURL, destination: directory, receipt: [:]) }
+    let afterFiles = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+    expect(afterFiles == priorFiles, "对账失败前后导出目录保持相同")
+    let evidence = try publishLiveUsageEvidence(exported: export, csv: Data(csv.utf8), reference: referenceURL, destination: directory, receipt: ["scope": .string("formal_rpc")])
+    expect(FileManager.default.fileExists(atPath: evidence.appendingPathComponent("native-usage-live.local.json").path) && !FileManager.default.fileExists(atPath: directory.appendingPathComponent("native-usage-live.local.json").path), "成功回执只属于本轮唯一输出目录")
     var many = document; var manySummary = metrics
     manySummary.merge(["requests": 101, "success": 101, "duration_known": 101, "input_tokens": 1010, "input_tokens_known": 101, "output_tokens": 2020, "output_tokens_known": 101, "total_tokens": 3030, "total_tokens_known": 101]) { _, new in new }
     many["summary"] = manySummary; many["total_rows"] = 101; many["next_offset"] = 100
