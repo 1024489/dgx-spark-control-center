@@ -19,15 +19,17 @@ func checkModelOperationContracts() throws {
     rejects("GPU不能绑定其他父导入任务") { _ = try OperationSubmission(model: plan, recipe: recipe, catalogRevision: recipe.source.registryRevision, runtimeTaskID: "other", identity: "admin", controller: node(), receivedAt: now, now: now) }
     rejects("GPU不能跟随新目录") { try operation.validateCatalogRevision(recipe.source.registryRevision + 1) }
     var caps: [String: Any] = ["protocol_version": 1, "server_version": "0.17.0", "identity": "admin", "role": "admin", "author_modes": false, "execute_modes": false, "inspect": true,
-        "control_generation": plan.controlGeneration, "model_verifications": true, "verify_recipe_model": true, "model_recovery_requests": true, "recover_recipe_model": true]
+        "control_generation": NSNull(), "model_verifications": true, "verify_recipe_model": true, "model_recovery_requests": true, "recover_recipe_model": true]
     let enabled: ControllerCapabilities = try decode(caps, as: ControllerCapabilities.self)
     expect(operation.permitsSubmit(enabled), "GPU提交使用独立能力，不依赖模式或CPU开关")
     caps["verify_recipe_model"] = false
     let closed: ControllerCapabilities = try decode(caps, as: ControllerCapabilities.self)
     expect(!operation.permitsSubmit(closed) && operation.permitsWithdrawal(closed), "GPU关闭后仍可撤销尚未受理的原请求")
-    caps["verify_recipe_model"] = true; caps["control_generation"] = "other"
+    caps["verify_recipe_model"] = true; caps["role"] = "viewer"
     let changed: ControllerCapabilities = try decode(caps, as: ControllerCapabilities.self)
-    expect(!operation.permitsSubmit(changed), "GPU控制权变化后不得重发")
+    expect(!operation.permitsSubmit(changed), "GPU权限降级后不得重发")
+    var changedPlanDocument = values["model-plan"] as! [String: Any]; changedPlanDocument["control_generation"] = "other"
+    rejects("GPU原预览代际变化后不得重发") { let value: ModelValidationPlan = try decode(changedPlanDocument, as: ModelValidationPlan.self); try operation.validateModelPreview(value, recipe: recipe, now: now) }
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -45,6 +47,7 @@ func checkModelOperationContracts() throws {
     let history = try ModelValidationHistory(task: managed, checkpoints: checkpoints, recipe: recipe)
     let later = Date(timeIntervalSince1970: plan.expiresAt + 1000)
     let recovery = try OperationSubmission(recoveryOfModel: history, identity: "admin", controller: node(), receivedAt: later, now: later)
+    expect(recovery.permitsSubmit(enabled), "模式关闭且模式代际为空时仍可按原GPU任务申请恢复")
     expect(recovery.action == .recoverRecipeModel && recovery.action.recoveryNamespace == "recipes.model", "GPU恢复走专用原任务通道")
     expect(recovery.parameters == ["key": .string(recovery.key), "task_id": .string(managed.id), "control_generation": .string(plan.controlGeneration)], "GPU恢复仅携带原任务和原代际，不重新加载")
     try recovery.validateCatalogRevision(nil)
