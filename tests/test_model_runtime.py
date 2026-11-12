@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 import tarfile
 import unittest
 from unittest.mock import patch
@@ -106,6 +107,18 @@ class ModelRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.version_literals(b"__version__='must-not-return; command'\n"), {})
         self.assertEqual(runtime.version_literals(b"__version__='1.0'\nversion='2.0'\n"), {})
         self.assertEqual(runtime.version_literals(b"__version__='1.0'\nfrom other import __version__\n"), {})
+
+    def test_global_definition_exception_or_star_import_invalidates_literals(self):
+        for source in (b"__version__='1.0'\ndef __version__(): pass\n",
+                       b"__version__='1.0'\nclass __version__: pass\n",
+                       b"__version__='1.0'\ntry: pass\nexcept RuntimeError as __version__: pass\n",
+                       b"__version__='1.0'\nfrom another import *\n",
+                       b"cuda='13.0'\ndef cuda(): pass\n"):
+            with self.subTest(source=source): self.assertEqual(runtime.version_literals(source), {})
+
+    def test_annotations_and_local_names_do_not_hide_real_module_literal(self):
+        self.assertEqual(runtime.version_literals(b"__version__: str\nversion: str\n__version__=version='0.31.0'\n"), {'version': '0.31.0'})
+        self.assertEqual(runtime.version_literals(b"__version__='5.0.0'\ndef other():\n version='local'\n version='other'\n"), {'version': '5.0.0'})
 
     def asset(self):
         return {'exists': True, 'identity_matches': True, 'state': 'stopped', 'container_id': CONTAINER, 'image_id': IMAGE,
