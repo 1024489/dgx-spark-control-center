@@ -51,3 +51,44 @@ class DaemonTests(unittest.TestCase):
         self.server.roles = {}
         result = self.call('system.capabilities')
         self.assertEqual(result['error']['code'], 'forbidden')
+
+    def wait_task(self, task_id, timeout=4):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            task = self.call('tasks.get', {'task_id': task_id})['result']
+            if task['status'] in ('succeeded', 'failed', 'needs_attention'): return task
+            time.sleep(.03)
+        return task
+
+    def test_failed_inspection_does_not_block_next_readonly_task(self):
+        self.service.inspector = lambda: (_ for _ in ()).throw(RuntimeError('一次诊断失败'))
+        first = self.call('tasks.submit', {'key': 'bad', 'action': 'inspect', 'payload': {}})['result']
+        self.assertEqual(self.wait_task(first['id'])['status'], 'failed')
+        self.service.inspector = lambda: {'healthy': True}
+        second = self.call('tasks.submit', {'key': 'good', 'action': 'inspect', 'payload': {}})['result']
+        self.assertEqual(self.wait_task(second['id'])['status'], 'succeeded')
+
+    def test_worker_recovers_after_real_sqlite_lock_timeout(self):
+        import sqlite3
+        db = sqlite3.connect(self.root / 'control.sqlite', isolation_level=None)
+        try:
+            db.execute('BEGIN EXCLUSIVE')
+            time.sleep(5.5)
+        finally:
+            db.rollback(); db.close()
+        task = self.call('tasks.submit', {'key': 'after-lock', 'action': 'inspect', 'payload': {}})['result']
+        self.assertEqual(self.wait_task(task['id'])['status'], 'succeeded')
+        self.assertTrue(self.server.worker.is_alive())
+
+    def test_independent_task_is_not_starved_by_one_hundred_blocked_modes(self):
+        from test_executor import Adapter
+        from test_modes import mode
+        self.service.mode_adapter = Adapter()
+        document = self.service.modes.save(mode())
+        hold = self.service.tasks.submit('admin', 'holder', 'apply_mode', {'mode_id': document['id'], 'revision': 1})
+        self.service.tasks.claim(hold['id'], ['entry:managed'])
+        self.service.tasks.transition(hold['id'], 'needs_attention', '保留锁等待核查')
+        for i in range(100):
+            self.service.tasks.submit('admin', 'blocked-' + str(i), 'apply_mode', {'mode_id': document['id'], 'revision': 1})
+        task = self.call('tasks.submit', {'key': 'independent', 'action': 'inspect', 'payload': {}})['result']
+        self.assertEqual(self.wait_task(task['id'])['status'], 'succeeded')
