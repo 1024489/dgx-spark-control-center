@@ -40,8 +40,9 @@ public struct NodeConnection: Codable, Hashable, Identifiable {
               ![label, identityFile, diskPath].contains(where: { $0.unicodeScalars.contains(where: { $0.value < 32 }) }) else {
             throw ValidationError("设备连接字段无效，请检查地址、用户、端口及路径")
         }
-        guard probes.count <= 8, probes.allSatisfy({ !$0.name.isEmpty && $0.name.count <= 80 && (1...65535).contains($0.port) && ["/health", "/metrics"].contains($0.path) }) else {
-            throw ValidationError("探针仅支持本机 /health 或 /metrics GET")
+        guard probes.count <= 8, Set(probes.map(\.name)).count == probes.count,
+              probes.allSatisfy({ !$0.name.isEmpty && $0.name.count <= 80 && (1...65535).contains($0.port) && ["/health", "/metrics"].contains($0.path) }) else {
+            throw ValidationError("同一设备的探针名称须唯一，最多8项，仅支持本机 /health 或 /metrics GET")
         }
     }
 }
