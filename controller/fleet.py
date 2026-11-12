@@ -1,5 +1,6 @@
 """通过固定本机入口或独立受限 SSH 身份并发读取节点，不执行控制动作。"""
 import json
+import hashlib
 import math
 import os
 import re
@@ -10,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from core.modes import identifier
+from core.database import canonical
 
 REQUEST = json.dumps({'version': 1, 'method': 'status', 'params': {}})
 
@@ -79,19 +81,38 @@ class FleetReader:
         if node not in config['peers']: raise ValueError('未配置该节点连接')
         return ssh_base(config['peers'][node], self.root/'ssh/readonly_ed25519', self.root/'ssh/known_hosts') + ['python3 -B .local/share/sparkmanager-node/current/spark_node.py']
 
-    def weight_manifest(self, node, binding, expected):
-        return self.weight_query(node, 'weights.manifest', {'binding': binding, 'expected': expected}, 'manifest', 15)
+    def weight_manifest(self, node, binding, expected, *, transport_pin=None):
+        return self.weight_query(node, 'weights.manifest', {'binding': binding, 'expected': expected}, 'manifest', 15, transport_pin)
 
-    def weight_hash(self, node, binding, expected, manifest_sha256, file_index):
-        return self.weight_query(node, 'weights.hash_file', {'binding': binding, 'expected': expected, 'manifest_sha256': manifest_sha256, 'file_index': file_index}, 'hash', 210)
+    def weight_hash(self, node, binding, expected, manifest_sha256, file_index, request_id, *, transport_pin=None):
+        return self.weight_query(node, 'weights.hash_file', {'binding': binding, 'expected': expected, 'manifest_sha256': manifest_sha256, 'file_index': file_index, 'request_id': request_id}, 'hash', 210, transport_pin)
+
+    def weight_settle(self, node, request_id, *, transport_pin=None):
+        return self.weight_query(node, 'weights.settle', {'request_id': request_id}, 'busy', 10, transport_pin)
 
     def weight_busy(self, node):
         return self.weight_query(node, 'weights.busy', {}, 'busy', 10)
 
-    def weight_query(self, node, method, params, field, timeout):
+    def weight_identity(self, node, config=None):
+        if config is None:
+            path = self.root/'fleet.json'; private_file(path)
+            config = json.loads(path.read_text()); validate_fleet(config)
+        if node == config['local_node']: target = {'local_home':str(self.home.resolve())}
+        elif node in config['peers']:
+            key,hosts = self.root/'ssh/readonly_ed25519',self.root/'ssh/known_hosts'
+            private_file(key); private_file(hosts); info = key.stat()
+            target = {'peer':config['peers'][node], 'key_path':str(key.resolve()),
+                      'key_identity':[info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns],
+                      'hosts_sha256':hashlib.sha256(hosts.read_bytes()).hexdigest()}
+        else: raise ValueError('未配置该节点连接')
+        return hashlib.sha256(canonical({'node':node,'target':target}).encode()).hexdigest()
+
+    def weight_query(self, node, method, params, field, timeout, transport_pin=None):
         try:
             path = self.root/'fleet.json'; private_file(path)
             config = json.loads(path.read_text()); validate_fleet(config)
+            if transport_pin is not None and self.weight_identity(node,config) != transport_pin:
+                raise ValueError('权重任务连接已变化，不能在替换节点核对原请求')
             request = json.dumps({'version': 1, 'method': method, 'params': params}, allow_nan=False)
             response = self.runner(self.command(node, config), input=request, capture_output=True, text=True, timeout=timeout)
             if response.returncode or len(response.stdout.encode()) > 4*1024*1024: raise ValueError('权重请求未完成')
@@ -103,6 +124,8 @@ class FleetReader:
                 raise ValueError('节点权重响应身份或结构无效')
             if (field == 'busy' and type(value[field]) is not bool) or (field != 'busy' and not isinstance(value[field], dict)):
                 raise ValueError('节点权重结果类型无效')
+            if transport_pin is not None and self.weight_identity(node) != transport_pin:
+                raise ValueError('权重请求期间连接身份发生变化')
             return value[field]
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise ValueError('节点权重查询未确认，不将未知视为空闲或校验成功') from error

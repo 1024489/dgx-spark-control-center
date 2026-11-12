@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from .readonly_probe import service_probe
 from .model_inventory import collect as collect_inventory
-from .weight_files import anchor, build_manifest, canonical, hash_busy, hash_weight_file, reader_lease
+from .weight_files import anchor, build_manifest, canonical, hash_busy, _hash_weight_file as hash_weight_file, reader_lease, hash_request, settle_request
 
 
 def number(value):
@@ -76,18 +76,24 @@ class ReadOnlyNode:
         return asset
 
     def weights(self, method, params):
-        self.check_pins()
         state = Path.home()/'.local/state/sparkmanager-node'
         base = {'node_id': self.policy['node_id'], 'online': True, 'observed_at': time.time()}
         if method == 'weights.busy':
+            self.check_pins()
             if params != {}: raise ValueError('权重读取状态不接受参数')
             return dict(base, busy=hash_busy(state))
-        required = {'binding', 'expected'} | ({'manifest_sha256', 'file_index'} if method == 'weights.hash_file' else set())
+        if method == 'weights.settle':
+            self.check_pins()
+            if set(params) != {'request_id'}: raise ValueError('权重关闭确认字段无效')
+            return dict(base, busy=settle_request(state, params['request_id']))
+        required = {'binding', 'expected'} | ({'manifest_sha256', 'file_index', 'request_id'} if method == 'weights.hash_file' else set())
         if not isinstance(params, dict) or set(params) != required: raise ValueError('权重查询字段无效')
-        if method == 'weights.manifest': return dict(base, manifest=build_manifest(self.weight_asset(params)))
-        with reader_lease(Path.home()):
+        if method == 'weights.manifest':
+            self.check_pins()
+            return dict(base, manifest=build_manifest(self.weight_asset(params)))
+        with hash_request(state, params['request_id']), reader_lease(Path.home()):
             self.check_pins(); asset = self.weight_asset(params)
-            result = hash_weight_file(asset, params['manifest_sha256'], params['file_index'], state)
+            result = hash_weight_file(asset, params['manifest_sha256'], params['file_index'])
             self.check_pins(); self.weight_asset(params)
             return dict(base, hash=result)
 
@@ -154,7 +160,7 @@ class ReadOnlyNode:
 
     def handle(self, request):
         try:
-            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory', 'weights.manifest', 'weights.hash_file', 'weights.busy') or not isinstance(request['params'], dict):
+            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory', 'weights.manifest', 'weights.hash_file', 'weights.busy', 'weights.settle') or not isinstance(request['params'], dict):
                 raise ValueError('此固定入口只允许已定义的只读查询')
             if request['method'].startswith('weights.'):
                 return {'version': 1, 'ok': True, 'result': self.weights(request['method'], request['params'])}

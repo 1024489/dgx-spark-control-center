@@ -160,8 +160,9 @@ class ModelFileChecks:
         nodes = {}
         for node, member in sorted(source['members'].items()):
             expected = expected_source(member)
-            manifest = validate_manifest(self.fleet.weight_manifest(node,member['binding'],expected),expected)
-            nodes[node] = {'binding':member['binding'],'expected':expected,'manifest':manifest}
+            transport_pin = self.fleet.weight_identity(node)
+            manifest = validate_manifest(self.fleet.weight_manifest(node,member['binding'],expected,transport_pin=transport_pin),expected)
+            nodes[node] = {'binding':member['binding'],'expected':expected,'manifest':manifest,'transport_pin':transport_pin}
         if self.registry.get()['revision'] != source['registry_revision']: raise ValueError('采集期间登记目录已变化')
         plan = {'version':1,'recipe_id':recipe_id,'revision':revision,'source_id':recipe['source_id'],
                 'source_revision':recipe['source_revision'],'service_id':recipe['service_id'],
@@ -170,13 +171,19 @@ class ModelFileChecks:
                 'nodes':nodes,'total_bytes':sum(value['manifest']['total_bytes'] for value in nodes.values()),'trusted_source':False}
         return dict(plan,plan_sha256=sha(plan))
 
-    def idle(self, plan):
-        # 必须逐节点确认真实内核锁空闲；通信失败不能推断读取进程已经结束。
-        try: return all(self.fleet.weight_busy(node) is False for node in plan['nodes'])
+    @staticmethod
+    def request_id(task_id, node, index):
+        return sha({'task_id':task_id,'node_id':node,'file_index':index})
+
+    def idle(self, task_id, plan):
+        # 固定原连接并关闭全部预定请求；全局空闲不能阻止尚未到达的调用。
+        try:
+            return all(self.fleet.weight_settle(node,self.request_id(task_id,node,index),transport_pin=spec['transport_pin']) is False
+                       for node,spec in plan['nodes'].items() for index in range(len(spec['manifest']['files'])))
         except ValueError: return False
 
     def stop(self, task_id, plan, message):
-        if not self.idle(plan):
+        if not self.idle(task_id, plan):
             self.store.finish_check(task_id,'needs_attention','远端文件读取尚未确认结束，保留资源锁；'+message)
         elif self.store.cancel_requested(task_id):
             self.store.finish_check(task_id,'cancelled','当前文件读取已结束，校验已取消，没有发布完整基线')
@@ -191,7 +198,7 @@ class ModelFileChecks:
             for task in tasks:
                 if task['action'] == 'verify_model_files':
                     plan = self.store.checkpoints(task['id'])['weight-plan']
-                    if self.idle(plan): self.stop(task['id'],plan,'文件校验中断，未发布完整基线，请重新预览后提交')
+                    if self.idle(task['id'],plan): self.stop(task['id'],plan,'文件校验中断，未发布完整基线，请重新预览后提交')
             cursor = (tasks[-1]['created_at'],tasks[-1]['id'])
 
     @staticmethod
@@ -216,7 +223,8 @@ class ModelFileChecks:
                 for index,file in enumerate(spec['manifest']['files']):
                     if self.store.cancel_requested(task_id): self.stop(task_id,plan,'文件边界取消'); return
                     self.store.progress(task_id,'读取 '+node+' / '+file['name']+'；已完成 '+str(completed)+' / '+str(plan['total_bytes'])+' 字节')
-                    value = self.fleet.weight_hash(node,spec['binding'],spec['expected'],spec['manifest']['manifest_sha256'],index)
+                    value = self.fleet.weight_hash(node,spec['binding'],spec['expected'],spec['manifest']['manifest_sha256'],index,
+                                                   self.request_id(task_id,node,index),transport_pin=spec['transport_pin'])
                     validate_hash(value,spec['manifest'],index); records[node].append(value); completed += value['bytes_hashed']
                     self.store.checkpoint(task_id,'weight-file:'+node+':'+str(index),value)
                     if self.store.cancel_requested(task_id): self.stop(task_id,plan,'当前文件已完成'); return

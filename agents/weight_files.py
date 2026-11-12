@@ -141,31 +141,78 @@ def hash_busy(state):
     finally: os.close(descriptor)
 
 
-def hash_weight_file(asset, manifest_sha256, file_index, state, *, clock=time.monotonic, pause=time.sleep):
-    manifest = build_manifest(asset)
-    if manifest['manifest_sha256'] != manifest_sha256 or type(file_index) is not int or not 0 <= file_index < len(manifest['files']):
-        raise ValueError('权重清单已变化或文件序号无效')
+@contextmanager
+def hash_lock(state):
     descriptor = lock_descriptor(state, True)
     try:
         try: fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error: raise ValueError('该节点已有权重内容读取') from error
-        root, model, _ = anchor(asset); target = manifest['files'][file_index]
-        with opened(root, model, target['name']) as (file, before, candidate):
-            if before != target['identity']: raise ValueError('权重文件身份变化')
-            digest = hashlib.sha256(); count = 0; started = clock(); advice = hasattr(os, 'posix_fadvise')
-            while True:
-                if clock()-started > HASH_SECONDS: raise ValueError('单文件权重读取超过预算，未生成完整摘要')
-                block = os.read(file, 8*1024*1024)
-                if not block: break
-                digest.update(block); count += len(block)
-                if advice:
-                    try: os.posix_fadvise(file, count-len(block), len(block), os.POSIX_FADV_DONTNEED)
-                    except OSError: advice = False
-                delay = count/RATE-(clock()-started)
-                if delay > 0: pause(delay)
-            if before != identity(os.fstat(file)) or count != before['size'] or (model/target['name']).resolve(strict=True) != candidate:
-                raise ValueError('权重读取期间文件发生变化')
-        if build_manifest(asset)['manifest_sha256'] != manifest_sha256: raise ValueError('权重读取期间完整清单发生变化')
-        return {'manifest_sha256': manifest_sha256, 'file_index': file_index, 'file': target, 'sha256': digest.hexdigest(),
-                'bytes_hashed': count, 'trusted_source': False, 'cache_advice_used': advice}
+        except BlockingIOError as error: raise ValueError('该节点已有权重请求') from error
+        yield
     finally: os.close(descriptor)
+
+
+def request_marker(state, request_id, create=False):
+    if not isinstance(request_id, str) or re.fullmatch(r'[0-9a-f]{64}', request_id) is None: raise ValueError('权重读取请求编号无效')
+    marker = Path(state)/('weights.closed.'+request_id)
+    if not create and not marker.exists() and not marker.is_symlink(): return False
+    descriptor = lock_descriptor(state, create, marker.name)
+    if descriptor is None: return False
+    try:
+        if create: os.fsync(descriptor)
+    finally: os.close(descriptor)
+    if create:
+        directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try: os.fsync(directory)
+        finally: os.close(directory)
+    return True
+
+
+@contextmanager
+def hash_request(state, request_id):
+    with hash_lock(state):
+        if request_marker(state, request_id): raise ValueError('该权重请求已关闭，晚到或重复请求不能重新读取')
+        try: yield
+        finally: request_marker(state, request_id, True)
+
+
+def settle_request(state, request_id):
+    """同一内核锁内关闭请求；空闲也写入标记，阻止尚未到达的调用。"""
+    if not isinstance(request_id, str) or re.fullmatch(r'[0-9a-f]{64}', request_id) is None: raise ValueError('权重读取请求编号无效')
+    descriptor = lock_descriptor(state, True)
+    try:
+        try: fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: return True
+        request_marker(state, request_id, True)
+        return False
+    finally: os.close(descriptor)
+
+
+def hash_weight_file(asset, manifest_sha256, file_index, state, *, clock=time.monotonic, pause=time.sleep):
+    with hash_lock(state):
+        return _hash_weight_file(asset, manifest_sha256, file_index, clock=clock, pause=pause)
+
+
+def _hash_weight_file(asset, manifest_sha256, file_index, *, clock=time.monotonic, pause=time.sleep):
+    """仅由持有整个请求内核锁的入口调用。"""
+    manifest = build_manifest(asset)
+    if manifest['manifest_sha256'] != manifest_sha256 or type(file_index) is not int or not 0 <= file_index < len(manifest['files']):
+        raise ValueError('权重清单已变化或文件序号无效')
+    root, model, _ = anchor(asset); target = manifest['files'][file_index]
+    with opened(root, model, target['name']) as (file, before, candidate):
+        if before != target['identity']: raise ValueError('权重文件身份变化')
+        digest = hashlib.sha256(); count = 0; started = clock(); advice = hasattr(os, 'posix_fadvise')
+        while True:
+            if clock()-started > HASH_SECONDS: raise ValueError('单文件权重读取超过预算，未生成完整摘要')
+            block = os.read(file, 8*1024*1024)
+            if not block: break
+            digest.update(block); count += len(block)
+            if advice:
+                try: os.posix_fadvise(file, count-len(block), len(block), os.POSIX_FADV_DONTNEED)
+                except OSError: advice = False
+            delay = count/RATE-(clock()-started)
+            if delay > 0: pause(delay)
+        if before != identity(os.fstat(file)) or count != before['size'] or (model/target['name']).resolve(strict=True) != candidate:
+            raise ValueError('权重读取期间文件发生变化')
+    if build_manifest(asset)['manifest_sha256'] != manifest_sha256: raise ValueError('权重读取期间完整清单发生变化')
+    return {'manifest_sha256': manifest_sha256, 'file_index': file_index, 'file': target, 'sha256': digest.hexdigest(),
+            'bytes_hashed': count, 'trusted_source': False, 'cache_advice_used': advice}

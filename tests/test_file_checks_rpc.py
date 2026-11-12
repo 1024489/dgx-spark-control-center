@@ -114,8 +114,8 @@ class FileCheckRPCTests(unittest.TestCase):
 
     def test_cancel_rpc_remains_responsive_while_reader_is_working(self):
         entered,release=threading.Event(),threading.Event(); original=self.fleet.weight_hash
-        def slow(*args):
-            entered.set(); release.wait(3); return original(*args)
+        def slow(*args,**kwargs):
+            entered.set(); release.wait(3); return original(*args,**kwargs)
         self.fleet.weight_hash=slow; request=self.submission(); self.start_server()
         task=self.socket_call('tasks.submit',request)['result']
         try:
