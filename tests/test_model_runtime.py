@@ -220,6 +220,11 @@ class ModelRuntimeTests(unittest.TestCase):
         self.assertEqual(value['components']['vllm']['status'], 'unavailable')
         self.assertNotIn('version', value['components']['vllm'])
 
+    def test_deep_version_expression_is_unknown_instead_of_breaking_query(self):
+        value=self.collect(lambda identity,path,**kwargs: b"__version__="+b'+'*8000+b"'1.0'\n" if path == ROOT+'/vllm/_version.py' else None)
+        self.assertFalse(value['complete']); self.assertFalse(value['deployment_verified'])
+        self.assertEqual(value['components']['read_error']['status'],'unavailable')
+
     def test_reboot_during_read_never_returns_a_stable_runtime_evidence(self):
         with patch.object(runtime, 'read_boot_id', side_effect=[BOOT, 'aaaaaaaa-2222-3333-4444-555555555555']):
             with self.assertRaises(ValueError): runtime.collect(self.asset(), runner=self.runner, archive_reader=self.files, docker_reader=self.docker_json)
