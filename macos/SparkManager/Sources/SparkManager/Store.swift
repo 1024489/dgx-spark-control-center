@@ -199,14 +199,9 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func saveMode(name: String, description: String, scope: [String], desired: [String: String], editing: ModeRevision?, catalogRevision: Int?) async throws {
+    func saveMode(_ draft: ModeDraft, editing: ModeRevision?, catalog: ServiceCatalog?) async throws {
         let generation = controlGeneration
-        let document: [String: RPCValue] = ["name": .string(name), "description": .string(description),
-                                          "scope": .array(scope.map(RPCValue.string)),
-                                          "desired": .object(desired.mapValues(RPCValue.string))]
-        var params: [String: RPCValue] = ["document": .object(document)]
-        if let catalogRevision { params["catalog_revision"] = .int(catalogRevision) }
-        if let editing { params["mode_id"] = .string(editing.id); params["expected_revision"] = .int(editing.revision) }
+        let params = try draft.parameters(editing: editing, catalog: catalog)
         let _: ModeRevision = try await management().call("modes.save", params)
         guard generation == controlGeneration else { throw ValidationError("连接已切换，请回到原协调节点核对保存结果") }
         await refreshControl()

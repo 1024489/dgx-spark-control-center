@@ -15,6 +15,7 @@ struct ModeListView: View {
     @ControlState private var preview: ModeReview?
     @ControlState private var previewError: String?
     @ControlState private var checking = false
+    @ControlState private var history: ModeHistoryReview?
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
@@ -38,6 +39,7 @@ struct ModeListView: View {
                     HStack {
                         Button("编辑") { editing = mode }.disabled(store.capabilities?.authorModes != true)
                         Button("复制") { Task { await store.cloneMode(mode) } }.disabled(store.capabilities?.authorModes != true)
+                        Button("历史与差异") { history = ModeHistoryReview(mode: mode, connectionGeneration: store.controlGeneration) }
                         Button("检查变更") {
                             guard !checking else { return }
                             checking = true
@@ -68,6 +70,7 @@ struct ModeListView: View {
         .sheet(isPresented: $newMode) { ModeEditor(editing: nil).environmentObject(store) }
         .sheet(item: $editing) { mode in ModeEditor(editing: mode).environmentObject(store) }
         .sheet(item: $preview) { review in ModeReviewView(review: review).environmentObject(store) }
+        .sheet(item: $history) { review in ModeHistoryView(review: review).environmentObject(store) }
     }
 }
 
@@ -81,6 +84,7 @@ struct ModeEditor: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
     let editing: ModeRevision?
+    let restoring: ModeRevision?
     @ControlState private var name = ""
     @ControlState private var description = ""
     @ControlState private var scope = Set<String>()
@@ -89,6 +93,11 @@ struct ModeEditor: View {
     @ControlState private var session: UUID?
     @ControlState private var saving = false
     @ControlState private var catalog: ServiceCatalog?
+    @ControlState private var prepared: ModeDraft?
+
+    init(editing: ModeRevision?, restoring: ModeRevision? = nil) {
+        self.editing = editing; self.restoring = restoring
+    }
     var deviceIDs: [String] {
         if let catalog, catalog.registryRevision != nil { return catalog.nodes.keys.filter { catalog.nodes[$0]?.role == "spark" }.sorted() }
         return store.config.nodes.map(\.id)
@@ -96,6 +105,9 @@ struct ModeEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text(editing == nil ? "新建模式" : "创建新修订").font(.title2.bold())
+            if let restoring, let editing {
+                Text("取自修订\(restoring.revision)，在当前修订\(editing.revision)之后保存新修订；历史记录保留，保存不切换设备。").font(.callout).foregroundStyle(.secondary)
+            }
             TextField("模式名称", text: $name)
             TextField("用途说明", text: $description)
             Text("作用设备").font(.headline)
@@ -137,23 +149,38 @@ struct ModeEditor: View {
                         saving = true; defer { saving = false }
                         do {
                             guard session == store.controlGeneration else { throw ValidationError("管理连接已切换，请重新打开模式编辑") }
+                            guard let prepared, store.capabilities?.authorModes == true else { throw ValidationError("当前草稿或编辑能力已不可用，请重新读取") }
+                            guard store.serviceCatalog?.registryRevision == catalog?.registryRevision else { throw ValidationError("登记目录已变化，请重新读取后编辑") }
+                            if let editing {
+                                guard store.modes.first(where: { $0.id == editing.id })?.revision == editing.revision else { throw ValidationError("模式已更新或归档，请重新读取后编辑") }
+                            }
                             let names = targets.map { $0.service.trimmingCharacters(in: .whitespaces) }
                             guard !names.isEmpty, !names.contains(""), Set(names).count == names.count else { throw ValidationError("服务目标不能为空或重复") }
                             let desired = Dictionary(uniqueKeysWithValues: zip(names, targets.map(\.state)))
-                            if let catalog, catalog.registryRevision != nil { try catalog.validateTargets(scope: scope.sorted(), desired: desired) }
-                            try await store.saveMode(name: name, description: description, scope: scope.sorted(), desired: desired, editing: editing, catalogRevision: catalog?.registryRevision)
+                            let draft = prepared.updating(name: name, description: description, scope: scope.sorted(), desired: desired)
+                            try await store.saveMode(draft, editing: editing, catalog: catalog)
                             dismiss()
                         } catch { self.error = error.localizedDescription }
                     }
-                }.disabled(saving).keyboardShortcut(.defaultAction)
+                }.disabled(saving || prepared == nil || store.capabilities?.authorModes != true).keyboardShortcut(.defaultAction)
             }
         }.padding(24).frame(width: 580)
         .onAppear {
-            name = editing?.name ?? ""; description = editing?.description ?? ""
             catalog = store.serviceCatalog
-            scope = Set(editing?.scope ?? deviceIDs)
             session = store.controlGeneration
-            targets = editing?.desired.keys.sorted().map { ServiceTarget(service: $0, state: editing?.desired[$0] ?? "running") } ?? [ServiceTarget(service: "", state: "running")]
+            do {
+                let draft: ModeDraft
+                if let restoring {
+                    guard let editing, let catalog else { throw ValidationError("恢复草稿需要当前模式和登记目录") }
+                    draft = try ModeDraft(restoring: restoring, current: editing, catalog: catalog)
+                } else {
+                    try editing?.validateEditable()
+                    draft = ModeDraft(name: editing?.name ?? "", description: editing?.description ?? "", scope: editing?.scope ?? deviceIDs, desired: editing?.desired ?? [:])
+                }
+                prepared = draft; name = draft.name; description = draft.description; scope = Set(draft.scope)
+                targets = draft.desired.keys.sorted().map { ServiceTarget(service: $0, state: draft.desired[$0] ?? "running") }
+                if targets.isEmpty { targets = [ServiceTarget(service: "", state: "running")] }
+            } catch { prepared = nil; self.error = error.localizedDescription }
         }
     }
 }

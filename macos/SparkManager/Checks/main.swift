@@ -438,6 +438,21 @@ if CommandLine.arguments.contains("--ssh-cancellation-live") {
     }
     dispatchMain()
 }
+if CommandLine.arguments.contains("--mode-history-live") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 2 else { fatalError("请指定原连接JSON") }
+    Task { @MainActor in
+        do { try await liveModeHistoryChecks(configurationURL: URL(fileURLWithPath: paths[1])); exit(0) }
+        catch { print("模式历史实连未完成："+error.localizedDescription); exit(1) }
+    }
+    dispatchMain()
+}
+if CommandLine.arguments.contains("--mode-history-fixture") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 3 else { fatalError("请指定仓库路径及隔离Python解释器") }
+    do { try modeHistoryFixtureChecks(repositoryURL: URL(fileURLWithPath: paths[1]), pythonURL: URL(fileURLWithPath: paths[2])); exit(0) }
+    catch { print("模式隔离恢复未完成："+error.localizedDescription); exit(1) }
+}
 if CommandLine.arguments.contains("--search-live") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count == 2 else { fatalError("请指定原连接JSON") }
