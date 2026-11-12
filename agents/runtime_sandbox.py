@@ -228,13 +228,13 @@ class RuntimeImageProbe:
                 if not cleaned:
                     result = dict(candidate, status='needs_attention', reason='cleanup_unconfirmed')
                 else: result = dict(candidate)
-                result.update(version=1, action_id=action_id, image_id=image_id, boot_id=expected_boot, container_id=container_id,
-                              cleanup_confirmed=cleaned, model_loaded=False, deployment_verified=False)
+                result.update(version=1, origin='isolated_image_imports', action_id=action_id, image_id=image_id, boot_id=expected_boot, container_id=container_id,
+                              cleanup_confirmed=cleaned, model_loaded=False, deployment_verified=False, deployable=False)
                 self._save(store, action_id, 'result', result)
                 return result
             cleaned, container_id = self._cleanup(store, action_id, body, name, expected_boot, container_id)
             result = dict(candidate, status=candidate['status'] if cleaned else 'needs_attention', reason=candidate.get('reason') if cleaned else 'cleanup_unconfirmed',
-                          version=1, action_id=action_id, image_id=image_id, boot_id=expected_boot, container_id=container_id,
-                          cleanup_confirmed=cleaned, model_loaded=False, deployment_verified=False)
+                          version=1, origin='isolated_image_imports', action_id=action_id, image_id=image_id, boot_id=expected_boot, container_id=container_id,
+                          cleanup_confirmed=cleaned, model_loaded=False, deployment_verified=False, deployable=False)
             self._save(store, action_id, 'result', result)
             return result
