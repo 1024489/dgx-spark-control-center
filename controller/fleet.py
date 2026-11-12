@@ -68,7 +68,7 @@ class FleetReader:
             config = json.loads(path.read_text()); validate_fleet(config)
         except (OSError, ValueError):
             return {node: {'online': False, 'error': '节点采样连接尚未配置或未通过校验'} for node in node_ids}
-        with ThreadPoolExecutor(max_workers=min(8, len(node_ids))) as pool:
+        with ThreadPoolExecutor(max_workers=min(32, len(node_ids))) as pool:
             return dict(zip(node_ids, pool.map(lambda node: self.read(node, config), node_ids)))
 
     def read(self, node, config):

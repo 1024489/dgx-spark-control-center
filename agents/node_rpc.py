@@ -75,6 +75,12 @@ class ReadOnlyNode:
             raise ValueError('节点状态结构不完整')
         matched = data.get('files_match') is True and bool(containers) and all(isinstance(c, dict) and c.get('identity_matches') is True for c in containers.values())
         services = {}
+        # 分布式从节点未必有 HTTP 引擎端口；单独记录容器参与状态，整体就绪仍须主节点探针通过。
+        for name, container in containers.items():
+            known = matched and type(container.get('running')) is bool
+            running = container.get('running') is True
+            services['container.' + name] = {'state': ('running' if running else 'stopped') if known else 'unknown',
+                                             'ready': known and running}
         for key, engine in engines.items():
             if not isinstance(engine, dict) or type(engine.get('running')) is not bool or type(engine.get('ready')) is not bool:
                 raise ValueError('引擎状态结构无效，不能判断已停止或就绪')
@@ -96,6 +102,7 @@ class ReadOnlyNode:
             known = matched and route.get('verified') is True and route.get('mode') in ('head', 'production')
             services['route'] = {'state': ('running' if route.get('mode') == 'production' else 'stopped') if known else 'unknown', 'ready': known}
         for key, observer in self.policy['observers'].items():
+            if key in services: raise ValueError('观察绑定不能覆盖既有节点状态')
             info = self.invoke(['docker', 'inspect', observer['container']])
             if not isinstance(info, list) or len(info) != 1: raise ValueError('容器观察返回格式无效')
             item = info[0]
