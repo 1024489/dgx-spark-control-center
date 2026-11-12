@@ -50,7 +50,7 @@ class ModelControlTests(unittest.TestCase):
         self.docker=ModelDocker();value=program_result();value['model_config_sha256']=self.source['model_config_sha256']
         from test_runtime_sandbox import frame
         self.docker.output=frame('SPARK_MODEL_PROBE_V1='+json.dumps(value)+'\n')
-        self.calls=[]
+        self.calls=[];self.helpers={}
         self.patches=[patch.object(model_control,'_DockerAPI',return_value=self),patch.object(model_control,'read_boot_id',return_value=BOOT),
             patch.object(model_control,'system_memory',return_value={'total':120*GIB,'available':114*GIB}),
             patch.object(model_control,'available_memory',return_value=114*GIB),patch.object(model_control,'hash_busy',return_value=False),
@@ -60,7 +60,22 @@ class ModelControlTests(unittest.TestCase):
 
     def request(self,method,path,*args,**kwargs):
         if path=='/containers/'+SOURCE+'/json':return copy.deepcopy(self.original)
+        for value in self.helpers.values():
+            if path=='/containers/'+value['Id']+'/json':return copy.deepcopy(value)
         return self.docker.request(method,path,*args,**kwargs)
+
+    def add_cpu_helper(self,host_change=None,env=None,mount_change=None):
+        config_dir=self.folder/'relay-config';config_dir.mkdir(exist_ok=True)
+        host={'Runtime':'runc','Privileged':False,'Devices':None,'DeviceRequests':None,'DeviceCgroupRules':None,'CapAdd':None,'PidMode':'','IpcMode':'private'}
+        host.update(host_change or {})
+        value={'Id':'f'*64,'Image':IMAGE,'Config':{'Entrypoint':['nginx'],'Cmd':[],'Env':env or []},'HostConfig':host,
+            'State':{'Running':True},'Mounts':[dict({'Type':'bind','Source':str(config_dir),'Destination':'/config','RW':False},**(mount_change or {}))]}
+        self.helpers['registered-relay']=value
+        self.manifest['containers']['registered-relay']={'id':value['Id'],'image':value['Image'],
+            'config_sha256':hashlib.sha256(json.dumps([value['Config'],value['HostConfig']],sort_keys=True).encode()).hexdigest()}
+        manifest=self.legacy/'manifest.json';manifest.write_text(json.dumps(self.manifest))
+        self.policy['manifest_sha256']=hashlib.sha256(manifest.read_bytes()).hexdigest()
+        self.status['containers']['registered-relay']={'running':True,'identity_matches':True};self.node=self.make_node()
 
     def make_node(self):
         path=self.state/'policy.json';path.write_text(json.dumps(self.policy));path.chmod(0o600)
@@ -113,6 +128,30 @@ class ModelControlTests(unittest.TestCase):
             self.status=before
         self.original['State']['Running']=True
         self.assertFalse(self.call()['ok']);self.assertEqual(self.docker.count('/create?'),0)
+
+    def test_registered_cpu_only_relay_is_preserved_during_gpu_validation(self):
+        self.add_cpu_helper();self.enable();before=copy.deepcopy(self.helpers)
+        response=self.call();self.assertTrue(response['ok'],response);self.assertEqual(response['result']['status'],'succeeded')
+        self.assertEqual(self.helpers,before);self.assertEqual(self.docker.count('/create?'),1)
+        self.assertTrue(all(command[-1]=='status' for command in self.calls))
+
+    def test_registered_gpu_privileged_or_writable_helpers_are_rejected(self):
+        self.enable()
+        for change in ({'Runtime':'nvidia'},{'Privileged':True},{'DeviceRequests':[{'Capabilities':[['gpu']]}]},
+                       {'Devices':[{'PathOnHost':'/dev/nvidia0'}]},{'DeviceCgroupRules':['c 195:* rwm']},{'CapAdd':['SYS_ADMIN']},{'PidMode':'host'},{'IpcMode':'host'}):
+            self.add_cpu_helper(host_change=change)
+            with self.subTest(change=change):self.assertFalse(self.call()['ok'])
+        self.add_cpu_helper(env=['NVIDIA_VISIBLE_DEVICES=all']);self.assertFalse(self.call()['ok'])
+        self.add_cpu_helper(mount_change={'RW':True});self.assertFalse(self.call()['ok'])
+        self.add_cpu_helper(mount_change={'Source':'/dev'});self.assertFalse(self.call()['ok'])
+        self.assertEqual(self.docker.count('/create?'),0)
+
+    def test_helper_identity_drift_during_gpu_execution_cleans_only_own_container(self):
+        self.add_cpu_helper();self.enable()
+        self.docker.on_start=lambda:self.helpers['registered-relay']['Config'].update(Cmd=['changed'])
+        response=self.call();self.assertTrue(response['ok'],response)
+        self.assertEqual(response['result']['status'],'failed');self.assertTrue(response['result']['cleanup_confirmed'])
+        self.assertIsNone(self.docker.record);self.assertTrue(self.helpers['registered-relay']['State']['Running'])
 
     def test_extra_path_source_drift_or_profile_rebinding_refuses_creation(self):
         self.enable();params=self.params()
