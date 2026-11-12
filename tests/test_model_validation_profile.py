@@ -76,7 +76,7 @@ class ModelValidationProfileTests(unittest.TestCase):
 
     def test_forged_or_partial_profile_cannot_change_gpu_budget(self):
         profile = model_validation_profile(recipe())
-        for change in ({'version': 2}, {'engine_args': {'gpu_memory_utilization': .01}}, {'target_parameters': {'gpu_memory_utilization': .01}}):
+        for change in ({'version': 2}, {'node_id': []}, {'target_parameters': None}, {'engine_args': {'gpu_memory_utilization': .01}}, {'target_parameters': {'gpu_memory_utilization': .01}}):
             value = dict(profile, **change)
             with self.subTest(change=change), self.assertRaises(ValueError): model_validation_budget(value, {'total': 120*GIB, 'available': 114*GIB})
 
