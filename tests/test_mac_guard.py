@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('mac_guard', Path(__file__).resolve().parents[1] / 'scripts/legacy_guard.py')
@@ -113,3 +114,27 @@ class MacGuardTests(unittest.TestCase):
         with self.assertRaises(ValueError): guard.restore(self.root, 'owner-one')
         self.assertEqual({name: (self.root / name).read_bytes() for name in guard.FILES}, before)
         self.assertEqual(pending.read_text(), '{"external":true}')
+
+    def test_prepared_guard_with_missing_marker_cannot_be_restored_to_writable_cli(self):
+        guard.prepare(self.root, 'owner-one'); guard.set_owner(self.root, 'owner-one', 'manager')
+        before = (self.root / 'spark_modes.py').read_text(); (self.root / 'runtime/manager-writer.json').unlink()
+        with self.assertRaises(ValueError): guard.restore(self.root, 'owner-one')
+        self.assertEqual((self.root / 'spark_modes.py').read_text(), before)
+        self.assertNotEqual(self.run_script('spark_modes.py').returncode, 0)
+
+    def test_restore_with_persisted_legacy_restoring_intent_can_resume_after_marker_removal(self):
+        guard.prepare(self.root, 'owner-one'); path = self.root / guard.RECORD; value = json.loads(path.read_text())
+        value['phase'] = 'restoring'; path.write_text(json.dumps(value)); (self.root / 'runtime/manager-writer.json').unlink()
+        guard.restore(self.root, 'owner-one')
+        self.assertEqual((self.root / 'spark_modes.py').read_text(), MODES)
+
+    def test_owner_update_known_pending_can_retry_same_target_but_not_change_intent(self):
+        guard.prepare(self.root, 'owner-one'); original = os.replace; marker = self.root / 'runtime/manager-writer.json'
+        def interrupt(source, destination):
+            if Path(destination) == marker: raise OSError('模拟替换归属前中断')
+            return original(source, destination)
+        with patch.object(guard.os, 'replace', side_effect=interrupt):
+            with self.assertRaises(OSError): guard.set_owner(self.root, 'owner-one', 'handoff')
+        with self.assertRaises(ValueError): guard.set_owner(self.root, 'owner-one', 'legacy')
+        guard.set_owner(self.root, 'owner-one', 'handoff')
+        self.assertEqual(guard.verify(self.root, 'owner-one')['owner'], 'handoff')
