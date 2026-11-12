@@ -1,6 +1,6 @@
 # Spark 管理中心
 
-按已审阅的完整计划开发 DGX Spark 原生 Mac 管理应用。当前构建包为0.9.0、协调服务为0.9.0，支持真实服务目录、动态模式模板、只读诊断、变更确认、提交记录恢复及模型资产、主机配置和配方查询。后端已将配方保存、复制、修订和归档接入幂等任务中心；原生当前提供配方读取，编辑提交日志仍待接入。生产模型控制尚未接管，正式验收以实施记录为准。新增页面已构建，实际GUI验收因Mac锁屏待继续。
+按已审阅的完整计划开发 DGX Spark 原生 Mac 管理应用。当前构建包为0.10.0、协调服务为0.9.0，支持真实服务目录、动态模式模板、只读诊断、模型资产与配方管理。配方新建、编辑、复制和归档已接入原生统一提交记录；模式执行与配方配置共用待确认槽位，绑定认证身份及完整请求。两个原生进程间的配置提交恢复已实测。生产模型控制尚未接管，权重及部署恢复仍待实施；新增页面已构建，实际GUI验收因Mac锁屏待继续。
 
 - [完整计划](设计方案/DGX%20Spark%20管理应用完整实施计划.md)
 - [实施进度](docs/实施进度.md)
@@ -35,6 +35,8 @@ swift run --package-path macos/SparkManager --build-system native SparkCoreCheck
 
 协调0.9.0已登记千问单机、DeepSeek双机两项草稿，实际完成复制、参数修订、差异查询和归档；同编号重试复用原任务。模型均未部署，见[配方修订与任务验收](docs/模型配方修订与任务验收-20261112.md)。
 
+原生0.10已通过主记录真实落盘、进程退出、另一进程精确恢复及5项临时配置任务验收；临时草稿已归档，原有两项草稿保留，见[统一提交与配方编辑验收](docs/原生统一提交与配方编辑验收-20261112.md)。
+
 ## 后续增加或调整模式
 
 现有三种模式是初始模板，数量和名称不写死。已有服务的分工调整，可在“运行模式”中复制或新建模板、选择设备与服务目标、保存新修订并检查影响。旧修订和已提交任务保留原配置；保存模板不会改变设备。当前应用已具备模板管理和预检查，真实模型切换仍待接管。
@@ -64,4 +66,11 @@ swift run --package-path macos/SparkManager --build-system native SparkCoreCheck
 
 ```sh
 swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --recipes-live /path/to/connections.local.json
+```
+
+开发阶段的跨进程配置验收：第一条命令创建临时草稿并保留待确认记录，第一进程正常结束后再运行第二条恢复、修订、复制和归档；需要管理员，只在设备执行关闭时运行，不部署模型。已有验收记录时不会重新生成请求。
+
+```sh
+swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --recipe-submit-live /path/to/connections.local.json
+swift run --package-path macos/SparkManager --build-system native SparkCoreChecks --recipe-recover-live /path/to/connections.local.json
 ```
