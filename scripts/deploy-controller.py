@@ -25,7 +25,7 @@ def main():
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError('SSH 端口无效')
     root = Path(__file__).resolve().parents[1]
-    paths = sorted(list((root / 'core').glob('*.py')) + list((root / 'controller').glob('*.py')) + [root / 'agents/readonly_probe.py'])
+    paths = sorted(list((root / 'core').glob('*.py')) + list((root / 'controller').glob('*.py')) + [root / 'agents/readonly_probe.py', root / 'agents/model_inference.py'])
     files = {str(path.relative_to(root)): path.read_text() for path in paths}
     encoded = json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
     payload = {'version': '0.16.0', 'digest': hashlib.sha256(encoded).hexdigest(), 'files': files}
