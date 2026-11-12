@@ -42,4 +42,21 @@ func checkModelValidationContracts() throws {
     rejectCheckpoint("model-result", { $0["checked_at"] = ($0["checked_at"] as! Double) + 1 }, "迟到回执不得刷新GPU证据时间")
     rejectCheckpoint("model-node:probe", { value in var node = value["value"] as! [String: Any]; node["inference_confirmed"] = false; value["value"] = node }, "GPU摘要不得脱离原探针")
     rejectCheckpoint("model-node:probe", { value in var node = value["value"] as! [String: Any]; var probe = node["probe"] as! [String: Any]; probe["answer"] = "3"; node["probe"] = probe; value["value"] = node }, "最小生成答案不符不得保留成功")
+    changed = fixture; checkpoints = fixture["checkpoints"] as! [String: Any]
+    checkpoints.removeValue(forKey: "model-entry-before"); changed["checkpoints"] = checkpoints
+    rejects("GPU完成报告必须有原入口快照") { _ = try read(changed) }
+    rejectCheckpoint("model-node:probe", { $0["unknown"] = true }, "GPU节点回执不得悄悄接受未知字段")
+    changed = fixture; checkpoints = fixture["checkpoints"] as! [String: Any]; task = fixture["task"] as! [String: Any]
+    task["status"] = "failed"; changed["task"] = task
+    var record = checkpoints["model-node:probe"] as! [String: Any], node = record["value"] as! [String: Any], probe = node["probe"] as! [String: Any]
+    probe["status"] = "failed"; probe["reason"] = "model_error"; probe["error_type"] = "RuntimeError"
+    for key in ["gpu_operation_confirmed", "model_loaded", "inference_confirmed", "answer_matches"] { probe[key] = false }
+    probe["generated_tokens"] = 0; probe["answer"] = NSNull()
+    var device = probe["device"] as! [String: Any]; device["name"] = ""; probe["device"] = device
+    node["probe"] = probe; node["status"] = "failed"; node["reason"] = "model_error"; node["model_loaded"] = false; node["inference_confirmed"] = false
+    record["value"] = node; checkpoints["model-node:probe"] = record
+    var report = checkpoints["model-result"] as! [String: Any]
+    report["node"] = record; report["model_loaded"] = false; report["inference_confirmed"] = false; report["outcome"] = "not_confirmed"; report["reason"] = "model_error"
+    checkpoints["model-result"] = report; changed["checkpoints"] = checkpoints
+    rejects("运算失败也必须检查已有GPU设备声明") { _ = try read(changed) }
 }
