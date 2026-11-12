@@ -1,0 +1,56 @@
+"""持久任务的受理、互斥与崩溃核对合约。"""
+import tempfile
+import unittest
+from pathlib import Path
+from controller.store import TaskStore
+
+
+class TaskTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'control.sqlite'; self.store = TaskStore(self.path)
+
+    def submit(self, key='request-1', actor='admin', payload=None):
+        return self.store.submit(actor, key, 'apply_mode', payload or {'mode_id': 'm1', 'revision': 1})
+
+    def test_idempotency_and_actor_isolation(self):
+        task = self.submit()
+        self.assertEqual(self.submit()['id'], task['id'])
+        self.assertNotEqual(self.submit(actor='other')['id'], task['id'])
+
+    def test_different_payload_same_key_rejected(self):
+        self.submit()
+        with self.assertRaisesRegex(ValueError, '幂等'): self.submit(payload={'mode_id': 'm1', 'revision': 2})
+
+    def test_reopen_keeps_pinned_payload_and_event_cursor(self):
+        task = self.submit(); store = TaskStore(self.path)
+        self.assertEqual(store.get(task['id'])['payload']['revision'], 1)
+        self.assertEqual(len(store.events(task['id'], after=0)), 1)
+        self.assertEqual(store.events(task['id'], after=1), [])
+
+    def test_resource_conflict_and_release(self):
+        a = self.submit(); b = self.submit('request-2')
+        self.store.claim(a['id'], ['node:n1', 'route:production'])
+        with self.assertRaisesRegex(ValueError, '冲突'): self.store.claim(b['id'], ['route:production'])
+        self.store.transition(a['id'], 'cancelled', '检查期间取消')
+        self.store.claim(b['id'], ['route:production'])
+        self.assertEqual(self.store.get(b['id'])['status'], 'checking')
+
+    def test_invalid_transition_and_terminal_replay_rejected(self):
+        task = self.submit()
+        with self.assertRaises(ValueError): self.store.transition(task['id'], 'succeeded', '跳过执行')
+        self.store.transition(task['id'], 'cancelled', '取消')
+        with self.assertRaises(ValueError): self.store.claim(task['id'], ['node:n1'])
+
+    def test_crash_requires_attention_and_retains_locks(self):
+        task = self.submit(); self.store.claim(task['id'], ['node:n1'])
+        self.store.transition(task['id'], 'running', '执行')
+        reopened = TaskStore(self.path); reopened.reconcile_interrupted()
+        self.assertEqual(reopened.get(task['id'])['status'], 'needs_attention')
+        other = self.submit('request-2')
+        with self.assertRaises(ValueError): reopened.claim(other['id'], ['node:n1'])
+
+    def test_success_requires_execution_and_verification(self):
+        task = self.submit(); self.store.claim(task['id'], ['node:n1'])
+        for state in ['running', 'verifying', 'succeeded']: self.store.transition(task['id'], state, state)
+        self.assertEqual([e['seq'] for e in self.store.events(task['id'])], [1, 2, 3, 4, 5])
