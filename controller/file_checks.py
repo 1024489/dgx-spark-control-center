@@ -126,6 +126,8 @@ class FileCheckStore(TaskStore):
                 records = result['nodes'][node]
                 if len(records) != len(spec['manifest']['files']): raise ValueError('文件校验缺少分片')
                 for index, record in enumerate(records): validate_hash(record, spec['manifest'], index)
+            if canonical(result['indexes']) != canonical({node:spec['manifest']['index'] for node,spec in plan['nodes'].items()}):
+                raise ValueError('文件索引回执与完整读取计划不符')
             db.execute('INSERT INTO weight_baselines VALUES (?,?,?)', (task_id,canonical(result),time.time()))
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)', (task_id,'weight-result',canonical(result)))
             db.execute("UPDATE tasks SET status='succeeded' WHERE id=?", (task_id,))
@@ -203,7 +205,8 @@ class ModelFileChecks:
 
     @staticmethod
     def content_record(result):
-        return {node:[{'name':item['file']['name'],'size':item['bytes_hashed'],'sha256':item['sha256']} for item in records]
+        return {node:{'index_sha256':result['indexes'][node]['sha256'] if result['indexes'][node] is not None else None,
+                      'files':[{'name':item['file']['name'],'size':item['bytes_hashed'],'sha256':item['sha256']} for item in records]}
                 for node,records in result['nodes'].items()}
 
     def run(self, task_id):
@@ -233,6 +236,7 @@ class ModelFileChecks:
                 raise ValueError('读取期间完整文件清单或来源发生变化')
             result = {key:plan[key] for key in ('plan_sha256','recipe_id','revision','source_id','source_revision','source_fingerprint','mode','baseline_task_id','total_bytes')}
             result.update(version=1,complete=True,trusted_source=False,matches_baseline=None,nodes=records,completed_at=time.time())
+            result['indexes'] = {node:spec['manifest']['index'] for node,spec in plan['nodes'].items()}
             if plan['baseline_task_id'] is not None:
                 baseline = self.store.baseline(plan['baseline_task_id'])
                 result['matches_baseline'] = self.content_record(result) == self.content_record(baseline)
