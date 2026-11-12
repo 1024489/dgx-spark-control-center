@@ -73,15 +73,40 @@ def source_context(node,params,api):
     if canonical({k:v for k,v in base.items() if k not in mutable})!=canonical({k:v for k,v in target.items() if k not in mutable}): raise ValueError('模型目标改变了不允许覆盖的来源参数')
     value['model_files']=model_files(value);weights=build_manifest(value)
     if canonical(weights['source'])!=canonical(source) or weights['manifest_sha256']!=params['manifest_sha256']: raise ValueError('原模型配置或权重清单身份已变化')
-    return value['model_files']['resolved_model_path'],set(containers)
+    return value['model_files']['resolved_model_path'],containers
 
 
-def idle(node,params,names):
+def cpu_auxiliary(value,expected):
+    """已登记辅助容器只允许普通runc、无设备权限和只读配置挂载。"""
+    observed=asset(value,expected,'legacy_manifest')
+    if observed['identity_matches'] is not True or observed['state']!='running' or observed['parameters'].get('model'):raise ValueError('辅助容器身份或类型未知')
+    host=value['HostConfig']
+    if host.get('Runtime')!='runc' or host.get('Privileged') is not False or host.get('PidMode')!='' or host.get('IpcMode')!='private' or any(host.get(key) not in (None,[]) for key in ('Devices','DeviceRequests','DeviceCgroupRules','CapAdd')):
+        raise ValueError('辅助容器具有设备、额外权限或共享进程条件')
+    environment=value['Config'].get('Env',[])
+    if not isinstance(environment,list) or not all(isinstance(item,str) for item in environment):raise ValueError('辅助容器环境无法核对')
+    for name,allowed in (('NVIDIA_VISIBLE_DEVICES',('','void','none')),('CUDA_VISIBLE_DEVICES',('','-1'))):
+        values=[item.split('=',1)[1] for item in environment if item.startswith(name+'=')]
+        if len(values)>1 or any(item not in allowed for item in values):raise ValueError('辅助容器声明了GPU可见设备')
+    mounts=value.get('Mounts')
+    if not isinstance(mounts,list) or len(mounts)>8:raise ValueError('辅助容器挂载无法核对')
+    for mount in mounts:
+        source,destination=mount.get('Source'),mount.get('Destination')
+        if mount.get('Type')!='bind' or mount.get('RW') is not False or any(not isinstance(path,str) or not path.startswith('/') or '..' in Path(path).parts or len(path)>4096 or any(ord(char)<32 for char in path) for path in (source,destination)):
+            raise ValueError('辅助容器只允许只读配置挂载')
+        path=Path(source);resolved=path.resolve(strict=True);info=path.lstat()
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)) or any(target==Path('/') or any(target.is_relative_to(Path(root)) for root in ('/dev','/proc','/sys')) for target in (resolved,Path(destination))):
+            raise ValueError('辅助容器挂载包含设备或系统目录')
+
+
+def idle(node,params,registered,api):
     value=node.invoke('status')
     resources=value.get('resources')
     if value.get('files_match') is not True or not isinstance(resources,dict) or resources.get('boot_id')!=params['expected_boot']: raise ValueError('模型验证状态身份未知')
     containers=value.get('containers');engines=value.get('engines');video=value.get('video')
-    if not isinstance(containers,dict) or set(containers)!=names or any(not isinstance(item,dict) or item.get('identity_matches') is not True or item.get('running') is not False for item in containers.values()): raise ValueError('工作节点已有模型运行或状态未知')
+    if not isinstance(containers,dict) or set(containers)!=set(registered) or any(not isinstance(item,dict) or item.get('identity_matches') is not True or type(item.get('running')) is not bool for item in containers.values()): raise ValueError('工作节点容器状态或身份未知')
+    for name,item in containers.items():
+        if item['running']:cpu_auxiliary(api.request('GET','/containers/'+registered[name]['id']+'/json'),registered[name])
     if not isinstance(engines,dict) or not engines or any(not isinstance(item,dict) or item.get('running') is not False for item in engines.values()): raise ValueError('工作节点引擎未空闲')
     if not isinstance(video,dict) or video.get('blocked') is not True or video.get('error') or video.get('service_state') not in ('active','inactive') or type(video.get('active')) is not bool or video['active']!=(video['service_state']=='active'): raise ValueError('视频入口未暂停或状态未知')
     if video['active']:
@@ -106,13 +131,13 @@ def run(node,params,*,recover=False):
         def execution_guard():
             authority(node,params)
             try:
-                _,names=source_context(node,params,api);idle(node,params,names)
+                _,registered=source_context(node,params,api);idle(node,params,registered,api)
                 if hash_busy(Path.home()/'.local/state/sparkmanager-node'):return False
                 authority(node,params);return True
             except (OSError,ValueError,TypeError,KeyError):return False
         context=None
         if row is None:
-            model_path,names=source_context(node,params,api);idle(node,params,names)
+            model_path,registered=source_context(node,params,api);idle(node,params,registered,api)
             if hash_busy(Path.home()/'.local/state/sparkmanager-node'):raise ValueError('节点正在读取权重，尚未开始GPU验证')
             memory=system_memory();model_validation_budget(params['profile'],memory)
             context={'profile':params['profile'],'model_path':model_path,'config_sha256':params['source']['model_config_sha256'],'manifest_sha256':params['manifest_sha256'],'memory':memory}
