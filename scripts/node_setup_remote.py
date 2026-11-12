@@ -370,6 +370,7 @@ def control_caps(home, node_id, generation, digest, run):
 
 
 def prepare_writer(home, node_id, generation, component_digest, run=subprocess.run):
+    """调用方须暂停旧入口提交并持有Mac切换锁；此处保持控制关闭及legacy归属。"""
     home = Path(home).resolve(); state = home / '.local/state/sparkmanager-control'
     with setup_lock(state, 'operation.lock'), setup_lock(state, 'writer.lock'):
         state, policy, paths = writer_context(home, node_id, generation)
@@ -495,7 +496,8 @@ def main():
     if len(raw) > 4 * 1024 * 1024: raise ValueError('节点引导请求超限')
     request = json.loads(raw); action = request.pop('action'); home = Path.home()
     fields = {'install': {'bundle'}, 'authorize': {'public_key'}, 'reader_key': set(), 'configure': {'fleet', 'host_lines'}, 'discover': {'node_id', 'kind', 'observers'},
-              'install_control': {'bundle'}, 'authorize_control': {'public_key'}, 'control_key': set(), 'configure_control': {'control'}, 'discover_control': {'node_id', 'role', 'generation'}, 'control_preflight': set()}
+              'install_control': {'bundle'}, 'authorize_control': {'public_key'}, 'control_key': set(), 'configure_control': {'control'}, 'discover_control': {'node_id', 'role', 'generation'}, 'control_preflight': set(),
+              'prepare_writer': {'node_id', 'generation', 'component_digest'}, 'restore_writer': {'node_id', 'generation'}}
     if action not in fields or set(request) != fields[action]: raise ValueError('不支持的固定引导操作')
     if action == 'install': result = install_node(request['bundle'], home)
     elif action == 'authorize': result = authorize_reader(request['public_key'], home)
@@ -506,6 +508,8 @@ def main():
     elif action == 'control_key': result = prepare_control(home)
     elif action == 'configure_control': result = configure_control(request['control'], home)
     elif action == 'control_preflight': result = control_preflight(home)
+    elif action == 'prepare_writer': result = prepare_writer(home, request['node_id'], request['generation'], request['component_digest'])
+    elif action == 'restore_writer': result = restore_writer(home, request['node_id'], request['generation'])
     elif action == 'discover_control': result = discover_control(home, request['node_id'], request['role'], request['generation'])
     else: result = discover(home, request['node_id'], request['kind'], request['observers'])
     print(json.dumps(result, ensure_ascii=False))
