@@ -86,6 +86,28 @@ class ModelValidationTaskTests(unittest.TestCase):
             db.execute("UPDATE task_checkpoints SET payload=? WHERE task_id=? AND name='runtime-result'",(json.dumps(result),self.runtime_id))
         with self.assertRaises(ValueError):self.plan()
 
+    def test_parent_intent_and_report_cannot_rebind_another_source(self):
+        with self.store.connect(write=True) as db:
+            read=lambda name:json.loads(db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(self.runtime_id,name)).fetchone()[0])
+            intent=read('runtime-intent:n1');report=read('runtime-result');record=read('runtime-node:n1')
+            source=dict(intent['request']['params']['source'],container_config_sha256='f'*64)
+            intent['request']['params']['source']=source;report['nodes']['n1']['value']['source']=source;record['value']['source']=source
+            for name,value in (('runtime-intent:n1',intent),('runtime-result',report),('runtime-node:n1',record)):
+                db.execute('UPDATE task_checkpoints SET payload=? WHERE task_id=? AND name=?',(json.dumps(value),self.runtime_id,name))
+        with self.assertRaises(ValueError):self.plan()
+
+    def test_parent_report_identity_and_original_node_checkpoint_must_match(self):
+        with self.store.connect(write=True) as db:
+            original=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='runtime-result'",(self.runtime_id,)).fetchone()[0]
+        for key,value in (('recipe_id','another-recipe'),('revision',99),('assessment_task_id','another-assessment')):
+            changed=json.loads(original);changed[key]=value
+            with self.store.connect(write=True) as db:db.execute("UPDATE task_checkpoints SET payload=? WHERE task_id=? AND name='runtime-result'",(json.dumps(changed),self.runtime_id))
+            with self.subTest(key=key),self.assertRaises(ValueError):self.plan()
+        with self.store.connect(write=True) as db:
+            db.execute("UPDATE task_checkpoints SET payload=? WHERE task_id=? AND name='runtime-result'",(original,self.runtime_id))
+            db.execute("UPDATE task_checkpoints SET payload='{}' WHERE task_id=? AND name='runtime-node:n1'",(self.runtime_id,))
+        with self.assertRaises(ValueError):self.plan()
+
     def test_withdrawal_and_parent_or_baseline_mutation_reject_new_intent(self):
         plan=self.plan();payload={key:plan[key] for key in ('recipe_id','revision','runtime_task_id','control_generation','plan_sha256')}
         self.store.withdraw(self.admin.identity,'withdrawn','verify_recipe_model',payload)
