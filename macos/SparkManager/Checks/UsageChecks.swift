@@ -31,6 +31,9 @@ func checkUsageContracts() throws {
     expect(snapshot.summary.requests == 1 && snapshot.summary.totalTokens == 30 && !snapshot.complete, "原生统计保留已观察总数与覆盖边界")
     var other = document; other["total_rows"] = 0
     rejects("明细总数与汇总矛盾不能显示成功") { let value: UsageSnapshot = try decode(other, as: UsageSnapshot.self); try value.validate(expected: filter, now: now) }
+    rejects("导出构造自身必须核对完整快照，不能只依赖界面") { let value: UsageSnapshot = try decode(other, as: UsageSnapshot.self); _ = try UsageExport(snapshot: value) }
+    var badTrend = document; badTrend["hourly"] = (0..<48).map { index -> [String: Any] in var value = zero; value["timestamp_ms"] = first + index * 3_600_000; return value }
+    rejects("趋势不能把汇总已有请求显示成全零") { let value: UsageSnapshot = try decode(badTrend, as: UsageSnapshot.self); try value.validate(expected: filter, now: now) }
     var unavailable = document; unavailable["source"] = ["id": "spark", "status": "unavailable", "errors": ["不可达"]]; unavailable["summary"] = unknown; unavailable["total_rows"] = NSNull(); unavailable["recent"] = []; unavailable["callers"] = []; unavailable["models"] = []
     unavailable["hourly"] = (0..<48).map { index -> [String: Any] in var value = unknown; value["timestamp_ms"] = first + index * 3_600_000; return value }
     var absentOne = unknown; absentOne["date"] = "2026-11-10"; var absentTwo = unknown; absentTwo["date"] = "2026-11-11"; unavailable["daily"] = [absentOne, absentTwo]
@@ -40,6 +43,8 @@ func checkUsageContracts() throws {
     let metadata: [String: Any] = ["selection": selection, "timezone": "Asia/Shanghai", "source": source, "complete": false]
     let chunkDocument: [String: Any] = ["query_id": snapshot.queryId, "csv": csv, "rows": 1, "offset": 0, "next_offset": NSNull(), "metadata": metadata]
     let chunk: UsageCSVPage = try decode(chunkDocument, as: UsageCSVPage.self)
+    var truncatedCSV = chunkDocument; truncatedCSV["csv"] = csv.components(separatedBy: "\r\n")[0] + "\r\n"
+    rejects("CSV正文行缺失时不能按声明行数发布完整文件") { var value = try UsageExport(snapshot: snapshot); try value.append(decode(truncatedCSV, as: UsageCSVPage.self)) }
     var export = try UsageExport(snapshot: snapshot)
     try export.append(chunk)
     expect(export.isComplete && export.rowCount == 1, "CSV只在同一快照的全部页齐备后可发布")
@@ -57,12 +62,18 @@ func checkUsageContracts() throws {
     manySummary.merge(["requests": 101, "success": 101, "duration_known": 101, "input_tokens": 1010, "input_tokens_known": 101, "output_tokens": 2020, "output_tokens_known": 101, "total_tokens": 3030, "total_tokens_known": 101]) { _, new in new }
     many["summary"] = manySummary; many["total_rows"] = 101; many["next_offset"] = 100
     many["recent"] = (0..<100).map { index -> [String: Any] in var value = record; value["id"] = "req-\(index)"; return value }
+    many["hourly"] = (0..<48).map { index -> [String: Any] in var value = index == 0 ? manySummary : zero; value["timestamp_ms"] = first + index * 3_600_000; return value }
+    var manyDay = manySummary; manyDay["date"] = "2026-11-10"; many["daily"] = [manyDay, dayTwo]
+    var manyCaller = manySummary; manyCaller["id"] = "192.0.2.1"; manyCaller["name"] = "共享来源"; many["callers"] = [manyCaller]
+    var manyModel = manySummary; manyModel["id"] = "model-a"; manyModel["name"] = "model-a"; many["models"] = [manyModel]
     let manySnapshot: UsageSnapshot = try decode(many, as: UsageSnapshot.self)
     var paginated = try UsageExport(snapshot: manySnapshot)
     var firstPage = chunkDocument; firstPage["rows"] = 100; firstPage["next_offset"] = 100
+    let lines = csv.components(separatedBy: "\r\n"); firstPage["csv"] = lines[0] + "\r\n" + Array(repeating: lines[1] + "\r\n", count: 100).joined()
     try paginated.append(decode(firstPage, as: UsageCSVPage.self))
     expect(!paginated.isComplete && paginated.rowCount == 100, "原生导出以100行预算获取，首批不能提前发布")
     var lastPage = chunkDocument; lastPage["offset"] = 100
+    lastPage["csv"] = lines[1] + "\r\n"
     try paginated.append(decode(lastPage, as: UsageCSVPage.self))
     expect(paginated.isComplete && paginated.rowCount == 101, "后续导出页严格接续同快照位置")
 }
