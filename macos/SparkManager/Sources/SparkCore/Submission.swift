@@ -60,8 +60,11 @@ public struct ModeSubmission: Codable, Identifiable, Equatable {
 
 public struct SubmissionJournal {
     public let directory: URL
+    private let syncDirectoryDescriptor: (Int32) -> Int32
     public var fileURL: URL { directory.appendingPathComponent("pending-mode.local.json") }
-    public init(directory: URL) { self.directory = directory }
+    public init(directory: URL, syncDirectoryDescriptor: @escaping (Int32) -> Int32 = Darwin.fsync) {
+        self.directory = directory; self.syncDirectoryDescriptor = syncDirectoryDescriptor
+    }
 
     private func withLock<T>(_ body: () throws -> T) throws -> T {
         var info = stat()
@@ -92,7 +95,7 @@ public struct SubmissionJournal {
         let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY)
         guard descriptor >= 0 else { throw ValidationError("提交记录目录无法同步") }
         defer { close(descriptor) }
-        guard fsync(descriptor) == 0 else { throw ValidationError("提交记录目录同步未确认") }
+        guard syncDirectoryDescriptor(descriptor) == 0 else { throw ValidationError("提交记录目录同步未确认") }
     }
 
     public func load() throws -> ModeSubmission? { try withLock { try loadUnlocked() } }
