@@ -26,9 +26,12 @@ struct ModeListView: View {
             ForEach(store.modes) { mode in
                 VStack(alignment: .leading, spacing: 12) {
                     HStack { Text(mode.name).font(.title3.bold()); Text("修订 \(mode.revision)").font(.caption).foregroundStyle(.secondary); Spacer(); Text("配置模板").font(.caption) }
+                    if let revision = mode.catalogRevision {
+                        Text("绑定服务目录修订 \(revision)" + (store.serviceCatalog?.registryRevision.map { $0 != revision ? " · 目录已更新，需重新检查" : "" } ?? "")).font(.caption).foregroundStyle(.secondary)
+                    } else { Text("尚未绑定服务目录").font(.caption).foregroundStyle(.secondary) }
                     if !mode.description.isEmpty { Text(mode.description).foregroundStyle(.secondary) }
                     ForEach(mode.desired.keys.sorted(), id: \.self) { key in
-                        HStack { Text(key).font(.system(.body, design: .monospaced)); Spacer(); Text(mode.desired[key] == "running" ? "运行" : "停止").foregroundStyle(.secondary) }
+                        HStack { Text(store.serviceCatalog?.services[key]?.label ?? key); Spacer(); Text(mode.desired[key] == "running" ? "运行" : "停止").foregroundStyle(.secondary) }
                     }
                     Text("设备范围：" + mode.scope.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
                     HStack {
@@ -86,28 +89,41 @@ struct ModeEditor: View {
     @ControlState private var error: String?
     @ControlState private var session: UUID?
     @ControlState private var saving = false
+    @ControlState private var catalog: ServiceCatalog?
+    var deviceIDs: [String] {
+        if let catalog, catalog.registryRevision != nil { return catalog.nodes.keys.filter { catalog.nodes[$0]?.role == "spark" }.sorted() }
+        return store.config.nodes.map(\.id)
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text(editing == nil ? "新建模式" : "创建新修订").font(.title2.bold())
             TextField("模式名称", text: $name)
             TextField("用途说明", text: $description)
             Text("作用设备").font(.headline)
-            ForEach(store.config.nodes) { node in
-                Toggle(node.label, isOn: Binding(get: { scope.contains(node.id) }, set: { value in if value { scope.insert(node.id) } else { scope.remove(node.id) } }))
+            ForEach(deviceIDs, id: \.self) { id in
+                Toggle(catalog?.nodes[id]?.label ?? store.config.nodes.first(where: { $0.id == id })?.label ?? id, isOn: Binding(get: { scope.contains(id) }, set: { value in if value { scope.insert(id) } else { scope.remove(id) } }))
             }
             HStack { Text("服务目标").font(.headline); Spacer(); Button("添加服务") { targets.append(ServiceTarget(service: "", state: "running")) } }
             ScrollView {
                 VStack(spacing: 10) {
                     ForEach($targets) { $target in
                         HStack {
-                            TextField("服务登记 ID", text: $target.service)
-                            Picker("目标", selection: $target.state) { Text("运行").tag("running"); Text("停止").tag("stopped") }.labelsHidden().frame(width: 90)
+                            if let catalog, catalog.registryRevision != nil {
+                                Picker("服务", selection: $target.service) {
+                                    Text("请选择服务").tag("")
+                                    if !target.service.isEmpty, catalog.services[target.service] == nil { Text("未登记：" + target.service).tag(target.service) }
+                                    ForEach(catalog.services.keys.sorted(), id: \.self) { id in Text(catalog.services[id]!.label).tag(id) }
+                                }.labelsHidden()
+                            } else { TextField("服务登记 ID", text: $target.service) }
+                            Picker("目标", selection: $target.state) { Text("运行").tag("running"); Text("停止").tag("stopped").disabled(catalog?.services[target.service]?.protected == true) }.labelsHidden().frame(width: 90)
                             Button { targets.removeAll { $0.id == target.id } } label: { Image(systemName: "minus.circle") }.help("移除此目标")
                         }
                     }
                 }
             }.frame(minHeight: 100, maxHeight: 220)
             Text("保存只创建配置修订。服务须先登记且通过能力、依赖和资源检查，才能应用。").font(.caption).foregroundStyle(.secondary)
+            if let revision = catalog?.registryRevision { Text("使用服务目录修订 \(revision)").font(.caption).foregroundStyle(.secondary) }
+            else { Text("管理服务尚未提供已登记服务，可先保存模板；实际应用前仍需完成登记和检查。").font(.caption).foregroundStyle(.secondary) }
             if let error { Text(error).foregroundStyle(.orange) }
             HStack {
                 Spacer(); Button("取消") { dismiss() }.disabled(saving)
@@ -119,7 +135,8 @@ struct ModeEditor: View {
                             let names = targets.map { $0.service.trimmingCharacters(in: .whitespaces) }
                             guard !names.isEmpty, !names.contains(""), Set(names).count == names.count else { throw ValidationError("服务目标不能为空或重复") }
                             let desired = Dictionary(uniqueKeysWithValues: zip(names, targets.map(\.state)))
-                            try await store.saveMode(name: name, description: description, scope: scope.sorted(), desired: desired, editing: editing)
+                            if let catalog, catalog.registryRevision != nil { try catalog.validateTargets(scope: scope.sorted(), desired: desired) }
+                            try await store.saveMode(name: name, description: description, scope: scope.sorted(), desired: desired, editing: editing, catalogRevision: catalog?.registryRevision)
                             dismiss()
                         } catch { self.error = error.localizedDescription }
                     }
@@ -128,7 +145,8 @@ struct ModeEditor: View {
         }.padding(24).frame(width: 580)
         .onAppear {
             name = editing?.name ?? ""; description = editing?.description ?? ""
-            scope = Set(editing?.scope ?? store.config.nodes.map(\.id))
+            catalog = store.serviceCatalog
+            scope = Set(editing?.scope ?? deviceIDs)
             session = store.controlGeneration
             targets = editing?.desired.keys.sorted().map { ServiceTarget(service: $0, state: editing?.desired[$0] ?? "running") } ?? [ServiceTarget(service: "", state: "running")]
         }

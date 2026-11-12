@@ -22,6 +22,7 @@ struct ContentView: View {
             List(selection: $page) {
                 Label("运行总览", systemImage: "square.grid.2x2").tag("运行总览")
                 Label("设备资源", systemImage: "desktopcomputer").tag("设备资源")
+                Label("服务目录", systemImage: "square.stack.3d.up").tag("服务目录")
                 Label("运行模式", systemImage: "rectangle.3.group").tag("运行模式")
                 Label("任务中心", systemImage: "checklist").tag("任务中心")
                 Label("连接设置", systemImage: "network").tag("连接设置")
@@ -36,12 +37,13 @@ struct ContentView: View {
                         VStack(alignment: .leading) { Text(page).font(.largeTitle.bold()); Text("设备状态来自 SSH 实时采样；未接入的管控能力持续开发。").foregroundStyle(.secondary) }
                         Spacer()
                         if store.refreshing { ProgressView().controlSize(.small) }
-                        Button { Task { await store.refresh() } } label: { Label("刷新", systemImage: "arrow.clockwise") }.disabled(store.refreshing)
+                        Button { Task { await store.refresh(); await store.refreshControl() } } label: { Label("刷新", systemImage: "arrow.clockwise") }.disabled(store.refreshing || store.controlRefreshing)
                     }
                     if let message = store.message { Text(message).foregroundStyle(.orange).textSelection(.enabled) }
                     if page == "连接设置" { connections }
                     else if page == "运行模式" { ModeListView().environmentObject(store).id(store.controlGeneration) }
                     else if page == "任务中心" { TaskListView().environmentObject(store).id(store.controlGeneration) }
+                    else if page == "服务目录" { ServiceCatalogView().environmentObject(store) }
                     else { overview }
                 }.padding(28)
             }

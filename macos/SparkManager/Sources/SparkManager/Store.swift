@@ -21,6 +21,7 @@ final class AppStore: ObservableObject {
     @Published var capabilities: ControllerCapabilities?
     @Published var modes: [ModeRevision] = []
     @Published var tasks: [ManagedTask] = []
+    @Published var serviceCatalog: ServiceCatalog?
     @Published var controlError: String?
     @Published var controlRefreshing = false
     @Published private(set) var controlGeneration = UUID()
@@ -43,7 +44,7 @@ final class AppStore: ObservableObject {
         let previousController = config.nodes.first { $0.id == config.controllerNodeId }
         let nextController = proposed.nodes.first { $0.id == proposed.controllerNodeId }
         if previousController != nextController {
-            controlGeneration = UUID(); capabilities = nil; modes = []; tasks = []; controlError = nil
+            controlGeneration = UUID(); capabilities = nil; modes = []; tasks = []; serviceCatalog = nil; controlError = nil
         }
         config = proposed
         readings = readings.filter { id, _ in unchanged.contains(id) }
@@ -66,20 +67,22 @@ final class AppStore: ObservableObject {
             let caps: ControllerCapabilities = try await client.call("system.capabilities")
             let modeList: [ModeRevision] = try await client.call("modes.list")
             let taskList: [ManagedTask] = try await client.call("tasks.list")
+            let catalog: ServiceCatalog = try await client.call("catalog.get")
             guard generation == controlGeneration else { return }
-            capabilities = caps; modes = modeList; tasks = taskList; controlError = nil
+            capabilities = caps; modes = modeList; tasks = taskList; serviceCatalog = catalog; controlError = nil
         } catch {
             guard generation == controlGeneration else { return }
-            capabilities = nil; controlError = error.localizedDescription
+            capabilities = nil; serviceCatalog = nil; controlError = error.localizedDescription
         }
     }
 
-    func saveMode(name: String, description: String, scope: [String], desired: [String: String], editing: ModeRevision?) async throws {
+    func saveMode(name: String, description: String, scope: [String], desired: [String: String], editing: ModeRevision?, catalogRevision: Int?) async throws {
         let generation = controlGeneration
         let document: [String: RPCValue] = ["name": .string(name), "description": .string(description),
                                           "scope": .array(scope.map(RPCValue.string)),
                                           "desired": .object(desired.mapValues(RPCValue.string))]
         var params: [String: RPCValue] = ["document": .object(document)]
+        if let catalogRevision { params["catalog_revision"] = .int(catalogRevision) }
         if let editing { params["mode_id"] = .string(editing.id); params["expected_revision"] = .int(editing.revision) }
         let _: ModeRevision = try await management().call("modes.save", params)
         guard generation == controlGeneration else { throw ValidationError("连接已切换，请回到原协调节点核对保存结果") }
