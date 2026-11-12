@@ -76,6 +76,29 @@ try registered.validateTargets(scope: ["head", "worker"], desired: ["pair": "run
 let boundModeData = Data(#"{"version":1,"id":"r","ok":true,"result":{"id":"m","name":"第四种模式","description":"","scope":["head"],"desired":{"vector":"running"},"revision":2,"catalog_revision":4}}"#.utf8)
 let boundMode: ModeRevision = try RPCCodec.decode(boundModeData, requestID: "r")
 expect(boundMode.catalogRevision == 4, "模式读取绑定目录修订")
+let planJSON = #"{"version":1,"id":"r","ok":true,"result":{"steps":[],"estimated_memory_gib":{"head":16},"scope":["head"],"desired":{"vector":"running"},"mode_id":"m","mode_revision":2,"catalog_revision":4,"control_generation":"owner-one","checked_at":100}}"#
+let boundPlan: ModePlan = try RPCCodec.decode(Data(planJSON.utf8), requestID: "r")
+let confirmed = try ModeSubmission(mode: boundMode, plan: boundPlan, controller: node(), receivedAt: Date(timeIntervalSince1970: 100), now: Date(timeIntervalSince1970: 101))
+expect(confirmed.payload["control_generation"] == .string("owner-one"), "提交固定已审阅控制权版本")
+let resumed = try JSONDecoder().decode(ModeSubmission.self, from: JSONEncoder().encode(confirmed))
+try resumed.validate()
+expect(resumed.key == confirmed.key && resumed.payload == confirmed.payload, "本地重启保留同一请求编号和参数")
+var relabeled = node(); relabeled.label = "新名称"
+expect(resumed.matchesController(relabeled), "显示名变化不丢失原提交跟踪")
+expect(!resumed.matchesController(changed), "相同节点ID更换地址不能查询或重试原提交")
+rejects("过期预览不能创建模式提交") { _ = try ModeSubmission(mode: boundMode, plan: boundPlan, controller: node(), receivedAt: Date(timeIntervalSince1970: 100), now: Date(timeIntervalSince1970: 221)) }
+let mismatched: ModePlan = try RPCCodec.decode(Data(planJSON.replacingOccurrences(of: #""mode_revision":2"#, with: #""mode_revision":3"#).utf8), requestID: "r")
+rejects("预览与模板修订不匹配") { _ = try ModeSubmission(mode: boundMode, plan: mismatched, controller: node(), receivedAt: Date(), now: Date()) }
+let unowned: ModePlan = try RPCCodec.decode(Data(planJSON.replacingOccurrences(of: #""control_generation":"owner-one""#, with: #""control_generation":null"#).utf8), requestID: "r")
+rejects("未交接控制权的预览不能提交") { _ = try ModeSubmission(mode: boundMode, plan: unowned, controller: node(), receivedAt: Date(), now: Date()) }
+rejects("迟到的未知提交只能查询或撤销，不能直接重试") { try resumed.validateForRetry(now: Date(timeIntervalSince1970: 222)) }
+let acceptedJSON: [String: Any] = ["version": 1, "id": "r", "ok": true, "result": ["id": "task-one", "actor": "uid:501", "idem_key": confirmed.key, "action": "apply_mode", "status": "queued", "created_at": 101, "payload": ["mode_id": "m", "revision": 2, "control_generation": "owner-one"]]]
+let accepted: ManagedTask = try RPCCodec.decode(JSONSerialization.data(withJSONObject: acceptedJSON), requestID: "r")
+try confirmed.validateAccepted(accepted)
+expect(accepted.idemKey == confirmed.key, "受理结果关联原请求编号")
+var wrongTask = acceptedJSON; var wrongResult = wrongTask["result"] as! [String: Any]; wrongResult["idem_key"] = "another-request"; wrongTask["result"] = wrongResult
+let unrelated: ManagedTask = try RPCCodec.decode(JSONSerialization.data(withJSONObject: wrongTask), requestID: "r")
+rejects("错误关联的任务不能清除待确认记录") { try confirmed.validateAccepted(unrelated) }
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
