@@ -54,7 +54,7 @@ public struct ModelValidationPlan: Decodable {
               spec.source == member.expected, spec.manifestSha256 == member.manifest.manifestSha256,
               spec.expectedBoot == parent.expectedBoot, target["distributed_executor_backend"] == .string("uni"),
               ["tensor_parallel_size", "pipeline_parallel_size"].allSatisfy({ (target[$0] ?? .int(1)) == .int(1) }),
-              target["max_model_len"] != nil, let fraction = modelNumber(target["gpu_memory_utilization"]), fraction > 0, fraction < 1,
+              target["max_model_len"] != nil, let fraction = modelNumber(target["gpu_memory_utilization"]), fraction > 0, fraction <= 1,
               let path = modelText(target["model"]), path.hasPrefix("/"), path != "/", !path.split(separator: "/").contains(".."),
               Set(target.keys).isSubset(of: ["model", "served_model_name", "revision", "max_model_len", "gpu_memory_utilization", "tensor_parallel_size", "pipeline_parallel_size", "dtype", "quantization", "distributed_executor_backend"]) else { throw ValidationError("GPU计划与原配方、来源、父任务或节点能力不符") }
         var args: [String: RPCValue] = ["model": .string("/model"), "max_model_len": target["max_model_len"]!, "gpu_memory_utilization": target["gpu_memory_utilization"]!,
@@ -134,13 +134,15 @@ public struct ModelValidationHistory {
                   result.node == records["probe"], result.checkedAt.isFinite, result.checkedAt >= 0, result.completedAt.isFinite, result.completedAt >= result.checkedAt,
                   result.expiresAt == result.checkedAt + 600, intents["probe"] == nil || modelNumber(intents["probe"]?["started_at"]) == result.checkedAt,
                   result.modelLoaded == (node?["model_loaded"] == .bool(true)), result.inferenceConfirmed == (node?["inference_confirmed"] == .bool(true)) else { throw ValidationError("GPU完成报告与原回执、时间或验证边界不符") }
-            guard Set(intents.keys) == Set(records.keys), let before = checkpoints["model-entry-before"] else { throw ValidationError("GPU完成报告仍有未确认意图或缺少原入口") }
-            do {
+            guard Set(intents.keys) == Set(records.keys) else { throw ValidationError("GPU完成报告仍有未确认意图") }
+            if let before = checkpoints["model-entry-before"] {
                 let entry = try modelObject(before)
                 guard case let .bool(blocked)? = entry["blocked"], entry["boot_id"] == .string(plan.spec.expectedBoot) else { throw ValidationError("GPU原入口身份未知") }
                 if blocked || records["block"] != nil {
                     guard checkpoints["model-entry-restored"] == .object(["blocked": .bool(blocked), "boot_id": .string(plan.spec.expectedBoot)]), blocked || records["open"] != nil else { throw ValidationError("GPU原入口没有恢复证据") }
                 }
+            } else {
+                guard intents.isEmpty, task.status != "succeeded", !result.modelLoaded, !result.inferenceConfirmed else { throw ValidationError("GPU完成报告缺少原入口快照") }
             }
             let passed = node?["status"] == .string("succeeded")
             let expected = task.status == "cancelled" ? "cancelled" : task.status == "succeeded" && passed ? "model_inference_confirmed" : "not_confirmed"
