@@ -2,10 +2,13 @@
 import base64
 import hashlib
 import io
+import http.client
 import json
+import socket
 import subprocess
 import sys
 import tarfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -99,6 +102,51 @@ class ModelRuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime.read_archive(CONTAINER, ROOT+'/vllm/_version.py', deadline=1, clock=lambda: 2, connection_factory=lambda **kwargs: self.fail('超时后不得连接'))
 
+    def test_connection_close_response_keeps_body_readable_and_releases_response(self):
+        content = b"__version__ = '0.31.0'\n"; info = file_stat(size=len(content))
+        peers = []; responses = []
+        def factory(**kwargs):
+            client, server = socket.socketpair(); peers.append(server)
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536); server.settimeout(1)
+            body = archive('_version.py', content) if len(peers) == 1 else b''
+            header = base64.b64encode(json.dumps(info).encode())
+            server.sendall(b'HTTP/1.1 200 OK\r\nConnection: close\r\nX-Docker-Container-Path-Stat: '+header+b'\r\nContent-Length: '+str(len(body)).encode()+b'\r\n\r\n'+body)
+            connection = http.client.HTTPConnection('localhost'); connection.sock = client
+            original = connection.getresponse
+            def response():
+                value = original(); responses.append(value); return value
+            connection.getresponse = response
+            return connection
+        try:
+            self.assertEqual(runtime.read_archive(CONTAINER, ROOT+'/vllm/_version.py', deadline=time.monotonic()+2, connection_factory=factory), content)
+            self.assertTrue(all(value.isclosed() for value in responses))
+        finally:
+            for peer in peers: peer.close()
+
+    def test_fixed_docker_json_endpoint_ignores_context_and_bounds_stream(self):
+        for kind, identity, target in (('image', IMAGE, '/images/'+IMAGE+'/json'), ('container', 'registered-engine', '/containers/registered-engine/json')):
+            factory, values = self.connections([Response(json.dumps({'Id': identity}).encode())])
+            with patch.dict('os.environ', {'DOCKER_HOST': 'tcp://other:2375', 'DOCKER_CONTEXT': 'other'}):
+                self.assertEqual(runtime.read_docker_json(kind, identity, deadline=10, clock=lambda: 0, connection_factory=factory), {'Id': identity})
+            self.assertEqual(values[0].requests, [('GET', target)]); self.assertTrue(values[0].closed)
+        for body, status in ((b'x'*(4*1024*1024+1), 200), (b'[]', 200), (b'{}', 302)):
+            factory, values = self.connections([Response(body, status=status)])
+            with self.assertRaises(ValueError): runtime.read_docker_json('image', IMAGE, deadline=10, clock=lambda: 0, connection_factory=factory)
+            self.assertTrue(values[0].closed)
+        for kind, identity in (('volume', 'other'), ('image', 'latest'), ('container', '../other')):
+            with self.assertRaises(ValueError): runtime.read_docker_json(kind, identity, deadline=10, clock=lambda: 0, connection_factory=lambda **kwargs: self.fail('不得连接'))
+
+    def test_query_output_is_limited_during_read_and_child_is_reaped(self):
+        value = runtime.run_query([sys.executable, '-c', "import sys; sys.stderr.write('x'*1000000); sys.stdout.write('ok')"], capture_output=True, text=True, timeout=2)
+        self.assertEqual(value.stdout, 'ok'); self.assertEqual(value.stderr, '')
+        processes = []; original = subprocess.Popen
+        def start(*args, **kwargs):
+            value = original(*args, **kwargs); processes.append(value); return value
+        with patch.object(runtime.subprocess, 'Popen', side_effect=start):
+            with self.assertRaises(ValueError): runtime.run_query([sys.executable, '-c', "import sys,time; sys.stdout.write('x'*1000000); sys.stdout.flush(); time.sleep(10)"], capture_output=True, text=True, timeout=2)
+            with self.assertRaises((ValueError, subprocess.TimeoutExpired)): runtime.run_query([sys.executable, '-c', 'import time; time.sleep(10)'], capture_output=True, text=True, timeout=0.1)
+        self.assertTrue(all(value.poll() is not None for value in processes))
+
     def test_version_literals_are_not_executed_or_inferred_from_dynamic_code(self):
         values = runtime.version_literals(b"__version__: str = '2.12.0+cu130'\ncuda = '13.0'\nprivate = 'must-not-return'\n")
         self.assertEqual(values, {'version': '2.12.0+cu130', 'cuda': '13.0'})
@@ -125,11 +173,12 @@ class ModelRuntimeTests(unittest.TestCase):
                 'container_config_sha256': 'b'*64, 'model_files': {'config_sha256': 'd'*64, 'file_identity': {'device': 1, 'inode': 2, 'size': 100, 'mtime_ns': 1}, 'model_type': 'qwen3_5', 'architectures': ['Qwen3_5ForConditionalGeneration'], 'dtype': 'bfloat16', 'private': 'must-not-return'}}
 
     def runner(self, args, **kwargs):
-        if args[:3] == ['docker', 'image', 'inspect']:
-            value = {'Id': IMAGE, 'Architecture': 'arm64', 'Os': 'linux', 'RepoDigests': ['example/engine@sha256:'+'e'*64], 'Config': {'Labels': {'org.opencontainers.image.version': '9.0'}, 'Env': ['TOKEN=must-not-return']}}
-            return subprocess.CompletedProcess(args, 0, json.dumps([value]), '')
         self.assertEqual(args[0], 'nvidia-smi')
         return subprocess.CompletedProcess(args, 0, 'NVIDIA GB10, 580.178.04, 12.1\n', '')
+
+    def docker_json(self, kind, identity, **kwargs):
+        self.assertEqual((kind, identity), ('image', IMAGE))
+        return {'Id': IMAGE, 'Architecture': 'arm64', 'Os': 'linux', 'RepoDigests': ['example/engine@sha256:'+'e'*64], 'Config': {'Labels': {'org.opencontainers.image.version': '9.0'}, 'Env': ['TOKEN=must-not-return']}}
 
     def files(self, identity, path, **kwargs):
         self.assertEqual(identity, CONTAINER)
@@ -141,7 +190,7 @@ class ModelRuntimeTests(unittest.TestCase):
 
     def collect(self, archive_reader=None):
         with patch.object(runtime, 'read_boot_id', return_value=BOOT), patch.object(runtime.platform, 'system', return_value='Linux'), patch.object(runtime.platform, 'machine', return_value='aarch64'), patch.object(runtime.platform, 'release', return_value='6.11.0-test'):
-            return runtime.collect(self.asset(), runner=self.runner, archive_reader=archive_reader or self.files)
+            return runtime.collect(self.asset(), runner=self.runner, archive_reader=archive_reader or self.files, docker_reader=self.docker_json)
 
     def test_stopped_container_versions_are_files_not_base_image_labels(self):
         value = self.collect()
@@ -161,4 +210,4 @@ class ModelRuntimeTests(unittest.TestCase):
 
     def test_reboot_during_read_never_returns_a_stable_runtime_evidence(self):
         with patch.object(runtime, 'read_boot_id', side_effect=[BOOT, 'aaaaaaaa-2222-3333-4444-555555555555']):
-            with self.assertRaises(ValueError): runtime.collect(self.asset(), runner=self.runner, archive_reader=self.files)
+            with self.assertRaises(ValueError): runtime.collect(self.asset(), runner=self.runner, archive_reader=self.files, docker_reader=self.docker_json)
