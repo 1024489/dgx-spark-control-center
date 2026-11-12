@@ -92,3 +92,26 @@ class DaemonTests(unittest.TestCase):
             self.service.tasks.submit('admin', 'blocked-' + str(i), 'apply_mode', {'mode_id': document['id'], 'revision': 1})
         task = self.call('tasks.submit', {'key': 'independent', 'action': 'inspect', 'payload': {}})['result']
         self.assertEqual(self.wait_task(task['id'])['status'], 'succeeded')
+
+    def test_failed_result_persistence_is_cleaned_after_database_recovers(self):
+        import sqlite3
+        trigger, locked, released = threading.Event(), threading.Event(), threading.Event()
+        def hold_database():
+            db = sqlite3.connect(self.root / 'control.sqlite', isolation_level=None)
+            try:
+                db.execute('BEGIN EXCLUSIVE'); locked.set(); time.sleep(11)
+            finally:
+                db.rollback(); db.close(); released.set()
+        def inspect():
+            trigger.wait(3)
+            thread = threading.Thread(target=hold_database, daemon=True); thread.start()
+            self.assertTrue(locked.wait(3))
+            return {'scope': 'readonly'}
+        self.service.inspector = inspect
+        task = self.call('tasks.submit', {'key': 'double-timeout', 'action': 'inspect', 'payload': {}})['result']
+        trigger.set()
+        self.assertTrue(released.wait(15))
+        self.assertEqual(self.wait_task(task['id'])['status'], 'failed')
+        self.service.inspector = lambda: {'healthy': True}
+        next_task = self.call('tasks.submit', {'key': 'after-recovery', 'action': 'inspect', 'payload': {}})['result']
+        self.assertEqual(self.wait_task(next_task['id'])['status'], 'succeeded')

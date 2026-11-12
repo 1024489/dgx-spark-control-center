@@ -57,6 +57,14 @@ let failure = Data(#"{"version":1,"id":"r","ok":false,"error":{"code":"forbidden
 rejects("服务端错误不伪装成功") { let _: ControllerCapabilities = try RPCCodec.decode(failure, requestID: "r") }
 var selected = ConnectionConfig(nodes: [node()]); selected.controllerNodeId = "missing"
 rejects("协调节点须已登记") { try selected.validate() }
+var third = node(); third.id = "third"; third.host = "192.0.2.13"
+let chosen = ConnectionConfig(version: 2, nodes: [node(), other, third], controllerNodeId: other.id)
+expect(chosen.removingNode("third").controllerNodeId == other.id, "删除无关节点保留协调选择")
+expect(chosen.removingNode(other.id).controllerNodeId == nil, "删除协调节点需要重新选择")
+let legacy = try ConnectionConfig.decode(ConnectionConfig(version: 1, nodes: [node()]).encoded())
+expect(legacy.version == 2 && legacy.controllerNodeId == "head", "旧配置显式迁移默认协调节点")
+let noSelection = try ConnectionConfig.decode(ConnectionConfig(version: 2, nodes: [node()]).encoded())
+expect(noSelection.controllerNodeId == nil, "新配置不静默选择其他协调节点")
 print("原生连接与状态合约通过：\(checks) 项")
 
 if CommandLine.arguments.contains("--live") {
