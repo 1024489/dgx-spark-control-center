@@ -30,7 +30,18 @@ enum AppAppearance: String, CaseIterable {
 @MainActor
 final class SparkApplicationDelegate: NSObject, NSApplicationDelegate {
     weak var store: AppStore?
+    private var terminating = false
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let store else { return .terminateNow }
+        guard !terminating else { return .terminateLater }
+        terminating = true
+        Task {
+            await store.shutdownMonitoring()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
     func applicationWillTerminate(_ notification: Notification) { store?.stopMonitoring() }
 }
 
@@ -84,7 +95,7 @@ struct SparkMenuBarView: View {
                     Button("立即刷新") { Task { await store.refresh(force: true); await store.refreshControl() } }.disabled(store.refreshing || store.controlRefreshing)
                     SettingsLink { Text("设置…") }
                     Spacer()
-                    Button("退出") { store.stopMonitoring(); NSApp.terminate(nil) }
+                    Button("退出") { NSApp.terminate(nil) }
                 }
             }.padding(18).frame(width: 380)
         }

@@ -535,6 +535,14 @@ final class AppStore: ObservableObject {
         for task in samplingTasks.values { task.cancel() }
     }
 
+    func shutdownMonitoring() async {
+        let monitors = [resourceMonitor,controlMonitor].compactMap { $0 }
+        let samples = Array(samplingTasks.values)
+        stopMonitoring()
+        await SSHConnectionLifecycle.shutdown()
+        for task in monitors+samples { await task.value }
+    }
+
     func refresh(force: Bool = false) async { pumpSampling(force: force) }
 
     private func publishSamplingState() {
@@ -556,23 +564,24 @@ final class AppStore: ObservableObject {
             publishSamplingState()
             for lease in leases {
                 samplingTasks[lease.id] = Task.detached(priority: .utility) { [weak self] in
-                    let sample: DeviceSample?, failure: String?
-                    do { sample = try await ReadOnlySampler.sample(node: lease.node, program: program); failure = nil }
-                    catch { sample = nil; failure = error.localizedDescription }
+                    let sample: DeviceSample?, failure: String?, cancelled: Bool
+                    do { sample = try await ReadOnlySampler.sample(node: lease.node, program: program); failure = nil; cancelled = Task.isCancelled }
+                    catch { sample = nil; cancelled = error is CancellationError || Task.isCancelled; failure = cancelled ? nil : error.localizedDescription }
                     let received = Date()
-                    await self?.finishSampling(lease, sample: sample, failure: failure, received: received)
+                    await self?.finishSampling(lease, sample: sample, failure: failure, cancelled: cancelled, received: received)
                 }
             }
         } catch { message = error.localizedDescription }
     }
 
-    private func finishSampling(_ lease: SamplingLease, sample: DeviceSample?, failure: String?, received: Date) {
+    private func finishSampling(_ lease: SamplingLease, sample: DeviceSample?, failure: String?, cancelled: Bool, received: Date) {
         defer { if monitoringStarted { pumpSampling() } }
         samplingTasks.removeValue(forKey: lease.id)
         do {
-            let accepted = try samplingSchedule.finish(lease, succeeded: sample?.online == true && failure == nil, now: ProcessInfo.processInfo.systemUptime)
+            let now = ProcessInfo.processInfo.systemUptime
+            let accepted = try cancelled ? samplingSchedule.cancel(lease, now: now) : samplingSchedule.finish(lease, succeeded: sample?.online == true && failure == nil, now: now)
             publishSamplingState()
-            guard accepted, monitoringStarted else { return }
+            guard accepted, monitoringStarted, !cancelled else { return }
             let id = lease.node.id, previous = readings[lease.node.id]?.sample
             let rate = sample?.cpuPoint.flatMap { CPURate.percent(previous: previous?.cpuPoint, current: $0) }
             let network = sample?.networkPoint.map { NetworkRates.calculate(previous: previous?.networkPoint, current: $0) } ?? [:]
