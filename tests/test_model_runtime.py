@@ -168,6 +168,12 @@ class ModelRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.version_literals(b"__version__: str\nversion: str\n__version__=version='0.31.0'\n"), {'version': '0.31.0'})
         self.assertEqual(runtime.version_literals(b"__version__='5.0.0'\ndef other():\n version='local'\n version='other'\n"), {'version': '5.0.0'})
 
+    def test_global_writes_and_dynamic_class_namespace_never_preserve_old_literal(self):
+        for source in (b"__version__='1.0'\ndef change():\n global __version__\n __version__='2.0'\nchange()\n",
+                       b"cuda='12.0'\ndef change():\n global cuda\n cuda='13.0'\nchange()\n",
+                       b"__version__='1.0'\nclass Patch:\n globals()['__version__']='2.0'\n"):
+            with self.subTest(source=source): self.assertEqual(runtime.version_literals(source), {})
+
     def asset(self):
         return {'exists': True, 'identity_matches': True, 'state': 'stopped', 'container_id': CONTAINER, 'image_id': IMAGE,
                 'container_config_sha256': 'b'*64, 'model_files': {'config_sha256': 'd'*64, 'file_identity': {'device': 1, 'inode': 2, 'size': 100, 'mtime_ns': 1}, 'model_type': 'qwen3_5', 'architectures': ['Qwen3_5ForConditionalGeneration'], 'dtype': 'bfloat16', 'private': 'must-not-return'}}
