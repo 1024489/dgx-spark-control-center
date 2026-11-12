@@ -24,15 +24,26 @@ public struct NodeConnection: Codable, Hashable, Identifiable {
     public var python: String
     public var diskPath: String
     public var probes: [Probe]
+    public var group: String?
+    public var sshConfigFile: String?
 
     public init(id: String, label: String, host: String, user: String, sshAlias: String = "", sshPort: Int = 22,
-                identityFile: String = "", python: String = "python3", diskPath: String = "/", probes: [Probe] = []) {
+                identityFile: String = "", python: String = "python3", diskPath: String = "/", probes: [Probe] = [], group: String? = nil, sshConfigFile: String? = nil) {
         self.id = id; self.label = label; self.host = host; self.user = user; self.sshAlias = sshAlias
         self.sshPort = sshPort; self.identityFile = identityFile; self.python = python; self.diskPath = diskPath; self.probes = probes
+        self.group = group; self.sshConfigFile = sshConfigFile
     }
 
     public func validate() throws {
         func matches(_ value: String, _ pattern: String) -> Bool { value.range(of: pattern, options: .regularExpression) != nil }
+        if let group {
+            guard !group.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, group.count <= 80,
+                  !group.unicodeScalars.contains(where: { $0.value < 32 }) else { throw ValidationError("设备分组须为1至80字的有效名称") }
+        }
+        if let sshConfigFile {
+            guard (sshConfigFile.hasPrefix("/") || sshConfigFile.hasPrefix("~/")), sshConfigFile.count <= 4096,
+                  !sshConfigFile.unicodeScalars.contains(where: { $0.value < 32 }) else { throw ValidationError("SSH配置文件须为明确的绝对路径或用户目录路径") }
+        }
         guard matches(id, "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"), !label.trimmingCharacters(in: .whitespaces).isEmpty, label.count <= 80,
               matches(host, "^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$"), matches(user, "^[A-Za-z_][A-Za-z0-9_-]{0,63}$"),
               sshAlias.isEmpty || matches(sshAlias, "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"), (1...65535).contains(sshPort),
@@ -51,6 +62,7 @@ public struct ConnectionConfig: Codable, Equatable {
     public var version: Int
     public var nodes: [NodeConnection]
     public var controllerNodeId: String?
+    public var groups: [String] { Set(nodes.compactMap(\.group)).sorted() }
     public init(version: Int = 2, nodes: [NodeConnection] = [], controllerNodeId: String? = nil) {
         self.version = version; self.nodes = nodes; self.controllerNodeId = controllerNodeId
     }
@@ -156,6 +168,7 @@ public enum SSHCommand {
         var args = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
                     "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1",
                     "-o", "Hostname=" + node.host, "-p", String(node.sshPort), "-l", node.user]
+        if let config = node.sshConfigFile { args += ["-F", (config as NSString).expandingTildeInPath] }
         if !node.identityFile.isEmpty {
             args += ["-i", (node.identityFile as NSString).expandingTildeInPath, "-o", "IdentitiesOnly=yes"]
         }
