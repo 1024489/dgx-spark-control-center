@@ -1,6 +1,7 @@
 import Foundation
+import Darwin
 
-public struct ModeSubmission: Codable, Identifiable {
+public struct ModeSubmission: Codable, Identifiable, Equatable {
     public var id: String { key }
     public let key: String
     public let modeId: String
@@ -53,6 +54,72 @@ public struct ModeSubmission: Codable, Identifiable {
     public func validateAccepted(_ task: ManagedTask) throws {
         guard task.action == "apply_mode", task.idemKey == key, task.payload == payload else {
             throw ValidationError("返回任务与原提交不匹配，已保留待确认记录")
+        }
+    }
+}
+
+public struct SubmissionJournal {
+    public let directory: URL
+    public var fileURL: URL { directory.appendingPathComponent("pending-mode.local.json") }
+    public init(directory: URL) { self.directory = directory }
+
+    private func withLock<T>(_ body: () throws -> T) throws -> T {
+        var info = stat()
+        guard lstat(directory.path, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+              info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else { throw ValidationError("提交记录目录必须私有且归当前用户所有") }
+        let descriptor = open(directory.appendingPathComponent("pending-mode.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw ValidationError("提交记录锁无法打开") }
+        defer { close(descriptor) }
+        guard fstat(descriptor, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_uid == geteuid(),
+              info.st_mode & 0o077 == 0, info.st_nlink == 1 else { throw ValidationError("提交记录锁身份或权限无效") }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw ValidationError("另一应用实例正在处理提交记录，请稍后重试") }
+        return try body()
+    }
+
+    private func loadUnlocked() throws -> ModeSubmission? {
+        var info = stat()
+        if lstat(fileURL.path, &info) != 0 {
+            if errno == ENOENT { return nil }
+            throw ValidationError("提交记录无法读取，不能视为空记录")
+        }
+        guard (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+              info.st_size >= 0, info.st_size <= 65_536 else { throw ValidationError("提交记录身份、权限或大小无效") }
+        let submission = try JSONDecoder().decode(ModeSubmission.self, from: Data(contentsOf: fileURL))
+        try submission.validate(); return submission
+    }
+
+    private func syncDirectory() throws {
+        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY)
+        guard descriptor >= 0 else { throw ValidationError("提交记录目录无法同步") }
+        defer { close(descriptor) }
+        guard fsync(descriptor) == 0 else { throw ValidationError("提交记录目录同步未确认") }
+    }
+
+    public func load() throws -> ModeSubmission? { try withLock { try loadUnlocked() } }
+
+    public func save(_ submission: ModeSubmission) throws {
+        try submission.validate()
+        try withLock {
+            if let existing = try loadUnlocked() {
+                guard existing == submission else { throw ValidationError("已有模式提交待确认，不能创建新的提交") }
+                return
+            }
+            let temporary = directory.appendingPathComponent("pending-mode-" + UUID().uuidString + ".tmp")
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try JSONEncoder().encode(submission).write(to: temporary, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+            let handle = try FileHandle(forWritingTo: temporary)
+            do { try handle.synchronize(); try handle.close() } catch { try? handle.close(); throw error }
+            guard rename(temporary.path, fileURL.path) == 0 else { throw ValidationError("提交记录原子保存未确认") }
+            try syncDirectory()
+        }
+    }
+
+    public func clear(key: String) throws {
+        try withLock {
+            guard let existing = try loadUnlocked() else { return }
+            guard existing.key == key else { throw ValidationError("提交记录已变化，不能清除另一请求") }
+            try FileManager.default.removeItem(at: fileURL); try syncDirectory()
         }
     }
 }
