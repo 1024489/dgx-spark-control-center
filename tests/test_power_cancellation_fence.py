@@ -54,6 +54,11 @@ class RootCancellationFenceTests(unittest.TestCase):
         value=self.queue().cancel(self.params,caller_uid=501);self.assertTrue(value['timer_stop_confirmed'])
         self.assertEqual(self.queue().fire('action-1')['phase'],'cancelled');self.assertEqual(self.power_calls(),[])
         self.assertEqual(sum(args[0]=='/usr/bin/systemd-run' for args in self.os.calls),1)
+    def test_cancelled_old_boot_never_stops_new_boot_same_named_timer(self):
+        self.arranged();self.os.fail='systemctl';self.assertFalse(self.queue().cancel(self.reference(),caller_uid=501)['timer_stop_confirmed'])
+        self.os.fail=None;self.boot=worker.NEXT_BOOT;before=len(self.os.calls)
+        value=self.queue().cancel(self.params,caller_uid=501)
+        self.assertFalse(value['timer_stop_confirmed']);self.assertFalse(any(args[1]=='stop' for args in self.os.calls[before:]))
     def test_cancel_wins_real_lock_race_and_late_schedule_reads_original_fence(self):
         entered,release=threading.Event(),threading.Event();values=[];errors=[]
         def hook(args):
