@@ -2,6 +2,9 @@
 import hashlib
 import json
 import os
+import http.client
+import socket
+import time
 from pathlib import Path
 import tempfile
 import unittest
@@ -86,3 +89,48 @@ class StorageInventoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):ReadOnlyNode(dict(self.policy,storage_roots={'models':spec}))
         (self.root/'resources.py').write_text('changed')
         self.assertFalse(node.handle(dict(version=1,method='storage.inventory',params={}))['ok'])
+
+    def test_double_slash_root_is_not_a_registered_subdirectory(self):
+        root=Path('/').stat();spec=dict(self.register(),path='//',identity=dict(device=root.st_dev,inode=root.st_ino))
+        with self.assertRaises(ValueError):storage.validate_roots({'whole-system':spec})
+
+    def test_categories_overlap_without_claiming_sum_or_freeable_space(self):
+        cache=self.root/'cache';cache.mkdir();(self.models/'weight').write_bytes(b'shared-data');os.link(self.models/'weight',cache/'reused')
+        result=self.collect({'models':self.register(),'cache':self.register(cache,'node_caches')})
+        self.assertEqual(result['unique_registered_files']['observed_logical_bytes'],11)
+        self.assertEqual(result['categories']['node_caches']['observed_logical_bytes'],11)
+        self.assertEqual(result['categories']['model_weights']['observed_logical_bytes'],11)
+        self.assertIn('category_totals_can_overlap',result['limitations'])
+        self.assertIn('directory_and_docker_metrics_may_overlap',result['limitations'])
+
+    def test_real_local_http_is_fixed_bounded_and_detects_truncated_body(self):
+        for truncated in [False,True]:
+            with self.subTest(truncated=truncated):
+                client,server=socket.socketpair();self.addCleanup(server.close);responses=[]
+                body=json.dumps(self.docker()).encode();server.sendall(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: '+str(len(body)+int(truncated)).encode()+b'\r\n\r\n'+body);server.shutdown(socket.SHUT_WR)
+                connection=http.client.HTTPConnection('localhost');connection.sock=client;original=connection.getresponse
+                def response():
+                    value=original();responses.append(value);return value
+                connection.getresponse=response
+                if truncated:
+                    with self.assertRaises(ValueError):storage.read_docker_usage(deadline=time.monotonic()+2,connection_factory=lambda **_:connection)
+                else:self.assertEqual(storage.read_docker_usage(deadline=time.monotonic()+2,connection_factory=lambda **_:connection),self.docker())
+                self.assertTrue(responses[0].isclosed());self.assertTrue(server.recv(4096).startswith(b'GET /system/df HTTP/1.1\r\n'))
+
+    def test_time_budget_stops_scanning_and_never_starts_late_docker(self):
+        (self.models/'data').write_bytes(b'x');calls=[];ticks=[]
+        def clock():ticks.append(True);return 0 if len(ticks)<3 else 9
+        value=storage.collect(dict(self.policy,storage_roots={'models':self.register()}),docker_reader=lambda **_:calls.append(True),clock=clock)
+        self.assertFalse(value['complete']);self.assertIn('time_budget_exceeded',value['roots']['models']['reasons']);self.assertEqual(calls,[])
+
+    def test_replaced_child_directory_is_not_followed_and_descriptors_close(self):
+        child=self.models/'child';child.mkdir();outside=self.root/'outside';outside.mkdir();(outside/'secret').write_bytes(b'outside-content')
+        original=os.open
+        def replace(path,*args,**kwargs):
+            if path=='child':child.rename(self.root/'old-child');child.symlink_to(outside,target_is_directory=True)
+            return original(path,*args,**kwargs)
+        with patch('agents.storage_inventory.os.open',side_effect=replace):value=self.collect()
+        self.assertFalse(value['complete']);self.assertEqual(value['roots']['models']['observed_files'],0)
+        before=len(os.listdir('/dev/fd'))
+        for _ in range(10):self.collect()
+        self.assertEqual(len(os.listdir('/dev/fd')),before)
