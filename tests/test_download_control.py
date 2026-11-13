@@ -150,3 +150,17 @@ class DownloadControlTests(unittest.TestCase):
             self.assertTrue(self.call('download.signal',dict(ref,command='cancel'))['ok']);self.assertTrue(self.call('download.signal',dict(ref,command='pause'))['ok'])
         finally:release.set();thread.join(timeout=4);self.assertFalse(thread.is_alive())
         self.assertEqual(results[0]['result']['state'],'cancelled');self.fetch_hook=None;self.assertEqual(self.call('download.resume')['result']['state'],'cancelled');self.assertEqual(self.calls,[0])
+
+    def test_late_resume_progress_keeps_the_exact_original_cancelled_record(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'));first=self.call();self.fetch_hook=None
+        entered=threading.Event();release=threading.Event();results=[];original=download_control._persist
+        def wait(*args,**kwargs):
+            if args[3]['state']=='running':entered.set();release.wait(timeout=3)
+            return original(*args,**kwargs)
+        with patch.object(download_control,'_persist',side_effect=wait):
+            thread=threading.Thread(target=lambda:results.append(self.call('download.resume')));thread.start()
+            try:
+                self.assertTrue(entered.wait(timeout=2));ref=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=first['result']['request_sha256'],command='cancel')
+                cancelled=self.call('download.signal',ref);self.assertEqual(cancelled['result']['state'],'cancelled')
+            finally:release.set();thread.join(timeout=4);self.assertFalse(thread.is_alive())
+        self.assertEqual(results[0]['result'],cancelled['result'])
