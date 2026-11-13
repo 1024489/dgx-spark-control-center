@@ -67,6 +67,29 @@ class DownloadControlTests(unittest.TestCase):
         resumed=self.call('download.resume',params);self.assertTrue(resumed['ok'],resumed);self.assertEqual(resumed['result']['state'],'paused');before=len(self.calls)
         self.assertFalse(self.call('download.resume',params)['ok']);self.assertEqual(len(self.calls),before)
 
+    def test_new_pause_while_already_paused_fences_inflight_old_resume(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'));first=self.call();ref={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')};ref['request_sha256']=first['result']['request_sha256']
+        first_pause=self.call('download.signal',dict(ref,command='pause'));old=dict(self.params(),expected_report_revision=first_pause['result']['report_revision'])
+        self.assertTrue(self.call('download.signal',dict(ref,command='pause'))['ok']);before=len(self.calls)
+        self.assertFalse(self.call('download.resume',old)['ok']);self.assertEqual(len(self.calls),before)
+
+    def test_completed_resume_sql_wait_then_revocation_never_clears_original_pause(self):
+        self.enable();first=self.call();ref={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')};ref['request_sha256']=first['result']['request_sha256'];paused=self.call('download.signal',dict(ref,command='pause'))['result']
+        params=dict(self.params(),expected_report_revision=paused['report_revision']);original=sqlite3.connect;reader=original(self.state/'actions.sqlite');reader.execute('BEGIN');reader.execute('SELECT * FROM node_actions').fetchall();waiting=threading.Event();responses=[]
+        def connect(*args,**kwargs):
+            db=original(*args,**kwargs);writing=[False]
+            def trace(sql):
+                if sql.startswith('UPDATE download_requests SET command=NULL'):writing[0]=True
+                if sql=='BEGIN EXCLUSIVE' or (sql=='COMMIT' and writing[0]):waiting.set()
+            db.set_trace_callback(trace);return db
+        try:
+            with patch('core.database.sqlite3.connect',side_effect=connect):
+                thread=threading.Thread(target=lambda:responses.append(self.call('download.resume',params)));thread.start();self.assertTrue(waiting.wait(timeout=3));(self.state/'policy.json').write_text(canonical(dict(self.policy,enabled=False)));reader.rollback();reader.close();reader=None;thread.join(timeout=4)
+            self.assertFalse(thread.is_alive());self.assertFalse(responses[0]['ok'])
+            with original(self.state/'actions.sqlite') as db:self.assertEqual(db.execute('SELECT command FROM download_requests').fetchone()[0],'pause')
+        finally:
+            if reader is not None:reader.rollback();reader.close()
+
     def ref(self):
         result=self.call('download.status',dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=self.request_sha))
         return result
