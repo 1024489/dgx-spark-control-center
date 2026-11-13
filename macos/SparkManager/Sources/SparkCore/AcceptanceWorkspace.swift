@@ -14,6 +14,7 @@ public enum AcceptanceWorkspace {
     public static func resolve(arguments: [String], defaultDirectory: URL) throws -> URL {
         let indexes = arguments.indices.filter { arguments[$0] == "--acceptance-directory" }
         guard isRequested(arguments: arguments) else { return defaultDirectory }
+        guard !arguments.contains(where: { $0.hasPrefix("--acceptance-directory=") }) else { throw ValidationError("验收目录参数不支持等号形式") }
         guard indexes.count == 1, let index = indexes.first, index+1 < arguments.count,
               arguments[index+1].hasPrefix("/") else { throw ValidationError("验收启动需要唯一的绝对数据目录") }
         let chosen = URL(fileURLWithPath: arguments[index+1], isDirectory: true).standardizedFileURL
