@@ -1,0 +1,226 @@
+{
+  "before": {
+    "schema_version": 2,
+    "node_id": "head",
+    "registry_revision": 1,
+    "transport_pin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "received_at": 102.0,
+    "inventory": {
+      "boot_consistent": true,
+      "complete": true,
+      "completed_at": 101.0,
+      "issues": {},
+      "limitations": [
+        "point_in_time_version_metadata",
+        "firmware_is_reported_bios_version",
+        "not_update_availability",
+        "not_business_health",
+        "not_power_confirmation"
+      ],
+      "sampled_at": 100.0,
+      "schema_version": 1,
+      "scope": "system_version_metadata",
+      "sources": {
+        "architecture": "uname.machine",
+        "bios_version": "/sys/class/dmi/id/bios_version",
+        "boot_id": "/proc/sys/kernel/random/boot_id",
+        "dgx_build_version": "/etc/dgx-release:DGX_SWBUILD_VERSION",
+        "dgx_ota_version": "/etc/dgx-release:last_DGX_OTA_VERSION",
+        "kernel_release": "/proc/sys/kernel/osrelease",
+        "nvidia_driver": "/proc/driver/nvidia/version:NVRM",
+        "os_id": "/etc/os-release:ID",
+        "os_version_id": "/etc/os-release:VERSION_ID",
+        "product_name": "/sys/class/dmi/id/product_name",
+        "system_vendor": "/sys/class/dmi/id/sys_vendor"
+      },
+      "values": {
+        "architecture": "known-architecture",
+        "bios_version": "known-bios_version",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "dgx_build_version": "known-dgx_build_version",
+        "dgx_ota_version": "known-dgx_ota_version",
+        "kernel_release": "known-kernel_release",
+        "nvidia_driver": "known-nvidia_driver",
+        "os_id": "known-os_id",
+        "os_version_id": "known-os_version_id",
+        "product_name": "测试机 / Spark \\\" α 😀 ",
+        "system_vendor": "known-system_vendor"
+      }
+    },
+    "sha256": "e7f156b8635a47228e4355ec21ecfa8aa40adc1a6539af20cfdb000972b417a1"
+  },
+  "after": {
+    "schema_version": 2,
+    "node_id": "head",
+    "registry_revision": 2,
+    "transport_pin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "received_at": 112.1234567,
+    "inventory": {
+      "boot_consistent": true,
+      "complete": false,
+      "completed_at": 111.1234567,
+      "issues": {
+        "bios_version": "unavailable"
+      },
+      "limitations": [
+        "point_in_time_version_metadata",
+        "firmware_is_reported_bios_version",
+        "not_update_availability",
+        "not_business_health",
+        "not_power_confirmation"
+      ],
+      "sampled_at": 110.1234567,
+      "schema_version": 1,
+      "scope": "system_version_metadata",
+      "sources": {
+        "architecture": "uname.machine",
+        "bios_version": "/sys/class/dmi/id/bios_version",
+        "boot_id": "/proc/sys/kernel/random/boot_id",
+        "dgx_build_version": "/etc/dgx-release:DGX_SWBUILD_VERSION",
+        "dgx_ota_version": "/etc/dgx-release:last_DGX_OTA_VERSION",
+        "kernel_release": "/proc/sys/kernel/osrelease",
+        "nvidia_driver": "/proc/driver/nvidia/version:NVRM",
+        "os_id": "/etc/os-release:ID",
+        "os_version_id": "/etc/os-release:VERSION_ID",
+        "product_name": "/sys/class/dmi/id/product_name",
+        "system_vendor": "/sys/class/dmi/id/sys_vendor"
+      },
+      "values": {
+        "architecture": "known-architecture",
+        "bios_version": null,
+        "boot_id": "22222222-2222-4222-8222-222222222222",
+        "dgx_build_version": "known-dgx_build_version",
+        "dgx_ota_version": "known-dgx_ota_version",
+        "kernel_release": "next-kernel",
+        "nvidia_driver": "known-nvidia_driver",
+        "os_id": "known-os_id",
+        "os_version_id": "known-os_version_id",
+        "product_name": "测试机 / Spark \\\" α 😀 ",
+        "system_vendor": "known-system_vendor"
+      }
+    },
+    "sha256": "a4ad5e7e250d4aad809c0ad3735e396363d646e6f6c20872c333e55203380375"
+  },
+  "unstable": {
+    "schema_version": 2,
+    "node_id": "head",
+    "registry_revision": 2,
+    "transport_pin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "received_at": 112.1234567,
+    "inventory": {
+      "boot_consistent": false,
+      "complete": false,
+      "completed_at": 111.1234567,
+      "issues": {
+        "bios_version": "unavailable",
+        "boot_id": "boot_changed"
+      },
+      "limitations": [
+        "point_in_time_version_metadata",
+        "firmware_is_reported_bios_version",
+        "not_update_availability",
+        "not_business_health",
+        "not_power_confirmation"
+      ],
+      "sampled_at": 110.1234567,
+      "schema_version": 1,
+      "scope": "system_version_metadata",
+      "sources": {
+        "architecture": "uname.machine",
+        "bios_version": "/sys/class/dmi/id/bios_version",
+        "boot_id": "/proc/sys/kernel/random/boot_id",
+        "dgx_build_version": "/etc/dgx-release:DGX_SWBUILD_VERSION",
+        "dgx_ota_version": "/etc/dgx-release:last_DGX_OTA_VERSION",
+        "kernel_release": "/proc/sys/kernel/osrelease",
+        "nvidia_driver": "/proc/driver/nvidia/version:NVRM",
+        "os_id": "/etc/os-release:ID",
+        "os_version_id": "/etc/os-release:VERSION_ID",
+        "product_name": "/sys/class/dmi/id/product_name",
+        "system_vendor": "/sys/class/dmi/id/sys_vendor"
+      },
+      "values": {
+        "architecture": "known-architecture",
+        "bios_version": null,
+        "boot_id": null,
+        "dgx_build_version": "known-dgx_build_version",
+        "dgx_ota_version": "known-dgx_ota_version",
+        "kernel_release": "next-kernel",
+        "nvidia_driver": "known-nvidia_driver",
+        "os_id": "known-os_id",
+        "os_version_id": "known-os_version_id",
+        "product_name": "测试机 / Spark \\\" α 😀 ",
+        "system_vendor": "known-system_vendor"
+      }
+    },
+    "sha256": "e5d020227c9f5f9300439b6fe81a8199c445c7851f99bb358208805ef4b5b717"
+  },
+  "difference": {
+    "schema_version": 1,
+    "node_id": "head",
+    "before_sha256": "e7f156b8635a47228e4355ec21ecfa8aa40adc1a6539af20cfdb000972b417a1",
+    "after_sha256": "a4ad5e7e250d4aad809c0ad3735e396363d646e6f6c20872c333e55203380375",
+    "registry_changed": true,
+    "fields": {
+      "os_id": {
+        "before": "known-os_id",
+        "after": "known-os_id",
+        "status": "unchanged"
+      },
+      "os_version_id": {
+        "before": "known-os_version_id",
+        "after": "known-os_version_id",
+        "status": "unchanged"
+      },
+      "dgx_build_version": {
+        "before": "known-dgx_build_version",
+        "after": "known-dgx_build_version",
+        "status": "unchanged"
+      },
+      "dgx_ota_version": {
+        "before": "known-dgx_ota_version",
+        "after": "known-dgx_ota_version",
+        "status": "unchanged"
+      },
+      "kernel_release": {
+        "before": "known-kernel_release",
+        "after": "next-kernel",
+        "status": "changed"
+      },
+      "architecture": {
+        "before": "known-architecture",
+        "after": "known-architecture",
+        "status": "unchanged"
+      },
+      "boot_id": {
+        "before": "11111111-1111-4111-8111-111111111111",
+        "after": "22222222-2222-4222-8222-222222222222",
+        "status": "changed"
+      },
+      "nvidia_driver": {
+        "before": "known-nvidia_driver",
+        "after": "known-nvidia_driver",
+        "status": "unchanged"
+      },
+      "bios_version": {
+        "before": "known-bios_version",
+        "after": null,
+        "status": "unknown"
+      },
+      "system_vendor": {
+        "before": "known-system_vendor",
+        "after": "known-system_vendor",
+        "status": "unchanged"
+      },
+      "product_name": {
+        "before": "测试机 / Spark \\\" α 😀 ",
+        "after": "测试机 / Spark \\\" α 😀 ",
+        "status": "unchanged"
+      }
+    },
+    "complete": false,
+    "all_known_equal": false,
+    "boot_changed": true,
+    "power_confirmed": false,
+    "business_verified": false
+  }
+}
