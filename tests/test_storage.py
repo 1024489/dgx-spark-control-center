@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import time
 import threading
@@ -22,7 +23,7 @@ class SimulatedCrash(BaseException):
 
 class StorageTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory(prefix='storage-',dir='/private/tmp');self.addCleanup(self.tmp.cleanup)
+        self.tmp=tempfile.TemporaryDirectory(prefix='storage-',dir='/private/tmp' if sys.platform=='darwin' else None);self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name);self.service=RPCService(self.root);self.admin=Principal('uid:'+str(os.geteuid()),'admin')
 
     def call(self,method,params=None,principal=None):return self.service.handle(dict(version=1,id='storage',method=method,params=params or {}),principal or self.admin)
