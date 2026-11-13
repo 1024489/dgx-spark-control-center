@@ -54,6 +54,15 @@ func downloadChecks() throws {
     expect(complete.assetRegistered && complete.committedBytes == 8, "下载成功结果核对原任务和独立资产引用")
     var forged = try dlObject(fixture["succeeded_checkpoints"]), result = try dlObject(forged["download-result"]); result["task_id"] = .string(String(repeating: "f", count: 32)); forged["download-result"] = .object(result)
     rejects("其他下载进度不能冒用当前任务") { _ = try ModelDownloadProgress(task: downloadTask(dlObject(fixture["succeeded_task"])), checkpoints: forged) }
+    var verifyingTask = try dlObject(fixture["succeeded_task"]); verifyingTask["status"] = .string("verifying")
+    let completeCheckpoint = try dlObject(fixture["succeeded_checkpoints"]), completeResult = try dlObject(completeCheckpoint["download-result"])
+    for (field, value) in [("committed_bytes", RPCValue.int(4)), ("initialized", .bool(false)), ("reason", .string("insufficient_space"))] {
+        var malformed = completeResult; malformed["asset_id"] = .null; malformed[field] = value; var checkpoint = completeCheckpoint; checkpoint["download-result"] = .object(malformed)
+        rejects("核验中节点成功仍必须完整且无失败原因："+field) { _ = try ModelDownloadProgress(task: downloadTask(verifyingTask), checkpoints: checkpoint) }
+    }
+    var runningTask = try dlObject(fixture["paused_task"]); runningTask["status"] = .string("running")
+    var runningResult = try dlObject(dlObject(fixture["paused_checkpoints"])["download-result"]); runningResult["node_state"] = .string("running"); var runningCheckpoint = try dlObject(fixture["paused_checkpoints"]); runningCheckpoint["download-result"] = .object(runningResult)
+    rejects("节点运行中不能带暂停或失败原因") { _ = try ModelDownloadProgress(task: downloadTask(runningTask), checkpoints: runningCheckpoint) }
     var replacedTask = try dlObject(fixture["succeeded_task"]), changedPayload = try dlObject(replacedTask["payload"]), changedManifest = try dlObject(changedPayload["manifest"])
     var changedFile = plan.manifest.files[0].raw; changedFile["sha256"] = .string(String(repeating: "f", count: 64)); changedManifest["files"] = .array([.object(changedFile)]); changedPayload["manifest"] = .object(changedManifest); replacedTask["payload"] = .object(changedPayload)
     rejects("摘要和结果相同仍不能替换原任务清单文件") { _ = try ModelDownloadProgress(task: downloadTask(replacedTask), checkpoints: dlObject(fixture["succeeded_checkpoints"])) }
