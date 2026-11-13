@@ -102,3 +102,54 @@ class AcceptanceBridgeTests(unittest.TestCase):
             response=dict(version=1,id='acceptance',ok=True,result=dict(id='task',actor='uid:'+str(os.geteuid()),action='schedule_save',idem_key='k',payload={},status='succeeded'))
             with ThreadPoolExecutor(max_workers=8) as pool: results=list(pool.map(lambda _:should_suppress(root,request,response),range(32)))
             self.assertEqual(sum(results),1)
+
+    def test_backup_fixed_methods_and_tasks_are_allowed(self):
+        for method in ['backups.list','backups.get','backups.chunk','backups.access']:
+            self.assertEqual(checked_request(control_command,self.encoded(method))['method'],method)
+        for action in ['create_backup','verify_backup']:
+            self.assertEqual(checked_request(control_command,self.encoded('tasks.submit',dict(key='backup',action=action,payload={})))['params']['action'],action)
+
+    def test_private_backup_and_restore_products_are_accepted_but_unknown_members_reject(self):
+        from acceptance_bridge import validate_fixture_root
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+            root=Path(temporary);(root/'.sparkmanager-fixture').write_text('sparkmanager.gui-fixture.v1\n')
+            backend=root/'backend';backend.mkdir(mode=0o700);archives=backend/'backups';archives.mkdir(mode=0o700)
+            archive=archives/('a'*32+'.sparkbackup');archive.write_bytes(b'archive');archive.chmod(0o600)
+            stage=archives/'.backup-transient';stage.mkdir(mode=0o700);(stage/'control.sqlite').write_bytes(b'db');(stage/'control.sqlite').chmod(0o600)
+            parent=backend/'restore-checks';parent.mkdir(mode=0o700);target=parent/('b'*32);target.mkdir(mode=0o700)
+            for name in ['RESTORE_OFFLINE.json','control.sqlite','restore-report.json']:
+                p=target/name;p.write_bytes(b'{}');p.chmod(0o600)
+            self.assertEqual(validate_fixture_root(root),root)
+            (target/'control.json').write_bytes(b'{}')
+            with self.assertRaises(ValueError):validate_fixture_root(root)
+
+    def test_backup_symlink_hardlink_and_public_permissions_are_rejected(self):
+        from acceptance_bridge import validate_fixture_root
+        for defect in ['symlink','hardlink','permissions']:
+            with self.subTest(defect=defect),tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+                root=Path(temporary);(root/'.sparkmanager-fixture').write_text('sparkmanager.gui-fixture.v1\n')
+                backend=root/'backend';backend.mkdir(mode=0o700);archives=backend/'backups';archives.mkdir(mode=0o700)
+                outside=root/'outside';outside.write_bytes(b'unchanged');outside.chmod(0o600);p=archives/('a'*32+'.sparkbackup')
+                if defect=='symlink':p.symlink_to(outside)
+                elif defect=='hardlink':os.link(outside,p)
+                else:p.write_bytes(b'archive');p.chmod(0o644)
+                with self.assertRaises(ValueError):validate_fixture_root(root)
+                self.assertEqual(outside.read_bytes(),b'unchanged')
+
+    def test_queued_backup_response_suppression_is_once_and_exact(self):
+        from acceptance_bridge import should_suppress
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+            root=Path(temporary);marker=root/'suppress-next-backup';marker.touch()
+            request=checked_request(control_command,self.encoded('tasks.submit',dict(action='create_backup',key='backup-key',payload={})))
+            task=dict(id='a'*32,actor='uid:'+str(os.geteuid()),action='create_backup',idem_key='backup-key',payload={},status='failed')
+            response=dict(version=1,id='acceptance',ok=True,result=task)
+            self.assertFalse(should_suppress(root,request,response));self.assertTrue(marker.exists())
+            task['status']='queued';self.assertTrue(should_suppress(root,request,response));self.assertFalse(marker.exists());self.assertFalse(should_suppress(root,request,response))
+
+    def test_delay_is_only_for_successful_backup_chunks(self):
+        from acceptance_bridge import response_delay
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+            root=Path(temporary);(root/'delay-backup-chunks').touch()
+            chunk=dict(method='backups.chunk');self.assertEqual(response_delay(root,chunk,dict(ok=True)),3)
+            self.assertEqual(response_delay(root,chunk,dict(ok=False)),0)
+            self.assertEqual(response_delay(root,dict(method='system.capabilities'),dict(ok=True)),0)
