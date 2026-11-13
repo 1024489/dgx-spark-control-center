@@ -59,10 +59,13 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 def headers_of(response):
     result={};size=0
-    for name,value in response.getheaders():
+    critical={'location','content-length','content-range','content-encoding','transfer-encoding','etag'}
+    for count,(name,value) in enumerate(response.getheaders(),1):
         name=name.lower();size+=len(name)+len(value)
-        if size>32768 or len(result)>=100 or name in result or any(ord(c)<32 or ord(c)==127 for c in value):raise ValueError('下载响应头重复、无效或超限')
-        result[name]=value
+        if size>32768 or count>100 or any(ord(c)<32 or ord(c)==127 for c in value):raise ValueError('下载响应头无效或超限')
+        if name in critical:
+            if name in result:raise ValueError('下载关键响应头重复')
+            result[name]=value.strip(' \t')
     return result
 
 
@@ -85,7 +88,7 @@ def fetch_block(url,*,total_size,offset,length,allowed_hosts,etag=None,deadline=
                 location=headers.get('location')
                 if not location or len(location)>4096 or redirect==5:raise ValueError('下载重定向缺失或次数超限')
                 current=urljoin(current,location);parse_download_url(current,hosts,redirect=True);continue
-            if headers.get('content-encoding','identity').lower()!='identity' or ('content-length' in headers and 'transfer-encoding' in headers) or headers.get('transfer-encoding') not in (None,'chunked'):raise ValueError('下载响应编码或定界不支持')
+            if headers.get('content-encoding','identity').lower()!='identity' or ('content-length' in headers and 'transfer-encoding' in headers) or headers.get('transfer-encoding','chunked').lower()!='chunked':raise ValueError('下载响应编码或定界不支持')
             if 'content-length' in headers and (not re.fullmatch(r'[0-9]+',headers['content-length']) or int(headers['content-length'])!=wanted):raise ValueError('下载分段正文长度与请求不符')
             ranged=response.status==206
             if ranged:
