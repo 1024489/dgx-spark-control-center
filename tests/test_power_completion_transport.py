@@ -63,3 +63,7 @@ class PowerCompletionTransportTests(unittest.TestCase):
         for field,value in [('power_confirmed',True),('recovery_boot',self.params()['expected_boot']),('task_id','f'*32),('interlock_released',False)]:
             self.bad_marker={field:value}
             with self.subTest(field=field),self.assertRaises(ValueError):self.exchange('power.completion')
+    def test_known_wrong_frozen_component_version_is_rejected_before_any_completion_write(self):
+        self.original['component_version']='0.11.0'
+        with self.assertRaises(ValueError):self.exchange()
+        self.assertFalse(any(request['method']=='power.complete' for _,request,_ in self.calls))
