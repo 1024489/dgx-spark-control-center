@@ -254,6 +254,7 @@ class ControlNode:
                 result = {'ok': True, 'result': {'node_id': self.policy['node_id'], 'role': self.policy['role'], 'enabled': self.policy['enabled'], 'generation': self.policy['generation'],
                                                   'component_digest': component.get('digest'), 'component_version': component.get('version'), 'writer': writer,
                                                   'power_protocol':1 if power_supported else None,'power_maintenance':power_supported and self.policy['enabled'] and self.policy.get('power',{}).get('enabled') is True and writer.get('prepared') is True and writer.get('owner')=='manager',
+                                                  'power_completion_protocol':1 if power_supported else None,'power_completion':power_supported and self.policy['enabled'] and writer==dict(prepared=True,owner='manager',generation=self.policy['generation']),
                                                   'maintenance_protocol':1 if maintenance_supported else None,'maintenance_preparation':maintenance_supported and self.policy['enabled'] and self.policy.get('power',{}).get('enabled') is True and writer==dict(prepared=True,owner='manager',generation=self.policy['generation']),
                                                   'runtime_probe_protocol': 1 if runtime_supported else None,
                                                   'runtime_probes': runtime_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager',

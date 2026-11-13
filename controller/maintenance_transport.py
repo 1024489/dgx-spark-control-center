@@ -40,7 +40,7 @@ def validate_context(value):
     if value['operations']!=[dict(node_id=roles['head'],operation='vector_block')]+[dict(node_id=n,operation='auxiliary_stop') for n in order] or not isinstance(value['nodes'],dict) or set(value['nodes'])!=nodes:raise ValueError('维护准备步骤或角色集合变化')
     for role,node in roles.items():
         spec=value['nodes'][node];fields(spec,('node_id','role','generation','component_version','component_digest','transport_pin','enabled','writer','description'))
-        if spec['node_id']!=node or spec['role']!=role or spec['generation']!=value['generation'] or spec['component_version']!='0.11.0' or not sha(spec['component_digest']) or not sha(spec['transport_pin']):raise ValueError('维护准备原组件来源无效')
+        if spec['node_id']!=node or spec['role']!=role or spec['generation']!=value['generation'] or spec['component_version'] not in ('0.11.0','0.12.0') or not sha(spec['component_digest']) or not sha(spec['transport_pin']):raise ValueError('维护准备原组件来源无效')
         fields(spec['writer'],('prepared','owner','generation'))
         if type(spec['enabled']) is not bool or type(spec['writer']['prepared']) is not bool or spec['writer']['owner'] not in (None,'legacy','handoff','manager') or spec['writer']['generation'] is not None and not identifier(spec['writer']['generation']):raise ValueError('维护准备原开关或交接字段无效')
         if role=='business':
@@ -67,7 +67,7 @@ class MaintenanceControlTransport(RuntimeControlTransport):
         role=next((r for r,n in client.control['roles'].items() if n==node),None)
         if role is None or write and client.control.get('power_maintenance') is not True:raise ValueError('维护角色或独立开关未就绪')
         caps=client.capabilities(node)
-        if caps.get('component_version')!='0.11.0' or not sha(caps.get('component_digest')) or type(caps.get('enabled')) is not bool or role!='business' and (type(caps.get('maintenance_protocol')) is not int or caps['maintenance_protocol']!=1 or type(caps.get('maintenance_preparation')) is not bool):raise ValueError('维护准备组件或协议未支持')
+        if caps.get('component_version') not in ('0.11.0','0.12.0') or not sha(caps.get('component_digest')) or type(caps.get('enabled')) is not bool or role!='business' and (type(caps.get('maintenance_protocol')) is not int or caps['maintenance_protocol']!=1 or type(caps.get('maintenance_preparation')) is not bool):raise ValueError('维护准备组件或协议未支持')
         if write and (caps['enabled'] is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=client.control['generation']) or role!='business' and caps['maintenance_preparation'] is not True):raise ValueError('维护准备节点尚未交接或未启用')
         return caps
 
