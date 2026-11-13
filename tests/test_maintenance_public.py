@@ -3,6 +3,7 @@ import unittest
 import sqlite3
 import threading
 import time
+from unittest.mock import patch
 from controller.rpc import Principal
 import test_maintenance_power as power
 
@@ -62,3 +63,9 @@ class MaintenancePublicTests(unittest.TestCase):
     def test_waiting_withdraw_cannot_write_tombstone_after_live_admin_revocation(self):
         value=self.waiting('tasks.withdraw',dict(key='public-maintenance',action='maintain_power',payload=self.payload));self.assertFalse(value['ok'],value)
         with self.service.tasks.connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM submission_withdrawals WHERE action='maintain_power'").fetchone()[0],0)
+    def test_preview_confirmation_availability_tracks_full_gate_and_original_consumption(self):
+        value=self.call('maintenance.preview.get',dict(preview_id=self.plan['preview_id']));self.assertTrue(value['ok'],value);self.assertTrue(value['result']['execution_available']);self.assertIsNone(value['result']['task_id'])
+        task=self.submit()['result'];value=self.call('maintenance.preview.get',dict(preview_id=self.plan['preview_id']))['result'];self.assertFalse(value['execution_available']);self.assertEqual(value['task_id'],task['id'])
+    def test_capability_does_not_combine_two_never_ready_authority_snapshots(self):
+        first=dict(role='admin',read_only=False,power_maintenance=False,execution_ready=True);second=dict(first,power_maintenance=True,execution_ready=False)
+        with patch.object(self.service,'maintenance_authority',side_effect=[first,second]):self.assertEqual(self.call('system.capabilities',{})['result']['maintenance_actions'],[])
