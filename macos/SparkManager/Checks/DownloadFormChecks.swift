@@ -39,3 +39,21 @@ func downloadPreviewTimingChecks() async throws {
         expect(false, "超时下载预览必须拒绝")
     } catch { expect(true, "耗时预览没有延长确认时效") }
 }
+
+func downloadJournalDeadlineChecks() throws {
+    let plan = try ModelDownloadPlan(raw: downloadFormFixture("plan")), resume = try ModelDownloadResumePlan(raw: downloadFormFixture("resume_plan"))
+    let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let task = try decoder.decode(ManagedTask.self, from: JSONEncoder().encode(downloadFormFixture("paused_task")))
+    let started = Date(timeIntervalSince1970: 2000), confirmed = started.addingTimeInterval(119)
+    let operations = [try OperationSubmission(download: plan, identity: "uid:501", controller: node(), receivedAt: started, now: confirmed), try OperationSubmission(resume: resume, task: task, identity: "uid:501", controller: node(), receivedAt: started, now: confirmed)]
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("download-deadline-"+UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]); defer { try? FileManager.default.removeItem(at: directory) }
+    for operation in operations {
+        let journal = SubmissionJournal(directory: directory); try journal.saveOperation(operation)
+        guard case let .operation(reopened)? = try SubmissionJournal(directory: directory).loadPending() else { throw ValidationError("原确认记录未重开") }
+        try reopened.validateForRetry(identity: operation.identity, now: confirmed)
+        rejects("119秒确认后121秒重开仍须拒绝未受理重发："+operation.action.rawValue) { try reopened.validateForRetry(identity: operation.identity, now: started.addingTimeInterval(121)) }
+        expect(reopened.createdAt == started, "主记录持久保留原预览计时起点")
+        try journal.clearPending(.operation(reopened))
+    }
+}
