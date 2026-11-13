@@ -25,6 +25,11 @@ func alertChecks() throws {
     var draft = try AlertRuleDraft(rule: rule, catalog: catalog)
     expect(draft.ruleId == "pressure_rule" && draft.expectedRevision == 1 && draft.catalogRevision == 1, "告警编辑固定原身份修订和当前目录")
     let payload = try draft.parameters(catalog: catalog)
+    rejects("同正文且同目录不创建无变化的新修订") { _ = try draft.checkedParameters(catalog: catalog, replacing: rule) }
+    let reboundCatalog: ServiceCatalog = try RPCCodec.decode(Data(#"{"version":1,"id":"r","ok":true,"result":{"registry_revision":2,"nodes":{"head_node":{"label":"Spark新名称","role":"spark","online":true}},"services":{}}}"#.utf8), requestID:"r")
+    let rebound = try AlertRuleDraft(rule: rule, catalog: reboundCatalog)
+    let reboundPayload = try rebound.checkedParameters(catalog: reboundCatalog, replacing: rule)
+    expect(reboundPayload["catalog_revision"] == .int(2) && reboundPayload["document"] == payload["document"], "旧规则仅目录变化时可显式重绑，不强迫无关改名或改阈值")
     expect(payload["document"] == rule.raw["document"] && payload["expected_revision"] == .int(1), "告警表单保留完整定义且保存不启用未勾选规则")
     draft.target = "api_node"
     rejects("资源指标不能绑定无资源采样的业务节点") { _ = try draft.parameters(catalog: catalog) }
