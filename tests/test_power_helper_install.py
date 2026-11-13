@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -228,4 +229,22 @@ class PowerHelperInstallTests(unittest.TestCase):
         self.assertIn(installer.state.parent, synced)
         self.assertIn(self.paths()['helper'].parent.parent, synced)
         self.assertIn(self.root.parent, synced)
+    def test_fifo_target_is_rejected_without_waiting_for_a_writer(self):
+        self.install(); path = self.paths()['helper']; path.unlink(); os.mkfifo(path, 0o600)
+        body = """import importlib.util,sys
+from pathlib import Path
+spec=importlib.util.spec_from_file_location('fifo_install_probe',sys.argv[1]);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+try:module.PowerInstallation(Path(sys.argv[2])).verify()
+except ValueError:print('rejected');sys.exit(0)
+sys.exit(2)
+"""
+        child = subprocess.Popen([sys.executable, '-I', '-B', '-c', body, str(PROJECT/'scripts/power_helper_install.py'), str(self.root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        timed_out = False
+        try:
+            try: out, err = child.communicate(timeout=1)
+            except subprocess.TimeoutExpired: timed_out = True; child.kill(); out, err = child.communicate(timeout=3)
+        finally:
+            if child.poll() is None: child.kill(); child.wait(timeout=3)
+        self.assertFalse(timed_out, '无写端FIFO不能卡住安装器或长期持电源锁')
+        self.assertEqual(child.returncode, 0, err); self.assertEqual(out.strip(), 'rejected')
 
