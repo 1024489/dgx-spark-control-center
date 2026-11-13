@@ -82,6 +82,18 @@ class MaintenanceDrainTests(unittest.TestCase):
         self.prepare();self.reader.hook=lambda:self.permissions.update(role='viewer')
         with self.assertRaises(ValueError):self.adapter.run()
         self.assertEqual(self.client.calls,[])
+    def late_change(self,change):
+        self.prepare();original=self.adapter._before_write
+        def changed():
+            original();change()
+        self.adapter._before_write=changed
+        with self.assertRaises((ValueError,UnconfirmedNodeAction)):self.adapter.run()
+        self.assertFalse(any(operation in ('stop','route') for _,operation,_ in self.client.calls))
+        self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention')
+    def test_last_stop_sample_with_new_video_request_prevents_stop(self):
+        self.late_change(lambda:self.reader.values['worker']['services']['video'].update(running=1))
+    def test_last_stop_sample_with_business_entry_reopened_prevents_stop(self):
+        self.late_change(lambda:self.reader.values['business']['guard'].update(blocked=False))
     def test_cancel_during_drain_retains_original_locks_and_does_not_stop_services(self):
         self.prepare();self.client.before=lambda:self.store.request_cancel(self.task['id'],'admin',self.authority)
         with self.assertRaises(RuntimeError):self.adapter.run()
