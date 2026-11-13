@@ -87,6 +87,11 @@ class DownloadControlTests(unittest.TestCase):
         self.enable();first=self.call();closed=self.call('download.close',self.close_params())
         self.assertTrue(closed['ok'],closed);self.assertEqual(closed['result'],first['result']);self.assertEqual(self.calls,[0,4*1024*1024])
 
+    def test_close_completed_download_blocks_late_verify_without_changing_success_history(self):
+        self.enable();first=self.call();self.assertEqual(self.call('download.close',self.close_params())['result'],first['result'])
+        ref={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')};ref.update(request_sha256=first['result']['request_sha256'],expected_boot=BOOT)
+        self.assertFalse(self.call('download.verify',ref)['ok']);self.call('download.resume');self.assertFalse(self.call('download.verify',ref)['ok'])
+
     def test_close_cannot_acknowledge_while_original_worker_holds_operation_lock(self):
         self.enable();entered=threading.Event();release=threading.Event();results=[]
         self.fetch_hook=lambda params:(entered.set(),release.wait(timeout=4));thread=threading.Thread(target=lambda:results.append(self.call()));thread.start()
