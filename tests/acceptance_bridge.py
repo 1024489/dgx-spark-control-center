@@ -14,8 +14,9 @@ control_command = 'python3 -B .local/share/sparkmanager/current/spark_rpc.py'
 READS = frozenset(('system.capabilities', 'catalog.get', 'modes.list', 'recipes.list',
                   'tasks.list', 'tasks.get', 'tasks.find', 'tasks.events', 'tasks.result',
                   'schedules.list', 'schedules.get', 'schedules.runs',
-                  'backups.list','backups.get','backups.chunk','backups.access'))
-WRITES = frozenset(('schedule_save', 'schedule_archive', 'inspect','create_backup','verify_backup'))
+                  'backups.list','backups.get','backups.chunk','backups.access',
+                  'storage.summary','storage.list','storage.cleanup.preview'))
+WRITES = frozenset(('schedule_save', 'schedule_archive', 'inspect','create_backup','verify_backup','cleanup_backup'))
 
 
 def validate_backup_products(directory,kind):
@@ -29,7 +30,7 @@ def validate_backup_products(directory,kind):
                 try:validate_backup_products(path,'stage')
                 except FileNotFoundError:pass
                 continue
-            allowed=path.name=='.publication.lock' or re.fullmatch(r'[0-9a-f]{32}\.sparkbackup',path.name)
+            allowed=path.name=='.publication.lock' or re.fullmatch(r'[0-9a-f]{32}\.sparkbackup',path.name) or re.fullmatch(r'\.retiring-[0-9a-f]{32}\.sparkbackup',path.name)
         elif kind=='restore-checks':
             if not re.fullmatch(r'[0-9a-f]{32}',path.name):raise ValueError('隔离恢复编号无效')
             validate_backup_products(path,'restore');continue
@@ -72,7 +73,8 @@ def validate_fixture_root(root):
 
 def should_suppress(root, request, response):
     action=request.get('params',{}).get('action')
-    if request['method'] != 'tasks.submit' or action not in ('schedule_save','create_backup'): return False
+    markers={'schedule_save':'suppress-next-save','create_backup':'suppress-next-backup','cleanup_backup':'suppress-next-cleanup'}
+    if request['method'] != 'tasks.submit' or action not in markers: return False
     statuses={'succeeded'} if action=='schedule_save' else {'queued','checking','running','verifying','succeeded'}
     if response.get('version') != 1 or response.get('id') != request['id'] or response.get('ok') is not True: return False
     task = response.get('result')
@@ -80,12 +82,13 @@ def should_suppress(root, request, response):
             or task.get('status') not in statuses or task.get('actor') != 'uid:'+str(os.geteuid())
             or task.get('action') != action or task.get('idem_key') != request['params'].get('key')
             or task.get('payload') != request['params'].get('payload')): return False
-    try: (root/('suppress-next-save' if action=='schedule_save' else 'suppress-next-backup')).unlink()
+    try: (root/markers[action]).unlink()
     except FileNotFoundError: return False
     return True
 
 
 def response_delay(root,request,response):
+    if request['method']=='storage.cleanup.preview' and response.get('ok') is True and (root/'delay-storage-preview').exists():return 7
     return 3 if request['method']=='backups.chunk' and response.get('ok') is True and (root/'delay-backup-chunks').exists() else 0
 
 
