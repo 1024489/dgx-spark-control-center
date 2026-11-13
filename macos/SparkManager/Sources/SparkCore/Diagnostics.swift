@@ -148,7 +148,7 @@ public struct DiagnosticPackage {
             "catalog_revision": diagnosticRevision(catalog?.registryRevision),
             "nodes": catalog.map { catalog in .array(catalogIDs.map { id in
                 let node = catalog.nodes[id]!
-                return .object(["node": .string(aliases[id]!), "role": diagnosticCode(node.role, allowed: ["spark", "integration"]),
+                return .object(["node": .string(aliases[id]!), "role": diagnosticCode(node.role, allowed: ["spark", "integration", "guard"]),
                                 "online": .bool(node.online), "sampled_at": diagnosticTime(node.sampledAt), "memory_gib": diagnosticNumber(node.memoryGib)])
             }) } ?? .null,
             "services": catalog.map { catalog in .array(services.map { id, alias in
