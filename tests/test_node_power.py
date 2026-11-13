@@ -80,6 +80,31 @@ class NodePowerTests(unittest.TestCase):
         def change(method):
             if method=='describe':self.power['enabled']=False;self.save_policy()
         self.after=change;self.assertFalse(self.call()['ok']);self.assertTrue(all(json.loads(k['input'])['method']=='describe' for _,k in self.calls))
+    def assert_final_handshake_rechecks(self,field,value):
+        def change(method):
+            if method=='describe' and len(self.calls)==2:self.node_state[field]=value
+        self.after=change;result=self.call()
+        self.assertFalse(result['ok'],result)
+        self.assertEqual([json.loads(k['input'])['method'] for _,k in self.calls],['describe','describe'])
+    def test_final_root_handshake_rechecks_local_gate_before_schedule(self):self.assert_final_handshake_rechecks('blocked',False)
+    def test_final_root_handshake_rechecks_local_idle_before_schedule(self):self.assert_final_handshake_rechecks('idle',False)
+    def test_final_root_handshake_rechecks_local_boot_before_schedule(self):self.assert_final_handshake_rechecks('boot_id',NEXT_BOOT)
+    def test_real_head_status_stopped_ingress_is_closed_without_live_exec_marker(self):
+        from agents.power_control import state
+        names=('spark-qwen38-daily','spark-deepseek-v4-flash','spark-vllm-dify-proxy','spark-deepseek-dify-proxy','spark-production-router')
+        self.node.policy['role']='head';manifest=dict(role='head',containers={name:{} for name in names});(self.legacy/'manifest.json').write_text(json.dumps(manifest))
+        raw=dict(role='head',files_match=True,containers={name:dict(identity_matches=True,running=False) for name in names},engines=dict(qwen=dict(running=False),deepseek=dict(running=False)),gates=dict(qwen='unknown',deepseek='unknown'),resources=dict(boot_id=BOOT))
+        self.node.invoke=lambda _:copy.deepcopy(raw)
+        self.assertEqual(state(self.node),dict(boot_id=BOOT,blocked=True,idle=True))
+        raw['gates']=dict(qwen='blocked',deepseek='blocked')
+        raw['containers']['spark-vllm-dify-proxy']['running']=True
+        self.assertFalse(state(self.node)['idle'])
+        raw['containers']['spark-vllm-dify-proxy']['running']=False
+        raw['containers']['spark-vllm-dify-proxy']['identity_matches']=False
+        self.assertFalse(state(self.node)['idle'])
+        raw['containers']['spark-vllm-dify-proxy']['identity_matches']=True
+        del raw['containers']['spark-production-router']
+        self.assertFalse(state(self.node)['idle'])
     def test_root_closed_or_short_window_never_creates_node_intent(self):
         for change in [dict(enabled=False),dict(expires_at=self.now+89),dict(generation='other')]:
             original=copy.deepcopy(self.root_policy);self.root_policy.update(change)
