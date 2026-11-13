@@ -85,4 +85,10 @@ func diagnosticChecks() throws {
     try journal.saveOperation(operation)
     let pending = try journal.loadPending()
     expect(pending == .operation(operation), "诊断原请求可跨主记录重读")
+    let unseen = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: admin, catalog: nil, modes: nil, tasks: [],
+                                      readings: [DiagnosticNodeReading(id: "unseen", sample: nil, receivedAt: nil, cpuPercent: nil, collectionFailed: false)], inspection: inspection, now: now)
+    let unseenEnvelope = try JSONSerialization.jsonObject(with: unseen.encoded()) as! [String: Any]
+    let unseenPayload = unseenEnvelope["payload"] as! [String: Any], unseenNodes = unseenPayload["nodes"] as! [[String: Any]]
+    expect(unseenNodes.first?["health"] as? String == "unknown", "尚未收到首个样本且无失败事实时不得标为不可达")
+    rejects("诊断结果不能拼接另一认证身份的能力快照") { _ = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: changedIdentity, catalog: nil, modes: nil, tasks: [], readings: [], inspection: inspection, now: now) }
 }
