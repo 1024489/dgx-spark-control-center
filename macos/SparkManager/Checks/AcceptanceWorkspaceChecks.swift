@@ -24,4 +24,14 @@ func acceptanceWorkspaceChecks() throws {
     rejects("非私有验收目录拒绝启动") { _ = try AcceptanceWorkspace.resolve(arguments: ["app", "--acceptance-directory", base.path], defaultDirectory: normal) }
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: base.path)
     expect(!FileManager.default.fileExists(atPath: normal.path), "验收检查不创建或修改默认目录")
+    let key = "acceptance-check-"+UUID().uuidString
+    let standardBefore = UserDefaults.standard.object(forKey: key) as? String
+    let preferences = try AcceptanceWorkspace.preferences(directory: base, defaultDirectory: normal)
+    preferences.set("isolated", forKey: key)
+    defer { preferences.removeObject(forKey: key) }
+    let reopened = try AcceptanceWorkspace.preferences(directory: base, defaultDirectory: normal)
+    expect(reopened.string(forKey: key) == "isolated", "同一验收目录重开保留隔离偏好")
+    expect(UserDefaults.standard.string(forKey: key) == standardBefore, "验收偏好不写入正式偏好")
+    let other = try AcceptanceWorkspace.preferences(directory: base.appendingPathComponent("other"), defaultDirectory: normal)
+    expect(other.string(forKey: key) == nil, "不同验收目录不共用偏好")
 }
