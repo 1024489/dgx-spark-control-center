@@ -108,3 +108,13 @@ class MaintenancePowerTests(unittest.TestCase):
         try:self.assertTrue(started.wait(2));time.sleep(.08);self.assertTrue(thread.is_alive());self.actor_role='viewer'
         finally:blocker.rollback();blocker.close();thread.join(3)
         self.assertFalse(thread.is_alive());self.assertTrue(errors);self.assertTrue(self.locks());self.assertNotEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
+    def test_request_cancel_waits_for_sql_readers_before_current_admin_check(self):
+        self.perform();blocker=sqlite3.connect(self.service.tasks.path);blocker.execute('BEGIN');blocker.execute('SELECT * FROM tasks').fetchall();started=threading.Event();errors=[]
+        def cancel():
+            started.set()
+            try:self.service.maintenance_store.request_cancel(self.task['id'],'uid:501',self.authority)
+            except Exception as error:errors.append(error)
+        thread=threading.Thread(target=cancel);thread.start()
+        try:self.assertTrue(started.wait(2));time.sleep(.08);self.assertTrue(thread.is_alive());self.actor_role='viewer'
+        finally:blocker.rollback();blocker.close();thread.join(3)
+        self.assertFalse(thread.is_alive());self.assertTrue(errors);self.assertFalse(self.service.tasks.cancel_requested(self.task['id']))
