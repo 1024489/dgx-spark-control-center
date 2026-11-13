@@ -168,4 +168,10 @@ class PowerHelperInstallTests(unittest.TestCase):
         with self.assertRaises(ValueError): installer.install(self.bundle('0.1.1'), expected_digest=self.bundle('0.1.1')['digest'], **self.identity)
         self.assertEqual(self.paths()['helper'].read_bytes(), before)
         self.assertTrue(json.loads(self.paths()['policy'].read_text())['enabled'])
+    def test_digest_sudo_rule_preserves_canonical_helper_script_path(self):
+        self.install(); text = self.paths()['sudoers'].read_text()
+        self.assertIn('Defaults!/usr/local/libexec/sparkmanager-power.py fdexec=never\n', text)
+        self.assertNotIn('Defaults fdexec=', text)
+        self.assertIn('sha256:' + self.bundle()['sha256'], text)
+        self.assertTrue(text.endswith('/usr/local/libexec/sparkmanager-power.py ""\n'))
 
