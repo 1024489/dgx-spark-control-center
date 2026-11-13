@@ -137,9 +137,40 @@ private func registryJournalChecks() throws {
     try journal.clearPending(pending)
     rejects("超过RPC上限的目录请求在空槽也必须拒绝持久保存") { try journal.saveOperation(tooLarge) }
     expect(!FileManager.default.fileExists(atPath: journal.fileURL.path), "拒绝网络超限请求时不留下无法提交的新记录")
-    try original.write(to: journal.fileURL)
+    let boundary = try registryBoundaryOperation(jsonBytes: 1024*1024-2)
+    let boundaryWire = try RPCCodec.request(id: UUID().uuidString, method: "tasks.submit", params: boundary.parameters)
+    expect(boundaryWire.count == 1024*1024-2, "合法ASCII目录准确落在提交可编码但撤销加换行会超限的末两字节边界")
+    rejects("原请求若无法按同一参数撤销，保存前必须拒绝") { try journal.saveOperation(boundary) }
+    expect(!FileManager.default.fileExists(atPath: journal.fileURL.path), "撤销帧超限时不创建主记录")
+    let padding = String(repeating: "x", count: 1024*1024)
+    let overhead = try JSONEncoder().encode(["version": RPCValue.int(1), "id": .string(String(repeating: "0", count: 36)), "method": .string("tasks.submit"), "params": .object(["padding": .string("")])]).count
+    let exact = ["padding": RPCValue.string(String(padding.prefix(1024*1024-overhead)))]
+    rejects("RPC正文恰好1MiB时必须为实际帧换行拒绝") { _ = try RPCCodec.request(id: String(repeating: "0", count: 36), method: "tasks.submit", params: exact) }
+    let framed = try RPCCodec.request(id: String(repeating: "0", count: 36), method: "tasks.submit", params: ["padding": .string(String(padding.prefix(1024*1024-overhead-1)))])
+    expect(framed.count+1 == 1024*1024, "RPC边界计算包含服务端帧换行")
+    var oversizedRecord = original
+    oversizedRecord.append(Data(repeating: 32, count: 2*1024*1024+1-original.count))
+    let validRecord = try JSONDecoder().decode(PendingSubmission.self, from: oversizedRecord)
+    expect(validRecord == pending, "超上限读取用例保持有效JSON，不能靠解码失败冒充大小检查")
+    try oversizedRecord.write(to: journal.fileURL)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.fileURL.path)
-    let handle = try FileHandle(forWritingTo: journal.fileURL)
-    try handle.truncate(atOffset: 2*1024*1024+1); try handle.close()
     rejects("超过新主记录上限的文件仍拒绝读取") { _ = try journal.loadPending() }
+}
+
+private func registryBoundaryOperation(jsonBytes: Int) throws -> OperationSubmission {
+    var service = RegistryServiceSpec(label: "S", node: "n", driver: "observe", members: ["n":"b"], allocations: ["n": .gib(1)])
+    let nodes = ["n": RegistryNodeSpec(label: "N", role: "spark", reservedMemoryGib: 1)]
+    func operation(_ service: RegistryServiceSpec) throws -> OperationSubmission {
+        try OperationSubmission(action: .registrySave, payload: RegistryDraft(revision: 1, nodes: nodes, services: ["s":service]).parameters(), identity: "uid:test", controller: node())
+    }
+    let base = try operation(service)
+    var remaining = jsonBytes - (try RPCCodec.request(id: UUID().uuidString, method: "tasks.submit", params: base.parameters)).count
+    while remaining > 0 {
+        let key = "resource_\(service.claims.count)", overhead = key.utf8.count+5+(service.claims.isEmpty ? 0 : 1)
+        if remaining > overhead {
+            let count = min(128, remaining-overhead)
+            service.claims[key] = String(repeating: "x", count: count); remaining -= overhead+count
+        } else { service.label += String(repeating: "x", count: remaining); remaining = 0 }
+    }
+    return try operation(service)
 }
