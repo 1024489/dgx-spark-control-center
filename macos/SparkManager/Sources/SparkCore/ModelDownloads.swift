@@ -166,6 +166,15 @@ public struct ModelDownloadProgress {
         try downloadFields(plan, ["plan_sha256", "node_id", "root_id", "manifest_sha256", "total_bytes", "request_sha256"])
         _ = try downloadText(value["action_id"], pattern: downloadID); _ = try downloadText(value["request_sha256"], pattern: downloadHash); _ = try downloadText(value["manifest_sha256"], pattern: downloadHash)
         try downloadRequire(task.action == "download_model" && value["task_id"] == .string(task.id) && value["node_id"] == task.payload["node_id"] && plan["node_id"] == task.payload["node_id"] && plan["root_id"] == task.payload["root_id"] && plan["plan_sha256"] == task.payload["plan_sha256"] && value["request_sha256"] == plan["request_sha256"] && value["manifest_sha256"] == plan["manifest_sha256"] && value["total_bytes"] == plan["total_bytes"] && value["deployable"] == .bool(false))
+        var foundIntent = false
+        for name in ["download-intent", "download-current-intent"] {
+            if let raw = checkpoints[name] {
+                let intent = try downloadObject(raw)
+                try downloadRequire(intent["action_id"] == value["action_id"] && intent["request_sha256"] == value["request_sha256"])
+                foundIntent = true
+            }
+        }
+        try downloadRequire(foundIntent)
         let manifestRaw = try downloadObject(task.payload["manifest"]), files = try downloadArray(manifestRaw["files"], maximum: 512)
         let hosts = try files.map { file -> String in let raw = try downloadObject(file); let url = try downloadText(raw["url"], maximum: 4096); guard let host = URLComponents(string: url)?.host else { throw ValidationError("原清单来源缺失") }; return host }
         let manifest = try ModelDownloadManifest(raw: manifestRaw, allowedHosts: Array(Set(hosts)).sorted())
