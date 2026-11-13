@@ -181,16 +181,18 @@ def close(node,params):
             if row is not None:
                 if row['request']!=encoded or row['request_sha256']!=sha or original is None or original['request']!=encoded:raise ValueError('关闭下载的原任务已绑定不同请求')
                 value=json.loads(row['result'])
-                if value['state'] in TERMINAL:return _response(row)
-                value.update(state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
-                db.execute("UPDATE download_requests SET command='cancel',result=? WHERE action_id=?",(canonical(value),action))
-                db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),action))
+                if value['state'] not in TERMINAL:
+                    value.update(state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
+                    db.execute("UPDATE download_requests SET command='cancel',result=? WHERE action_id=?",(canonical(value),action))
+                    db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),action))
             else:
-                if original is not None or (Path(spec['path'])/('download-'+task)).exists():raise ValueError('关闭下载遇到其他原动作或未知目录')
+                folder=Path(spec['path'])/('download-'+task)
+                if original is not None or folder.exists() or folder.is_symlink():raise ValueError('关闭下载遇到其他原动作或未知目录')
                 value=dict(schema_version=1,node_id=params['node_id'],generation=params['generation'],task_id=task,action_id=action,request_sha256=sha,manifest_sha256=params['manifest_sha256'],root_id=params['root_id'],state='cancelled',committed_bytes=0,total_bytes=manifest['total_bytes'],initialized=False,reason='cancel_requested',receipt=None,updated_at=time.time())
                 db.execute('INSERT INTO node_actions VALUES (?,?,?,?)',(action,encoded,'succeeded',canonical(dict(ok=True,result=value))))
                 db.execute("INSERT INTO download_requests VALUES (?,?,?,'cancel',?)",(action,encoded,sha,canonical(value)))
             authority(node,policy_sha,pins,params['expected_boot'])
+        authority(node,policy_sha,pins,params['expected_boot'])
         return dict(ok=True,result=value)
 
 
@@ -212,7 +214,8 @@ def run(node,params,*,resume=False):
                     return dict(ok=True,result=value)
                 db.execute('UPDATE download_requests SET command=NULL WHERE action_id=?',(action,))
             else:
-                if resume or original is not None or (Path(spec['path'])/('download-'+task)).exists():raise ValueError('没有可恢复的原下载意图或存在孤立目录')
+                folder=Path(spec['path'])/('download-'+task)
+                if resume or original is not None or folder.exists() or folder.is_symlink():raise ValueError('没有可恢复的原下载意图或存在孤立目录')
                 space(node,spec,manifest['total_bytes']);authority(node,policy_sha,pins,params['expected_boot'])
                 result=dict(schema_version=1,node_id=params['node_id'],generation=params['generation'],task_id=task,action_id=action,request_sha256=sha,manifest_sha256=params['manifest_sha256'],root_id=params['root_id'],state='creating',committed_bytes=0,total_bytes=manifest['total_bytes'],initialized=False,reason=None,receipt=None,updated_at=time.time())
                 db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',(action,encoded,'running'))
