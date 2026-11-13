@@ -143,3 +143,18 @@ class MaintenanceControlTests(unittest.TestCase):
                 probes.append(1)
                 if len(probes)==2:self.raw['route'].update(mode='production')
         self.hook=change;value=self.call();self.assertFalse(value['ok']);self.assertFalse(value['result']['vector_ingress_closed'])
+    def test_policy_closes_during_last_source_pin_check_before_stop(self):
+        self.set_role('worker');armed=[False];pins=[];original=self.node.check_pins
+        def hook(kind):
+            if kind!='inspect':return
+            with self.node.journal().connect() as db:
+                exists=db.execute("SELECT 1 FROM sqlite_master WHERE name='maintenance_steps'").fetchone()
+                if exists and db.execute('SELECT COUNT(*) FROM maintenance_steps').fetchone()[0]:armed[0]=True
+        def check():
+            original()
+            if armed[0]:
+                pins.append(1)
+                if len(pins)==2:
+                    current=json.loads((self.state_dir/'policy.json').read_text());current['power']['enabled']=False;(self.state_dir/'policy.json').write_text(canonical(current))
+        self.hook=hook
+        with patch.object(self.node,'check_pins',side_effect=check):self.assertFalse(self.call()['ok']);self.assertEqual(self.effects,[])
