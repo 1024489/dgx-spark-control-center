@@ -167,3 +167,8 @@ class MaintenancePowerTests(unittest.TestCase):
         self.perform();self.control['power_maintenance']=False;self.write('control.json',self.control);later=time.time()+120
         with patch('time.time',return_value=later):self.perform('cancel','uid:501')
         self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled');self.assertFalse(self.locks())
+    def test_cancel_transaction_uses_newly_arranged_nodes_instead_of_old_queued_snapshot(self):
+        self.both();request=self.service.maintenance_store.request_cancel
+        def arrange_before_request(*args):self.perform();return request(*args)
+        with patch.object(self.service.maintenance_store,'request_cancel',side_effect=arrange_before_request):self.perform('cancel','uid:501')
+        self.assertEqual(self.power_effects,[('worker','power.schedule'),('head','power.schedule'),('worker','power.cancel'),('head','power.cancel')]);self.assertFalse(self.locks());self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
