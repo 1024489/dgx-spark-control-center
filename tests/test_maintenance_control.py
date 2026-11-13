@@ -170,16 +170,19 @@ class MaintenanceControlTests(unittest.TestCase):
             if kind=='command' and sum(op=='stop' for op,_ in self.effects)>=2:
                 identity=self.manifest['containers']['spark-production-router']['id'];self.items[identity]['State'].update(Running=True,Status='running');self.raw['containers']['spark-production-router']['running']=True
         self.hook=restart;value=self.call();self.assertFalse(value['ok']);self.assertFalse(value['result']['auxiliary_stopped'])
-    def sqlite_publish_wait(self,change):
+    def sqlite_publish_wait(self,change,final=False):
         self.node.journal();reader=sqlite3.connect(self.state_dir/'actions.sqlite',check_same_thread=False,isolation_level=None,timeout=1);locked=threading.Event();waiting=threading.Event();probes=[];result=[];connect=Database.connect
         def hold(kind):
             if kind=='probe':
                 probes.append(1)
-                if len(probes)==2:reader.execute('BEGIN');reader.execute('SELECT * FROM node_actions').fetchall();locked.set()
+                if len(probes)==2 and not final:reader.execute('BEGIN');reader.execute('SELECT * FROM node_actions').fetchall();locked.set()
         @contextmanager
         def traced(database,*args,**kwargs):
             if (args and args[0] or kwargs.get('write')) and locked.is_set():waiting.set()
-            with connect(database,*args,**kwargs) as db:yield db
+            finished=[]
+            with connect(database,*args,**kwargs) as db:
+                db.set_trace_callback(lambda sql:finished.append(True) if sql.startswith('UPDATE maintenance_steps') and 'vector-route-drain' in sql else None);yield db
+            if final and finished and not locked.is_set():reader.execute('BEGIN');reader.execute('SELECT * FROM node_actions').fetchall();locked.set()
         self.hook=hold
         with patch.object(Database,'connect',traced):
             thread=threading.Thread(target=lambda:result.append(self.call()));thread.start()
@@ -191,3 +194,5 @@ class MaintenanceControlTests(unittest.TestCase):
         self.sqlite_publish_wait(lambda:self.raw['route'].update(mode='production'))
     def test_actual_shared_reader_commit_wait_cannot_publish_changed_boot(self):
         self.sqlite_publish_wait(lambda:self.raw['resources'].update(boot_id='99999999-1111-4111-8111-111111111111'))
+    def test_final_action_publish_wait_rechecks_route_after_all_steps_confirmed(self):
+        self.sqlite_publish_wait(lambda:self.raw['route'].update(mode='production'),final=True)
