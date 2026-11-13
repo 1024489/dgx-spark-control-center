@@ -171,3 +171,31 @@ class BackupTaskTests(unittest.TestCase):
         page=self.call('backups.list',dict(limit=1))['result'];self.assertEqual(page['items'][0]['backup_id'],second['id'])
         older=self.call('backups.list',dict(limit=1,before=page['next_before']))['result'];self.assertEqual(older['items'][0]['backup_id'],first['id']);self.assertIsNone(older['next_before'])
         self.assertEqual(self.call('tasks.result',dict(task_id=first['id']),Principal('viewer','viewer'))['error']['code'],'forbidden')
+
+    def test_catalog_checkpoint_and_success_are_one_transaction(self):
+        task=self.submit();event=self.service.backup_store._event
+        def failed_commit(db,task_id,status,message):
+            if status=='succeeded':raise OSError('终态未提交')
+            return event(db,task_id,status,message)
+        with patch.object(self.service.backup_store,'_event',side_effect=failed_commit):
+            with self.assertRaises(OSError):self.execute(task)
+        self.assertEqual(self.service.tasks.get(task['id'])['status'],'failed')
+        self.assertEqual(self.call('backups.list')['result']['items'],[])
+        self.assertNotIn('backup',self.service.tasks.checkpoints(task['id']))
+        self.assertTrue((self.root/'backups'/(task['id']+'.sparkbackup')).exists())
+        self.assertFalse(self.call('backups.get',dict(backup_id=task['id']))['ok'])
+
+    def test_archive_changed_during_audit_is_not_released(self):
+        task,artifact=self.create();record=self.service.backup_store.record_access
+        def changed(actor,artifact,offset,count):
+            record(actor,artifact,offset,count)
+            path=self.root/'backups'/(task['id']+'.sparkbackup');data=path.read_bytes();path.write_bytes(b'X'+data[1:])
+        with patch.object(self.service.backup_store,'record_access',side_effect=changed):
+            result=self.call('backups.chunk',dict(backup_id=task['id'],sha256=artifact['sha256'],offset=0,length=100))
+        self.assertFalse(result['ok']);self.assertNotIn('result',result)
+
+    def test_restore_reverification_rejects_changed_configuration(self):
+        task,artifact=self.create();verify=self.submit('verify_backup',dict(backup_id=task['id'],sha256=artifact['sha256']),'verify');self.execute(verify)
+        target=self.root/'restore-checks'/verify['id'];path=target/'control.sqlite';data=path.read_bytes();path.write_bytes(b'bad'+data[3:])
+        with self.assertRaises(ValueError):self.service.backup_jobs.engine.verify_restore(task['id'],artifact['sha256'],target)
+        self.assertTrue((target/'RESTORE_OFFLINE.json').exists())
