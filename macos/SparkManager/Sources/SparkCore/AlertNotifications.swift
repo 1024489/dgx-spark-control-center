@@ -162,6 +162,23 @@ private struct NoticeObservation: Codable, Equatable {
     }
 }
 
+public struct AlertNoticeRetryReview: Identifiable, Equatable {
+    public var id: String { notice.id }
+    public let notice: AlertNotice
+    public let scope: AlertNotificationScope
+    public let reviewedAt: Double
+    fileprivate let ledgerSHA256: String
+    fileprivate init(notice: AlertNotice, scope: AlertNotificationScope, reviewedAt: Double, ledgerSHA256: String) {
+        self.notice = notice; self.scope = scope; self.reviewedAt = reviewedAt; self.ledgerSHA256 = ledgerSHA256
+    }
+}
+
+public struct AlertNoticeRetryRecord: Codable, Equatable {
+    public let count: Int
+    public let lastAt: Double
+    public let priorState: AlertNoticeDelivery
+}
+
 public struct AlertNotificationLedger: Codable, Equatable {
     private var schemaVersion = 1
     public let scope: AlertNotificationScope
@@ -170,7 +187,66 @@ public struct AlertNotificationLedger: Codable, Equatable {
     public private(set) var notices: [AlertNotice] = []
     private var known: [String: NoticeObservation] = [:]
     private var highWatermark = 0
+    private var retryRequests: [String: AlertNoticeRetryRecord] = [:]
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case schemaVersion, scope, enabled, baselineEstablished, notices, known, highWatermark, retryRequests
+    }
+    private struct FieldKey: CodingKey {
+        let stringValue: String
+        let intValue: Int? = nil
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
     public init(scope: AlertNotificationScope) { self.scope = scope }
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let version = try values.decode(Int.self, forKey: .schemaVersion)
+        let keys = Set(try decoder.container(keyedBy: FieldKey.self).allKeys.map(\.stringValue))
+        let required = Set(CodingKeys.allCases.filter { version == 2 || $0 != .retryRequests }.map(\.rawValue))
+        guard [1, 2].contains(version), keys == required else { throw ValidationError("通知持久格式版本或字段不支持，未覆盖原记录") }
+        schemaVersion = version
+        scope = try values.decode(AlertNotificationScope.self, forKey: .scope)
+        enabled = try values.decode(Bool.self, forKey: .enabled)
+        baselineEstablished = try values.decode(Bool.self, forKey: .baselineEstablished)
+        notices = try values.decode([AlertNotice].self, forKey: .notices)
+        known = try values.decode([String: NoticeObservation].self, forKey: .known)
+        highWatermark = try values.decode(Int.self, forKey: .highWatermark)
+        retryRequests = version == 2 ? try values.decode([String: AlertNoticeRetryRecord].self, forKey: .retryRequests) : [:]
+        try validate()
+    }
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(schemaVersion, forKey: .schemaVersion); try values.encode(scope, forKey: .scope)
+        try values.encode(enabled, forKey: .enabled); try values.encode(baselineEstablished, forKey: .baselineEstablished)
+        try values.encode(notices, forKey: .notices); try values.encode(known, forKey: .known)
+        try values.encode(highWatermark, forKey: .highWatermark)
+        if schemaVersion == 2 { try values.encode(retryRequests, forKey: .retryRequests) }
+    }
+    public var retryCandidates: [AlertNotice] { notices.filter { [.attempting, .failed].contains($0.state) } }
+    public func retryRecord(id: String) -> AlertNoticeRetryRecord? { retryRequests[id] }
+    public func retryReview(id: String, now: Double) throws -> AlertNoticeRetryReview {
+        try validate()
+        guard enabled, baselineEstablished, noticeTime(now), let notice = retryCandidates.first(where: { $0.id == id }), known[notice.incidentId] != nil else { throw ValidationError("原通知未载入、已受理或本机通知未启用，不能准备再次提示") }
+        return AlertNoticeRetryReview(notice: notice, scope: scope, reviewedAt: now, ledgerSHA256: noticeHash(try noticeEncoder().encode(self)))
+    }
+    public mutating func retry(_ review: AlertNoticeRetryReview, incident: AlertIncident, now: Double) throws {
+        try validate()
+        guard enabled, baselineEstablished, review.scope == scope, noticeTime(now), noticeTime(review.reviewedAt),
+              (0...120).contains(now - review.reviewedAt), review.ledgerSHA256 == noticeHash(try noticeEncoder().encode(self)),
+              retryCandidates.contains(review.notice), incident.id == review.notice.incidentId, incident.rule.metric == review.notice.metric else { throw ValidationError("再次提示的原范围、记录或确认已变化/过期，请重新审阅") }
+        var next = self
+        try next.apply(active: [], checked: [incident], now: now)
+        guard let index = next.notices.firstIndex(where: { $0.id == review.id }), [.failed, .attempting].contains(next.notices[index].state) else { throw ValidationError("原告警当前已关闭、已确认或静默，未再次提示") }
+        if review.notice.kind == .firing { next.known[incident.id]?.baseline = false }
+        next.notices[index].state = .ready
+        guard next.pending.contains(where: { $0.id == review.id }) else { throw ValidationError("原告警当前不满足再次提示条件") }
+        let count = next.retryRequests[review.id]?.count ?? 0
+        guard count < Int(Int32.max) else { throw ValidationError("原通知重试次数超出支持范围") }
+        next.schemaVersion = 2
+        next.retryRequests[review.id] = AlertNoticeRetryRecord(count: count + 1, lastAt: now, priorState: review.notice.state)
+        try next.validate()
+        self = next
+    }
     public var trackedIDs: [String] {
         let recovering = notices.filter { $0.kind == .recovered && $0.state == .ready }.map(\.incidentId)
         return Set(known.filter { $0.value.closeReason == nil }.keys).union(recovering).sorted()
@@ -236,6 +312,8 @@ public struct AlertNotificationLedger: Codable, Equatable {
         // 已完成的旧记录有界保留，未确认发送和失败记录不静默丢弃。
         let completed = notices.filter { [.sent, .suppressed].contains($0.state) }.suffix(256).map(\.id)
         notices.removeAll { [.sent, .suppressed].contains($0.state) && !completed.contains($0.id) }
+        let noticeIDs = Set(notices.map(\.id))
+        retryRequests = retryRequests.filter { noticeIDs.contains($0.key) }
         let retained = Set(notices.filter { [.ready, .attempting, .failed].contains($0.state) }.map(\.incidentId))
         let closed = known.filter { $0.value.closeReason != nil && !retained.contains($0.key) }.sorted { $0.value.seq > $1.value.seq }
         for entry in closed.dropFirst(256) { known.removeValue(forKey: entry.key) }
@@ -259,7 +337,11 @@ public struct AlertNotificationLedger: Codable, Equatable {
     }
     public func validate() throws {
         try scope.validate()
-        guard schemaVersion == 1, highWatermark >= 0, known.count <= 768, notices.count <= 1024,
+        let noticeIDs = Set(notices.map(\.id))
+        guard [1, 2].contains(schemaVersion), schemaVersion != 1 || retryRequests.isEmpty,
+              Set(retryRequests.keys).isSubset(of: noticeIDs),
+              retryRequests.values.allSatisfy({ (1...Int(Int32.max)).contains($0.count) && noticeTime($0.lastAt) && [.failed, .attempting].contains($0.priorState) }),
+              highWatermark >= 0, known.count <= 768, notices.count <= 1024,
               Set(notices.map(\.id)).count == notices.count, Set(known.values.map(\.seq)).count == known.count,
               known.allSatisfy({ noticeIdentifier($0.key) && noticeIdentifier($0.value.ruleId) && $0.value.seq > 0 && $0.value.seq <= highWatermark && $0.value.ruleRevision > 0 && $0.value.version > 0 && noticeTime($0.value.openedAt) }),
               notices.allSatisfy({ $0.id == noticeHash(Data((scope.key + ":" + $0.incidentId + ":" + $0.kind.rawValue).utf8)) && noticeIdentifier($0.incidentId) && noticeTime($0.createdAt) }) else { throw ValidationError("通知持久状态无效或超过支持上限，请先核对未确认记录") }
