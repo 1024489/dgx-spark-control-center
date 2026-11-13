@@ -50,6 +50,11 @@ class ModelTransportTests(unittest.TestCase):
             if value is not False:
                 with self.assertRaises(ValueError):load_control(self.root)
 
+    def test_download_release_keeps_gpu_protocol_and_exact_component_pin(self):
+        self.component_version='0.9.0';spec=self.spec();self.assertTrue(self.transport.exchange('worker',self.request(),spec)['ok'])
+        self.digest='f'*64
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
+
     def test_old_gpu_component_only_allows_original_receipt_and_cleanup(self):
         self.component_version='0.7.0';client=self.transport.client()
         spec=dict(transport_pin=self.transport.pin(client,'worker'),component_digest=self.digest,
