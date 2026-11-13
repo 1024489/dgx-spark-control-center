@@ -30,6 +30,9 @@ func scheduleChecks() throws {
     try decodedPage.validate(limit: 20, before: 8, includeArchived: false)
     rejects("分页不能返回原游标及更早请求的页") { try decodedPage.validate(limit: 20, before: 7, includeArchived: false) }
     rejects("请求条数必须有效") { try decodedPage.validate(limit: 0, before: nil, includeArchived: false) }
+    let archivedPage = try ScheduledPage(raw: ["schema_version": .int(1), "items": .array([.object(["seq": .int(7), "definition": .object(raw), "archived": .bool(true), "runtime": .object(runtime)])]), "next_before": .null])
+    rejects("排除归档时不能混入归档预约") { try archivedPage.validate(limit: 20, before: nil, includeArchived: false) }
+    try archivedPage.validate(limit: 20, before: nil, includeArchived: true)
     var bad = page; bad["next_before"] = .int(8)
     rejects("错误分页游标") { _ = try ScheduledPage(raw: bad) }
     bad = page; bad["items"] = .array([item, item])
@@ -53,6 +56,16 @@ func scheduleChecks() throws {
     try runPage.validate(limit: 20, before: nil, scheduleId: "schedule-1")
     rejects("发生历史必须属于所选预约") { try runPage.validate(limit: 20, before: nil, scheduleId: "other") }
     rejects("发生历史不能重复原游标") { try runPage.validate(limit: 20, before: 1, scheduleId: "schedule-1") }
+    var missingReason = missed; missingReason["reason"] = .null
+    rejects("错过或跳过必须给出原因") { _ = try ScheduledRun(raw: missingReason) }
+    for field in ["future_document", "future_payload"] {
+        var newer = document
+        if field == "future_document" { newer["policy"] = .bool(true) }
+        else { newer["action"] = .string("apply_mode"); newer["payload"] = .object(["mode_id": .string("mode-4"), "revision": .int(3), "control_generation": .string("g"), "policy": .bool(true)]) }
+        var newerRaw = raw; newerRaw["document"] = .object(newer)
+        let definition = try ScheduledDefinition(raw: newerRaw)
+        rejects("未来正文或模式参数不可覆盖："+field) { _ = try definition.saveParameters() }
+    }
     let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
     let oldCaps = try decoder.decode(ControllerCapabilities.self, from: Data("{\"protocol_version\":1,\"server_version\":\"0.17.0\",\"identity\":\"uid:501\",\"role\":\"admin\",\"author_modes\":false,\"execute_modes\":false,\"inspect\":true}".utf8))
     expect(oldCaps.schedules == nil, "旧协调版本不推定支持预约")
@@ -61,6 +74,7 @@ func scheduleChecks() throws {
         guard case let .object(list)? = fixture["list"], case let .array(runs)? = fixture["runs"] else { throw ValidationError("候选预约联调数据缺失") }
         let actualPage = try ScheduledPage(raw: list)
         expect(actualPage.items.count == 2, "真实候选持久预约列表解码")
+        try actualPage.validate(limit: 100, before: nil, includeArchived: false)
         let actual = try runs.map { value -> ScheduledRun in
             guard case let .object(raw) = value else { throw ValidationError("发生记录格式无效") }; return try ScheduledRun(raw: raw)
         }
