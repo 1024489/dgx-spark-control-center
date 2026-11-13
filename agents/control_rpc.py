@@ -263,6 +263,15 @@ class ControlNode:
             elif request['method']=='power.describe' and request['params']=={}:
                 from .power_control import describe
                 result=describe(self)
+            elif request['method']=='maintenance.describe' and request['params']=={}:
+                from .maintenance_control import describe
+                result=describe(self)
+            elif request['method']=='maintenance.prepare':
+                from .maintenance_control import run
+                result=run(self,request['params'])
+            elif request['method']=='maintenance.status':
+                from .maintenance_control import status
+                result=status(self,request['params'])
             elif request['method']=='power.schedule':
                 from .power_control import schedule
                 result=schedule(self,request['params'])
