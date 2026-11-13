@@ -91,4 +91,13 @@ func diagnosticChecks() throws {
     let unseenPayload = unseenEnvelope["payload"] as! [String: Any], unseenNodes = unseenPayload["nodes"] as! [[String: Any]]
     expect(unseenNodes.first?["health"] as? String == "unknown", "尚未收到首个样本且无失败事实时不得标为不可达")
     rejects("诊断结果不能拼接另一认证身份的能力快照") { _ = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: changedIdentity, catalog: nil, modes: nil, tasks: [], readings: [], inspection: inspection, now: now) }
+    var missingNetwork = source, resource = source["resources"] as! [String: Any]
+    resource.removeValue(forKey: "network"); missingNetwork["resources"] = resource
+    let missingSample = try DeviceSample.decode(JSONSerialization.data(withJSONObject: missingNetwork))
+    let noNetwork = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: admin, catalog: nil, modes: nil, tasks: [],
+                                         readings: [DiagnosticNodeReading(id: "missing", sample: missingSample, receivedAt: 106, cpuPercent: 50, collectionFailed: false)], inspection: inspection, now: now)
+    let noNetworkEnvelope = try JSONSerialization.jsonObject(with: noNetwork.encoded()) as! [String: Any]
+    let noNetworkPayload = noNetworkEnvelope["payload"] as! [String: Any], noNetworkNodes = noNetworkPayload["nodes"] as! [[String: Any]]
+    let noNetworkSample = noNetworkNodes[0]["sample"] as! [String: Any]
+    expect(noNetworkSample["network"] is NSNull, "缺失网卡采集必须为未知，不能导出为确定零网口")
 }
