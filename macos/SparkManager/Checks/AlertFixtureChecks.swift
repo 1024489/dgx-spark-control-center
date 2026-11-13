@@ -27,7 +27,7 @@ func alertFixtureChecks(directory: URL, repository: URL, python: URL, preparing:
         guard !FileManager.default.fileExists(atPath:directory.path) else { throw ValidationError("验收目录已存在，不能覆盖") }
         try FileManager.default.createDirectory(at:journalDirectory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:directory.path)
-    } else { guard FileManager.default.fileExists(atPath:directory.appendingPathComponent("prepared.local.json").path) else { throw ValidationError("没有原验收，不重建替代恢复") } }
+    } else { guard FileManager.default.fileExists(atPath:directory.appendingPathComponent("prepared.local.json").path), FileManager.default.fileExists(atPath:backend.appendingPathComponent("control.sqlite").path) else { throw ValidationError("没有原验收或原数据库，不重建替代恢复") } }
     let journal = SubmissionJournal(directory:journalDirectory)
     // 本机子进程调用真实候选RPC；fixture.evaluate仅存在于该合成验收程序。
     let program = #"""
@@ -87,7 +87,7 @@ print(json.dumps(result,ensure_ascii=False))
         return try AlertOperationOutcome(task:task,checkpoints:values)
     }
     let found:TaskLookup=try call("tasks.find",["key":.string(original.key)])
-    guard let first=found.task else { throw ValidationError("没有原已受理告警任务") }
+    guard let first=found.task, first.id == prior?["task_id"] as? String else { throw ValidationError("原任务编号缺失或不一致，保留原journal") }
     let initial=try verified(original,first);try journal.clearPending(.operation(original))
     let replay:ManagedTask=try call("tasks.submit",original.parameters)
     guard first.id==replay.id,let savedRule=initial.rule else { throw ValidationError("同键重放产生了不同告警任务") }
