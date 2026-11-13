@@ -1,5 +1,6 @@
 """一致性管理备份与只允许离线核验的恢复目录。"""
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -125,3 +126,45 @@ class BackupTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.backups.restore('a'*32,receipt['sha256'],Path('relative'))
             self.assertFalse(Path('relative').exists())
         finally:os.chdir(previous)
+
+    def test_live_wal_write_during_copy_keeps_one_consistent_snapshot(self):
+        connect=sqlite3.connect;anchor=connect(self.root/'control.sqlite')
+        anchor.execute('PRAGMA journal_mode=WAL');anchor.execute('PRAGMA wal_autocheckpoint=0')
+        owner=self
+        class ConcurrentSource:
+            def __init__(self,connection):self.connection=connection
+            def __getattr__(self,name):return getattr(self.connection,name)
+            def backup(self,destination,**options):
+                owner.service.tasks.submit('uid:501','concurrent-new','inspect',{})
+                return self.connection.backup(destination,**options)
+        def wrapped(path,*args,**kwargs):
+            connection=connect(path,*args,**kwargs)
+            return ConcurrentSource(connection) if str(path).split('?')[0]==(self.root/'control.sqlite').as_uri() else connection
+        try:
+            with patch('controller.backups.sqlite3.connect',side_effect=wrapped):receipt=self.backups.create('a'*32)
+            self.assertEqual(receipt['manifest']['tables']['tasks']['rows'],1)
+            self.assertEqual(len(self.service.tasks.list()),2)
+            report=self.backups.restore('a'*32,receipt['sha256'],Path(self.tmp.name)/'concurrent-restore')
+            self.assertEqual(report['tables']['tasks']['rows'],1)
+        finally:anchor.close()
+
+    def test_unknown_archive_member_and_corrupt_contents_reject_before_restore(self):
+        receipt=self.backups.create('a'*32);path=self.root/'backups'/('a'*32+'.sparkbackup')
+        original=path.read_bytes()
+        for extra,corrupt in [(True,False),(False,True)]:
+            output=io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(original)) as source,zipfile.ZipFile(output,'w',compression=zipfile.ZIP_STORED) as target:
+                for name in source.namelist():target.writestr(name,b'wrong' if corrupt and name=='control.sqlite' else source.read(name))
+                if extra:target.writestr('../escaped',b'not allowed')
+            path.write_bytes(output.getvalue());digest=hashlib.sha256(path.read_bytes()).hexdigest();destination=Path(self.tmp.name)/'must-not-create'
+            with self.assertRaises(ValueError):self.backups.restore('a'*32,digest,destination)
+            self.assertFalse(destination.exists());self.assertFalse((Path(self.tmp.name)/'escaped').exists())
+
+    def test_configuration_leaf_sync_failure_does_not_report_verified(self):
+        receipt=self.backups.create('a'*32);target=Path(self.tmp.name)/'restore-failed'
+        def broken(path):
+            if path==target/'original-configuration':raise OSError('配置目录未同步')
+            return sync_directory(path)
+        with patch('controller.backups.sync_directory',side_effect=broken):
+            with self.assertRaises(OSError):self.backups.restore('a'*32,receipt['sha256'],target)
+        with self.assertRaises(ValueError):RPCService(target)
