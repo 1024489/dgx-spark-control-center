@@ -389,6 +389,7 @@ try alertChecks()
 if ProcessInfo.processInfo.environment["SPARK_BACKUP_CASE"] == "schedule" { try backupScheduleChecks() }
 if ProcessInfo.processInfo.environment["SPARK_BACKUP_CASE"] == "readback" { try await backupReadbackChecks() }
 try backupChecks()
+try storageChecks()
 try await backupDownloadChecks()
 try backupScheduleChecks()
 try await backupReadbackChecks()
