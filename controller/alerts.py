@@ -117,6 +117,7 @@ def measure(rule, registry, observed, *, now):
     at = min(observed[node]['observed_at'] for node in nodes)
     if metric == 'queue_waiting':
         reading = readings[0]
+        if reading.get('state') != 'running' or reading.get('ready') is not True: return result()
         value = reading.get('num_requests_waiting') if 'num_requests_waiting' in reading else reading.get('waiting')
         return result(value, at, 'valid') if number(value) and value >= 0 else result()
     if not all(r.get('state') in ('running', 'stopped') and type(r.get('ready')) is bool for r in readings): return result()
