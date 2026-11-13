@@ -24,6 +24,7 @@ from .recipe_runtime import RuntimeStore, RecipeRuntimes, check_payload as runti
 from .model_validation_tasks import ModelValidationStore,ModelValidations,check_payload as model_payload
 from .diagnostic_access import DiagnosticAccessStore
 from .schedules import ACTIONS as SCHEDULE_ACTIONS, ScheduleStore, check_payload as schedule_payload
+from .backup_tasks import ACTIONS as BACKUP_ACTIONS, BackupStore, BackupJobs, CHUNK_BYTES, check_payload as backup_payload
 
 
 @dataclass(frozen=True)
@@ -58,7 +59,7 @@ class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'recipes.assessment.preview', 'recipes.assessment.get', 'recipes.assessments', 'modes.list', 'modes.get', 'modes.preflight',
              'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'recipes.model.preview','recipes.model.get','recipes.model.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv',
              'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
-             'schedules.list', 'schedules.get', 'schedules.runs'}
+             'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -69,6 +70,7 @@ class RPCService:
             raise ValueError('模式执行器必须使用按任务创建适配器的工厂')
         root = Path(root)
         self.tasks = TaskStore(root / 'control.sqlite')
+        self.backup_store=BackupStore(root/'control.sqlite')
         self.diagnostic_access = DiagnosticAccessStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
@@ -96,7 +98,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.22.0')
+        self.server_version = metadata.get('version', '0.23.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -178,6 +180,9 @@ class RPCService:
             text(payload['recipe_id'], '配方 ID', 128); positive(payload['expected_revision'], '修订')
 
     @property
+    def backup_jobs(self):return BackupJobs(self.backup_store,{'version':self.server_version,'digest':self.component_digest})
+
+    @property
     def execute_modes(self):
         factory = self.mode_adapter_factory
         return callable(factory) and not self.read_only and (not hasattr(factory, 'ready') or factory.ready())
@@ -198,6 +203,11 @@ class RPCService:
                 raise ValueError('不支持的固定操作')
             if principal.role not in ('admin', 'operator', 'viewer'):
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
+            if (method.startswith('backups.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in BACKUP_ACTIONS)) and principal.role!='admin':
+                return self.error(request_id,'forbidden','备份配置和下载需要管理员权限')
+            if method=='tasks.result' and principal.role!='admin':
+                fields(request['params'],('task_id',))
+                if self.tasks.get(text(request['params']['task_id'],'任务 ID'))['action'] in BACKUP_ACTIONS:return self.error(request_id,'forbidden','备份结果需要管理员权限')
             if method == 'diagnostics.access.list' and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '诊断访问审计需要管理员权限')
             if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in SCHEDULE_ACTIONS and principal.role != 'admin':
@@ -264,6 +274,8 @@ class RPCService:
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
+                    'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
+                    'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
                     'schedules': True, 'schedule_task_actions': sorted(SCHEDULE_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'scheduled_actions': ([] if self.read_only or principal.role not in ('admin','operator') else ['apply_mode','inspect'] if self.execute_modes else ['inspect']),
                     'schedule_timezones': ['Asia/Shanghai','UTC'], 'schedule_monitor': self.schedule_health(),
@@ -286,6 +298,14 @@ class RPCService:
         if method == 'alerts.events':
             fields(p, (), ('after', 'limit', 'incident_id'))
             return self.alerts.alert_events(**p)
+        if method=='backups.list':
+            fields(p,(),('limit','before'));return self.backup_store.listing(**p)
+        if method=='backups.access':
+            fields(p,(),('limit','before'));return self.backup_store.access(**p)
+        if method=='backups.get':
+            fields(p,('backup_id',));return self.backup_store.get_artifact(p['backup_id'])[0]
+        if method=='backups.chunk':
+            fields(p,('backup_id','sha256','offset','length'));return self.backup_jobs.chunk(principal.identity,**p)
         if method == 'registry.get':
             fields(p)
             return {'document': self.registry.get()}
@@ -387,6 +407,8 @@ class RPCService:
             action = p['action']
             if action == 'inspect':
                 fields(p['payload'])
+            elif action in BACKUP_ACTIONS:
+                backup_payload(action,p['payload'])
             elif action in CONFIGURATION_ACTIONS:
                 configuration_payload(action, p['payload'])
             elif action in SCHEDULE_ACTIONS:
@@ -413,6 +435,9 @@ class RPCService:
             if prior is not None:
                 if prior['action'] != action or canonical(prior['payload']) != canonical(p['payload']): raise ValueError('幂等键已被不同请求使用')
                 return prior
+            if action in BACKUP_ACTIONS:
+                if action=='verify_backup' and self.backup_store.get_artifact(p['payload']['backup_id'])[0]['sha256']!=p['payload']['sha256']:raise ValueError('备份摘要不符')
+                return self.tasks.submit(principal.identity,key,action,p['payload'])
             if action in CONFIGURATION_ACTIONS:
                 return self.configurations.perform(principal.identity, key, action, p['payload'])
             if action in SCHEDULE_ACTIONS:
@@ -452,6 +477,8 @@ class RPCService:
                     plan_mode(document, self.snapshot())
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
+            if p.get('action') in BACKUP_ACTIONS:
+                fields(p,('key','action','payload'));backup_payload(p['action'],p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             fields(p, ('key', 'action', 'payload'))
             if p['action'] in SCHEDULE_ACTIONS:
                 schedule_payload(p['action'],p['payload'])

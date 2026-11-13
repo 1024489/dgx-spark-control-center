@@ -104,6 +104,7 @@ class ControllerServer:
             self.server = Server(str(self.path), Handler)
             os.chmod(self.path, 0o600)
             self.service.tasks.reconcile_interrupted()
+            self.service.backup_store.reconcile()
             self.worker = threading.Thread(target=self.work, name='spark-worker', daemon=True)
             self.worker_state = {'status': 'starting'}
             self.service.worker_health = lambda: dict(self.worker_state, alive=self.worker.is_alive())
@@ -197,7 +198,9 @@ class ControllerServer:
                         self.service.tasks.fail_if_queued(task['id'],'预约执行检查未通过（'+rejection+'），未执行')
                         continue
                     admission=(lambda original=task['id']:self.require_schedule_admission(original)) if self.service.schedules.has_task(task['id']) else None
-                    if task['action'] == 'inspect':
+                    if task['action'] in ('create_backup','verify_backup'):
+                        self.service.backup_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only})
+                    elif task['action'] == 'inspect':
                         if admission is None: self.inspect(task['id'])
                         else: self.inspect(task['id'],before_collection=admission)
                     elif task['action'] == 'verify_model_files':
