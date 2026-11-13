@@ -234,7 +234,7 @@ class AlertStore(TaskStore):
                 db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)', (task_id, 'alert', canonical(result)))
         return self.get(task_id)
 
-    def evaluate(self, registry, observed, *, now=None):
+    def evaluate(self, registry, observed, *, now=None, rule_revisions=None):
         now = timestamp(time.time() if now is None else now)
         with self.connect(write=True) as db:
             for row in db.execute('SELECT id FROM alert_rules ORDER BY id').fetchall():
@@ -246,6 +246,8 @@ class AlertStore(TaskStore):
                     db.execute('UPDATE alert_incidents SET silenced_until=NULL,version=version+1 WHERE id=?', (incident['id'],))
                     self._alert_event(db, rule['id'], incident['id'], 'silence_expired', now)
                 evidence = measure(document, registry, observed, now=now) if registry is not None and registry.get('revision') == rule['catalog_revision'] else {'value': None, 'sample_at': None, 'reason': 'catalog_changed'}
+                if rule_revisions is not None and rule_revisions.get(rule['id']) != rule['revision']:
+                    evidence = {'value': None, 'sample_at': None, 'reason': 'rule_changed_during_collection'}
                 value, sample_at, reason = evidence['value'], evidence['sample_at'], evidence['reason']
                 if state['last_at'] is not None and (now < state['last_at'] or now-state['last_at'] > MAX_GAP):
                     state['pending_since'] = state['recover_since'] = None

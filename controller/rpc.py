@@ -107,7 +107,7 @@ class RPCService:
                     service = catalog['services'][target]
                     nodes.update([service['node']] if document['metric'] == 'queue_waiting' else service['members'])
         observed = self.fleet.collect(sorted(nodes)) if nodes else {}
-        self.alerts.evaluate(self.registry.get(), observed, now=now)
+        self.alerts.evaluate(self.registry.get(), observed, now=now, rule_revisions={rule['id']: rule['revision'] for rule in rules})
         return {'rules': len(rules), 'sampled_nodes': len(nodes)}
 
     def model_source(self, service_id, revision):
