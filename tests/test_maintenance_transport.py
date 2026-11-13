@@ -4,6 +4,7 @@ import copy
 import json
 import subprocess
 import unittest
+import threading
 from unittest.mock import patch
 from core.database import canonical
 from controller.node_client import NodeController
@@ -120,3 +121,26 @@ class MaintenanceTransportTests(unittest.TestCase):
         client=self.transport.action_client(self.tasks,self.task['id'],context,lambda:(self.root/'ssh/known_hosts').write_text('new-trust-source'))
         with self.assertRaises(UnconfirmedNodeAction):NodeController._recorded_call(client,'worker','stop','qwen',expected_boot=BOOTS['worker'],require_blocked=True)
         self.assertEqual(sent,[])
+    def sql_admission_swap(self,action=False):
+        context=self.context();entered=threading.Event();proceed=threading.Event();waiting=threading.Event();result=[];sent=self.action_spy() if action else []
+        def admission():
+            entered.set()
+            if not proceed.wait(3):raise ValueError('未解除SQL准入夹具')
+            waiting.set()
+            with self.tasks.connect(write=True,exclusive=True):pass
+        def execute():
+            try:
+                if action:
+                    client=self.transport.action_client(self.tasks,self.task['id'],context,admission);NodeController._recorded_call(client,'worker','stop','qwen',expected_boot=BOOTS['worker'],require_blocked=True)
+                else:self.transport.exchange('worker',self.request('worker','auxiliary_stop'),context,admit=admission)
+            except (ValueError,UnconfirmedNodeAction):result.append('rejected')
+            else:result.append('sent')
+        thread=threading.Thread(target=execute);thread.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            with self.tasks.connect() as db:
+                db.execute('SELECT * FROM tasks').fetchall();proceed.set();self.assertTrue(waiting.wait(3));thread.join(.06);self.assertTrue(thread.is_alive());(self.root/'ssh/known_hosts').write_text('changed-during-SQL-admission')
+        finally:proceed.set();thread.join(6)
+        self.assertFalse(thread.is_alive());self.assertEqual(result,['rejected']);self.assertEqual(sent,[]);self.assertFalse(any(r['method']=='maintenance.prepare' for _,r,_ in self.calls))
+    def test_actual_sql_admission_wait_cannot_send_prepare_with_replaced_trust(self):self.sql_admission_swap()
+    def test_actual_sql_admission_wait_cannot_send_action_with_replaced_trust(self):self.sql_admission_swap(action=True)
