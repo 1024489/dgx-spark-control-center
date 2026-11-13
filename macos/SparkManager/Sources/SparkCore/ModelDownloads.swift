@@ -225,3 +225,62 @@ func checkDownloadPayload(_ action: ManagedOperation, _ payload: [String: RPCVal
     }
     _ = try downloadTime(payload["checked_at"]); _ = try downloadText(payload["plan_sha256"], pattern: downloadHash)
 }
+
+public struct ModelDownloadFileDraft: Identifiable {
+    public let id = UUID()
+    public var path = "", url = "", size = "", sha256 = ""
+    public init() {}
+    public init(file: ModelDownloadManifest.File) { path = file.path; url = file.url; size = String(file.bytes); sha256 = file.sha256 }
+}
+public struct ModelDownloadDraft {
+    public var sourceRevision = "", files = [ModelDownloadFileDraft()]
+    public init() {}
+    public init(manifest: ModelDownloadManifest) { sourceRevision = manifest.sourceRevision; files = manifest.files.map(ModelDownloadFileDraft.init) }
+    public func manifest(allowedHosts: [String]) throws -> ModelDownloadManifest {
+        let values: [RPCValue] = try files.map { file in
+            let size = file.size.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !size.isEmpty, size.allSatisfy({ $0 >= "0" && $0 <= "9" }), let bytes = Int(size) else { throw ValidationError("文件大小须为确切非负整数字节数") }
+            return .object(["path": .string(file.path), "url": .string(file.url), "size": .int(bytes), "sha256": .string(file.sha256.trimmingCharacters(in: .whitespacesAndNewlines))])
+        }
+        return try ModelDownloadManifest(raw: ["schema_version": .int(1), "source_revision": .string(sourceRevision.trimmingCharacters(in: .whitespacesAndNewlines)), "files": .array(values)], allowedHosts: allowedHosts)
+    }
+    public static func importing(_ data: Data, allowedHosts: [String]) throws -> Self {
+        guard data.count <= 512*1024 else { throw ValidationError("完整下载清单不能超过512KiB") }
+        return try Self(manifest: ModelDownloadManifest(raw: JSONDecoder().decode([String: RPCValue].self, from: data), allowedHosts: allowedHosts))
+    }
+}
+public struct ModelDownloadControlOutcome {
+    public let operation: ManagedOperation, downloadTaskID: String
+    public init(task: ManagedTask, checkpoints: [String: RPCValue]) throws {
+        guard let action = ManagedOperation(rawValue: task.action), [.pauseDownload, .resumeDownload].contains(action), task.status == "succeeded" else { throw ValidationError("下载控制申请尚未确认受理") }
+        try checkDownloadPayload(action, task.payload)
+        let report = try downloadObject(checkpoints["download-control"])
+        try downloadFields(report, ["operation", "download_task_id", "accepted", "download_complete"])
+        downloadTaskID = try downloadText(report["download_task_id"], pattern: downloadID); operation = action
+        try downloadRequire(report["operation"] == .string(action.rawValue) && report["download_task_id"] == task.payload["task_id"] && report["accepted"] == .bool(true) && report["download_complete"] == .bool(false))
+    }
+}
+private func readDownloadPreview<Value>(fetch: () async throws -> Value, validate: (Value) throws -> Void, now: () -> Date) async throws -> (plan: Value, requestStartedAt: Date) {
+    let started = now(), plan = try await fetch(); try Task.checkCancellation(); try validate(plan)
+    guard started.timeIntervalSince1970.isFinite, (0...120).contains(now().timeIntervalSince(started)) else { throw ValidationError("读取下载预览已超过确认期限，请重新检查") }
+    return (plan, started)
+}
+public extension ModelDownloadPlan {
+    static func read(nodeID: String, rootID: String, manifest: ModelDownloadManifest, identity: String, fetch: () async throws -> Self, now: () -> Date = Date.init) async throws -> (plan: Self, requestStartedAt: Date) {
+        try await readDownloadPreview(fetch: fetch, validate: { plan in try plan.validate(nodeID: nodeID, rootID: rootID, manifest: manifest); try downloadRequire(plan.actor == identity) }, now: now)
+    }
+}
+public extension ModelDownloadResumePlan {
+    static func read(task: ManagedTask, identity: String, fetch: () async throws -> Self, now: () -> Date = Date.init) async throws -> (plan: Self, requestStartedAt: Date) {
+        try await readDownloadPreview(fetch: fetch, validate: { plan in try plan.validate(task: task); try downloadRequire(plan.actor == identity) }, now: now)
+    }
+}
+public extension ModelDownloadManifest {
+    init(task: ManagedTask) throws {
+        guard task.action == "download_model" else { throw ValidationError("原下载任务类型不符") }
+        try checkDownloadPayload(.downloadModel, task.payload)
+        let raw = try downloadObject(task.payload["manifest"]), files = try downloadArray(raw["files"], maximum: 512)
+        let hosts = try files.map { item -> String in let file = try downloadObject(item); guard let host = URLComponents(string: try downloadText(file["url"], maximum: 4096))?.host else { throw ValidationError("原清单来源缺失") }; return host }
+        try self.init(raw: raw, allowedHosts: Array(Set(hosts)).sorted())
+    }
+}
