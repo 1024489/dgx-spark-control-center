@@ -51,8 +51,15 @@ def operation_lock(node,download_action=None):
         if path.exists() or path.is_symlink():
             info=path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise ValueError('原节点动作记录身份无效')
+            for suffix in ('-journal','-wal','-shm'):
+                side=path.with_name(path.name+suffix)
+                if not side.exists() and not side.is_symlink():continue
+                item=side.lstat()
+                if not stat.S_ISREG(item.st_mode) or item.st_uid!=os.geteuid() or item.st_mode&0o077 or item.st_nlink!=1 or item.st_dev!=info.st_dev:raise ValueError('原节点动作恢复日志身份无效')
             from .control_rpc import require_downloads_settled
-            with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:require_downloads_settled(db,download_action)
+            # 允许SQLite恢复自己的热日志；SQL层仍只读，不忽略未完成事务。
+            with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=rw',uri=True,timeout=1)) as db:
+                db.execute('PRAGMA query_only=ON');require_downloads_settled(db,download_action)
             after=path.lstat()
             if (info.st_dev,info.st_ino)!=(after.st_dev,after.st_ino):raise ValueError('原节点动作记录在检查期间变化')
         yield
