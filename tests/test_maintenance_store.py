@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from core.database import canonical
 from core.maintenance import maintenance_impact
 from core.registry import RegistryStore
@@ -181,3 +182,25 @@ class MaintenanceStoreTests(unittest.TestCase):
         with self.assertRaises(UnconfirmedNodeAction):self.store.finish_cancel(task['id'],'admin',self.authority)
         self.assertTrue(self.locks())
         self.store.record_drain_result(task['id'],dict(drain_verified=False,changes_confirmed=True,boot_ids=original,reason='failed'));self.store.finish_cancel(task['id'],'admin',self.authority);self.assertEqual(self.store.get(task['id'])['status'],'cancelled')
+    def assert_reader_wait_cannot_publish_send_permission(self,change):
+        task=self.submit();self.start(task);intent=self.intent(task);begun=threading.Event();committing=threading.Event();values=[];errors=[]
+        reader=sqlite3.connect(self.store.path,isolation_level=None);reader.execute('BEGIN');reader.execute('SELECT * FROM tasks').fetchall();connect=sqlite3.connect
+        def tracked(*args,**kwargs):
+            db=connect(*args,**kwargs)
+            def trace(sql):
+                if sql in ('BEGIN IMMEDIATE','BEGIN EXCLUSIVE'):begun.set()
+                if sql=='COMMIT':committing.set()
+            db.set_trace_callback(trace);return db
+        def record():
+            try:values.append(self.store.record_power_intent(task['id'],'worker',intent,self.authority))
+            except BaseException as error:errors.append(error)
+        with patch('core.database.sqlite3.connect',side_effect=tracked):
+            thread=threading.Thread(target=record);thread.start()
+            try:self.assertTrue(begun.wait(2));time.sleep(.06);self.assertTrue(thread.is_alive());change()
+            finally:reader.rollback();reader.close();thread.join(3)
+        self.assertFalse(thread.is_alive());self.assertEqual(values,[],f'等待读者释放后错误允许发送；COMMIT等待={committing.is_set()}');self.assertEqual(len(errors),1);self.assertIsInstance(errors[0],ValueError)
+        self.assertNotIn('maintenance-intent:worker',self.store.checkpoints(task['id']));self.assertTrue(self.locks())
+    def test_shared_reader_commit_wait_cannot_outlive_revoked_power_permission(self):
+        self.assert_reader_wait_cannot_publish_send_permission(lambda:self.permissions.update(power_maintenance=False))
+    def test_shared_reader_commit_wait_cannot_outlive_original_root_window(self):
+        self.assert_reader_wait_cannot_publish_send_permission(lambda:self.now.__setitem__(0,2000.))
