@@ -71,7 +71,9 @@ class PowerInstallation:
         self.modes = dict(helper=0o755, policy=0o600, sudoers=0o440, manifest=0o600)
 
     def directory(self, path, *, create=False, private=False):
-        if create: self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if create:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if self.root.parent != self.root: self.sync(self.root.parent)
         current = self.root
         for part in (None, *path.relative_to(self.root).parts):
             if part is not None: current = current/part
@@ -81,6 +83,7 @@ class PowerInstallation:
                 current.mkdir(mode=0o700 if current == self.state or private and current == path else 0o755); info = current.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.owner or info.st_mode & 0o022 or (current == self.state or private and current == path) and info.st_mode & 0o077:
                 raise ValueError('安装目录身份或权限未通过')
+            if create and part is not None: self.sync(current.parent)
         return True
 
     def read(self, path, mode):
@@ -114,6 +117,19 @@ class PowerInstallation:
 
     def remove(self, path):
         path.unlink(); self.sync(path.parent)
+
+    def durable(self, path, mode):
+        if not self.directory(path.parent): return
+        self.directory(path.parent, create=True)
+        try: descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            self.sync(path.parent); return
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != mode: raise ValueError('待同步组件身份或权限不符')
+            os.fsync(descriptor)
+        finally: os.close(descriptor)
+        self.sync(path.parent)
 
     def clear_intent(self, path, content):
         try: self.remove(path)
@@ -216,12 +232,14 @@ class PowerInstallation:
         text = canonical(bundle); existing = self.read(path, 0o600)
         if existing is not None and existing != text: raise ValueError('已归档组件包被修改')
         if existing is None: self.write(path, text, 0o600)
+        else: self.durable(path, 0o600)
 
     def apply(self, target, allowed):
         for key in ('policy', 'helper', 'manifest', 'sudoers'):
             path = self.paths[key]; current = self.read(path, self.modes[key])
             if current not in allowed[key]: raise ValueError('组件文件在安装期间已被另行修改')
-            if current == target[key]: continue
+            if current == target[key]:
+                self.durable(path, self.modes[key]); continue
             if target[key] is None: self.remove(path)
             else: self.write(path, target[key], self.modes[key])
 
