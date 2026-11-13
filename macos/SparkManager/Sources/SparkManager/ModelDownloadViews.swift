@@ -9,6 +9,12 @@ private func downloadSize(_ value: Int) -> String { ByteCountFormatter.string(fr
 private func downloadReason(_ value: String) -> String {
     ["network_or_source_unconfirmed": "网络或来源尚未确认", "authority_or_integrity_unconfirmed": "权限或文件完整性尚未确认", "insufficient_space": "可用空间不足", "pause_requested": "节点已响应暂停", "cancel_requested": "节点已响应取消"][value] ?? value
 }
+private func downloadConfirmationText(now: Date, started: Date, available: Bool, sending: Bool, unresolved: Bool) -> String {
+    if sending { return "正在提交原请求，请等待回执。" }
+    if unresolved { return "原请求尚待确认，请在主窗口查询原任务。" }
+    if available { return "确认剩余\(max(0, 120-Int(now.timeIntervalSince(started))))秒" }
+    return "条件已变化或确认过期，请关闭并重新预览。"
+}
 private struct DownloadReview: Identifiable {
     let id = UUID()
     let plan: ModelDownloadPlan
@@ -164,7 +170,7 @@ private struct ModelDownloadReviewView: View {
             if let notice { Text(notice).foregroundStyle(.orange) }
             TimelineView(.periodic(from: Date(), by: 1)) { context in
                 HStack {
-                    Text(available(context.date) ? "确认剩余\(max(0, 120-Int(context.date.timeIntervalSince(review.started))))秒" : "条件已变化或确认过期，请关闭并重新预览。").font(.caption).foregroundStyle(.secondary)
+                    Text(downloadConfirmationText(now: context.date, started: review.started, available: available(context.date), sending: sending || store.submissionInFlight, unresolved: store.pendingSubmission != nil || store.submissionStorageError != nil)).font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button("确认下载") {
                         sending = true
@@ -320,7 +326,7 @@ struct ModelDownloadTaskDetailsView: View {
         } catch { if generation == store.controlGeneration { self.error = "读取下载尚未完成，已有内容可能过期：" + error.localizedDescription } }
     }
     private func pause(_ task: ManagedTask) async {
-        guard canOperate, let generation, let controller, let identity = caps?.identity else { return }; working = true
+        guard canOperate, let generation, let controller, let identity = caps?.identity else { return }; notice = nil; working = true
         do {
             let operation = try OperationSubmission(action: .pauseDownload, payload: ["task_id": .string(task.id)], identity: identity, controller: controller)
             _ = await store.submitDownload(operation, generation: generation)
@@ -329,7 +335,7 @@ struct ModelDownloadTaskDetailsView: View {
         working = false; await reload()
     }
     private func resume(_ task: ManagedTask) async {
-        guard canOperate, let generation, let controller, let identity = caps?.identity else { return }; working = true
+        guard canOperate, let generation, let controller, let identity = caps?.identity else { return }; notice = nil; working = true
         do {
             let result = try await ModelDownloadResumePlan.read(task: task, identity: identity, fetch: { try await ManagementClient(node: controller).call("downloads.resume.preview", ["task_id": .string(task.id)]) })
             guard current, generation == store.controlGeneration else { working = false; return }
@@ -338,7 +344,7 @@ struct ModelDownloadTaskDetailsView: View {
         working = false
     }
     private func cancel() async {
-        guard canOperate, let task, let generation, let controller, let identity = caps?.identity else { return }; working = true
+        guard canOperate, let task, let generation, let controller, let identity = caps?.identity else { return }; notice = nil; working = true
         _ = await store.cancelDownload(task, controller: controller, identity: identity, generation: generation)
         if generation == store.controlGeneration { notice = store.submissionNotice }
         working = false; await reload()
@@ -367,7 +373,7 @@ private struct ModelDownloadResumeReviewView: View {
             if let notice { Text(notice).foregroundStyle(.orange) }
             TimelineView(.periodic(from: Date(), by: 1)) { context in
                 HStack {
-                    Text(available(context.date) ? "确认剩余\(max(0, 120-Int(context.date.timeIntervalSince(review.started))))秒" : "当前不可提交，请关闭并重新预览。").font(.caption).foregroundStyle(.secondary)
+                    Text(downloadConfirmationText(now: context.date, started: review.started, available: available(context.date), sending: sending || store.submissionInFlight, unresolved: store.pendingSubmission != nil || store.submissionStorageError != nil)).font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button("确认续传原任务") {
                         sending = true
