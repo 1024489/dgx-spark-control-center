@@ -7,6 +7,47 @@ private func noticeIdentifier(_ value: String) -> Bool { value.range(of: "^[A-Za
 private func noticeTime(_ value: Double) -> Bool { value.isFinite && (0...253402300799).contains(value) }
 private func noticeEncoder() -> JSONEncoder { let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]; return encoder }
 
+public struct AlertNotificationBatch {
+    public let active: [AlertIncident]
+    public let checked: [AlertIncident]
+}
+
+public enum AlertNotificationReader {
+    public static func collect(trackedIDs: [String], list: @escaping @Sendable (Int?) async throws -> AlertIncidentPage,
+                               get: @escaping @Sendable (String) async throws -> AlertIncident) async throws -> AlertNotificationBatch {
+        guard trackedIDs.count <= 768, Set(trackedIDs).count == trackedIDs.count, trackedIDs.allSatisfy(noticeIdentifier) else { throw ValidationError("通知原告警查询范围无效") }
+        var active: [AlertIncident] = [], before: Int?
+        repeat {
+            try Task.checkCancellation()
+            let page = try await list(before)
+            try page.validate(limit: 200, before: before, activeOnly: true)
+            active += page.items
+            guard active.count <= 256, Set(active.map(\.id)).count == active.count else { throw ValidationError("活跃告警超过规则上限或重复，请重新读取") }
+            before = page.nextBefore
+        } while before != nil
+        let activeIDs = Set(active.map(\.id)), missing = trackedIDs.filter { !activeIDs.contains($0) }
+        var checked: [AlertIncident] = []
+        for offset in stride(from: 0, to: missing.count, by: 4) {
+            try Task.checkCancellation()
+            let group = Array(missing[offset..<min(offset + 4, missing.count)])
+            let results = try await withThrowingTaskGroup(of: AlertIncident.self) { tasks in
+                for id in group {
+                    tasks.addTask {
+                        let incident = try await get(id)
+                        guard incident.id == id else { throw ValidationError("返回告警与原查询编号不一致") }
+                        return incident
+                    }
+                }
+                var values: [AlertIncident] = []
+                for try await value in tasks { values.append(value) }
+                return values
+            }
+            checked += results
+        }
+        return AlertNotificationBatch(active: active, checked: checked.sorted { $0.id < $1.id })
+    }
+}
+
 public struct AlertNotificationScope: Codable, Equatable {
     public let key: String
     public init(controller: NodeConnection, identity: String) throws {
