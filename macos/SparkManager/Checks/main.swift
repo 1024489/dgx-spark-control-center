@@ -441,6 +441,17 @@ if CommandLine.arguments.contains("--ssh-cancellation-live") {
     }
     dispatchMain()
 }
+if CommandLine.arguments.contains("--alerts-readonly") {
+    guard let index = CommandLine.arguments.firstIndex(of:"--alerts-readonly"),CommandLine.arguments.count == index+2 else { fatalError("需要正式连接配置路径") }
+    let path = URL(fileURLWithPath:CommandLine.arguments[index+1])
+    Task { do { try await alertsReadOnlyChecks(configurationURL:path);exit(0) } catch { print(error.localizedDescription);exit(1) } };dispatchMain()
+}
+if CommandLine.arguments.contains("--alert-prepare") || CommandLine.arguments.contains("--alert-resume") {
+    let paths=Array(CommandLine.arguments.dropFirst())
+    guard paths.count==4 else { fatalError("需要隔离目录、候选源码及Python路径") }
+    do { try alertFixtureChecks(directory:URL(fileURLWithPath:paths[1]),repository:URL(fileURLWithPath:paths[2]),python:URL(fileURLWithPath:paths[3]),preparing:paths[0]=="--alert-prepare");exit(0) }
+    catch { print(error.localizedDescription);exit(1) }
+}
 if CommandLine.arguments.contains("--registry-readonly") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }; guard paths.count == 2 else { fatalError("请指定原连接JSON") }
     Task { @MainActor in do { try await registryReadOnlyChecks(configurationURL: URL(fileURLWithPath: paths[1])); exit(0) } catch { print("目录只读未完成："+error.localizedDescription); exit(1) } }; dispatchMain()
