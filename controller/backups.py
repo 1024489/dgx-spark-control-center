@@ -10,6 +10,7 @@ import stat
 import tempfile
 import time
 import zipfile
+from contextlib import closing
 
 from core.database import canonical
 
@@ -105,11 +106,16 @@ class ManagementBackup:
         with tempfile.TemporaryDirectory(prefix='.backup-',dir=directory) as temporary:
             stage=Path(temporary);snapshot=stage/'control.sqlite';write_new(snapshot,b'')
             started=time.monotonic()
-            def progress(*_):
+            page_size=0
+            def progress(status,remaining,total):
                 if time.monotonic()-started>30:raise TimeoutError('数据库备份超过时间预算')
-            with sqlite3.connect(source.as_uri()+'?mode=ro',uri=True,timeout=5) as db, sqlite3.connect(snapshot) as target:
+                if total*page_size>MAX_DATABASE or snapshot.stat().st_size>MAX_DATABASE:raise ValueError('备份数据库超过大小限制')
+            with closing(sqlite3.connect(source.as_uri()+'?mode=ro',uri=True,timeout=5)) as db, closing(sqlite3.connect(snapshot)) as target:
                 db.execute('PRAGMA query_only=ON');db.execute('BEGIN');db.execute('SELECT COUNT(*) FROM sqlite_master').fetchone()
+                page_size=db.execute('PRAGMA page_size').fetchone()[0]
+                if db.execute('PRAGMA page_count').fetchone()[0]*page_size>MAX_DATABASE:raise ValueError('备份数据库超过大小限制')
                 db.backup(target,pages=256,progress=progress,sleep=.05)
+                if snapshot.stat().st_size>MAX_DATABASE:raise ValueError('备份数据库超过大小限制')
                 target.execute('PRAGMA journal_mode=DELETE');target.commit();summary=table_summary(target)
             after=source.lstat()
             if (info.st_dev,info.st_ino)!=(after.st_dev,after.st_ino) or stat.S_ISLNK(after.st_mode):raise ValueError('备份期间数据库身份变化')
@@ -166,7 +172,7 @@ class ManagementBackup:
                 destination=target/'control.sqlite' if name=='control.sqlite' else target/'original-configuration'/Path(name).name
                 if destination.parent!=target:destination.parent.mkdir(mode=0o700,exist_ok=True)
                 write_new(destination,archive.read(name))
-        with sqlite3.connect((target/'control.sqlite').as_uri()+'?mode=ro',uri=True) as db:
+        with closing(sqlite3.connect((target/'control.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
             db.execute('PRAGMA query_only=ON');summary=table_summary(db)
         if summary!=receipt['manifest']['tables']:raise ValueError('恢复数据库行摘要与原备份不符')
         write_new(target/'restore-report.json',canonical({'verified':True,'tables':summary,'services_restored':False}).encode());sync_directory(target)
