@@ -15,17 +15,22 @@ from .recipes import fields, text
 from .store import TaskStore, TERMINAL
 
 ACTION='download_model'
-CONTROL_ACTIONS={'pause_download'}
+CONTROL_ACTIONS={'pause_download','resume_download'}
 CONFIRM_SECONDS=120
 SCHEMA='''CREATE TABLE IF NOT EXISTS download_tasks(
 task_id TEXT PRIMARY KEY REFERENCES tasks(id),plan TEXT NOT NULL,spec TEXT NOT NULL,
 command TEXT,dispatched INTEGER NOT NULL DEFAULT 0,report TEXT,command_id TEXT,command_ack INTEGER NOT NULL DEFAULT 0,node_id TEXT,call_id TEXT,call_active INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS download_resume_refs(task_id TEXT PRIMARY KEY REFERENCES download_tasks(task_id),
+control_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),plan TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS download_assets(seq INTEGER PRIMARY KEY AUTOINCREMENT,
 task_id TEXT NOT NULL UNIQUE REFERENCES download_tasks(task_id),verification TEXT NOT NULL,registered_at REAL NOT NULL,summary TEXT NOT NULL);'''
 PAYLOAD=('node_id','root_id','manifest','checked_at','plan_sha256')
 SPEC=('node_id','generation','expected_boot','policy_sha256','component_digest','transport_pin','root_id','root','allowed_hosts','reserve_bytes')
 PLAN=('version','actor','node_id','root_id','manifest','manifest_sha256','total_bytes','file_count','reserve_bytes',
       'available_bytes','deployable','registry_revision','registry_sha256','spec','checked_at','expires_at','plan_sha256')
+RESUME_PAYLOAD=('task_id','checked_at','plan_sha256')
+RESUME_PLAN=('version','actor','task_id','original_plan_sha256','request_sha256','node_id','root_id','generation',
+             'expected_boot','report_revision','command_id','method','dispatched','total_bytes','committed_bytes','node_state','checked_at','expires_at','plan_sha256')
 
 
 def sha(value):return hashlib.sha256(canonical(value).encode()).hexdigest()
@@ -41,6 +46,11 @@ def check_payload(payload):
 
 
 def check_control_payload(payload):fields(payload,('task_id',));text(payload['task_id'],128)
+
+
+def check_resume_payload(payload):
+    fields(payload,RESUME_PAYLOAD);text(payload['task_id'],128)
+    if type(payload['checked_at']) not in (int,float) or not math.isfinite(payload['checked_at']) or not digest(payload['plan_sha256']):raise ValueError('续传确认时间或计划摘要无效')
 
 
 def authorized(authority,actor,generation=None,*,write=True):
@@ -101,7 +111,43 @@ class DownloadStore(TaskStore):
     def _record(db,task_id):
         row=db.execute('SELECT * FROM download_tasks WHERE task_id=?',(task_id,)).fetchone()
         if row is None:raise ValueError('原下载任务不存在')
-        return dict(row,plan=json.loads(row['plan']),spec=json.loads(row['spec']),dispatched=bool(row['dispatched']),report=json.loads(row['report']) if row['report'] is not None else None)
+        record=dict(row,plan=json.loads(row['plan']),spec=json.loads(row['spec']),dispatched=bool(row['dispatched']),report=json.loads(row['report']) if row['report'] is not None else None)
+        resume=db.execute('SELECT control_task_id,plan FROM download_resume_refs WHERE task_id=?',(task_id,)).fetchone()
+        record['resume']=None if resume is None else dict(control_task_id=resume['control_task_id'],plan=json.loads(resume['plan']))
+        if resume is not None:
+            plan=record['resume']['plan'];record['spec']['expected_boot']=plan['expected_boot']
+            if plan['method']=='download.resume':record['spec']['resume_report_revision']=plan['report_revision']
+        return record
+
+    @staticmethod
+    def resume_ready(db,task_id,authority):
+        record=DownloadStore._record(db,task_id);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+        if task['status'] not in ('paused','needs_attention') or record['call_active'] or record['command']=='cancel' or (record['dispatched'] and record['command']=='pause' and not record['command_ack']):raise ValueError('原下载尚有调用、未确认暂停、取消或不在可续传阶段')
+        authorized(authority,task['actor'],record['spec']['generation'])
+        DownloadStore.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'],fresh=False)
+        if record['dispatched']:DownloadStore.require_locks(db,task_id,record['spec'])
+        return record
+
+    @staticmethod
+    def validate_resume_plan(db,actor,payload,plan,record,authority,*,admission=False):
+        check_resume_payload(payload);fields(plan,RESUME_PLAN)
+        if type(plan['version']) is not int or plan['version']!=1 or plan['actor']!=actor or plan['plan_sha256']!=sha({k:v for k,v in plan.items() if k!='plan_sha256'}) or canonical({k:plan[k] for k in RESUME_PAYLOAD})!=canonical(payload):raise ValueError('续传计划、申请身份或确认摘要不符')
+        authorized(authority,actor,record['spec']['generation'])
+        if any(plan[k]!=v for k,v in dict(task_id=record['task_id'],original_plan_sha256=record['plan']['plan_sha256'],request_sha256=record['spec']['request_sha256'],node_id=record['spec']['node_id'],root_id=record['spec']['root_id'],generation=record['spec']['generation'],total_bytes=record['plan']['total_bytes']).items()):raise ValueError('续传不能替换原下载身份、清单或控制代际')
+        if not isinstance(plan['expected_boot'],str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',plan['expected_boot']) or type(plan['dispatched']) is not bool or plan['method']!=('download.resume' if plan['dispatched'] else 'download.run'):raise ValueError('续传启动身份或节点方法无效')
+        if plan['dispatched']:
+            if type(plan['report_revision']) is not int or not 1<=plan['report_revision']<=2**63-1 or plan['node_state'] not in ('creating','running','paused','needs_attention','succeeded'):raise ValueError('续传原节点报告修订或状态无效')
+        elif plan['report_revision'] is not None or plan['node_state']!='not_started' or plan['committed_bytes']!=0:raise ValueError('未发送原请求不能伪造节点进度')
+        if type(plan['committed_bytes']) is not int or not 0<=plan['committed_bytes']<=plan['total_bytes']:raise ValueError('续传已提交字节无效')
+        if admission and (plan['dispatched']!=record['dispatched'] or plan['command_id']!=record['command_id'] or (record['report'] is not None and record['report']['report_revision']>plan['report_revision'])):raise ValueError('预览后原下载意图或报告已变化')
+        if type(plan['expires_at']) not in (int,float) or not math.isfinite(plan['expires_at']) or plan['expires_at']!=plan['checked_at']+CONFIRM_SECONDS or not 0<=time.time()-plan['checked_at']<=CONFIRM_SECONDS:raise ValueError('续传确认已过期，请重新预览')
+
+    @staticmethod
+    def validate_attempt(db,task,record,authority):
+        authorized(authority,task['actor'],record['spec']['generation'])
+        DownloadStore.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'],fresh=record['resume'] is None)
+        if record['resume'] is not None:
+            plan=record['resume']['plan'];DownloadStore.validate_resume_plan(db,plan['actor'],{k:plan[k] for k in RESUME_PAYLOAD},plan,record,authority)
 
     def download(self,task_id):
         with self.connect() as db:return self._record(db,task_id)
@@ -129,25 +175,33 @@ class DownloadStore(TaskStore):
     def claim_download(self,task_id,authority):
         with self.connect(write=True) as db:
             task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();record=self._record(db,task_id)
-            if task is None or task['action']!=ACTION or task['status']!='queued' or record['command'] is not None or record['dispatched']:raise ValueError('下载任务不在原排队阶段')
-            authorized(authority,task['actor'],record['spec']['generation']);self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'])
+            if task is None or task['action']!=ACTION or task['status']!='queued' or record['command'] is not None or record['call_active'] or (record['dispatched'] and record['resume'] is None):raise ValueError('下载任务不在原排队阶段')
+            self.validate_attempt(db,task,record,authority)
             resources=self.resources(record['spec'])
-            if db.execute('SELECT 1 FROM resource_locks WHERE task_id=?',(task_id,)).fetchone():raise ValueError('排队下载存在未知原锁')
-            for resource in sorted(resources):
-                if db.execute('SELECT 1 FROM resource_locks WHERE resource=?',(resource,)).fetchone():raise ValueError('下载资源操作冲突：'+resource)
-            db.executemany('INSERT INTO resource_locks VALUES (?,?)',[(resource,task_id) for resource in sorted(resources)])
+            if record['dispatched']:self.require_locks(db,task_id,record['spec'])
+            else:
+                if db.execute('SELECT 1 FROM resource_locks WHERE task_id=?',(task_id,)).fetchone():raise ValueError('排队下载存在未知原锁')
+                for resource in sorted(resources):
+                    if db.execute('SELECT 1 FROM resource_locks WHERE resource=?',(resource,)).fetchone():raise ValueError('下载资源操作冲突：'+resource)
+                db.executemany('INSERT INTO resource_locks VALUES (?,?)',[(resource,task_id) for resource in sorted(resources)])
             db.execute("UPDATE tasks SET status='checking' WHERE id=?",(task_id,));self._event(db,task_id,'checking','已取得原节点和独立下载根锁')
 
     def begin_download(self,task_id,authority):
         with self.connect(write=True) as db:
             task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();record=self._record(db,task_id)
-            if task is None or task['action']!=ACTION or task['status']!='checking' or record['command'] is not None or record['dispatched']:raise ValueError('下载不在首次发送前检查阶段')
-            self.require_locks(db,task_id,record['spec']);authorized(authority,task['actor'],record['spec']['generation']);self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'])
+            if task is None or task['action']!=ACTION or task['status']!='checking' or record['command'] is not None or record['call_active'] or (record['dispatched'] and record['resume'] is None):raise ValueError('下载不在发送前检查阶段')
+            self.require_locks(db,task_id,record['spec']);self.validate_attempt(db,task,record,authority)
             call_id=uuid.uuid4().hex
-            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-intent',canonical(dict(action_id=record['spec']['request']['action_id'],request_sha256=record['spec']['request_sha256'],call_id=call_id,method='download.run',started_at=time.time()))))
+            method='download.run' if record['resume'] is None else record['resume']['plan']['method']
+            intent=dict(action_id=record['spec']['request']['action_id'],request_sha256=record['spec']['request_sha256'],call_id=call_id,method=method,started_at=time.time())
+            if record['resume'] is None:db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-intent',canonical(intent)))
+            else:
+                resume=record['resume'];intent.update(expected_boot=resume['plan']['expected_boot'],expected_report_revision=resume['plan']['report_revision'])
+                db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(resume['control_task_id'],'download-node-intent',canonical(intent)))
+                db.execute('INSERT OR REPLACE INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-current-intent',canonical(dict(control_task_id=resume['control_task_id'],**intent))))
             db.execute('UPDATE download_tasks SET dispatched=1,call_id=?,call_active=1 WHERE task_id=?',(call_id,task_id));db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','原节点下载意图已持久，等待节点受理和进度')
-        record=self.download(task_id);authorized(authority,task['actor'],record['spec']['generation'])
-        with self.connect() as db:self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'])
+        record=self.download(task_id)
+        with self.connect() as db:self.validate_attempt(db,task,record,authority)
         return record
 
     def finish_download_call(self,task_id,call_id):
@@ -193,7 +247,7 @@ class DownloadStore(TaskStore):
     def save_download_report(self,task_id,report,*,observed_only=False):
         with self.connect(write=True) as db:
             record=self._record(db,task_id);value=validate_download_report(report,record['spec']);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
-            if task['status'] in TERMINAL:return
+            if task['status'] in TERMINAL or (record['resume'] is not None and task['status'] in ('queued','checking')):return
             if not record['dispatched']:raise ValueError('尚未持久发送意图，不能接受节点进度')
             self.require_locks(db,task_id,record['spec'])
             if record['report'] is not None and record['report']!=value:
@@ -245,6 +299,26 @@ class DownloadStore(TaskStore):
                 db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(control_id,actor,key,'pause_download',encoded,'succeeded',time.time()))
                 db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(control_id,'download-control',canonical(dict(operation='pause_download',download_task_id=payload['task_id'],accepted=True,download_complete=False))))
                 for status in ('queued','checking','running','verifying','succeeded'):self._event(db,control_id,status,'暂停申请已持久记录；节点暂停结果请查询原下载任务')
+        return self.get(control_id)
+
+    def perform_resume(self,actor,key,payload,plan,authority):
+        text(actor,200);text(key,200);check_resume_payload(payload);encoded=canonical(payload)
+        with self.connect(write=True) as db:
+            self.reject_recovery_key(db,actor,key);prior=db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone()
+            if prior is not None:
+                if prior['action']!='resume_download' or prior['payload']!=encoded:raise ValueError('幂等键已被不同请求使用')
+                control_id=prior['id']
+            else:
+                if db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('本次续传申请已撤销')
+                record=self.resume_ready(db,payload['task_id'],authority);self.validate_resume_plan(db,actor,payload,plan,record,authority,admission=True);control_id=uuid.uuid4().hex
+                db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(control_id,actor,key,'resume_download',encoded,'succeeded',time.time()))
+                db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(control_id,'download-resume-plan',canonical(plan)))
+                result=dict(operation='resume_download',download_task_id=payload['task_id'],accepted=True,download_complete=False)
+                db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(control_id,'download-control',canonical(result)))
+                db.execute('INSERT OR REPLACE INTO download_resume_refs VALUES (?,?,?)',(payload['task_id'],control_id,canonical(plan)))
+                db.execute('UPDATE download_tasks SET command=NULL,command_id=NULL,command_ack=0 WHERE task_id=?',(payload['task_id'],))
+                db.execute("UPDATE tasks SET status='queued' WHERE id=?",(payload['task_id'],));self._event(db,payload['task_id'],'queued','原下载续传申请已确认，保留原节点动作、文件清单和资源锁')
+                for status in ('queued','checking','running','verifying','succeeded'):self._event(db,control_id,status,'续传申请已持久记录；下载结果请查询原下载任务')
         return self.get(control_id)
 
     def queued_downloads(self,limit=100,after=None,*,node=None):
@@ -346,6 +420,26 @@ class Downloads:
         authorized(self.authority,actor,spec['generation'])
         return json.loads(canonical(plan))
 
+    def resume_preview(self,actor,task_id,*,checked_at=None):
+        text(actor,200);text(task_id,128);started=time.time() if checked_at is None else checked_at
+        if type(started) not in (int,float) or not math.isfinite(started) or not 0<=time.time()-started<=CONFIRM_SECONDS:raise ValueError('续传预览确认时间无效或过期')
+        authorized(self.authority,actor)
+        self.store.retry_finished_calls()
+        with self.store.connect() as db:record=self.store.resume_ready(db,task_id,self.authority)
+        spec=record['spec'];catalog=self.transport.catalog(spec['node_id'],write=True)
+        if catalog['enabled'] is not True or any(catalog[k]!=spec[k] for k in ('node_id','generation','policy_sha256','component_digest','transport_pin','allowed_hosts','reserve_bytes')) or catalog['roots'].get(spec['root_id'])!=spec['root']:raise ValueError('原下载节点、根、来源策略或控制连接变化')
+        report=None
+        if record['dispatched']:
+            response=self._reference(record,'download.status')
+            if response['ok'] is not True:raise ValueError('原节点下载记录尚未确认')
+            report=validate_download_report(response['result'],spec)
+            if report['state']=='cancelled':raise ValueError('原节点下载已取消，不能续传')
+        plan=dict(version=1,actor=actor,task_id=task_id,original_plan_sha256=record['plan']['plan_sha256'],request_sha256=spec['request_sha256'],node_id=spec['node_id'],root_id=spec['root_id'],generation=spec['generation'],expected_boot=catalog['expected_boot'],report_revision=None if report is None else report['report_revision'],command_id=record['command_id'],method='download.resume' if record['dispatched'] else 'download.run',dispatched=record['dispatched'],total_bytes=record['plan']['total_bytes'],committed_bytes=0 if report is None else report['committed_bytes'],node_state='not_started' if report is None else report['state'],checked_at=started,expires_at=started+CONFIRM_SECONDS)
+        plan['plan_sha256']=sha(plan)
+        with self.store.connect() as db:
+            current=self.store.resume_ready(db,task_id,self.authority);self.store.validate_resume_plan(db,actor,{k:plan[k] for k in RESUME_PAYLOAD},plan,current,self.authority,admission=True)
+        return json.loads(canonical(plan))
+
     def _exchange(self,request,spec,**kwargs):return self.transport.exchange(spec['node_id'],request,spec,**kwargs)
 
     def _reference(self,record,method,**extra):
@@ -441,16 +535,19 @@ class Downloads:
         if self.store.get(task_id)['status']!='queued':return
         task=self.store.get(task_id);record=self.store.download(task_id)
         try:
-            authorized(self.authority,task['actor'],record['spec']['generation'])
-            with self.store.connect() as db:self.store.validate_plan(db,task['actor'],task['payload'],record['plan'])
+            with self.store.connect() as db:self.store.validate_attempt(db,task,record,self.authority)
         except Exception:
-            self.store.fail_if_queued(task_id,'下载受理检查已失效，未发送节点请求');return
+            if record['resume'] is not None:self.store.attention_download(task_id)
+            else:self.store.fail_if_queued(task_id,'下载受理检查已失效，未发送节点请求')
+            return
         try:self.store.claim_download(task_id,self.authority)
         except ValueError:return
         try:record=self.store.begin_download(task_id,self.authority)
         except Exception:
             current=self.store.download(task_id);self.store.finish_download_call(task_id,current['call_id']);self.store.attention_download(task_id);return
-        done=threading.Event();stop=threading.Event();outcome=[];request=dict(version=1,id=record['call_id'],method='download.run',params=record['spec']['request'])
+        method='download.run' if record['resume'] is None else record['resume']['plan']['method'];params=dict(record['spec']['request'],expected_boot=record['spec']['expected_boot'])
+        if method=='download.resume':params['expected_report_revision']=record['spec']['resume_report_revision']
+        done=threading.Event();stop=threading.Event();outcome=[];request=dict(version=1,id=record['call_id'],method=method,params=params)
         def invoke():
             try:outcome.append(self._exchange(request,record['spec'],cancel_event=stop))
             except Exception:outcome.append(None)
