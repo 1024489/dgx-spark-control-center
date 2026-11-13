@@ -12,6 +12,13 @@ public struct AlertNotificationBatch {
     public let checked: [AlertIncident]
 }
 
+public enum AlertNotificationReadiness {
+    public static func isReady(_ status: AlertMonitorStatus?, now: Double) -> Bool {
+        guard now.isFinite, let status, status.alive, status.status == "ready", let at = status.at, noticeTime(at) else { return false }
+        return (-5...30).contains(now - at)
+    }
+}
+
 @MainActor
 public final class AlertNotificationWork {
     private var generation = UUID()
