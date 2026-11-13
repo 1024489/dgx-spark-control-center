@@ -55,6 +55,7 @@ public struct InspectionReference {
 
 public struct DiagnosticInspection {
     public let taskId: String
+    fileprivate let identity: String
     fileprivate let collectedAt: Double
     fileprivate let projected: RPCValue
     public init(reference: InspectionReference, task: ManagedTask, checkpoints: [String: RPCValue], events: [TaskEvent]) throws {
@@ -69,7 +70,7 @@ public struct DiagnosticInspection {
             sequence = event.seq
         }
         let sample = try DeviceSample.decode(JSONEncoder().encode(raw))
-        taskId = task.id; collectedAt = sample.resources.sampledAt
+        taskId = task.id; identity = task.actor; collectedAt = sample.resources.sampledAt
         projected = .object([
             "task_id": .string(task.id), "created_at": diagnosticTime(task.createdAt),
             "system": diagnosticCode(system, allowed: ["Linux", "Darwin"]),
@@ -107,7 +108,7 @@ public struct DiagnosticPackage {
         let time = now.timeIntervalSince1970
         guard diagnosticTime(time) != .null, readings.count <= 32, Set(readings.map(\.id)).count == readings.count,
               readings.allSatisfy({ !$0.id.isEmpty }), tasks.count <= 200 else { throw ValidationError("诊断生成时间、节点范围或任务数量无效") }
-        guard capabilities.protocolVersion == 1 else { throw ValidationError("诊断协议版本不支持") }
+        guard capabilities.protocolVersion == 1, capabilities.identity == inspection.identity else { throw ValidationError("诊断协议版本或认证身份不匹配") }
         func version(_ value: String) -> RPCValue {
             value.range(of: "^[0-9]{1,4}(\\.[0-9]{1,4}){0,3}$", options: .regularExpression) != nil ? .string(value) : .null
         }
@@ -120,7 +121,7 @@ public struct DiagnosticPackage {
             let reading = readings.first { $0.id == id }
             let sample = reading?.sample
             let health: String
-            if reading == nil { health = "unknown" }
+            if reading == nil || (sample == nil && reading?.collectionFailed != true) { health = "unknown" }
             else {
                 switch SampleHealth.resources(online: sample?.online == true && reading?.collectionFailed != true, sampledAt: sample?.resources.sampledAt, receivedAt: reading?.receivedAt, now: time) {
                 case .fresh: health = "fresh"
