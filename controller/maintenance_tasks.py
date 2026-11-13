@@ -93,6 +93,23 @@ class MaintenanceStore(TaskStore):
         check_payload(payload)
         return self.withdraw(actor,key,ACTION,payload,before_write=lambda:self.permission(actor,authority))
 
+    def pending_cancellations(self):
+        with self.connect() as db:
+            return [(row['id'],json.loads(row['payload'])) for row in db.execute("SELECT t.id,c.payload FROM tasks t JOIN task_checkpoints c ON c.task_id=t.id AND c.name='maintenance-cancel-request' WHERE t.action=? AND t.status NOT IN ('succeeded','cancelled','failed','rolled_back') ORDER BY t.created_at,t.id",(ACTION,))]
+
+    def pending_observations(self):
+        with self.connect() as db:
+            return [row[0] for row in db.execute("SELECT t.id FROM tasks t WHERE t.action=? AND t.status IN ('verifying','needs_attention') AND EXISTS(SELECT 1 FROM task_checkpoints c WHERE c.task_id=t.id AND c.name LIKE 'maintenance-intent:%') ORDER BY t.created_at,t.id",(ACTION,))]
+
+    def record_observation(self,task_id,report):
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
+            if task['status'] not in ('verifying','needs_attention') or report.get('plan_sha256')!=plan['plan_sha256'] or report.get('scope')!='power_arrangements_only' or any(report.get(key) is not False for key in ('services_restored','power_confirmed','business_verified')):raise ValueError('原维护观察范围或成功边界无效')
+            expected={node for node in plan['nodes'] if 'maintenance-intent:'+node in saved}
+            if set(report['nodes'])!=expected:raise ValueError('原维护观察节点不完整')
+            for node,value in report['nodes'].items():checked_receipt(value,saved['maintenance-intent:'+node]['request']['params'])
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,'maintenance-observation',canonical(dict(observed_at=self.clock(),report=report))))
+
     @staticmethod
     def preview(db,actor,preview_id):
         row=db.execute('SELECT * FROM maintenance_previews WHERE id=?',(preview_id,)).fetchone()

@@ -23,6 +23,7 @@ from .model_transport import configure_model_transport
 from .download_transport import configure_download_transport
 from .power_transport import configure_power_transport
 from .maintenance_transport import configure_maintenance_transport
+from .maintenance_tasks import ACTION as MAINTENANCE_ACTION
 
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -126,6 +127,9 @@ class ControllerServer:
             self.schedule_worker = threading.Thread(target=self.work_schedules, name='spark-schedules', daemon=True)
             self.schedule_worker_state = {'status': 'starting'}
             self.service.schedule_health = lambda: dict(self.schedule_worker_state, alive=self.schedule_worker.is_alive())
+            self.maintenance_worker=threading.Thread(target=self.work_maintenance,name='spark-maintenance',daemon=True)
+            self.maintenance_worker_state=dict(status='starting')
+            self.service.maintenance_health=lambda:dict(self.maintenance_worker_state,alive=self.maintenance_worker.is_alive() and not self.stopping.is_set())
             self.service.role_lookup=lambda actor:self.schedule_roles().get(actor)
         except BaseException:
             self.lock.close()
@@ -135,6 +139,7 @@ class ControllerServer:
         self.worker.start()
         self.alert_worker.start()
         self.schedule_worker.start()
+        self.maintenance_worker.start()
         for worker in self.download_workers.values():worker.start()
         self.server.serve_forever(poll_interval=.1)
 
@@ -197,6 +202,43 @@ class ControllerServer:
             self.service.alert_wakeup.wait(10)
             self.service.alert_wakeup.clear()
 
+    def work_maintenance(self):
+        cursor=None;seen={};observed_at=0
+        while not self.stopping.is_set():
+            try:
+                if self.service.read_only or self.service.power_transport is None or self.service.preparation_transport is None:
+                    self.maintenance_worker_state=dict(status='unavailable',at=time.time())
+                else:
+                    self.maintenance_worker_state=dict(status='ready',at=time.time())
+                    for task_id,request in self.service.maintenance_store.pending_cancellations():
+                        if self.stopping.is_set():break
+                        if seen.get(task_id)==request['request_id']:continue
+                        seen[task_id]=request['request_id']
+                        try:self.service.maintenance_jobs.cancel(task_id,request['actor'],request_id=request['request_id'])
+                        except Exception:
+                            self.service.tasks.progress(task_id,'原维护取消未完成，保留原意图和锁；可查询后显式再次取消')
+                    batch=self.service.tasks.list(status='queued',after=cursor)
+                    if not batch:cursor=None
+                    for task in batch:
+                        if self.stopping.is_set():break
+                        cursor=(task['created_at'],task['id'])
+                        if task['action']!=MAINTENANCE_ACTION:continue
+                        self.maintenance_worker_state=dict(status='ready',at=time.time(),active_task_id=task['id'])
+                        try:self.service.maintenance_jobs.execute(task['id'])
+                        except Exception:
+                            if not self.service.tasks.fail_if_queued(task['id'],'原维护执行前检查未通过，未发送节点动作；须重新预检查'):
+                                self.service.tasks.progress(task['id'],'原维护未完成，保留原步骤与资源锁，不重发设备动作')
+                    if time.monotonic()-observed_at>=3:
+                        for task_id in self.service.maintenance_store.pending_observations():
+                            if self.stopping.is_set():break
+                            report=self.service.maintenance_jobs.reconcile(task_id);self.service.maintenance_store.record_observation(task_id,report)
+                        observed_at=time.monotonic()
+                    self.maintenance_worker_state=dict(status='ready',at=time.time())
+            except Exception:
+                self.maintenance_worker_state=dict(status='degraded',at=time.time(),message='维护后台核对未完成，原意图和锁保留')
+                print('维护后台发生异常，请核对原任务记录',file=sys.stderr,flush=True)
+            self.service.maintenance_wakeup.wait(.2);self.service.maintenance_wakeup.clear()
+
     def work(self):
         cursor = None
         reconciled_at = 0
@@ -230,7 +272,7 @@ class ControllerServer:
                     elif task['status'] not in ('failed', 'cancelled', 'succeeded'):
                         self.service.tasks.fail_inspection(task_id)
                     self.pending_inspection_cleanup.discard(task_id)
-                batch = self.service.tasks.list(status='queued', after=cursor)
+                batch = self.service.tasks.list(status='queued', after=cursor,exclude_actions=(MAINTENANCE_ACTION,))
                 if not batch:
                     cursor = None
                 self.worker_state = {'status': 'ready', 'at': time.time()}
@@ -324,12 +366,14 @@ class ControllerServer:
         self.service.alert_wakeup.set()
         self.service.schedule_wakeup.set()
         self.service.download_wakeup.set()
+        self.service.maintenance_wakeup.set()
         self.server.shutdown()
         self.worker.join(timeout=10)
         self.alert_worker.join(timeout=15)
         self.schedule_worker.join(timeout=10)
+        self.maintenance_worker.join(timeout=10)
         for worker in self.download_workers.values():worker.join(timeout=15)
-        if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive() or any(worker.is_alive() for worker in self.download_workers.values()):
+        if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive() or self.maintenance_worker.is_alive() or any(worker.is_alive() for worker in self.download_workers.values()):
             raise RuntimeError('后台任务尚未结束，保留服务锁等待进程退出')
         self.server.server_close()
         self.path.unlink(missing_ok=True)
