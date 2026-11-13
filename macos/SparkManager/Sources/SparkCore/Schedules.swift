@@ -91,6 +91,13 @@ public struct ScheduledPage: Decodable {
     public init(from decoder: Decoder) throws { try self.init(raw: scheduleObject(RPCValue(from: decoder))) }
 }
 
+public extension ScheduledPage {
+    func validate(limit: Int, before: Int?, includeArchived: Bool) throws {
+        guard (1...200).contains(limit), before == nil || before! > 0, items.count <= limit,
+              items.allSatisfy({ (before == nil || $0.sequence < before!) && (includeArchived || !$0.archived) }) else { throw ValidationError("预约列表不属于本次查询范围") }
+    }
+}
+
 public struct ScheduledRun: Decodable, Identifiable {
     public var id: Int { sequence }
     public let sequence: Int
@@ -120,4 +127,21 @@ public struct ScheduledRun: Decodable, Identifiable {
         }
     }
     public init(from decoder: Decoder) throws { try self.init(raw: scheduleObject(RPCValue(from: decoder))) }
+}
+
+public struct ScheduledRunPage: Decodable {
+    public let items: [ScheduledRun]
+    public let nextBefore: Int?
+    public init(raw: [String: RPCValue]) throws {
+        guard raw["schema_version"] == .int(1), case let .array(values) = raw["items"], values.count <= 200 else { throw ValidationError("预约发生历史版本或大小不支持") }
+        items = try values.map { try ScheduledRun(raw: scheduleObject($0)) }
+        nextBefore = raw["next_before"] == .null ? nil : try scheduleInteger(raw["next_before"])
+        guard zip(items, items.dropFirst()).allSatisfy({ $0.sequence > $1.sequence }), nextBefore == nil || nextBefore == items.last?.sequence else { throw ValidationError("预约发生历史乱序或游标不一致") }
+    }
+    public init(from decoder: Decoder) throws { try self.init(raw: scheduleObject(RPCValue(from: decoder))) }
+    public func validate(limit: Int, before: Int?, scheduleId: String?) throws {
+        if let scheduleId { _ = try scheduleText(.string(scheduleId), identifier: true) }
+        guard (1...200).contains(limit), before == nil || before! > 0, items.count <= limit,
+              items.allSatisfy({ (before == nil || $0.sequence < before!) && (scheduleId == nil || $0.scheduleId == scheduleId) }) else { throw ValidationError("预约发生历史不属于本次查询范围") }
+    }
 }
