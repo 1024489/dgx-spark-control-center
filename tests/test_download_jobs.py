@@ -11,7 +11,7 @@ import test_download_tasks as fixture
 class DownloadJobsTests(unittest.TestCase):
     def setUp(self):
         self.fixture=fixture.DownloadTaskTests();self.fixture.setUp();self.addCleanup(self.fixture.doCleanups);self.store=self.fixture.store
-        self.calls=[];self.on_run=None;self.on_verify=None;self.latest=None;self.delayed=False;self.stop_seen=False;self.failed_status=False;self.closed=False;self.pause_completes=False;self.finished=threading.Event();self.node_completed=False
+        self.calls=[];self.on_run=None;self.on_verify=None;self.latest=None;self.delayed=False;self.stop_seen=False;self.failed_status=False;self.closed=False;self.pause_completes=False;self.finished=threading.Event();self.node_completed=False;self.verify_delayed=False;self.verify_stop_seen=False
         self.jobs=Downloads(self.store,self,self.fixture.authority);plan=self.fixture.preview();self.task_id=self.fixture.submit(plan)['id']
 
     def catalog(self,node,write=False):return copy.deepcopy(self.fixture.catalog)
@@ -40,6 +40,10 @@ class DownloadJobsTests(unittest.TestCase):
             self.closed=True;self.latest=self.fixture.report(self.task_id,'succeeded' if self.node_completed else 'cancelled');return dict(ok=True,result=self.latest)
         if method=='download.verify':
             if self.on_verify:self.on_verify()
+            if self.verify_delayed:
+                if cancel_event is None:raise AssertionError('长核验未提供本次调用取消信号')
+                if not cancel_event.wait(timeout=3):raise AssertionError('核验调用未被回收')
+                self.verify_stop_seen=True;raise subprocess.TimeoutExpired('verify',3)
             return dict(ok=True,result=self.fixture.verification(self.task_id))
         raise AssertionError(method)
 
@@ -113,6 +117,16 @@ class DownloadJobsTests(unittest.TestCase):
             self.store.signal_download(self.task_id,'cancel',self.fixture.authority);self.jobs.reconcile(self.task_id)
         self.on_run=close_elsewhere;self.jobs.run(self.task_id,poll_interval=.01)
         self.assertTrue(self.closed);self.assertTrue(self.stop_seen);self.assertEqual(self.store.get(self.task_id)['status'],'cancelled');self.assertEqual(self.fixture.count('resource_locks'),0)
+
+    def test_shutdown_during_long_verify_reaps_call_and_keeps_unknown_locks(self):
+        self.verify_delayed=True;stopping=threading.Event();self.on_verify=stopping.set
+        self.jobs.run(self.task_id,poll_interval=.01,stopping=stopping)
+        self.assertTrue(self.verify_stop_seen);self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual(self.fixture.count('resource_locks'),2);self.assertEqual(self.fixture.count('download_assets'),0)
+
+    def test_revocation_during_long_verify_reaps_call_and_keeps_unknown_locks(self):
+        self.verify_delayed=True;self.on_verify=lambda:self.fixture.state.update(role='operator')
+        self.jobs.run(self.task_id,poll_interval=.01)
+        self.assertTrue(self.verify_stop_seen);self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual(self.store.download(self.task_id)['command'],'pause');self.assertEqual(self.fixture.count('download_assets'),0)
 
     def test_unconfirmed_close_never_finishes_cancel_or_releases_locks(self):
         self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.signal_download(self.task_id,'cancel',self.fixture.authority);self.latest=self.fixture.report(self.task_id,'running');original=self.exchange
