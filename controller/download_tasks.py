@@ -283,7 +283,9 @@ class DownloadStore(TaskStore):
             status='cancelled' if command=='cancel' else 'paused';db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id))
             if status=='cancelled':db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
             self._event(db,task_id,status,'节点请求尚未发送，已取消' if command=='cancel' else '节点请求尚未发送，已暂停')
-        else:self._event(db,task_id,task['status'],'已持久请求取消，等待节点关闭证据' if command=='cancel' else '已持久请求暂停，等待节点确认')
+        else:
+            status=task['status'] if record['call_active'] else 'needs_attention'
+            db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));self._event(db,task_id,status,'已持久请求取消，等待节点关闭证据' if command=='cancel' else '已持久请求暂停，等待节点确认')
 
     def perform_pause(self,actor,key,payload,authority):
         text(actor,200);text(key,200);check_control_payload(payload);encoded=canonical(payload)
@@ -328,7 +330,7 @@ class DownloadStore(TaskStore):
             return [dict(row) for row in rows]
 
     def pending_downloads(self,limit=100,*,node=None):
-        with self.connect() as db:return [row['id'] for row in db.execute("SELECT t.id FROM tasks t JOIN download_tasks d ON d.task_id=t.id WHERE (t.status='needs_attention' OR (t.status='paused' AND d.command='cancel')) AND d.dispatched=1 AND (? IS NULL OR d.node_id=?) ORDER BY t.created_at,t.id LIMIT ?",(node,node,limit))]
+        with self.connect() as db:return [row['id'] for row in db.execute("SELECT t.id FROM tasks t JOIN download_tasks d ON d.task_id=t.id WHERE (t.status='needs_attention' OR (t.status='paused' AND (d.command='cancel' OR (d.command='pause' AND d.command_ack=0)))) AND d.dispatched=1 AND (? IS NULL OR d.node_id=?) ORDER BY t.created_at,t.id LIMIT ?",(node,node,limit))]
 
     def ack_download_signal(self,task_id,command_id):
         with self.connect(write=True) as db:db.execute('UPDATE download_tasks SET command_ack=1 WHERE task_id=? AND command_id=?',(task_id,command_id))
