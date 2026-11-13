@@ -11,6 +11,7 @@ from controller.rpc import Principal, RPCService
 from controller.daemon import ControllerServer, rpc_exchange
 from test_modes import mode
 from test_registry import document as registry_document
+from test_executor import Adapter
 
 
 class ScheduleTests(unittest.TestCase):
@@ -117,6 +118,21 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(self.service.scheduled_task_rejection(task['id'],{self.admin.identity:'admin'},now=self.start+11),'expired')
         self.assertEqual(self.service.scheduled_task_rejection(task['id'],{self.admin.identity:'viewer'},now=self.start+1),'role_revoked')
 
+    def test_queued_inspection_cannot_start_after_its_window(self):
+        self.save();self.tick();task_id=self.runs()[0]['task_id']
+        self.assertEqual(self.service.scheduled_task_rejection(task_id,{self.admin.identity:'admin'},now=self.start+11),'expired')
+
+    def test_clock_rollback_cannot_start_an_already_queued_mode_early(self):
+        _,doc=self.prepare_mode();self.save(doc);self.tick();task_id=self.runs()[0]['task_id']
+        self.assertEqual(self.service.scheduled_task_rejection(task_id,{self.admin.identity:'admin'},now=self.start-1),'not_due')
+
+    def test_all_simultaneous_short_window_schedules_are_considered_in_one_tick(self):
+        for index in range(21):self.save(self.document(name='预约'+str(index),grace_seconds=1),key='create-'+str(index))
+        summary=self.tick()
+        self.assertEqual(summary['considered'],21)
+        self.assertEqual(len(self.runs()),21)
+        self.assertTrue(all(r['status']=='submitted' for r in self.runs()))
+
     def test_changed_generation_or_catalog_prevents_mode_dispatch(self):
         item,doc=self.prepare_mode(); self.save(doc)
         self.service.control_generation='generation-2'; self.tick()
@@ -217,12 +233,48 @@ class ScheduleDaemonTests(unittest.TestCase):
         self.service.inspector=inspect
         self.call('tasks.submit',{'key':'blocked','action':'inspect','payload':{}});self.assertTrue(self.entered.wait(1))
         item=self.service.modes.save(mode())
-        self.save('apply_mode',{'mode_id':item['id'],'revision':1,'control_generation':'generation-1'},grace=1)
+        self.save('apply_mode',{'mode_id':item['id'],'revision':1,'control_generation':'generation-1'},grace=2)
         run=self.wait(lambda:next((r for r in self.service.schedules.runs()['items'] if r['status']=='submitted'),None),seconds=2)
-        self.wait(lambda:time.time()>run['scheduled_at']+1.1,seconds=2)
+        self.wait(lambda:time.time()>run['scheduled_at']+2.1,seconds=3)
         self.release.set()
         self.wait(lambda:self.service.tasks.get(run['task_id'])['status']=='failed')
         self.assertEqual(self.mode_calls,[])
+
+    def test_expired_queued_inspection_never_calls_the_collector(self):
+        calls=[]
+        def inspect():calls.append('collect');self.entered.set();self.release.wait(5);return {'healthy':True}
+        self.service.inspector=inspect
+        self.call('tasks.submit',{'key':'blocked','action':'inspect','payload':{}});self.assertTrue(self.entered.wait(1))
+        self.save(grace=2)
+        run=self.wait(lambda:next((r for r in self.service.schedules.runs()['items'] if r['status']=='submitted'),None),seconds=2)
+        self.wait(lambda:time.time()>run['scheduled_at']+2.1,seconds=3);self.release.set()
+        self.wait(lambda:self.service.tasks.get(run['task_id'])['status'] in ('failed','succeeded'))
+        self.assertEqual(self.service.tasks.get(run['task_id'])['status'],'failed');self.assertEqual(calls,['collect'])
+
+    def test_factory_that_crosses_window_does_not_reach_drain_or_apply(self):
+        adapter=Adapter()
+        def factory(task_id):self.entered.set();self.release.wait(5);return adapter
+        self.service.mode_adapter_factory=factory;item=self.service.modes.save(mode())
+        self.save('apply_mode',{'mode_id':item['id'],'revision':1,'control_generation':'generation-1'},grace=2)
+        self.assertTrue(self.entered.wait(2))
+        run=self.service.schedules.runs()['items'][0]
+        self.wait(lambda:time.time()>run['scheduled_at']+2.1,seconds=3);self.release.set()
+        self.wait(lambda:self.service.tasks.get(run['task_id'])['status'] in ('failed','succeeded'))
+        self.assertEqual(self.service.tasks.get(run['task_id'])['status'],'failed');self.assertEqual(adapter.calls,[])
+
+    def test_role_revoked_during_locked_snapshot_does_not_reach_device_mutation(self):
+        adapter=Adapter();original=adapter.snapshot;count=[0]
+        def snapshot():
+            count[0]+=1
+            if count[0]==2:self.entered.set();self.release.wait(5)
+            return original()
+        adapter.snapshot=snapshot;self.service.mode_adapter_factory=lambda task_id:adapter
+        item=self.service.modes.save(mode());self.save('apply_mode',{'mode_id':item['id'],'revision':1,'control_generation':'generation-1'})
+        self.assertTrue(self.entered.wait(2));run=self.service.schedules.runs()['items'][0]
+        self.server.roles[os.geteuid()]='viewer';self.release.set()
+        self.wait(lambda:self.service.tasks.get(run['task_id'])['status'] in ('failed','succeeded'))
+        self.assertEqual(self.service.tasks.get(run['task_id'])['status'],'failed');self.assertEqual(adapter.calls,[])
+        self.assertEqual(adapter.catalog['services']['chat2']['state'],'running')
 
 
 if __name__=='__main__':unittest.main()
