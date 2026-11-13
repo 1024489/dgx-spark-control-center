@@ -212,7 +212,7 @@ public enum RPCCodec {
     }
     public static func request(id: String, method: String, params: [String: RPCValue]) throws -> Data {
         let data = try JSONEncoder().encode(Request(id: id, method: method, params: params))
-        guard data.count <= 1024 * 1024 else { throw ValidationError("管理请求超过限制") }
+        guard data.count+1 <= 1024 * 1024 else { throw ValidationError("管理请求超过限制") }
         return data
     }
     public static func decode<T: Decodable>(_ data: Data, requestID: String) throws -> T {

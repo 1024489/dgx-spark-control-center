@@ -170,7 +170,10 @@ public struct SubmissionJournal {
     private func savePending(_ submission: PendingSubmission) throws {
         try submission.validate()
         let method = submission.action.recoveryNamespace.map { $0 + ".recover" } ?? "tasks.submit"
-        _ = try RPCCodec.request(id: UUID().uuidString, method: method, params: submission.parameters)
+        let withdrawal = submission.action.recoveryNamespace.map { $0 + ".recovery.withdraw" } ?? "tasks.withdraw"
+        for method in [method, withdrawal] {
+            _ = try RPCCodec.request(id: UUID().uuidString, method: method, params: submission.parameters)
+        }
         let encoded = try JSONEncoder().encode(submission)
         guard encoded.count <= Self.maximumRecordBytes else { throw ValidationError("提交记录超过可恢复大小，未保存或发送请求") }
         try withLock {
