@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -101,6 +102,46 @@ class DownloadControlTests(unittest.TestCase):
         with self.node.journal().connect(write=True) as db:db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',('original-gpu',request,'unconfirmed'))
         closed=self.call('download.close',self.close_params());self.assertTrue(closed['ok'],closed);self.assertEqual(closed['result']['state'],'cancelled')
         with self.node.journal().connect() as db:self.assertEqual(tuple(db.execute('SELECT request,status,result FROM node_actions WHERE action_id=?',('original-gpu',)).fetchone()),(request,'unconfirmed',None))
+
+    def test_close_rechecks_authority_after_sql_commit_wait_but_retains_cancel_marker(self):
+        self.enable();original=download_control.authority;calls=[0];ready=threading.Event();committing=threading.Event();errors=[];threads=[]
+        original_connect=sqlite3.connect
+        def reader():
+            try:
+                with original_connect(self.state/'actions.sqlite',timeout=3) as db:
+                    db.execute('BEGIN');db.execute('SELECT * FROM node_actions').fetchall();ready.set()
+                    if not committing.wait(timeout=3):raise AssertionError('关闭事务未尝试提交')
+                    (self.state/'policy.json').write_text(canonical(dict(self.policy,enabled=False)))
+            except BaseException as error:errors.append(error);ready.set()
+        def authority(*args,**kwargs):
+            result=original(*args,**kwargs);calls[0]+=1
+            if calls[0]==3:
+                thread=threading.Thread(target=reader);threads.append(thread);thread.start();self.assertTrue(ready.wait(timeout=3))
+            return result
+        def connect(*args,**kwargs):
+            db=original_connect(*args,**kwargs);db.set_trace_callback(lambda sql:committing.set() if sql=='COMMIT' and ready.is_set() else None);return db
+        try:
+            with patch.object(download_control,'authority',side_effect=authority),patch('core.database.sqlite3.connect',side_effect=connect):response=self.call('download.close',self.close_params())
+        finally:
+            committing.set()
+            for thread in threads:thread.join(timeout=4);self.assertFalse(thread.is_alive())
+        self.assertEqual(errors,[]);self.assertFalse(response['ok'],response)
+        self.request_sha=self.close_params()['request_sha256'];self.assertEqual(self.ref()['result']['state'],'cancelled');self.assertEqual(self.calls,[])
+
+    def test_close_and_run_refuse_unknown_task_path_including_dangling_link(self):
+        self.enable();path=self.downloads/('download-'+'1'*32)
+        for kind in ('dangling','fifo','directory'):
+            if kind=='dangling':path.symlink_to(self.root/'absent')
+            elif kind=='fifo':os.mkfifo(path,0o600)
+            else:path.mkdir(mode=0o700)
+            before=path.lstat()
+            for method,params in [('download.close',self.close_params()),('download.run',self.params())]:
+                with self.subTest(kind=kind,method=method):
+                    self.assertFalse(self.call(method,params)['ok']);self.assertEqual(path.lstat(),before)
+                    with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM node_actions').fetchone()[0],0)
+            if kind=='directory':path.rmdir()
+            else:path.unlink()
+        self.assertEqual(self.calls,[])
 
     def fetch(self,url,**params):
         self.calls.append(params['offset'])
