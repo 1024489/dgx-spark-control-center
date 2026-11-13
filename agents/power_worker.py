@@ -206,14 +206,18 @@ class PowerQueue:
             row = self.row(db, action_id)
             if row['phase'] != 'arranged': return self.receipt(row)
             params = json.loads(row['request'])
-            try:
+            def admit():
                 if self.global_schedule(): raise ValueError('已有其他电源计划')
                 now = self.authorize(params, row['actor_uid']); age, elapsed = now - row['created_at'], self.mono() - row['created_mono']
                 if not 59 <= age <= 90 or not 59 <= elapsed <= 90 or abs(age - elapsed) > 5: raise ValueError('计时器已过期或时钟变化')
+            try: admit()
             except Exception:
                 self.phase(db, action_id, 'rejected'); return self.receipt(self.row(db, action_id))
             # 写盘后的崩溃只能保留firing，不得再次发送非幂等电源动作。
             self.phase(db, action_id, 'firing')
+            try: admit()
+            except Exception:
+                self.phase(db, action_id, 'rejected'); return self.receipt(self.row(db, action_id))
             try:
                 self.run(['/usr/sbin/shutdown', '-r' if params['action'] == 'reboot' else '-P', 'now'])
                 self.phase(db, action_id, 'sent')
