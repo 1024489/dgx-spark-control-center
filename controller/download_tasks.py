@@ -125,7 +125,7 @@ class DownloadStore(TaskStore):
         if task['status'] not in ('paused','needs_attention') or record['call_active'] or record['command']=='cancel' or (record['dispatched'] and record['command']=='pause' and not record['command_ack']):raise ValueError('原下载尚有调用、未确认暂停、取消或不在可续传阶段')
         authorized(authority,task['actor'],record['spec']['generation'])
         DownloadStore.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'],fresh=False)
-        if record['dispatched']:DownloadStore.require_locks(db,task_id,record['spec'])
+        if record['dispatched'] or db.execute('SELECT 1 FROM resource_locks WHERE task_id=?',(task_id,)).fetchone():DownloadStore.require_locks(db,task_id,record['spec'])
         return record
 
     @staticmethod
@@ -179,7 +179,7 @@ class DownloadStore(TaskStore):
             if task is None or task['action']!=ACTION or task['status']!='queued' or record['command'] is not None or record['call_active'] or (record['dispatched'] and record['resume'] is None):raise ValueError('下载任务不在原排队阶段')
             self.validate_attempt(db,task,record,authority)
             resources=self.resources(record['spec'])
-            if record['dispatched']:self.require_locks(db,task_id,record['spec'])
+            if record['dispatched'] or (record['resume'] is not None and db.execute('SELECT 1 FROM resource_locks WHERE task_id=?',(task_id,)).fetchone()):self.require_locks(db,task_id,record['spec'])
             else:
                 if db.execute('SELECT 1 FROM resource_locks WHERE task_id=?',(task_id,)).fetchone():raise ValueError('排队下载存在未知原锁')
                 for resource in sorted(resources):
