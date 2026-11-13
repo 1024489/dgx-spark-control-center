@@ -20,7 +20,8 @@ mac_guard = importlib.util.module_from_spec(_guard_spec); _guard_spec.loader.exe
 CONTROL_FILES = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py',
                  'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py',
                  'agents/model_control.py', 'agents/model_sandbox.py', 'agents/model_inference.py', 'agents/weight_files.py',
-                 'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py')
+                 'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py',
+                 'agents/download_control.py','agents/download_network.py','agents/download_worker.py','agents/download_staging.py','agents/storage_inventory.py','core/downloads.py')
 
 
 def control_source():
@@ -153,11 +154,13 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
         if value.get('node_id') != node['id'] or policy.get('node_id') != node['id'] or policy.get('role') != role or policy.get('generation') != control['generation'] or policy.get('enabled') is not False:
             raise ValueError('控制发现的身份、角色或关闭状态未通过')
         discovered[node['id']] = value
-    if discover_only: return {'stage': 'discovered', 'control_enabled': False, 'discoveries': discovered, 'preflight': before}
     files, digest = control_source()
+    for node in nodes:
+        discovered[node['id']]['policy']['downloads']=dict(enabled=False,roots={},allowed_hosts=[],reserve_bytes=8*1024**3,component_digest=digest)
+    if discover_only: return {'stage': 'discovered', 'control_enabled': False, 'discoveries': discovered, 'preflight': before}
     installed = {}
     for node in nodes:
-        bundle = {'version': '0.8.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
+        bundle = {'version': '0.9.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
         receipt = invoke(node, {'action': 'install_control', 'bundle': bundle})
         if receipt.get('node_id') != node['id'] or receipt.get('control_enabled') is not False or receipt.get('digest') != digest or receipt.get('version') != bundle['version']:
             raise ValueError('控制组件安装身份或关闭状态未通过')

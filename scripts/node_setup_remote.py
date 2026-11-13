@@ -102,6 +102,8 @@ def control_files(version):
     if tuple(map(int, version.split('.'))) >= (0, 7, 0):
         names += ('agents/model_control.py', 'agents/model_sandbox.py', 'agents/model_inference.py', 'agents/weight_files.py',
                   'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py')
+    if tuple(map(int,version.split('.'))) >= (0,9,0):
+        names+=('agents/download_control.py','agents/download_network.py','agents/download_worker.py','agents/download_staging.py','agents/storage_inventory.py','core/downloads.py')
     return names
 
 
@@ -130,6 +132,7 @@ def installed_control_files(base):
 def install_control(bundle, home, run=subprocess.run):
     if not isinstance(bundle, dict) or not isinstance(bundle.get('policy'), dict) or bundle['policy'].get('enabled') is not False:
         raise ValueError('控制组件只能安装关闭状态的策略')
+    if 'downloads' in bundle['policy'] and bundle['policy']['downloads'].get('enabled') is not False:raise ValueError('下载能力必须独立保持关闭')
     home = Path(home).resolve(); base = home / '.local/share/sparkmanager-control'; state = home / '.local/state/sparkmanager-control'
     with setup_lock(base, 'install.lock'), setup_lock(state, 'operation.lock'):
         check_runtime_idle(state)
@@ -215,6 +218,8 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
             if tuple(map(int, bundle['version'].split('.'))) >= (0, 7, 0):
                 worker = bundle['policy']['role'] == 'worker'
                 expected_caps.update(model_probes=False, model_probe_protocol=1 if worker else None, model_validation_bindings=['qwen'] if worker else [])
+            if tuple(map(int,bundle['version'].split('.'))) >= (0,9,0):
+                expected_caps.update(downloads=False,download_protocol=1 if bundle['policy']['role'] in ('head','worker') else None,download_roots=sorted(bundle['policy'].get('downloads',{}).get('roots',{})))
             valid = result.get('id') == request['id'] and caps.get('enabled') is False and all(caps.get(key) == value for key, value in expected_caps.items())
         else:
             valid = caps.get('online') is True
@@ -485,7 +490,7 @@ def control_caps(home, node_id, generation, digest, run, *, enabled=False):
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager-control/current/spark_control.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('保护准备的控制入口未返回能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0'):
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0','0.9.0'):
         raise ValueError('保护准备的节点、版本或关闭状态未通过')
     return caps
 
@@ -702,6 +707,26 @@ def discover_storage_roots(roots):
     return dict(roots=pinned)
 
 
+def discover_download_roots(roots):
+    if not isinstance(roots,dict) or len(roots)>16 or any(not isinstance(spec,dict) or set(spec)!={'path'} for spec in roots.values()):raise ValueError('下载根发现字段无效')
+    found=discover_storage_roots({key:dict(category='node_caches',**spec) for key,spec in roots.items()})['roots'];result={}
+    for key,spec in found.items():
+        descriptor=os.open('/',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for name in Path(spec['path']).parts[1:]:
+                child=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=descriptor);os.close(descriptor);descriptor=child
+            before=os.fstat(descriptor)
+            if before.st_uid!=os.geteuid() or before.st_mode&0o077 or dict(device=before.st_dev,inode=before.st_ino)!=spec['identity']:raise ValueError('下载根必须私有且身份稳定')
+            with os.scandir(descriptor) as entries:
+                for count,entry in enumerate(entries):
+                    if count>=1024 or (entry.name!='.download.lock' and not re.fullmatch(r'download-[0-9a-f]{32}',entry.name)):raise ValueError('下载根含已有未受管内容')
+            after=os.fstat(descriptor)
+            if (before.st_mtime_ns,before.st_ctime_ns)!=(after.st_mtime_ns,after.st_ctime_ns):raise ValueError('下载根在发现期间变化')
+            result[key]=dict(path=spec['path'],identity=spec['identity'])
+        finally:os.close(descriptor)
+    return dict(roots=result)
+
+
 def discover(home, node_id, kind, observers, run=subprocess.run, *, preserve_observers=False):
     if kind not in ('spark', 'dify') or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', node_id) or not isinstance(observers, dict):
         raise ValueError('发现请求字段无效')
@@ -750,10 +775,12 @@ def main():
               'transition_writer': {'node_id', 'generation', 'component_digest', 'expected_owner', 'owner'}}
     fields['ownership_preflight'] = {'control'}
     fields['discover_storage_roots'] = {'roots'}
+    fields['discover_download_roots']={'roots'}
     fields['check_writer_transition'] = fields['transition_writer']
     if action not in fields or set(request) != fields[action]: raise ValueError('不支持的固定引导操作')
     if action == 'install': result = install_node(request['bundle'], home)
     elif action == 'discover_storage_roots':result=discover_storage_roots(request['roots'])
+    elif action == 'discover_download_roots':result=discover_download_roots(request['roots'])
     elif action == 'authorize': result = authorize_reader(request['public_key'], home)
     elif action == 'reader_key': result = prepare_reader(home)
     elif action == 'configure': result = configure_reader(request['fleet'], request['host_lines'], home)
