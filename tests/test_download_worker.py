@@ -1,6 +1,8 @@
 """独立网络子进程必须限制总耗时和输出，并回收自己创建的进程组。"""
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -81,3 +83,20 @@ class DownloadWorkerTests(unittest.TestCase):
         # 子孙由本次专属进程组杀死；macOS可能短暂留给系统回收僵尸元数据。
         check=subprocess.run(['/bin/ps','-o','stat=','-p',str(pid)],capture_output=True,text=True,timeout=2)
         self.assertTrue(check.returncode!=0 or check.stdout.strip().startswith('Z'),check.stdout)
+
+    def test_worker_has_its_own_hard_deadline_after_parent_process_dies(self):
+        marker=self.root/'orphan-dns.pid';root=str(Path(download_worker.__file__).resolve().parent.parent)
+        child='import sys,time,os\nsys.path.insert(0,'+repr(root)+')\nfrom agents import download_worker as m,download_network as n\nm.NETWORK_HARD_TIMEOUT=.35\ndef blocked(*a,**kw):\n open('+repr(str(marker))+',"w").write(str(os.getpid()))\n time.sleep(30)\nn.socket.getaddrinfo=blocked\nm.worker_main()\n'
+        command=self.script(child)
+        parent='import sys,time,threading,os\nsys.path.insert(0,'+repr(root)+')\nfrom agents import download_worker as m\nm.worker_command=lambda:'+repr(command)+'\nt=threading.Thread(target=lambda:m.fetch_block_isolated("https://models.example.org/file",total_size=8,offset=0,length=4,allowed_hosts=["models.example.org"],timeout=12))\nt.start()\nlimit=time.monotonic()+3\nwhile not os.path.exists('+repr(str(marker))+') and time.monotonic()<limit:time.sleep(.01)\nos._exit(17 if os.path.exists('+repr(str(marker))+') else 18)\n'
+        exited=subprocess.run(self.script(parent),capture_output=True,text=True,timeout=5);self.assertEqual(exited.returncode,17,exited.stderr);pid=int(marker.read_text());active=True;deadline=time.monotonic()+2
+        try:
+            while time.monotonic()<deadline:
+                check=subprocess.run(['/bin/ps','-o','stat=','-p',str(pid)],capture_output=True,text=True,timeout=1)
+                active=check.returncode==0 and not check.stdout.strip().startswith('Z')
+                if not active:break
+                time.sleep(.03)
+            self.assertFalse(active,'节点父进程退出后，阻塞DNS的网络子进程仍在运行')
+        finally:
+            try:os.killpg(pid,signal.SIGKILL)
+            except ProcessLookupError:pass
