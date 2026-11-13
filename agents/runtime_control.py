@@ -4,7 +4,9 @@ import json
 import os
 import re
 import stat
+import sqlite3
 from contextlib import contextmanager
+from contextlib import closing
 from pathlib import Path
 
 from core.database import canonical
@@ -34,7 +36,7 @@ def validate(node, params):
 
 
 @contextmanager
-def operation_lock(node):
+def operation_lock(node,download_action=None):
     node.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = node.state_dir.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('节点动作目录必须私有')
@@ -45,6 +47,14 @@ def operation_lock(node):
             raise ValueError('共享节点动作锁身份无效')
         try: fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error: raise ValueError('节点已有动作，隔离导入未开始') from error
+        path=node.state_dir/'actions.sqlite'
+        if path.exists() or path.is_symlink():
+            info=path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise ValueError('原节点动作记录身份无效')
+            from .control_rpc import require_downloads_settled
+            with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:require_downloads_settled(db,download_action)
+            after=path.lstat()
+            if (info.st_dev,info.st_ino)!=(after.st_dev,after.st_ino):raise ValueError('原节点动作记录在检查期间变化')
         yield
     finally: os.close(descriptor)
 

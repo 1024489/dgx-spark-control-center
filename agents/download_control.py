@@ -148,6 +148,7 @@ def _persist(store,action,sha,result,*,success_guard=None):
         if success_guard is not None:
             if row['command'] is not None:raise _Stopped(row['command'])
             success_guard()
+        elif row['command']=='cancel' and result['state']!='succeeded':result.update(state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
         db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(result),action))
         db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?',('succeeded' if result['state'] in TERMINAL else 'unconfirmed',canonical(dict(ok=True,result=result)),action))
     if success_guard is not None:success_guard()
@@ -166,7 +167,7 @@ def run(node,params,*,resume=False):
     policy_sha=hashlib.sha256(canonical(node.policy).encode()).hexdigest();pins=component_pins(node);spec=config['roots'][params['root_id']]
     frozen={key:value for key,value in params.items() if key!='expected_boot'};frozen.update(kind='download',policy_sha256=policy_sha,root=spec)
     encoded=canonical(frozen);sha=hashlib.sha256(encoded.encode()).hexdigest();action=params['action_id'];task=params['task_id']
-    with operation_lock(node):
+    with operation_lock(node,download_action=action):
         authority(node,policy_sha,pins,params['expected_boot']);_root_members(node,spec);require_settled(node.state_dir/'runtime');store=_store(node)
         with store.connect(write=True) as db:
             if db.execute("SELECT 1 FROM node_actions WHERE action_id<>? AND status IS NOT 'succeeded' LIMIT 1",(action,)).fetchone():raise ValueError('节点原动作尚未确认，不能开始下载')
@@ -175,6 +176,11 @@ def run(node,params,*,resume=False):
             if row is not None:
                 if row['request']!=encoded or original is None or original['request']!=encoded:raise ValueError('下载原任务已绑定不同请求')
                 if not resume or json.loads(row['result'])['state'] in TERMINAL:return _response(row)
+                if row['command']=='cancel':
+                    value=json.loads(row['result']);value.update(state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
+                    db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),action))
+                    db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),action))
+                    return dict(ok=True,result=value)
                 db.execute('UPDATE download_requests SET command=NULL WHERE action_id=?',(action,))
             else:
                 if resume or original is not None or (Path(spec['path'])/('download-'+task)).exists():raise ValueError('没有可恢复的原下载意图或存在孤立目录')

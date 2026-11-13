@@ -19,6 +19,11 @@ def identity(value):
     return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value) is not None
 
 
+def require_downloads_settled(db,allow=None):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='download_requests'").fetchone() is not None:
+        if db.execute("SELECT 1 FROM node_actions n JOIN download_requests d ON d.action_id=n.action_id WHERE n.status IS NOT 'succeeded' AND (? IS NULL OR n.action_id<>?) LIMIT 1",(allow,allow)).fetchone():raise ValueError('节点原下载任务尚未确认，拒绝其他变更')
+
+
 class ControlNode:
     def __init__(self, policy, state_dir, runner=subprocess.run, state_reader=None):
         expected = {'version', 'node_id', 'role', 'legacy_root', 'files', 'manifest_sha256', 'generation', 'enabled'}
@@ -186,6 +191,7 @@ class ControlNode:
                     if row['result'] is None: return {'ok': False, 'error': {'code': 'needs_attention', 'message': '上次动作中断或回执未落库，未重复执行'}}
                     return json.loads(row['result'])
                 self.require_writer()
+                if params['operation'] not in ('block','stop'):require_downloads_settled(db)
                 if params['operation'] not in ('block','stop') and ((self.state_dir/'runtime').exists() or (self.state_dir/'runtime').is_symlink()):
                     from .runtime_sandbox import require_settled
                     require_settled(self.state_dir/'runtime')
