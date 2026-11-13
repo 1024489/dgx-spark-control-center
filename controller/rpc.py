@@ -359,11 +359,13 @@ class RPCService:
                 return value
             config=connection()
             observed=self.fleet.collect(registry['nodes'],config=config)
+            with self.tasks.connect() as db:
+                locks=[dict(row) for row in db.execute('SELECT resource,task_id FROM resource_locks ORDER BY resource')]
+            # SQL读取可能等待；来源复核及新鲜时间必须放在所有数据库读取之后。
             if self.registry.get()!=registry or connection()!=config:raise ValueError('读取维护影响期间登记或节点连接已变化，请重新读取')
             value=maintenance_impact(registry,p,observed,config['local_node'],time.time())
             value['connection_sha256']=hashlib.sha256(canonical(config).encode()).hexdigest()
-            with self.tasks.connect() as db:
-                value['observed_lock_conflicts']=[dict(row) for row in db.execute('SELECT resource,task_id FROM resource_locks ORDER BY resource') if row['resource'] in value['required_locks']]
+            value['observed_lock_conflicts']=[row for row in locks if row['resource'] in value['required_locks']]
             return value
         if method=='maintenance.node':
             fields(p,('node_id','registry_revision'));node=text(p['node_id'],'节点ID',128);revision=positive(p['registry_revision'],'登记目录修订')
