@@ -120,7 +120,8 @@ class ManagementBackup:
             def progress(status,remaining,total):
                 if time.monotonic()-started>30:raise TimeoutError('数据库备份超过时间预算')
                 if total*page_size>MAX_DATABASE or snapshot.stat().st_size>MAX_DATABASE:raise ValueError('备份数据库超过大小限制')
-            with closing(sqlite3.connect(source.as_uri()+'?mode=ro',uri=True,timeout=5)) as db, closing(sqlite3.connect(snapshot)) as target:
+            with closing(sqlite3.connect(source.as_uri()+'?mode=rw',uri=True,timeout=5)) as db, closing(sqlite3.connect(snapshot)) as target:
+                # 允许SQLite建立WAL侧文件，SQL层仍禁止写入；不能用immutable忽略活动WAL。
                 db.execute('PRAGMA query_only=ON');db.execute('BEGIN');db.execute('SELECT COUNT(*) FROM sqlite_master').fetchone()
                 page_size=db.execute('PRAGMA page_size').fetchone()[0]
                 if db.execute('PRAGMA page_count').fetchone()[0]*page_size>MAX_DATABASE:raise ValueError('备份数据库超过大小限制')
