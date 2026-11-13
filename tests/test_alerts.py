@@ -170,6 +170,15 @@ class AlertStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.incident(first['id'])['resolved_at'])
         self.evaluate(120); self.assertEqual(self.store.incident(first['id'])['close_reason'], 'recovered')
 
+    def test_directory_change_after_final_read_is_checked_inside_evaluation_transaction(self):
+        self.save(rule(for_seconds=0, recover_seconds=0))
+        final_read = registry()
+        new_directory = registry(); new_directory.pop('revision')
+        RegistryStore(self.path).save(new_directory, 1)
+        self.store.evaluate(final_read, samples(100), now=100)
+        self.assertEqual(self.store.incidents()['items'], [])
+        self.assertEqual(self.store.states()[0]['reason'], 'catalog_changed')
+
     def test_failure_rolls_back_configuration_task_events_and_shared_keys(self):
         from unittest.mock import patch
         with patch.object(self.store, '_event', side_effect=sqlite3.OperationalError('注入事务失败')):
