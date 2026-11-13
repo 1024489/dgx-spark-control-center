@@ -73,7 +73,9 @@ class MaintenanceControlTransport(RuntimeControlTransport):
         for node,spec in context['nodes'].items():
             caps=self.capabilities(client,node,write)
             if caps['component_version']!=spec['component_version'] or caps['component_digest']!=spec['component_digest'] or self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('原维护节点或控制身份来源改变')
-        return self.client()
+        latest=self.client()
+        if write and (fingerprint(latest.control)!=context['control_sha256'] or latest.control.get('power_maintenance') is not True):raise ValueError('末次维护来源核验后原控制配置或开关改变')
+        return latest
 
     def context(self,boot_ids,power_nodes,write=False):
         client=self.client();control=fingerprint(client.control);nodes={}
