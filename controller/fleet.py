@@ -7,6 +7,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -20,10 +21,20 @@ REQUEST = json.dumps({'version': 1, 'method': 'status', 'params': {}})
 def run_isolated(command, **kwargs):
     timeout = kwargs.pop('timeout')
     payload = kwargs.pop('input')
+    cancel_event=kwargs.pop('cancel_event',None)
+    if cancel_event is not None and cancel_event.is_set():raise subprocess.TimeoutExpired(command,timeout)
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, start_new_session=True) as process:
         try:
-            stdout, stderr = process.communicate(payload, timeout=timeout)
+            if cancel_event is None:stdout, stderr = process.communicate(payload, timeout=timeout)
+            else:
+                deadline=time.monotonic()+timeout
+                while True:
+                    remaining=deadline-time.monotonic()
+                    if cancel_event.is_set() or remaining<=0:raise subprocess.TimeoutExpired(command,timeout)
+                    try:
+                        stdout,stderr=process.communicate(payload,timeout=min(.1,remaining));break
+                    except subprocess.TimeoutExpired:payload=None
         except subprocess.TimeoutExpired:
             # 仅结束本次创建的调用进程组；写操作的结果由动作回执另行核对。
             try: os.killpg(process.pid, signal.SIGKILL)
