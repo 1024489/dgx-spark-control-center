@@ -67,12 +67,12 @@ def sync_file(path):
 
 
 @contextmanager
-def publication_lock(directory):
+def publication_lock(directory,shared=False):
     fd=os.open(directory/'.publication.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     try:
         info=os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid!=os.geteuid() or info.st_mode&0o077:raise ValueError('备份发布锁身份无效')
-        fcntl.flock(fd,fcntl.LOCK_EX)
+        fcntl.flock(fd,fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
     finally:os.close(fd)
 

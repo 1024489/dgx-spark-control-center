@@ -24,6 +24,7 @@ from .recipe_runtime import RuntimeStore, RecipeRuntimes, check_payload as runti
 from .model_validation_tasks import ModelValidationStore,ModelValidations,check_payload as model_payload
 from .diagnostic_access import DiagnosticAccessStore
 from .schedules import ACTIONS as SCHEDULE_ACTIONS, ScheduleStore, check_payload as schedule_payload
+from .storage import ACTION as STORAGE_ACTION, StorageStore, StorageJobs, check_payload as storage_payload
 from .backup_tasks import ACTIONS as BACKUP_ACTIONS, BackupStore, BackupJobs, CHUNK_BYTES, check_payload as backup_payload
 
 
@@ -59,7 +60,7 @@ class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'recipes.assessment.preview', 'recipes.assessment.get', 'recipes.assessments', 'modes.list', 'modes.get', 'modes.preflight',
              'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'recipes.model.preview','recipes.model.get','recipes.model.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv',
              'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
-             'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access'}
+             'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -71,6 +72,7 @@ class RPCService:
         root = Path(root)
         self.tasks = TaskStore(root / 'control.sqlite')
         self.backup_store=BackupStore(root/'control.sqlite')
+        self.storage_store=StorageStore(root/'control.sqlite');self.storage_jobs=StorageJobs(self.storage_store)
         self.diagnostic_access = DiagnosticAccessStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
@@ -203,11 +205,11 @@ class RPCService:
                 raise ValueError('不支持的固定操作')
             if principal.role not in ('admin', 'operator', 'viewer'):
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
-            if (method.startswith('backups.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in BACKUP_ACTIONS)) and principal.role!='admin':
+            if (method.startswith(('backups.','storage.')) or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (*BACKUP_ACTIONS,STORAGE_ACTION))) and principal.role!='admin':
                 return self.error(request_id,'forbidden','备份配置和下载需要管理员权限')
             if method=='tasks.result' and principal.role!='admin':
                 fields(request['params'],('task_id',))
-                if self.tasks.get(text(request['params']['task_id'],'任务 ID'))['action'] in BACKUP_ACTIONS:return self.error(request_id,'forbidden','备份结果需要管理员权限')
+                if self.tasks.get(text(request['params']['task_id'],'任务 ID'))['action'] in (*BACKUP_ACTIONS,STORAGE_ACTION):return self.error(request_id,'forbidden','备份结果需要管理员权限')
             if method == 'diagnostics.access.list' and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '诊断访问审计需要管理员权限')
             if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in SCHEDULE_ACTIONS and principal.role != 'admin':
@@ -274,6 +276,7 @@ class RPCService:
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
+                    'storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
                     'schedules': True, 'schedule_task_actions': sorted(SCHEDULE_ACTIONS) if principal.role=='admin' and not self.read_only else [],
@@ -298,6 +301,12 @@ class RPCService:
         if method == 'alerts.events':
             fields(p, (), ('after', 'limit', 'incident_id'))
             return self.alerts.alert_events(**p)
+        if method=='storage.summary':
+            fields(p);return self.storage_jobs.summary()
+        if method=='storage.list':
+            fields(p,(),('limit','before'));return self.storage_jobs.listing(**p)
+        if method=='storage.cleanup.preview':
+            fields(p,('backup_id','sha256'));return self.storage_jobs.preview(**p)
         if method=='backups.list':
             fields(p,(),('limit','before'));return self.backup_store.listing(**p)
         if method=='backups.access':
@@ -407,6 +416,7 @@ class RPCService:
             action = p['action']
             if action == 'inspect':
                 fields(p['payload'])
+            elif action==STORAGE_ACTION:storage_payload(p['payload'])
             elif action in BACKUP_ACTIONS:
                 backup_payload(action,p['payload'])
             elif action in CONFIGURATION_ACTIONS:
@@ -435,6 +445,8 @@ class RPCService:
             if prior is not None:
                 if prior['action'] != action or canonical(prior['payload']) != canonical(p['payload']): raise ValueError('幂等键已被不同请求使用')
                 return prior
+            if action==STORAGE_ACTION:
+                self.storage_jobs.check_submit(p['payload']);return self.tasks.submit(principal.identity,key,action,p['payload'])
             if action in BACKUP_ACTIONS:
                 if action=='verify_backup' and self.backup_store.get_artifact(p['payload']['backup_id'])[0]['sha256']!=p['payload']['sha256']:raise ValueError('备份摘要不符')
                 return self.tasks.submit(principal.identity,key,action,p['payload'])
@@ -477,6 +489,8 @@ class RPCService:
                     plan_mode(document, self.snapshot())
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
+            if p.get('action')==STORAGE_ACTION:
+                fields(p,('key','action','payload'));storage_payload(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p.get('action') in BACKUP_ACTIONS:
                 fields(p,('key','action','payload'));backup_payload(p['action'],p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             fields(p, ('key', 'action', 'payload'))

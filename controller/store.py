@@ -62,6 +62,8 @@ class TaskStore(Database):
                     if blocked['action'] != action or blocked['payload'] != encoded: raise ValueError('幂等键已被不同请求使用')
                     raise ValueError('本次提交已撤销，请重新检查后创建新请求')
                 task_id = uuid.uuid4().hex
+                if action=='verify_backup' and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_removals'").fetchone():
+                    if db.execute("SELECT 1 FROM storage_removals WHERE backup_id=? AND phase IN ('prepared','removed')",(payload.get('backup_id'),)).fetchone():raise ValueError('原备份正在清理或已经移除，核验未受理')
                 if action == 'apply_mode':
                     if not isinstance(payload, dict) or type(payload.get('revision')) is not int:
                         raise ValueError('模式修订参数无效')

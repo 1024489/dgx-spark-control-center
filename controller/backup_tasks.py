@@ -10,7 +10,7 @@ import time
 import zipfile
 
 from core.database import canonical
-from .backups import ManagementBackup, MAX_DATABASE, MAX_CONFIG, private_read, private_directory
+from .backups import ManagementBackup, MAX_DATABASE, MAX_CONFIG, private_read, private_directory, publication_lock
 from .store import TaskStore
 
 ACTIONS=frozenset(('create_backup','verify_backup'))
@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS backup_artifacts(seq INTEGER PRIMARY KEY AUTOINCREMEN
  receipt TEXT NOT NULL,identity TEXT NOT NULL,created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS backup_access(seq INTEGER PRIMARY KEY AUTOINCREMENT,backup_id TEXT NOT NULL REFERENCES backup_artifacts(backup_id),
  actor TEXT NOT NULL,sha256 TEXT NOT NULL,offset INTEGER NOT NULL,byte_count INTEGER NOT NULL,at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS storage_removals(task_id TEXT PRIMARY KEY REFERENCES tasks(id),backup_id TEXT NOT NULL REFERENCES backup_artifacts(backup_id),
+ phase TEXT NOT NULL CHECK(phase IN ('prepared','removed','aborted')),payload TEXT NOT NULL,updated_at REAL NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS storage_active_removal ON storage_removals(backup_id) WHERE phase IN ('prepared','removed');
 '''
 
 
@@ -46,14 +49,14 @@ class BackupStore(TaskStore):
     def get_artifact(self,backup_id):
         ManagementBackup.identifier(backup_id)
         with self.connect() as db:
-            row=db.execute("SELECT b.*,t.actor FROM backup_artifacts b JOIN tasks t ON b.backup_id=t.id WHERE b.backup_id=? AND t.status='succeeded' AND t.action='create_backup'",(backup_id,)).fetchone()
+            row=db.execute("SELECT b.*,t.actor FROM backup_artifacts b JOIN tasks t ON b.backup_id=t.id WHERE b.backup_id=? AND t.status='succeeded' AND t.action='create_backup' AND NOT EXISTS(SELECT 1 FROM storage_removals r WHERE r.backup_id=b.backup_id AND r.phase IN ('prepared','removed'))",(backup_id,)).fetchone()
             if row is None:raise ValueError('备份尚未完成或未登记')
             return self.artifact(row),json.loads(row['identity'])
 
     def listing(self,limit=100,before=None):
         bounds(limit,before)
         with self.connect() as db:
-            rows=db.execute("SELECT b.*,t.actor FROM backup_artifacts b JOIN tasks t ON b.backup_id=t.id WHERE t.status='succeeded' AND (? IS NULL OR b.seq<?) ORDER BY b.seq DESC LIMIT ?",(before,before,limit+1)).fetchall()
+            rows=db.execute("SELECT b.*,t.actor FROM backup_artifacts b JOIN tasks t ON b.backup_id=t.id WHERE t.status='succeeded' AND NOT EXISTS(SELECT 1 FROM storage_removals r WHERE r.backup_id=b.backup_id AND r.phase IN ('prepared','removed')) AND (? IS NULL OR b.seq<?) ORDER BY b.seq DESC LIMIT ?",(before,before,limit+1)).fetchall()
         items=[self.artifact(row) for row in rows[:limit]]
         return {'schema_version':1,'items':items,'next_before':items[-1]['seq'] if len(rows)>limit else None}
 
@@ -145,6 +148,10 @@ class BackupJobs:
             raise
 
     def chunk(self,actor,backup_id,sha256,offset,length):
+        directory=self.root/'backups';private_directory(self.root);private_directory(directory)
+        with publication_lock(directory,shared=True):return self._chunk(actor,backup_id,sha256,offset,length)
+
+    def _chunk(self,actor,backup_id,sha256,offset,length):
         artifact,identity=self.store.get_artifact(backup_id)
         if sha256!=artifact['sha256'] or type(offset) is not int or not 0<=offset<=artifact['bytes'] or type(length) is not int or not 1<=length<=CHUNK_BYTES:raise ValueError('备份摘要或分片范围无效')
         directory=self.root/'backups';private_directory(self.root);private_directory(directory)
