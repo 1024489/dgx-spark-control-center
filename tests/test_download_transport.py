@@ -102,3 +102,19 @@ class DownloadTransportTests(unittest.TestCase):
         self.assertEqual(response['result']['receipt'],self.receipt());self.assertEqual(self.calls[-1][1]['method'],'download.verify')
         self.bad=dict(boot_id='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
         with self.assertRaises(ValueError):self.transport.exchange('worker',self.request('download.verify'),spec)
+
+    def test_closed_node_write_policy_still_allows_original_status(self):
+        spec=self.spec();self.enabled=False;self.description['enabled']=False;self.description['policy_sha256']='f'*64
+        self.assertTrue(self.transport.exchange('worker',self.request('download.status'),spec)['ok'])
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
+
+    def test_internal_request_fingerprint_must_match_before_any_send(self):
+        spec=self.spec();spec['request_sha256']='f'*64;count=len(self.calls)
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
+        self.assertEqual(len(self.calls),count)
+
+    def test_non_text_state_and_reason_are_rejected_as_protocol_errors(self):
+        spec=self.spec()
+        for bad in [dict(state={}),dict(state=[]),dict(state='paused',receipt=None,reason={}),dict(state='paused',receipt=None,reason=[])]:
+            self.bad=bad
+            with self.subTest(bad=bad),self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)

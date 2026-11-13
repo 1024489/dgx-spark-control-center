@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from agents import download_control
@@ -220,3 +221,15 @@ class DownloadControlTests(unittest.TestCase):
         params=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=first['result']['request_sha256'])
         self.assertEqual(self.call('download.signal',dict(params,command='cancel'))['result']['state'],'cancelled')
         self.assertFalse(self.call('download.verify',dict(params,expected_boot=BOOT))['ok'])
+
+    def test_verify_rechecks_current_terminal_state_after_acquiring_node_lock(self):
+        self.enable();first=self.call();params=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=first['result']['request_sha256'],expected_boot=BOOT);original=download_control.operation_lock
+        @contextmanager
+        def changed(node,download_action=None):
+            with original(node,download_action):
+                value=dict(first['result'],state='needs_attention',receipt=None,reason='authority_or_integrity_unconfirmed')
+                with node.journal().connect(write=True) as db:
+                    db.execute('UPDATE download_requests SET result=?',(canonical(value),));db.execute("UPDATE node_actions SET status='unconfirmed',result=?",(canonical(dict(ok=True,result=value)),))
+                yield
+        with patch.object(download_control,'operation_lock',side_effect=changed):response=self.call('download.verify',params)
+        self.assertFalse(response['ok'])
