@@ -1,5 +1,6 @@
 import Foundation
 import SparkCore
+import Darwin
 
 func systemSnapshotChecks() async throws {
     let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/system-snapshot-v2.json")
@@ -72,4 +73,33 @@ func systemSnapshotChecks() async throws {
         rejects("外层报告不冒用当前请求："+key) { let candidate=try SystemSnapshotReport(raw:bad);try request.validate(candidate,now:Date(timeIntervalSince1970:102)) }
     }
     rejects("过期来源不能作为刚读取的当前快照") { try request.validate(report,now:Date(timeIntervalSince1970:200)) }
+    let directoryURL=FileManager.default.temporaryDirectory.appendingPathComponent("system-snapshot-"+UUID().uuidString)
+    try FileManager.default.createDirectory(at:directoryURL,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+    defer { try? FileManager.default.removeItem(at:directoryURL) }
+    let fileURL=directoryURL.appendingPathComponent("baseline.json");try archiveData.write(to:fileURL)
+    let fileArchive=try SystemSnapshotArchive.read(url:fileURL)
+    expect(fileArchive.snapshot.sha256==before.sha256,"实际普通文件可有界载入原快照")
+    let link=directoryURL.appendingPathComponent("link.json");try FileManager.default.createSymbolicLink(at:link,withDestinationURL:fileURL)
+    rejects("基线文件不跟随符号链接") { _ = try SystemSnapshotArchive.read(url:link) }
+    let pipe=directoryURL.appendingPathComponent("pipe.json");guard mkfifo(pipe.path,0o600)==0 else { throw ValidationError("FIFO夹具创建失败") }
+    rejects("FIFO不能阻塞基线读取") { _ = try SystemSnapshotArchive.read(url:pipe) }
+    rejects("目录不是基线普通文件") { _ = try SystemSnapshotArchive.read(url:directoryURL) }
+    rejects("网络URL不能作为本机基线") { _ = try SystemSnapshotArchive.read(url:URL(string:"https://example.com/baseline.json")!) }
+    try Data(repeating:32,count:SystemSnapshotArchive.maximumBytes+1).write(to:fileURL)
+    rejects("超大普通文件在读取前拒绝") { _ = try SystemSnapshotArchive.read(url:fileURL) }
+    for key in ["format","version","scope_sha256","extra"] {
+        var data=try JSONDecoder().decode([String:RPCValue].self,from:archiveData)
+        data[key] = key == "version" ? .int(2) : .string("unsupported")
+        let malformed=try JSONEncoder().encode(data)
+        rejects("归档拒绝未来或损坏字段："+key) { _ = try SystemSnapshotArchive(data:malformed) }
+    }
+    let cancelled=Task {
+        try await request.read(now:{Date(timeIntervalSince1970:102)}) { _ in
+            withUnsafeCurrentTask { $0?.cancel() }; return report
+        }
+    }
+    var cancelledRejected=false
+    do { _ = try await cancelled.value } catch is CancellationError { cancelledRejected=true }
+    expect(cancelledRejected,"取消发生在等待期间时不发布已返回的快照")
+
 }
