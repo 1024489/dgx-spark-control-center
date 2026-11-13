@@ -1,6 +1,6 @@
 import Foundation
 
-public enum AlertMetric: String, CaseIterable, Identifiable {
+public enum AlertMetric: String, Codable, CaseIterable, Identifiable {
     case nodeUnreachable = "node_unreachable", serviceUnready = "service_unready", memoryPercent = "memory_percent"
     case diskFreeGib = "disk_free_gib", temperatureC = "temperature_c", queueWaiting = "queue_waiting", collectorError = "collector_error"
     public var id: String { rawValue }

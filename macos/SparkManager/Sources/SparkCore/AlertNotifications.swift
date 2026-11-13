@@ -1,0 +1,218 @@
+import Foundation
+import CryptoKit
+import Darwin
+
+private func noticeHash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+private func noticeIdentifier(_ value: String) -> Bool { value.range(of: "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", options: .regularExpression) != nil }
+private func noticeTime(_ value: Double) -> Bool { value.isFinite && (0...253402300799).contains(value) }
+private func noticeEncoder() -> JSONEncoder { let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]; return encoder }
+
+public struct AlertNotificationScope: Codable, Equatable {
+    public let key: String
+    public init(controller: NodeConnection, identity: String) throws {
+        try controller.validate()
+        guard !identity.isEmpty, identity.count <= 200, !identity.unicodeScalars.contains(where: { $0.value < 32 }) else { throw ValidationError("通知认证范围无效") }
+        let values = ["id": controller.id, "host": controller.host.lowercased(), "user": controller.user, "alias": controller.sshAlias,
+                      "port": String(controller.sshPort), "identity_file": controller.identityFile, "python": controller.python,
+                      "ssh_config": controller.sshConfigFile ?? "", "identity": identity]
+        key = noticeHash(try noticeEncoder().encode(values))
+    }
+    fileprivate func validate() throws {
+        guard key.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { throw ValidationError("通知范围摘要无效") }
+    }
+}
+
+public enum AlertNoticeKind: String, Codable { case firing, recovered }
+public enum AlertNoticeDelivery: String, Codable { case ready, attempting, sent, failed, suppressed }
+public struct AlertNotice: Codable, Equatable, Identifiable {
+    public let id: String
+    public let incidentId: String
+    public let kind: AlertNoticeKind
+    public let metric: AlertMetric
+    public let createdAt: Double
+    public fileprivate(set) var state: AlertNoticeDelivery
+    public var title: String { kind == .firing ? "Spark出现告警" : "Spark告警已恢复" }
+    public var body: String { metric.title + "。请打开管理中心查看原告警和采样状态。" }
+}
+
+private struct NoticeObservation: Codable, Equatable {
+    let seq: Int
+    let ruleId: String
+    let ruleRevision: Int
+    let openedAt: Double
+    var version: Int
+    var fingerprint: String
+    var baseline: Bool
+    var firingSent = false
+    var observed = true
+    var silenced: Bool
+    var acknowledged: Bool
+    var closeReason: String?
+    var metric: AlertMetric?
+    init(_ incident: AlertIncident, baseline: Bool) throws {
+        seq = incident.seq; ruleId = incident.rule.id; ruleRevision = incident.rule.revision; openedAt = incident.openedAt
+        version = incident.version; fingerprint = noticeHash(try noticeEncoder().encode(incident.raw)); self.baseline = baseline
+        silenced = incident.silencedUntil != nil; acknowledged = incident.acknowledgedBy != nil; closeReason = incident.closeReason; metric = incident.rule.metric
+    }
+    func matches(_ incident: AlertIncident) -> Bool {
+        seq == incident.seq && ruleId == incident.rule.id && ruleRevision == incident.rule.revision && openedAt == incident.openedAt
+    }
+}
+
+public struct AlertNotificationLedger: Codable, Equatable {
+    private let schemaVersion = 1
+    public let scope: AlertNotificationScope
+    public private(set) var enabled = false
+    public private(set) var baselineEstablished = false
+    public private(set) var notices: [AlertNotice] = []
+    private var known: [String: NoticeObservation] = [:]
+    private var highWatermark = 0
+    public init(scope: AlertNotificationScope) { self.scope = scope }
+    public var trackedIDs: [String] { known.filter { $0.value.closeReason == nil }.keys.sorted() }
+    public var pending: [AlertNotice] {
+        guard enabled, baselineEstablished else { return [] }
+        return notices.filter { notice in
+            guard notice.state == .ready, let record = known[notice.incidentId], record.observed else { return false }
+            if notice.kind == .recovered { return record.closeReason == "recovered" && record.firingSent }
+            return record.closeReason == nil && !record.baseline && !record.firingSent && !record.silenced && !record.acknowledged
+        }
+    }
+    public mutating func setEnabled(_ enabled: Bool) {
+        guard self.enabled != enabled else { return }
+        self.enabled = enabled; baselineEstablished = false
+        for index in notices.indices where notices[index].state == .ready { notices[index].state = .suppressed }
+    }
+    public mutating func observe(active: [AlertIncident], checked: [AlertIncident], now: Double) throws {
+        guard enabled else { return }
+        var next = self
+        try next.apply(active: active, checked: checked, now: now)
+        try next.validate()
+        self = next
+    }
+    private mutating func apply(active: [AlertIncident], checked: [AlertIncident], now: Double) throws {
+        guard noticeTime(now), active.count <= 256, checked.count <= 512,
+              Set(active.map(\.id)).count == active.count, Set(active.map(\.seq)).count == active.count,
+              Set(active.map { $0.rule.id }).count == active.count,
+              active.allSatisfy({ $0.resolvedAt == nil && $0.closeReason == nil }),
+              Set((active + checked).map(\.id)).count == active.count + checked.count,
+              checked.allSatisfy({ known[$0.id] != nil }) else { throw ValidationError("通知观察范围、重复记录或原编号核对无效") }
+        for incident in active + checked {
+            try incident.rule.validateEditable()
+            guard Set(incident.raw.keys) == ["seq", "id", "rule_id", "rule_revision", "opened_at", "resolved_at", "close_reason", "version", "acknowledged_by", "acknowledged_at", "silenced_until", "rule"],
+                  noticeTime(incident.openedAt), incident.resolvedAt.map(noticeTime) ?? true,
+                  (incident.resolvedAt == nil) == (incident.closeReason == nil),
+                  incident.resolvedAt.map({ $0 >= incident.openedAt }) ?? true else { throw ValidationError("告警包含不支持字段或时间状态无效，未生成通知") }
+        }
+        if !baselineEstablished {
+            known = try Dictionary(uniqueKeysWithValues: active.map { ($0.id, try NoticeObservation($0, baseline: true)) })
+            highWatermark = active.map(\.seq).max() ?? 0; baselineEstablished = true
+            return
+        }
+        for id in known.keys { known[id]?.observed = false }
+        for incident in active + checked {
+            var current = try NoticeObservation(incident, baseline: false)
+            if let previous = known[incident.id] {
+                guard previous.matches(incident), incident.version >= previous.version,
+                      incident.version != previous.version || current.fingerprint == previous.fingerprint,
+                      previous.closeReason == nil || current.closeReason == previous.closeReason else { throw ValidationError("原告警身份、版本或关闭状态回退，请重新核对来源") }
+                current.baseline = previous.baseline; current.firingSent = previous.firingSent
+            } else {
+                guard incident.seq > highWatermark else { throw ValidationError("告警来源序号回退，请重新建立通知观察起点") }
+            }
+            known[incident.id] = current
+            let eligible = current.closeReason == nil && !current.baseline && !current.firingSent && !current.silenced && !current.acknowledged && incident.rule.isEnabled
+            if !eligible {
+                for index in notices.indices where notices[index].incidentId == incident.id && notices[index].kind == .firing && [.ready, .failed].contains(notices[index].state) { notices[index].state = .suppressed }
+            }
+            if eligible, let metric = current.metric { enqueue(incident.id, kind: .firing, metric: metric, now: now) }
+            if current.closeReason == "recovered", current.firingSent, let metric = current.metric { enqueue(incident.id, kind: .recovered, metric: metric, now: now) }
+        }
+        highWatermark = max(highWatermark, (active + checked).map(\.seq).max() ?? 0)
+        // 已完成的旧记录有界保留，未确认发送和失败记录不静默丢弃。
+        let completed = notices.filter { [.sent, .suppressed].contains($0.state) }.suffix(256).map(\.id)
+        notices.removeAll { [.sent, .suppressed].contains($0.state) && !completed.contains($0.id) }
+        let retained = Set(notices.filter { [.ready, .attempting, .failed].contains($0.state) }.map(\.incidentId))
+        let closed = known.filter { $0.value.closeReason != nil && !retained.contains($0.key) }.sorted { $0.value.seq > $1.value.seq }
+        for entry in closed.dropFirst(256) { known.removeValue(forKey: entry.key) }
+    }
+    private mutating func enqueue(_ incident: String, kind: AlertNoticeKind, metric: AlertMetric, now: Double) {
+        let id = noticeHash(Data((scope.key + ":" + incident + ":" + kind.rawValue).utf8))
+        if let index = notices.firstIndex(where: { $0.id == id }) {
+            if notices[index].state == .suppressed && kind == .firing { notices[index].state = .ready }
+            return
+        }
+        notices.append(AlertNotice(id: id, incidentId: incident, kind: kind, metric: metric, createdAt: now, state: .ready))
+    }
+    public mutating func beginDelivery(id: String) throws {
+        guard pending.contains(where: { $0.id == id }), let index = notices.firstIndex(where: { $0.id == id }) else { throw ValidationError("通知状态已变化，不能重复发送") }
+        notices[index].state = .attempting
+    }
+    public mutating func finishDelivery(id: String, accepted: Bool) throws {
+        guard let index = notices.firstIndex(where: { $0.id == id }), notices[index].state == .attempting else { throw ValidationError("通知缺少原发送意图") }
+        notices[index].state = accepted ? .sent : .failed
+        if accepted && notices[index].kind == .firing { known[notices[index].incidentId]?.firingSent = true }
+    }
+    public func validate() throws {
+        try scope.validate()
+        guard schemaVersion == 1, highWatermark >= 0, known.count <= 768, notices.count <= 1024,
+              Set(notices.map(\.id)).count == notices.count, Set(known.values.map(\.seq)).count == known.count,
+              known.allSatisfy({ noticeIdentifier($0.key) && noticeIdentifier($0.value.ruleId) && $0.value.seq > 0 && $0.value.seq <= highWatermark && $0.value.ruleRevision > 0 && $0.value.version > 0 && noticeTime($0.value.openedAt) }),
+              notices.allSatisfy({ $0.id == noticeHash(Data((scope.key + ":" + $0.incidentId + ":" + $0.kind.rawValue).utf8)) && noticeIdentifier($0.incidentId) && noticeTime($0.createdAt) }) else { throw ValidationError("通知持久状态无效或超过支持上限，请先核对未确认记录") }
+    }
+}
+
+public struct AlertNotificationStore {
+    public let directory: URL
+    public init(directory: URL) throws {
+        self.directory = directory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try withLock {}
+    }
+    public func fileURL(scope: AlertNotificationScope) -> URL { directory.appendingPathComponent("notification-" + scope.key + ".local.json") }
+    private func withLock<T>(_ action: () throws -> T) throws -> T {
+        var info = stat()
+        guard lstat(directory.path, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR), info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else { throw ValidationError("通知状态目录须私有且属于当前用户") }
+        let fd = open(directory.appendingPathComponent("notifications.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw ValidationError("通知状态锁无法打开") }
+        defer { close(fd) }
+        guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_uid == geteuid(), info.st_mode & 0o077 == 0, info.st_nlink == 1,
+              flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw ValidationError("通知状态正由另一实例处理或锁身份无效") }
+        return try action()
+    }
+    private func read(_ scope: AlertNotificationScope) throws -> AlertNotificationLedger? {
+        try scope.validate()
+        let path = fileURL(scope: scope).path; var info = stat()
+        if lstat(path, &info) != 0 { if errno == ENOENT { return nil }; throw ValidationError("通知状态无法读取") }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_uid == geteuid(), info.st_mode & 0o077 == 0, info.st_nlink == 1, info.st_size <= 1024*1024 else { throw ValidationError("通知状态文件身份或大小无效") }
+        let fd = open(path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { throw ValidationError("通知状态无法打开") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true); defer { try? handle.close() }
+        let data = try handle.readToEnd() ?? Data()
+        guard data.count <= 1024*1024 else { throw ValidationError("通知状态超过支持大小") }
+        let ledger = try JSONDecoder().decode(AlertNotificationLedger.self, from: data)
+        try ledger.validate()
+        guard ledger.scope == scope else { throw ValidationError("通知状态不属于当前原连接及身份") }
+        return ledger
+    }
+    public func load(scope: AlertNotificationScope) throws -> AlertNotificationLedger? { try withLock { try read(scope) } }
+    public func save(_ ledger: AlertNotificationLedger, replacing expected: AlertNotificationLedger?) throws {
+        try ledger.validate()
+        let data = try noticeEncoder().encode(ledger)
+        guard data.count <= 1024*1024 else { throw ValidationError("通知状态超过支持大小") }
+        try withLock {
+            guard try read(ledger.scope) == expected else { throw ValidationError("通知状态已由另一实例更新，请重新读取") }
+            let temporary = directory.appendingPathComponent("notification-" + UUID().uuidString + ".tmp")
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            let fd = open(temporary.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { throw ValidationError("通知状态临时文件无法创建") }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            do { try handle.write(contentsOf: data); try handle.synchronize(); try handle.close() }
+            catch { try? handle.close(); throw error }
+            guard rename(temporary.path, fileURL(scope: ledger.scope).path) == 0 else { throw ValidationError("通知状态未能替换原文件") }
+            let directoryFD = open(directory.path, O_RDONLY)
+            guard directoryFD >= 0 else { throw ValidationError("通知状态目录无法同步") }
+            defer { close(directoryFD) }
+            guard fsync(directoryFD) == 0, try read(ledger.scope) == ledger else { throw ValidationError("通知状态写后持久核对未通过") }
+        }
+    }
+}
