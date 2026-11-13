@@ -60,7 +60,7 @@ class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'recipes.assessment.preview', 'recipes.assessment.get', 'recipes.assessments', 'modes.list', 'modes.get', 'modes.preflight',
              'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'recipes.model.preview','recipes.model.get','recipes.model.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv',
              'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
-             'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview'}
+             'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -276,7 +276,7 @@ class RPCService:
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
-                    'storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
+                    'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
                     'schedules': True, 'schedule_task_actions': sorted(SCHEDULE_ACTIONS) if principal.role=='admin' and not self.read_only else [],
@@ -303,6 +303,17 @@ class RPCService:
             return self.alerts.alert_events(**p)
         if method=='storage.summary':
             fields(p);return self.storage_jobs.summary()
+        if method=='storage.node':
+            fields(p,('node_id','registry_revision'));node=text(p['node_id'],'节点ID',128);revision=positive(p['registry_revision'],'登记目录修订')
+            registry=self.registry.get()
+            if not registry or registry['revision']!=revision or node not in registry['nodes'] or registry['nodes'][node]['role']!='spark':raise ValueError('节点未登记为Spark或目录修订已变化')
+            value=None
+            try:value=self.fleet.storage_inventory(node)
+            except ValueError:pass
+            latest=self.registry.get()
+            if not latest or latest['revision']!=revision:raise ValueError('读取节点存储期间登记目录已变化，请重新读取')
+            status='unavailable' if value is None else 'unsupported' if not value['supported'] else 'available' if value['complete'] else 'partial'
+            return dict(schema_version=1,registry_revision=revision,node_id=node,status=status,received_at=time.time(),storage=value)
         if method=='storage.list':
             fields(p,(),('limit','before'));return self.storage_jobs.listing(**p)
         if method=='storage.cleanup.preview':

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from core.modes import identifier
 from core.database import canonical
+from core.node_storage import validate_storage
 
 REQUEST = json.dumps({'version': 1, 'method': 'status', 'params': {}})
 
@@ -74,6 +75,11 @@ class FleetReader:
 
     def inventory(self, node_ids):
         return self.collect(node_ids, method='inventory')
+
+    def storage_inventory(self,node):
+        pin=self.weight_identity(node)
+        value=self.weight_query(node,'storage.inventory',{},'storage',12,pin)
+        return validate_storage(value)
 
     def command(self, node, config):
         if node == config['local_node']:
