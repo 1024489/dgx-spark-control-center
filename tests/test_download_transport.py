@@ -25,7 +25,7 @@ class DownloadTransportTests(unittest.TestCase):
     def runner(self,command,**kwargs):
         request=json.loads(kwargs['input']);self.calls.append((command,request,kwargs));method=request['method']
         if method=='capabilities':
-            result=dict(node_id='worker',role='worker',generation='owner-one',enabled=self.enabled,component_version='0.9.0',component_digest=self.digest,writer=dict(prepared=True,owner='manager',generation='owner-one'),download_protocol=1,downloads=self.enabled,download_roots=['weights'],download_features=['catalog','verify'])
+            result=dict(node_id='worker',role='worker',generation='owner-one',enabled=self.enabled,component_version='0.9.0',component_digest=self.digest,writer=dict(prepared=True,owner='manager',generation='owner-one'),download_protocol=1,downloads=self.enabled,download_roots=sorted(self.description['roots']),download_features=['catalog','verify'])
         elif method=='download.describe':result=copy.deepcopy(self.description)
         elif method=='download.verify':result=dict(schema_version=1,node_id='worker',generation='owner-one',task_id='1'*32,action_id='2'*32,request_sha256=self.sha,manifest_sha256=self.manifest_sha,boot_id=BOOT,verified_at=10,receipt=self.receipt())
         else:result=self.report()
@@ -124,4 +124,10 @@ class DownloadTransportTests(unittest.TestCase):
         spec=self.spec();params=self.params();params['manifest']=expanded_receipt_manifest();params['manifest_sha256']=hashlib.sha256(canonical(params['manifest']).encode()).hexdigest()
         frozen={key:value for key,value in params.items() if key!='expected_boot'};frozen.update(kind='download',policy_sha256=self.policy_sha,root=spec['root']);spec.update(request=params,request_sha256=hashlib.sha256(canonical(frozen).encode()).hexdigest());count=len(self.calls)
         with self.assertRaises(ValueError):self.transport.exchange('worker',dict(version=1,id='large',method='download.run',params=params),spec)
+        self.assertEqual(len(self.calls),count)
+
+    def test_two_valid_roots_cannot_mix_plan_id_and_actual_request_id(self):
+        self.description['roots']['other']=dict(path='/private/other-downloads',identity=dict(device=1,inode=3));spec=self.spec();params=self.params()
+        spec.update(root_id='other',root=self.description['roots']['other']);frozen={key:value for key,value in params.items() if key!='expected_boot'};frozen.update(kind='download',policy_sha256=self.policy_sha,root=spec['root']);spec['request_sha256']=hashlib.sha256(canonical(frozen).encode()).hexdigest();count=len(self.calls)
+        with self.assertRaises(ValueError):self.transport.exchange('worker',dict(version=1,id='mixed',method='download.run',params=params),spec)
         self.assertEqual(len(self.calls),count)
