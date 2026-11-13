@@ -238,7 +238,7 @@ class ControllerServer:
                                 if interrupted():break
                                 raise
                             if interrupted():break
-                            self.service.maintenance_store.record_observation(task_id,report)
+                            self.service.maintenance_store.record_observation(task_id,report,source=self.service.maintenance_jobs.evidence_source)
                         observed_at=time.monotonic()
                     self.maintenance_worker_state=dict(status='ready',at=time.time())
             except Exception:

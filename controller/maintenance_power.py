@@ -1,5 +1,6 @@
 """完整原计划的内部电源执行；受理不是重启成功，失败只取消原安排。"""
 import sqlite3
+import subprocess
 import time
 import uuid
 
@@ -7,6 +8,7 @@ from .errors import UnconfirmedNodeAction
 from .maintenance_preparation import MaintenancePreparations
 from .maintenance_tasks import closed
 from .power_transport import REFERENCES
+from .maintenance_evidence import power_observation
 
 
 class MaintenancePower(MaintenancePreparations):
@@ -60,11 +62,24 @@ class MaintenancePower(MaintenancePreparations):
         return value['result']
 
     def reconcile(self,task_id,*,deadline=None,interrupt=None):
-        _,plan=self.plan(task_id);saved=self.store.checkpoints(task_id);nodes={}
+        _,plan=self.plan(task_id);saved=self.store.checkpoints(task_id);samples={};intents={}
         for node in plan['impact']['power_order']:
-            if interrupt is not None and interrupt():raise UnconfirmedNodeAction('原状态观察让位于取消或停止')
-            if 'maintenance-intent:'+node in saved:nodes[node]=self.original_power(task_id,node,'power.status',deadline=deadline)
-        return dict(schema_version=1,scope='power_arrangements_only',plan_sha256=plan['plan_sha256'],nodes=nodes,services_restored=False,power_confirmed=False,business_verified=False)
+            intent=saved.get('maintenance-intent:'+node)
+            if intent is None:continue
+            intents[node]=intent['request']['params'];samples[node]=[]
+            for _ in range(2):
+                if interrupt is not None and interrupt():raise UnconfirmedNodeAction('原状态观察让位于取消或停止')
+                value=None;issue=None
+                try:value=self.exchange_original(node,'power.status',plan,intent,deadline)
+                except (OSError,subprocess.SubprocessError):issue='unavailable'
+                except (ValueError,UnconfirmedNodeAction):issue='unverified'
+                samples[node].append(dict(received_at=self.store.clock(),receipt=value,issue=issue))
+        return power_observation(plan,task_id,intents,samples,self.store.clock())
+
+    def evidence_source(self,plan):
+        client=self.power.client()
+        for node,spec in plan['nodes'].items():
+            if self.power.pin(client,node)!=spec['transport_pin']:raise ValueError('原维护启动观察控制连接或信任来源已变化')
 
     def cancel(self,task_id,actor,*,request_id=None):
         task,plan=self.plan(task_id);local_error=None

@@ -13,6 +13,7 @@ from .power_transport import boot, checked_receipt, fingerprint, SCHEDULE
 from .maintenance_transport import validate_context, checked_preparation, PARAMS as PREPARATION_PARAMS
 from .recipes import fields, text
 from .store import TaskStore, TERMINAL
+from .maintenance_evidence import validate_observation
 
 ACTION='maintain_power'
 SCHEMA='''CREATE TABLE IF NOT EXISTS maintenance_previews(
@@ -106,9 +107,23 @@ class MaintenanceStore(TaskStore):
         with self.connect() as db:
             return [row[0] for row in db.execute("SELECT t.id FROM tasks t WHERE t.action=? AND t.status IN ('verifying','needs_attention') AND EXISTS(SELECT 1 FROM task_checkpoints c WHERE c.task_id=t.id AND c.name LIKE 'maintenance-intent:%') ORDER BY t.created_at,t.id",(ACTION,))]
 
-    def record_observation(self,task_id,report):
+    def record_observation(self,task_id,report,*,source=None):
         with self.connect(write=True,exclusive=True) as db:
             task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
+            if report.get('schema_version')==2:
+                if task['status'] not in ('verifying','needs_attention') or not callable(source) or self.registry(db)!=plan['registry']:raise ValueError('原维护启动观察阶段、来源或登记已变化')
+                intents={node:saved['maintenance-intent:'+node]['request']['params'] for node in plan['nodes'] if 'maintenance-intent:'+node in saved}
+                source(plan);validate_observation(plan,task_id,intents,report,self.clock())
+                for node,value in report['nodes'].items():
+                    if value is None:continue
+                    prior=saved.get('maintenance-node:'+node)
+                    if prior is not None and closed(prior) and (not closed(value) or prior['phase']!=value['phase']):raise ValueError('原已关闭电源回执不能被观察回退')
+                    db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,'maintenance-node:'+node,canonical(value)))
+                if report['power_confirmed'] and 'maintenance-reboot-evidence' not in saved:
+                    db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'maintenance-reboot-evidence',canonical(dict(observed_at=self.clock(),report=report))))
+                    db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(task_id,));self._event(db,task_id,'needs_attention','已观察到原节点稳定新启动；服务和业务尚待恢复，保留完整锁')
+                db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,'maintenance-observation',canonical(dict(observed_at=self.clock(),report=report))))
+                return
             if task['status'] not in ('verifying','needs_attention') or report.get('plan_sha256')!=plan['plan_sha256'] or report.get('scope')!='power_arrangements_only' or any(report.get(key) is not False for key in ('services_restored','power_confirmed','business_verified')):raise ValueError('原维护观察范围或成功边界无效')
             expected={node for node in plan['nodes'] if 'maintenance-intent:'+node in saved}
             if set(report['nodes'])!=expected:raise ValueError('原维护观察节点不完整')
