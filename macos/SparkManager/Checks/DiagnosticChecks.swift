@@ -36,6 +36,7 @@ func diagnosticChecks() throws {
                       "errors": ["SECRET_PATH": "SECRET_ERROR"], "raw": "SECRET_RESPONSE"],
         "memory": ["total": 1000, "available": 400, "used": 600, "swap_used": 0],
         "services": [["name": "SECRET_PROBE", "healthy": false, "num_requests_waiting": 4, "error": "SECRET_PROMPT"]],
+        "environment": ["python": "3.12.3", "docker": ["available": true, "version": "28.3.3", "credentials": "SECRET_DOCKER"]],
         "api_key": "SECRET_KEY", "answer": "SECRET_ANSWER"
     ]
     let sample = try DeviceSample.decode(JSONSerialization.data(withJSONObject: source))
@@ -104,4 +105,29 @@ func diagnosticChecks() throws {
     let noNetworkPayload = noNetworkEnvelope["payload"] as! [String: Any], noNetworkNodes = noNetworkPayload["nodes"] as! [[String: Any]]
     let noNetworkSample = noNetworkNodes[0]["sample"] as! [String: Any]
     expect(noNetworkSample["network"] is NSNull, "缺失网卡采集必须为未知，不能导出为确定零网口")
+    expect(text.contains("3.12.3") && text.contains("28.3.3"), "必要环境版本应从受限字段导出，不能丢掉Python与Docker版本")
+    rejects("只读重试仍拒绝无效当前时间") { try operation.validateForRetry(identity: operation.identity, now: Date(timeIntervalSince1970: .infinity)) }
+    let catalogRaw: [String: Any] = ["registry_revision": 4,
+        "nodes": ["SECRET_NODE": ["label": "SECRET_LABEL", "role": "spark", "online": true, "memory_gib": 120, "sampled_at": 105]],
+        "services": ["SECRET_SERVICE": ["label": "SECRET_LABEL", "node": "SECRET_NODE", "members": ["SECRET_NODE": "SECRET_ENGINE"],
+                                       "allocations": ["SECRET_NODE": 10], "state": "running", "protected": true, "actions": ["start"], "depends_on": [], "driver": "SECRET_DRIVER"]]]
+    let catalog = try decoder.decode(ServiceCatalog.self, from: JSONSerialization.data(withJSONObject: catalogRaw))
+    let modeRaw: [String: Any] = ["id": "SECRET_MODE", "name": "SECRET_NAME", "description": "SECRET_DESCRIPTION", "scope": ["SECRET_NODE"], "desired": ["SECRET_SERVICE": "running"], "revision": 3, "catalog_revision": 4, "extra": "SECRET_EXTRA"]
+    let mode = try decoder.decode(ModeRevision.self, from: JSONSerialization.data(withJSONObject: modeRaw))
+    let complete = try DiagnosticPackage(appVersion: "SECRET_VERSION", build: "SECRET_BUILD", capabilities: admin, catalog: catalog, modes: [mode], tasks: [], readings: readings, inspection: inspection, now: now)
+    let completeText = String(decoding: try complete.encoded(), as: UTF8.self)
+    expect(!completeText.contains("SECRET") && complete.catalogIncluded && complete.modesIncluded, "完整配置摘要也只导出临时编号、关系、保护状态和修订")
+    var invalidSource = source, invalidResource = source["resources"] as! [String: Any]
+    invalidResource["gpu"] = ["utilization_percent": 101, "temperature_c": -1, "power_w": -1]
+    invalidSource["resources"] = invalidResource
+    let invalidSample = try DeviceSample.decode(JSONSerialization.data(withJSONObject: invalidSource))
+    let bounded = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: admin, catalog: nil, modes: nil, tasks: [],
+                                       readings: [DiagnosticNodeReading(id: "invalid", sample: invalidSample, receivedAt: 106, cpuPercent: .nan, collectionFailed: false)], inspection: inspection, now: now)
+    let boundedEnvelope = try JSONSerialization.jsonObject(with: bounded.encoded()) as! [String: Any]
+    let boundedPayload = boundedEnvelope["payload"] as! [String: Any], boundedNodes = boundedPayload["nodes"] as! [[String: Any]]
+    let boundedSample = boundedNodes[0]["sample"] as! [String: Any]
+    expect(boundedSample["gpu_percent"] is NSNull && boundedSample["temperature_c"] is NSNull && boundedSample["cpu_percent"] is NSNull, "负数、非有限和超范围指标保持未知")
+    let stale = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: admin, catalog: nil, modes: nil, tasks: [], readings: readings, inspection: inspection, now: Date(timeIntervalSince1970: 200))
+    let staleText = String(decoding: try stale.encoded(), as: UTF8.self)
+    expect(staleText.contains(#""health":"stale""#), "旧指标保留过期状态，不能伪装实时")
 }
