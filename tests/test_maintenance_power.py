@@ -133,3 +133,24 @@ class MaintenancePowerTests(unittest.TestCase):
         with patch('time.monotonic',side_effect=lambda:self.elapsed),patch('time.time',side_effect=lambda:start+self.elapsed):
             with self.assertRaises(UnconfirmedNodeAction):self.perform()
         self.assertLessEqual(self.elapsed,20);self.assertEqual(self.power_effects[-2:],[('worker','power.cancel'),('head','power.cancel')]);self.assertTrue(self.locks())
+    def test_exclusive_database_failure_does_not_prevent_cached_original_cancellations(self):
+        self.both();self.unknown_node='head';blocker=sqlite3.connect(self.service.tasks.path);connect=sqlite3.connect
+        def block(node,method):
+            if method=='power.schedule' and node=='head':blocker.execute('BEGIN EXCLUSIVE')
+        def fast_connect(*args,**kwargs):
+            kwargs['timeout']=.03;return connect(*args,**kwargs)
+        self.after=block
+        try:
+            with patch('core.database.sqlite3.connect',side_effect=fast_connect),self.assertRaises((sqlite3.Error,UnconfirmedNodeAction)):self.perform()
+            self.assertEqual(self.power_effects[-2:],[('worker','power.cancel'),('head','power.cancel')])
+        finally:blocker.rollback();blocker.close()
+        self.assertTrue(self.locks());self.assertNotEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
+    def test_sql_waits_cannot_artificially_exhaust_still_open_second_timer_budget(self):
+        self.both();self.elapsed=0.;start=time.time();self.cancel_fail={'worker'}
+        def delay(node,method):
+            if method=='power.schedule':self.elapsed+=9.9
+        def sql_wait(*args):
+            self.elapsed+=5;raise sqlite3.OperationalError('fixture SQL wait expired')
+        self.after=delay
+        with patch('time.monotonic',side_effect=lambda:self.elapsed),patch('time.time',side_effect=lambda:start+self.elapsed),patch.object(self.service.maintenance_store,'record_arrangements',side_effect=sql_wait),patch.object(self.service.maintenance_store,'abort_arrangements',side_effect=sql_wait),self.assertRaises(UnconfirmedNodeAction):self.perform()
+        second=[r for r in self.power_times if r[0]=='head' and r[1]=='power.cancel'];self.assertTrue(second);self.assertGreaterEqual(second[0][3],2);self.assertTrue(self.locks())
