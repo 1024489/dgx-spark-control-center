@@ -358,7 +358,7 @@ class RPCService:
                 if value['local_node'] not in registry['nodes'] or registry['nodes'][value['local_node']]['role']!='spark':raise ValueError('维护预览需要已登记的Spark协调节点')
                 return value
             config=connection()
-            observed=self.fleet.collect(registry['nodes'])
+            observed=self.fleet.collect(registry['nodes'],config=config)
             if self.registry.get()!=registry or connection()!=config:raise ValueError('读取维护影响期间登记或节点连接已变化，请重新读取')
             value=maintenance_impact(registry,p,observed,config['local_node'],time.time())
             value['connection_sha256']=hashlib.sha256(canonical(config).encode()).hexdigest()

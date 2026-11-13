@@ -161,13 +161,15 @@ class FleetReader:
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise ValueError('节点只读查询未确认，不将未知视为空闲或校验成功') from error
 
-    def collect(self, node_ids, *, method='status'):
+    def collect(self, node_ids, *, method='status', config=None):
         if method not in ('status', 'inventory'): raise ValueError('不支持的固定只读查询')
         node_ids = list(node_ids)
         if not node_ids: return {}
         try:
-            path = self.root / 'fleet.json'; private_file(path)
-            config = json.loads(path.read_text()); validate_fleet(config)
+            if config is None:
+                path = self.root / 'fleet.json'; private_file(path)
+                config = json.loads(path.read_text())
+            validate_fleet(config)
         except (OSError, ValueError):
             return {node: {'online': False, 'error': '节点采样连接尚未配置或未通过校验'} for node in node_ids}
         with ThreadPoolExecutor(max_workers=min(32, len(node_ids))) as pool:

@@ -76,4 +76,4 @@ def maintenance_impact(registry, request, observed, coordinator_node, now):
                 services=projected, dependency_stop_order=list(reversed(order)), protected_services=sorted(key for key in affected if services[key]['protected']),
                 node_observations=observations, required_locks=sorted(resources), warnings=warnings,
                 recovery_policy='manual', execution_available=False, drain_verified=False, power_confirmed=False, business_verified=False,
-                limitations=['registered_objects_only', 'unregistered_workloads_not_checked', 'queues_not_checked', 'no_power_command', 'not_execution_authorization'])
+                limitations=['registered_objects_only', 'unregistered_workloads_not_checked', 'queues_not_checked', 'node_identity_and_boot_not_verified', 'no_power_command', 'not_execution_authorization'])
