@@ -223,6 +223,7 @@ struct TaskDetails: View {
     @ControlState private var result: String?
     @ControlState private var configurationResult: ModeConfigurationOutcome?
     @ControlState private var backupResult: BackupTaskOutcome?
+    @ControlState private var storageResult: StorageCleanupOutcome?
     @ControlState private var scheduleResult: ScheduleConfigurationOutcome?
     @ControlState private var registryResult: RegistryConfigurationOutcome?
     @ControlState private var alertResult: AlertOperationOutcome?
@@ -265,13 +266,24 @@ struct TaskDetails: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(backupResult.backupId).font(.caption.monospaced()).textSelection(.enabled)
                                 Text("SHA-256：" + backupResult.sha256).font(.caption.monospaced()).textSelection(.enabled)
-                                if let artifact = backupResult.artifact { Text("归档大小：\(artifact.bytes)字节；可在告警与诊断页下载。") }
+                                if let artifact = backupResult.artifact { Text("归档大小：\(artifact.bytes)字节；可在存储与备份页下载。") }
                                 if let id = backupResult.restoreId { Text("隔离恢复编号：" + id).font(.caption.monospaced()).textSelection(.enabled) }
                                 Text("备份含私有管理配置。离线核验不会恢复模型或业务服务，也不会重跑旧任务。").font(.caption).foregroundStyle(.secondary)
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                     if let configurationResult { ModeConfigurationResultView(outcome: configurationResult) }
+                    if let storageResult {
+                        GroupBox("管理归档清理完成") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(storageResult.backupId).font(.caption.monospaced()).textSelection(.enabled)
+                                Text("原归档大小：\(storageResult.removedBytes)字节；历史任务保留。")
+                                Text("SHA-256：" + storageResult.sha256).font(.caption.monospaced()).textSelection(.enabled)
+                                if storageResult.reconciled { Text("此结果由中断后核对补记，没有再次删除。").font(.caption) }
+                                Text("实际可用空间请重新读取存储；未执行设备操作。").font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                     if let scheduleResult {
                         GroupBox("预约配置结果") {
                             VStack(alignment: .leading) {
@@ -321,6 +333,13 @@ struct TaskDetails: View {
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
             guard session == store.controlGeneration else { return }
             events = items; error = nil
+            if task.action == "cleanup_backup", storageResult == nil, items.last?.status == "succeeded" {
+                let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
+                let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                guard session == store.controlGeneration else { return }
+                guard current.id == task.id, current.actor == task.actor, current.action == task.action, current.idemKey == task.idemKey, current.payload == task.payload else { throw ValidationError("清理原任务身份或参数已变化") }
+                storageResult = try StorageCleanupOutcome(task: current, checkpoints: values)
+            }
             if ManagedOperation(rawValue: task.action)?.isBackupOperation == true, backupResult == nil, items.last?.status == "succeeded" {
                 let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
                 let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(task.id)])

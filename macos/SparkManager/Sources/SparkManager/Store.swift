@@ -301,6 +301,16 @@ final class AppStore: ObservableObject {
         return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
+    func submitStorageCleanup(_ plan: StorageCleanupPlan, artifact: StorageArtifact, controller: NodeConnection, identity: String, generation: UUID, receivedAt: Date) async -> Bool {
+        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+        do {
+            guard generation == controlGeneration, pendingSubmission == nil, submissionStorageError == nil, capabilities?.identity == identity, capabilities?.allowsStorageCleanup == true, try management().node == controller else { throw ValidationError("原存储连接、权限或待确认状态已变化") }
+            let operation = try OperationSubmission(cleanup: plan, artifact: artifact, identity: identity, controller: controller, receivedAt: receivedAt)
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送清理请求：" + error.localizedDescription; return false }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
     func downloadBackup(_ artifact: BackupArtifact, to destination: URL, controller: NodeConnection, identity: String, generation: UUID) async {
         guard !backupDownloading else { return }
         let scope = BackupTransferScope(controller: controller, identity: identity, generation: generation)
@@ -639,6 +649,12 @@ final class AppStore: ObservableObject {
                 let artifact: BackupArtifact = try await client.call("backups.get", ["backup_id": .string(id)])
                 try operation.validateCurrentBackup(artifact)
                 guard session == controlGeneration else { throw ValidationError("备份复核期间连接已变化") }
+                try operation.validateForRetry(identity: current.identity)
+            }
+            if operation.action == .cleanupBackup {
+                let preview: StorageCleanupPlan = try await client.call("storage.cleanup.preview", operation.payload.filter { ["backup_id", "sha256"].contains($0.key) })
+                try operation.validateStoragePreview(preview)
+                guard session == controlGeneration else { throw ValidationError("清理复核期间连接已变化") }
                 try operation.validateForRetry(identity: current.identity)
             }
             if operation.action.isScheduleConfiguration {

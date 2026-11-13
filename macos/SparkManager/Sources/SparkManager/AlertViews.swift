@@ -64,7 +64,6 @@ struct AlertConsoleView: View {
     private var currentBefore: Int? { cursors.last ?? nil }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            BackupConsoleView()
             DiagnosticConsoleView()
             GroupBox("Mac告警通知") { AlertNotificationSettingsView(controller: store.alertNotifications).padding(8) }
             if store.capabilities == nil {

@@ -5,7 +5,7 @@ import SparkCore
 
 enum AppPage: String, CaseIterable, Identifiable {
     case overview = "运行总览", resources = "设备资源", models = "模型资产", services = "服务目录"
-    case modes = "运行模式", tasks = "任务中心", usage = "API用量", connections = "连接设置", alerts = "告警与诊断"
+    case modes = "运行模式", tasks = "任务中心", usage = "API用量", connections = "连接设置", alerts = "告警与诊断", storage = "存储与备份"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -18,9 +18,10 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .usage: return "chart.bar.xaxis"
         case .connections: return "network"
         case .alerts: return "bell.badge"
+        case .storage: return "externaldrive"
         }
     }
-    var key: KeyEquivalent { KeyEquivalent(Character(String((Self.allCases.firstIndex(of: self) ?? 0)+1))) }
+    var key: KeyEquivalent { KeyEquivalent(Character(String(((Self.allCases.firstIndex(of: self) ?? 0)+1)%10))) }
 }
 
 enum AppAppearance: String, CaseIterable {
