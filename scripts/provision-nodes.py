@@ -10,6 +10,7 @@ import re
 import shlex
 import subprocess
 import stat
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -155,8 +156,9 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
             raise ValueError('控制发现的身份、角色或关闭状态未通过')
         discovered[node['id']] = value
     files, digest = control_source()
+    if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
+    from agents.download_control import validate_policy
     for node in nodes:
-        from agents.download_control import validate_policy
         options=node.get('downloads',{})
         if not isinstance(options,dict) or set(options)-{'roots','allowed_hosts','reserve_bytes'}:raise ValueError('下载引导只接受根、来源和空间保留配置')
         requested=options.get('roots',{})
