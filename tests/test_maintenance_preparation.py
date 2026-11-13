@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 from controller.errors import UnconfirmedNodeAction
 from controller.node_client import load_control
+from controller.maintenance_drain import MaintenanceDrainAdapter
 import test_legacy as legacy
 import test_maintenance_prepared_rpc as rpc
 import test_maintenance_transport as wire
@@ -37,7 +38,8 @@ class PreparedServicesTests(unittest.TestCase):
             return subprocess.CompletedProcess(command,0,json.dumps(dict(version=1,id=request['id'],ok=True,result=result)),'')
         return rpc.PreparedRPCTests.runner(self,command,**kwargs)
     def execute(self):
-        with patch.object(self.service.fleet,'collect',side_effect=lambda nodes,**kwargs:self.reader.collect(nodes)):
+        def adapter(*args,**kwargs):return MaintenanceDrainAdapter(*args,sleep=lambda _:None,poll_interval=0,drain_timeout=.05,load_timeout=.05,**kwargs)
+        with patch.object(self.service.fleet,'collect',side_effect=lambda nodes,**kwargs:self.reader.collect(nodes)),patch('controller.maintenance_preparation.MaintenanceDrainAdapter',side_effect=adapter):
             return self.executor.prepare_services(self.task['id'])
     def test_vector_closes_before_model_stop_and_aux_only_targets_selected_node(self):
         result=self.execute();self.assertTrue(result['drain']['drain_verified']);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'running')
