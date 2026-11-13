@@ -202,4 +202,12 @@ func alertNotificationChecks() throws {
     let nextIDs = Set(backlog.trackedIDs)
     try backlog.observe(active: [], checked: closedSix.filter { nextIDs.contains($0.id) }, now: 122)
     expect(backlog.pending.count == 1 && backlog.pending[0].kind == .recovered, "限流未发出的恢复通知下一轮仍按原编号复核并继续发送")
+    func monitor(_ status: String = "ready", at: Double = 100, alive: Bool = true) throws -> AlertMonitorStatus {
+        let raw: [String: RPCValue] = ["status": .string(status), "alive": .bool(alive), "at": .number(at), "message": .null]
+        return try JSONDecoder().decode(AlertMonitorStatus.self, from: JSONEncoder().encode(raw))
+    }
+    let ready = try monitor(), degraded = try monitor("degraded"), stopped = try monitor(alive: false), future = try monitor(at: 116)
+    expect(AlertNotificationReadiness.isReady(ready, now: 110), "后台已就绪且状态新鲜才允许本机提示")
+    expect(!AlertNotificationReadiness.isReady(ready, now: 131) && !AlertNotificationReadiness.isReady(future, now: 110), "后台状态过期或时钟偏差未知时暂停发送")
+    expect(!AlertNotificationReadiness.isReady(degraded, now: 110) && !AlertNotificationReadiness.isReady(stopped, now: 110) && !AlertNotificationReadiness.isReady(nil, now: 110), "异常停止或缺少后台证据不能当作正常通知来源")
 }
