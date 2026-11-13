@@ -5,6 +5,7 @@ import json
 import time
 import threading
 import uuid
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -66,7 +67,7 @@ class RPCService:
              'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
-    READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact'}
+    READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact','maintenance.power.preflight'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -95,6 +96,7 @@ class RPCService:
         self.assessment_store = AssessmentStore(root / 'control.sqlite')
         self.runtime_store = RuntimeStore(root / 'control.sqlite')
         self.runtime_transport = None
+        self.power_transport=None
         self.model_validation_store=ModelValidationStore(root/'control.sqlite');self.model_transport=None
         self.usage_queries = UsageQueries(root=root)
         self.fleet = FleetReader(root)
@@ -321,6 +323,7 @@ class RPCService:
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
                     'system_snapshots':True,'system_snapshot_versions':[2],
                     'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':[],
+                    'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
@@ -348,6 +351,22 @@ class RPCService:
             return self.alerts.alert_events(**p)
         if method=='storage.summary':
             fields(p);return self.storage_jobs.summary()
+        if method=='maintenance.power.preflight':
+            baseline=self.dispatch('maintenance.impact',p,principal);nodes={};transport=self.power_transport
+            for node in baseline['power_order']:
+                value=None
+                if transport is not None:
+                    try:value=transport.catalog(node,write=False)
+                    except (OSError,ValueError,subprocess.SubprocessError):pass
+                nodes[node]=dict(status='unavailable',enabled=False,actions=[],reason='control_unavailable') if value is None else dict(value,status='available')
+            current=self.dispatch('maintenance.impact',p,principal)
+            if any(current[key]!=baseline[key] for key in ('registry_sha256','connection_sha256','power_nodes')):raise ValueError('电源预检查期间维护目录或连接来源改变')
+            now=time.time()
+            for node,value in nodes.items():
+                if value['status']=='available' and value['enabled'] and (not -5<=now-value['sampled_at']<=30 or now+90>value['expires_at']):
+                    value.update(status='stale',enabled=False,actions=[],reason='authorization_stale')
+                if value['status']=='available' and transport is not None and transport.pin(transport.client(),node)!=value['transport_pin']:raise ValueError('电源预检查完成前控制来源改变')
+            return dict(schema_version=1,impact=current,nodes=nodes,checked_at=now,transport_enabled=not self.read_only and transport is not None and transport.ready(),execution_available=False,drain_verified=False,power_confirmed=False,business_verified=False)
         if method=='maintenance.impact':
             registry=self.registry.get();maintenance_request(registry,p)
             path=self.fleet.root/'fleet.json'

@@ -328,12 +328,12 @@ def _prepare_identity(home, filename, label, run):
 
 def closed_control(control):
     valid_id = lambda value: isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value)
-    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes','model_probes','downloads'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or any(control.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads')) or not valid_id(control['generation']):
+    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes','model_probes','downloads','power_maintenance'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or any(control.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads','power_maintenance')) or not valid_id(control['generation']):
         raise ValueError('控制引导配置必须明确关闭')
     roles = control['roles']
     if not isinstance(roles, dict) or set(roles) != {'head', 'worker', 'business'} or not all(valid_id(value) for value in roles.values()) or len(set(roles.values())) != 3:
         raise ValueError('控制引导角色无效')
-    return dict(control, runtime_probes=False, model_probes=False,downloads=False)
+    return dict(control, runtime_probes=False, model_probes=False,downloads=False,power_maintenance=False)
 
 
 def configure_control(control, home):

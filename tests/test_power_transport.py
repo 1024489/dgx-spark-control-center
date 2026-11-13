@@ -125,7 +125,7 @@ class PowerPreflightRPCTests(unittest.TestCase):
     params=PowerTransportTests.params
     receipt=PowerTransportTests.receipt
     def setUp(self):
-        PowerTransportTests.setUp(self);self.service=RPCService(self.root);self.doc=maintenance.document();self.service.registry.save(self.doc,0);self.observed=maintenance.samples(self.doc)
+        PowerTransportTests.setUp(self);self.tasks.transition(self.task['id'],'failed','结束隔离模式夹具');self.service=RPCService(self.root);self.doc=maintenance.document();self.service.registry.save(self.doc,0);self.observed=maintenance.samples(self.doc)
         from controller.power_transport import configure_power_transport
         configure_power_transport(self.service,self.root,home=self.home,runner=self.runner)
     def call_rpc(self,params=None,method='maintenance.power.preflight'):
