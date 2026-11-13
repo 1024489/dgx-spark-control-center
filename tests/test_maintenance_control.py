@@ -26,15 +26,21 @@ class MaintenanceControlTests(unittest.TestCase):
         self.manifest=dict(role=role,containers=expected);(self.legacy/'manifest.json').write_text(canonical(self.manifest));self.node.policy['manifest_sha256']=hashlib.sha256((self.legacy/'manifest.json').read_bytes()).hexdigest();self.save_policy()
         self.raw=dict(role=role,files_match=True,resources=dict(boot_id=BOOT),containers={n:dict(running=self.items[v['id']]['State']['Running'],identity_matches=True) for n,v in expected.items()},engines=dict(qwen=dict(running=False),deepseek=dict(running=False)),gates=dict(qwen='blocked',deepseek='blocked'),route=dict(mode='head',verified=True),video=dict(active=False,service_state='inactive',blocked=True))
         self.params=dict(node_id='worker',generation='owner-one',task_id='task-one',action_id='prep-'+role,expected_boot=BOOT,manifest_sha256=self.node.policy['manifest_sha256'],operation='vector_block' if role=='head' else 'auxiliary_stop')
-        self.node.invoke=self.invoke;self.node.runner=self.run_command;self.node.require_writer=lambda:None
+        self.node.invoke=self.invoke;self.node.runner=self.run_command;self.node.require_writer=lambda:None;self.node.writer_state=lambda:dict(prepared=True,owner='manager',generation='owner-one');self.reloaded=False
     def invoke(self,operation,target=''):
         if operation=='status':self.hook('status');return copy.deepcopy(self.raw)
-        self.assertEqual(operation,'route');self.assertTrue(self.marker);self.effects.append(('route',target));self.hook('route');return dict(ok=True,mode=target,old_connections_drained=True)
+        raise AssertionError('维护不通过名称调用旧路由变更')
     def read(self,kind,identity,**kwargs):self.assertEqual(kind,'container');self.hook('inspect');return copy.deepcopy(self.items[identity])
     def run_command(self,args,**kwargs):
         self.assertEqual(args[:2],['/usr/bin/docker','--host=unix:///var/run/docker.sock']);self.assertNotIn('shell',kwargs)
+        if args[2]=='top':
+            self.assertEqual(args[4:],['-eo','pid,args']);return subprocess.CompletedProcess(args,0,'PID COMMAND\n'+('222' if self.reloaded else '111')+' nginx: worker process\n','')
         if args[2]=='exec':
-            self.assertEqual(args[4:],['touch','/tmp/spark-usage-embedding-maintenance']);self.marker=True;self.effects.append(('marker',args[3]))
+            if args[4]=='touch':
+                self.assertEqual(args[4:],['touch','/tmp/spark-usage-embedding-maintenance']);self.marker=True;self.effects.append(('marker',args[3]))
+            elif args[4:]==['nginx','-t','-c','/config/nginx.conf']:pass
+            else:
+                self.assertEqual(args[4:],['nginx','-s','reload','-c','/config/nginx.conf']);self.reloaded=True;self.effects.append(('reload',args[3]));self.hook('reload')
         else:
             self.assertEqual(args[2:7],['stop','--signal','SIGQUIT' if args[-1]==self.manifest['containers'].get('spark-production-router',self.manifest['containers'].get('spark-production-relay'))['id'] else 'SIGTERM','--timeout','-1'])
             identity=args[-1];item=self.items[identity];self.effects.append(('stop',identity));item['State'].update(Running=False,Status='exited');self.raw['containers'][item['Name'][1:]]['running']=False
@@ -49,8 +55,8 @@ class MaintenanceControlTests(unittest.TestCase):
         self.assertFalse((self.state_dir/'actions.sqlite').exists())
     def test_vector_gate_is_recorded_before_reload_and_cached_after_closure(self):
         v=self.call();self.assertTrue(v['ok'],v);self.assertTrue(v['result']['vector_ingress_closed']);self.assertFalse(v['result']['auxiliary_stopped'])
-        self.assertEqual([x[0] for x in self.effects],['marker','route']);self.power['enabled']=False;self.save_policy();self.assertEqual(self.call(),v)
-        self.assertEqual([x[0] for x in self.effects],['marker','route'])
+        self.assertEqual([x[0] for x in self.effects],['marker','reload']);self.power['enabled']=False;self.save_policy();self.assertEqual(self.call(),v)
+        self.assertEqual([x[0] for x in self.effects],['marker','reload'])
     def test_head_auxiliary_stop_requires_original_vector_gate_then_only_aux_ids(self):
         self.assertTrue(self.call()['ok']);self.params.update(action_id='aux-head',operation='auxiliary_stop');v=self.call();self.assertTrue(v['ok'],v);self.assertTrue(v['result']['auxiliary_stopped'])
         self.assertEqual({identity for op,identity in self.effects if op=='stop'},{self.manifest['containers'][n]['id'] for n in ('spark-production-router','spark-vllm-dify-proxy','spark-deepseek-dify-proxy')})
