@@ -15,6 +15,7 @@ from pathlib import Path
 
 from controller.backups import ManagementBackup
 from controller.backups import sync_directory
+from controller.backups import table_summary
 from controller.rpc import RPCService
 
 
@@ -219,3 +220,13 @@ with patch('controller.backups.os.link',publish_link),patch('controller.backups.
         with patch('controller.backups.sync_file',side_effect=OSError('恢复文件未同步')):
             with self.assertRaises(OSError):self.backups.verify_restore('a'*32,receipt['sha256'],target)
         self.assertTrue(self.backups.verify_restore('a'*32,receipt['sha256'],target)['verified'])
+
+    def test_configuration_changed_during_database_scan_cannot_verify(self):
+        receipt=self.backups.create('a'*32);target=Path(self.tmp.name)/'changed-during-scan'
+        self.backups.restore('a'*32,receipt['sha256'],target)
+        def changed(db):
+            result=table_summary(db)
+            (target/'original-configuration/control.json').write_bytes(b'{"enabled":false,"changed":true}')
+            return result
+        with patch('controller.backups.table_summary',side_effect=changed):
+            with self.assertRaises(ValueError):self.backups.verify_restore('a'*32,receipt['sha256'],target)
