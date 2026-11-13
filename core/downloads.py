@@ -10,6 +10,16 @@ from .database import canonical
 
 MAX_INTEGER=2**63-1
 MAX_MANIFEST_BYTES=512*1024
+MAX_DOWNLOAD_RECEIPT_BYTES=2*1024*1024
+
+
+def _receipt_budget(document,total,paths):
+    directories={''}
+    for name in paths:directories.update(str(parent) for parent in PurePosixPath(name).parents if str(parent)!='.')
+    largest=[MAX_INTEGER]*5
+    projected=dict(schema_version=1,task_id='0'*32,manifest_sha256='0'*64,source_revision=document['source_revision'],payload_path='/'+'x'*(4*4096)+'/download-'+('0'*32)+'/payload',total_bytes=total,
+        files=[{key:file[key] for key in ('path','size','sha256')}|{'identity':largest} for file in document['files']],directories={name:largest for name in directories},download_verified=True,deployable=False)
+    if len(canonical(projected).encode())>MAX_DOWNLOAD_RECEIPT_BYTES:raise ValueError('下载清单展开后的完整回执超过协议预算')
 
 
 def validate_download_policy(value):
@@ -47,6 +57,7 @@ def validate_download_receipt(value,spec):
         _file_identity(info,root['identity']['device'])
         if tuple(info[:2]) in seen:raise ValueError('下载回执文件或目录身份重复')
         seen.add(tuple(info[:2]))
+    if len(canonical(value).encode())>MAX_DOWNLOAD_RECEIPT_BYTES:raise ValueError('下载完整回执超过协议预算')
     return json.loads(canonical(value))
 
 
@@ -116,4 +127,5 @@ def validate_download_manifest(value,*,allowed_hosts):
         if any(str(parent) in paths for parent in PurePosixPath(name).parents if str(parent)!='.'):raise ValueError('下载文件与目录路径冲突')
     encoded=canonical(value).encode()
     if len(encoded)>MAX_MANIFEST_BYTES:raise ValueError('下载清单超过协议大小上限')
+    _receipt_budget(value,total,paths)
     return dict(manifest_sha256=hashlib.sha256(encoded).hexdigest(),total_bytes=total,file_count=len(files),document=json.loads(encoded))
