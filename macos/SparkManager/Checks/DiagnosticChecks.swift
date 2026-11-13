@@ -130,4 +130,11 @@ func diagnosticChecks() throws {
     let stale = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: admin, catalog: nil, modes: nil, tasks: [], readings: readings, inspection: inspection, now: Date(timeIntervalSince1970: 200))
     let staleText = String(decoding: try stale.encoded(), as: UTF8.self)
     expect(staleText.contains(#""health":"stale""#), "旧指标保留过期状态，不能伪装实时")
+    let fullLocal = (0..<32).map { DiagnosticNodeReading(id: "local-\($0)", sample: nil, receivedAt: nil, cpuPercent: nil, collectionFailed: false) }
+    let separate = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: admin, catalog: catalog, modes: [mode], tasks: [], readings: fullLocal, inspection: inspection, now: now)
+    expect(separate.nodeCount == 32, "32台本机连接与独立目录节点不能合并计数或超出伪上限")
+    let separateEnvelope = try JSONSerialization.jsonObject(with: separate.encoded()) as! [String: Any]
+    let separatePayload = separateEnvelope["payload"] as! [String: Any], separateConfiguration = separatePayload["configuration"] as! [String: Any]
+    let directoryNodes = separateConfiguration["nodes"] as! [[String: Any]], directoryServices = separateConfiguration["services"] as! [[String: Any]]
+    expect(directoryNodes[0]["node"] as? String == "C1" && directoryServices[0]["node"] as? String == "C1", "目录节点使用独立C编号，不能假定与本机连接N编号指向同一台设备")
 }
