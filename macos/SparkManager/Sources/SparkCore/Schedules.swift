@@ -99,6 +99,7 @@ public extension ScheduledPage {
 }
 
 public struct ScheduledRun: Decodable, Identifiable {
+    public var isKnownNotSubmitted: Bool { ["missed", "skipped_authorization", "skipped_capability", "skipped_configuration", "skipped_overlap", "skipped_key_conflict"].contains(status) }
     public var id: Int { sequence }
     public let sequence: Int
     public let scheduleId: String
@@ -122,7 +123,7 @@ public struct ScheduledRun: Decodable, Identifiable {
         guard (taskId == nil) == (taskStatus == nil), status != "submitted" || taskId != nil else { throw ValidationError("预约发生记录与原任务关联不完整") }
         if status == "submitted" {
             guard reason == nil else { throw ValidationError("入队记录不能同时声明跳过原因") }
-        } else if ["missed", "skipped_authorization", "skipped_capability", "skipped_configuration", "skipped_overlap", "skipped_key_conflict"].contains(status) {
+        } else if isKnownNotSubmitted {
             guard taskId == nil, reason != nil else { throw ValidationError("错过或跳过的预约不能关联执行任务，且必须说明原因") }
         }
     }
