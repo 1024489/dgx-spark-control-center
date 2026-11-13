@@ -89,6 +89,24 @@ class NodePowerTests(unittest.TestCase):
     def test_final_root_handshake_rechecks_local_gate_before_schedule(self):self.assert_final_handshake_rechecks('blocked',False)
     def test_final_root_handshake_rechecks_local_idle_before_schedule(self):self.assert_final_handshake_rechecks('idle',False)
     def test_final_root_handshake_rechecks_local_boot_before_schedule(self):self.assert_final_handshake_rechecks('boot_id',NEXT_BOOT)
+    def assert_final_state_rechecks_authority(self,change):
+        calls=[]
+        def observed():
+            calls.append(1)
+            if len(calls)==3:change()
+            return dict(self.node_state)
+        self.node.power_state=observed;result=self.call();self.assertFalse(result['ok'],result)
+        self.assertFalse(any(json.loads(kwargs['input'])['method']=='schedule' for _,kwargs in self.calls))
+    def test_final_state_wait_cannot_outlive_closed_node_policy(self):
+        def close():self.power['enabled']=False;self.save_policy()
+        self.assert_final_state_rechecks_authority(close)
+    def test_final_state_wait_cannot_outlive_writer_handoff(self):
+        def close():
+            path=self.state_dir/'writer.json';value=json.loads(path.read_text());value['owner']='legacy';path.write_text(canonical(value))
+        self.assert_final_state_rechecks_authority(close)
+    def test_final_state_wait_cannot_outlive_root_helper_identity(self):
+        def changed():self.node.power_identity=lambda expected:dict(sha256=self.sha,device=1,inode=3)
+        self.assert_final_state_rechecks_authority(changed)
     def test_real_head_status_stopped_ingress_is_closed_without_live_exec_marker(self):
         from agents.power_control import state
         names=('spark-qwen38-daily','spark-deepseek-v4-flash','spark-vllm-dify-proxy','spark-deepseek-dify-proxy','spark-production-router')
