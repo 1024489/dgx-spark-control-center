@@ -41,6 +41,14 @@ class NodeStorageRPCTests(unittest.TestCase):
         with patch.object(self.service.fleet,'storage_inventory',side_effect=ValueError('旧节点未提供该方法')):
             result=self.call();self.assertTrue(result['ok'],result);r=result['result'];self.assertEqual(r['status'],'unavailable');self.assertIsNone(r['storage']);self.assertNotIn('online',r)
 
+    def test_missing_transport_configuration_is_a_structured_unknown(self):
+        result=self.call();self.assertTrue(result['ok'],result);self.assertEqual(result['result']['status'],'unavailable');self.assertIsNone(result['result']['storage'])
+
+    def test_unhashable_protocol_arrays_are_clean_validation_errors(self):
+        for entry in [{},[]]:
+            data=value();data['limitations']=[entry]
+            with self.subTest(entry=entry),self.assertRaises(ValueError):validate_storage(data)
+
     def test_registry_change_during_query_rejects_original_result(self):
         def changed(node):
             doc=copy.deepcopy(self.document);doc['nodes']['head']['label']='新修订';self.service.registry.save(doc,1);return value()
