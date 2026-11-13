@@ -38,11 +38,12 @@ public struct ScheduleConfigurationOutcome {
               case let .object(report)? = checkpoints["schedule"], Set(report.keys) == ["operation", "before", "after"], report["operation"] == .string(task.action),
               let after = report["after"] else { throw ValidationError("预约任务缺少一致成功结果") }
         try checkScheduleConfigurationPayload(action, task.payload)
-        func decode(_ value: RPCValue?) throws -> ScheduledDefinition {
-            guard case let .object(raw) = value, Set(raw.keys) == ["id", "revision", "owner", "created_at", "document"] else { throw ValidationError("预约结果配置字段未知或不完整") }
-            let d = try ScheduledDefinition(raw: raw); try ScheduledDefinition.validateDocument(d.document); return d
+        func decode(_ value: RPCValue?, editable: Bool = true) throws -> ScheduledDefinition {
+            guard case let .object(raw) = value, !editable || Set(raw.keys) == ["id", "revision", "owner", "created_at", "document"] else { throw ValidationError("预约结果配置字段未知或不完整") }
+            let d = try ScheduledDefinition(raw: raw)
+            if editable { try ScheduledDefinition.validateDocument(d.document) }; return d
         }
-        let prior = report["before"] == .null ? nil : try decode(report["before"])
+        let prior = report["before"] == .null ? nil : try decode(report["before"], editable: action != .scheduleArchive)
         if action == .scheduleArchive {
             guard let prior, task.payload["schedule_id"] == .string(prior.id), task.payload["expected_revision"] == .int(prior.revision),
                   after == .object(["id": .string(prior.id), "revision": .int(prior.revision), "archived": .bool(true)]) else { throw ValidationError("预约归档结果不属于原修订") }
