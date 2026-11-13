@@ -82,6 +82,49 @@ func diagnosticLocalAuditChecks() async throws {
     rejects("目录同步失败不能报预览审计已确认") { _ = try syncFailure.recordPreview(reference, now: 150) }
     let afterSyncFailure = try store.load(scopeKey: reference.scopeKey)
     expect(afterSyncFailure?.entries.last?.operation == .previewPrepared, "同步歧义仍保留可能已经落盘的记录，不倒退覆盖")
+    var gaps: [String] = []
+    let uncertain = try store.beginExport(reference, now: 151)
+    rejects("终态目录同步失败时不能报告确认成功") { _ = try syncFailure.finishExport(uncertain, result: .saved, now: 152) }
+    var stillRejected = false
+    do { _ = try syncFailure.finishExport(uncertain, result: .saved, now: 153) } catch { stillRejected = true }
+    if !stillRejected { gaps.append("重复终态跳过仍失败的目录同步") }
+    var confirmations = 0
+    let confirming = try DiagnosticLocalAuditStore(directory: root, synchronizeDirectory: { fd in confirmations += 1; return fsync(fd) })
+    _ = try confirming.finishExport(uncertain, result: .saved, now: 154)
+    if confirmations != 1 { gaps.append("同步恢复后未实际确认原终态") }
+    let budgetRoot = root.appendingPathComponent("capacity")
+    let budget = try DiagnosticLocalAuditStore(directory: budgetRoot)
+    let originalDocument = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+    let previewTemplate = (originalDocument["entries"] as! [[String: Any]])[0]
+    func seedCapacity(_ count: Int) throws {
+        var document = originalDocument
+        document["highWatermark"] = count
+        document["entries"] = (1...count).map { seq -> [String: Any] in
+            var row = previewTemplate; row["seq"] = seq; row["id"] = String(format: "%032x", seq); return row
+        }
+        let path = budget.fileURL(scopeKey: reference.scopeKey)
+        try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys]).write(to: path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+    }
+    try seedCapacity(4095)
+    var wroteAtCapacity = false
+    do {
+        _ = try await DiagnosticExportDispatcher.export(reference: reference,
+            begin: { try budget.beginExport($0, now: 160) }, finish: { _ = try budget.finishExport($0, result: $1, now: 161) },
+            check: {}, write: { wroteAtCapacity = true })
+    } catch {}
+    if wroteAtCapacity { gaps.append("没有终态空间仍开始文件写入") }
+    try seedCapacity(4094)
+    let lastIntent = try budget.beginExport(reference, now: 170)
+    var reservationKept = false
+    do { _ = try budget.recordPreview(reference, now: 171) } catch { reservationKept = true }
+    if !reservationKept { gaps.append("并发预览耗尽原导出终态预留") }
+    do {
+        _ = try budget.finishExport(lastIntent, result: .saved, now: 172)
+        let full = try budget.load(scopeKey: reference.scopeKey)
+        if full?.entries.count != 4096 || full?.unconfirmedExports.isEmpty != true { gaps.append("最后原意图没有保留终态") }
+    } catch { gaps.append("最后原意图无法写入终态") }
+    expect(gaps.isEmpty, "本机诊断持久与容量矩阵：" + gaps.joined(separator: "；"))
     let locked = open(root.appendingPathComponent("diagnostic-access.lock").path, O_RDWR | O_NOFOLLOW)
     guard locked >= 0 else { fatalError("验收无法打开原锁") }
     defer { close(locked) }
