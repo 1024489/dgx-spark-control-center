@@ -13,11 +13,22 @@ import tempfile
 
 
 def run_check(command,log,timeout=30):
-    # Swift与直接Python协议子进程属于本次独立进程组，异常时一并回收。
+    # Foundation可能为Python另设进程组；仅回收本次新会话内的组。
     with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True) as process:
         def stop():
-            try:os.killpg(process.pid,signal.SIGKILL)
-            except ProcessLookupError:pass
+            groups=set()
+            try:
+                pids=subprocess.check_output(['/bin/ps','-axo','pid='],text=True,timeout=2).split()
+                for value in pids:
+                    try:
+                        pid=int(value)
+                        if os.getsid(pid)==process.pid:groups.add(os.getpgid(pid))
+                    except (ProcessLookupError,PermissionError):pass
+            finally:
+                if process.poll() is None:groups.add(process.pid)
+                for group in groups:
+                    try:os.killpg(group,signal.SIGKILL)
+                    except ProcessLookupError:pass
         try:
             try:stdout,stderr=process.communicate(timeout=timeout)
             except BaseException:
