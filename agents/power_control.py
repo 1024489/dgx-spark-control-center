@@ -105,6 +105,9 @@ def guard(node,params,expected_pin=None):
         observed=node.power_state()
         if observed.get('boot_id')!=params['expected_boot'] or observed.get('blocked') is not True or observed.get('idle') is not True:raise ValueError('节点启动身份、入口或受管服务停止状态未确认')
         require_settled(node.state_dir/'runtime')
+        # 状态采样和SQLite读取可能等待，结束后重新核对完整授权及原程序身份。
+        return guard(node,None,pin)
+    read_policy(node)
     return pin
 
 
