@@ -385,6 +385,7 @@ try globalSearchChecks(catalog: registered, inventory: inventory, recipe: recipe
 try modeHistoryChecks(catalog: registered)
 try modeConfigurationChecks(catalog: registered, mode: boundMode)
 try registryChecks()
+try alertChecks()
 try FileManager.default.removeItem(at: journalDirectory)
 try FileManager.default.removeItem(at: unifiedDirectory)
 print("原生连接与状态合约通过：\(checks) 项")
