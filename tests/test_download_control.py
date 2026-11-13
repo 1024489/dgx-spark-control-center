@@ -168,6 +168,19 @@ class DownloadControlTests(unittest.TestCase):
         self.assertEqual(self.call()['result'],second['result']);ref={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')};ref.update(request_sha256=second['result']['request_sha256'],expected_boot=BOOT)
         self.assertEqual(self.call('download.verify',ref)['result']['report_revision'],second['result']['report_revision'])
 
+    def test_cancel_during_fresh_verify_stops_hashing_without_rewriting_original_success(self):
+        self.enable();first=self.call();ref={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')};ref.update(request_sha256=first['result']['request_sha256']);publish=download_control.DownloadStaging.publish
+        def cancel(stage):
+            self.assertTrue(self.call('download.signal',dict(ref,command='cancel'))['ok']);return publish(stage)
+        with patch.object(download_control.DownloadStaging,'publish',cancel):verified=self.call('download.verify',dict(ref,expected_boot=BOOT))
+        self.assertFalse(verified['ok']);self.assertEqual(self.call('download.status',ref)['result'],first['result']);self.assertEqual(self.call('download.close',self.close_params())['result'],first['result'])
+        self.call('download.resume');self.assertFalse(self.call('download.verify',dict(ref,expected_boot=BOOT))['ok'])
+
+    def test_paused_completed_candidate_requires_explicit_original_resume_before_verify(self):
+        self.enable();first=self.call();ref={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')};ref.update(request_sha256=first['result']['request_sha256']);self.assertTrue(self.call('download.signal',dict(ref,command='pause'))['ok'])
+        self.assertFalse(self.call('download.verify',dict(ref,expected_boot=BOOT))['ok']);self.assertEqual(self.call('download.resume')['result'],first['result'])
+        self.assertTrue(self.call('download.verify',dict(ref,expected_boot=BOOT))['ok']);self.assertEqual(self.calls,[0,4*1024*1024])
+
     def test_wrong_boot_low_space_or_unmanaged_root_never_fetches(self):
         self.enable();self.assertFalse(self.call(params=dict(self.params(),expected_boot='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'))['ok'])
         with patch.object(download_control,'available_bytes',return_value=1):self.assertFalse(self.call()['ok'])
