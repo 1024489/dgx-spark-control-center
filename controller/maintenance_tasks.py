@@ -255,6 +255,36 @@ class MaintenanceStore(TaskStore):
             if prior is not None and closed(prior) and (not closed(value) or prior['phase']!=value['phase']):raise ValueError('维护已关闭回执不能被旧状态覆盖')
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,name,canonical(value)))
 
+    def admit_power(self,task_id,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan)
+            if plan['schema_version']!=2 or task['status']!='running' or self.cancelled_db(db,task_id):raise ValueError('原维护不在电源安排阶段或已经取消')
+            self.live(db,plan,task['actor'],authority);now=self.clock()
+            for name,value in self.checkpoints_db(db,task_id).items():
+                if name.startswith('maintenance-node:') and (value['phase']!='arranged' or now+10>=value['cancel_before']):raise ValueError('先前节点原安排已不在安全取消窗口，不继续安排')
+
+    def record_arrangements(self,task_id,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
+            if plan['schema_version']!=2 or task['status']!='running' or self.cancelled_db(db,task_id):raise ValueError('原维护不在电源安排确认阶段')
+            self.live(db,plan,task['actor'],authority);nodes={}
+            for node in plan['impact']['power_order']:
+                value=saved.get('maintenance-node:'+node);intent=saved.get('maintenance-intent:'+node)
+                if value is None or intent is None or value['phase']!='arranged':raise UnconfirmedNodeAction('原节点电源安排尚未全部确认')
+                checked_receipt(value,intent['request']['params']);nodes[node]=value
+            report=dict(schema_version=1,scope='power_arrangements_only',plan_sha256=plan['plan_sha256'],nodes=nodes,service_recovery_required=True,services_restored=False,power_confirmed=False,business_verified=False)
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'maintenance-arrangements',canonical(report)))
+            db.execute("UPDATE tasks SET status='verifying' WHERE id=?",(task_id,));self._event(db,task_id,'verifying','原节点电源已安排；等待启动证据，服务与业务未确认，保留锁')
+        return report
+
+    def abort_arrangements(self,task_id):
+        # 内部失败收尾只能撤销原意图，不授予新增电源或服务操作权限。
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan)
+            if plan['schema_version']!=2 or task['status'] in TERMINAL:raise ValueError('原维护不在可收尾阶段')
+            if not self.cancelled_db(db,task_id):db.execute('INSERT INTO cancel_requests VALUES (?,?)',(task_id,self.clock()))
+            db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(task_id,));self._event(db,task_id,'needs_attention','内部维护中止；仅撤销原电源安排，保留服务状态与原锁待核对')
+
     def request_cancel(self,task_id,actor,authority):
         with self.connect(write=True) as db:
             task,plan=self.task_plan(db,task_id);self.permission(actor,authority)

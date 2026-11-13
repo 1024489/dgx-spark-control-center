@@ -18,7 +18,7 @@ class MaintenancePowerTests(unittest.TestCase):
     receipt=preparation.PreparedServicesTests.receipt
     authority=preparation.PreparedServicesTests.authority
     def setUp(self):
-        self.power_effects=[];self.power_values={};self.reject_node=None;self.lose_node=None;self.cancel_fail=set()
+        self.power_effects=[];self.power_values={};self.reject_node=None;self.unknown_node=None;self.lose_node=None;self.cancel_fail=set()
         preparation.PreparedServicesTests.setUp(self)
         from controller.maintenance_power import MaintenancePower
         self.executor=MaintenancePower(self.service,self.authority)
@@ -27,7 +27,7 @@ class MaintenancePowerTests(unittest.TestCase):
         if method not in ('power.schedule','power.status','power.cancel'):return preparation.PreparedServicesTests.runner(self,command,**kwargs)
         self.calls.append((p['node_id'],request,kwargs));node=p['node_id'];action=p['action_id']
         if method=='power.schedule':
-            self.power_effects.append((node,method));now=time.time();phase='rejected' if self.reject_node==node else 'arranged'
+            self.power_effects.append((node,method));now=time.time();phase='rejected' if self.reject_node==node else 'unconfirmed' if self.unknown_node==node else 'arranged'
             self.power_values[action]=dict(p,protocol_version=1,phase=phase,unit='spark-maint-'+hashlib.sha256((node+':'+action).encode()).hexdigest(),created_at=now,not_before=now+60,cancel_before=now+55,current_boot=p['expected_boot'],execution_revoked=False,timer_stop_confirmed=False,power_confirmed=False,business_verified=False)
             if self.lose_node==node:raise subprocess.TimeoutExpired(command,45)
         elif method=='power.cancel':
@@ -51,8 +51,8 @@ class MaintenancePowerTests(unittest.TestCase):
         self.assertLess(self.effects.index(('worker','auxiliary_stop','')),len(self.effects));self.assertFalse(any(op in ('start','open') for _,op,_ in self.effects))
     def test_two_nodes_are_arranged_worker_then_coordinator(self):
         self.both();self.perform();self.assertEqual(self.power_effects,[('worker','power.schedule'),('head','power.schedule')])
-    def test_second_node_rejection_cancels_both_originals_without_repeating_schedule(self):
-        self.both();self.reject_node='head'
+    def test_second_node_unknown_cancels_both_originals_without_repeating_schedule(self):
+        self.both();self.unknown_node='head'
         with self.assertRaises(UnconfirmedNodeAction):self.perform()
         self.assertEqual(self.power_effects,[('worker','power.schedule'),('head','power.schedule'),('head','power.cancel'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled');self.assertFalse(self.locks())
         self.assertTrue(self.service.tasks.checkpoints(self.task['id'])['maintenance-result']['service_recovery_required'])
@@ -61,9 +61,13 @@ class MaintenancePowerTests(unittest.TestCase):
         with self.assertRaises(UnconfirmedNodeAction):self.perform()
         self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
     def test_one_failed_cancel_does_not_skip_other_node_and_keeps_all_locks(self):
-        self.both();self.reject_node='head';self.cancel_fail={'head'}
+        self.both();self.unknown_node='head';self.cancel_fail={'head'}
         with self.assertRaises(UnconfirmedNodeAction):self.perform()
         self.assertEqual(self.power_effects[-2:],[('head','power.cancel'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'needs_attention');self.assertTrue(self.locks())
+    def test_rejected_original_is_already_closed_and_only_arranged_worker_needs_cancel(self):
+        self.both();self.reject_node='head'
+        with self.assertRaises(UnconfirmedNodeAction):self.perform()
+        self.assertEqual(self.power_effects,[('worker','power.schedule'),('head','power.schedule'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled');self.assertFalse(self.locks())
     def test_reopen_reconciles_original_status_without_preparation_or_schedule_replay(self):
         self.perform();before=list(self.effects);self.service.tasks.reconcile_interrupted();self.control['power_maintenance']=False;self.write('control.json',self.control)
         value=self.perform('reconcile');self.assertEqual(value['nodes']['worker']['phase'],'arranged');self.assertEqual(self.effects,before);self.assertEqual(self.power_effects,[('worker','power.schedule')]);self.assertTrue(self.locks());self.assertFalse(value['power_confirmed'])
