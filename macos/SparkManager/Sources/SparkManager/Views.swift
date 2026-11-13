@@ -48,7 +48,7 @@ struct ContentView: View {
                             Spacer(); Button("显示全部") { store.clearSearchSelection() }
                         }
                     }
-                    SubmissionRecoveryView().environmentObject(store)
+                    SubmissionRecoveryView(showsGlobalNotice: true).environmentObject(store)
                     if store.isAcceptanceWorkspace { Text("隔离验收 · 当前使用独立数据目录").font(.headline).foregroundStyle(.orange) }
                     if page == "连接设置" { connections }
                     else if page == "运行模式" { ModeListView().environmentObject(store).id(store.controlGeneration) }

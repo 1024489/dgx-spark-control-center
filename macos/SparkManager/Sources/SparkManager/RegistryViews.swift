@@ -238,8 +238,10 @@ private struct RegistryReviewView: View {
                 Button("返回编辑") { dismiss() }.disabled(store.submissionInFlight)
                 Spacer()
                 Button("确认保存目录") { Task {
-                    if await store.saveRegistry(draft, controller: context.controller, generation: context.generation) { saved() }
-                    else { error = store.submissionNotice }
+                    error = nil
+                    let result = await store.saveRegistry(draft, controller: context.controller, generation: context.generation)
+                    if result.accepted { saved() }
+                    else { error = result.notice }
                 } }.disabled(draft.changes(from: original).isEmpty || pendingWork || store.pendingSubmission != nil || store.submissionInFlight || store.capabilities?.allowsConfiguration(.registrySave) != true || store.controlGeneration != context.generation)
             }
         }.padding(24).frame(width: 880, height: 640)

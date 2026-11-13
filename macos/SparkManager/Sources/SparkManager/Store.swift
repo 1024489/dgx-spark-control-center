@@ -253,19 +253,23 @@ final class AppStore: ObservableObject {
         return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
-    func saveRegistry(_ draft: RegistryDraft, controller: NodeConnection, generation: UUID) async -> Bool {
-        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+    func saveRegistry(_ draft: RegistryDraft, controller: NodeConnection, generation: UUID) async -> (accepted: Bool, notice: String?) {
+        guard !submissionInFlight else { return (false, "另一请求正在处理，本次目录配置尚未发送。") }; reloadPendingSubmission()
         do {
             guard generation == controlGeneration, pendingSubmission == nil, submissionStorageError == nil,
                   let capabilities, capabilities.allowsConfiguration(.registrySave), try management().node == controller else { throw ValidationError("原连接、编辑能力或待确认状态已变化") }
             let snapshot: RegistrySnapshot = try await ManagementClient(node: controller).call("registry.get")
             let current = try RegistryDraft(snapshot: snapshot)
-            guard generation == controlGeneration, current.revision == draft.revision else { throw ValidationError("登记目录已变化，请重新读取后编辑") }
+            guard !submissionInFlight, generation == controlGeneration, current.revision == draft.revision else { throw ValidationError("登记目录或提交状态已变化，请重新核对后保存") }
             let operation = try OperationSubmission(action: .registrySave, payload: draft.parameters(), identity: capabilities.identity, controller: controller)
             try operation.validateCatalogRevision(current.revision == 0 ? nil : current.revision)
             try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
-        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送目录配置：" + error.localizedDescription; return false }
-        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+        } catch {
+            reloadPendingSubmission(); let message = "尚未发送本次目录配置：" + error.localizedDescription
+            submissionNotice = message; return (false, message)
+        }
+        let accepted = await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+        return (accepted, accepted ? nil : "本次目录配置结果尚未确认，请在主窗口核对原待确认请求。")
     }
 
     @discardableResult

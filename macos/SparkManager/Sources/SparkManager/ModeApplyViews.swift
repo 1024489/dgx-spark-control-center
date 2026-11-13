@@ -88,6 +88,7 @@ struct ModeReviewView: View {
 
 struct SubmissionRecoveryView: View {
     @EnvironmentObject var store: AppStore
+    var showsGlobalNotice = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -110,7 +111,7 @@ struct SubmissionRecoveryView: View {
                 }
             }
             if let error = store.submissionStorageError { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
-            if let notice = store.submissionNotice { Text(notice).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
+            if showsGlobalNotice, let notice = store.submissionNotice { Text(notice).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
         }
     }
 

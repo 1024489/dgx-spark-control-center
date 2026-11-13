@@ -38,8 +38,11 @@ struct ModeListView: View {
                     Text("设备范围：" + mode.scope.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button("编辑") { editing = mode }.disabled(store.capabilities?.allowsModeConfiguration(.modeSave) != true)
+                            .accessibilityLabel("编辑模式：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".edit")
                         Button("复制") { let generation = store.controlGeneration; Task { await store.cloneMode(mode, generation: generation) } }.disabled(store.capabilities?.allowsModeConfiguration(.modeClone) != true)
+                            .accessibilityLabel("复制模式：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".copy")
                         Button("历史与差异") { history = ModeHistoryReview(mode: mode, connectionGeneration: store.controlGeneration) }
+                            .accessibilityLabel("模式历史与差异：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".history")
                         Button("检查变更") {
                             guard !checking else { return }
                             checking = true
@@ -58,8 +61,10 @@ struct ModeListView: View {
                                 }
                             }
                         }.disabled(store.capabilities == nil || checking)
+                            .accessibilityLabel("检查模式变更：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".preflight")
                         Spacer()
                         Button("归档", role: .destructive) { let generation = store.controlGeneration; Task { await store.archiveMode(mode, generation: generation) } }.disabled(store.capabilities?.allowsModeConfiguration(.modeArchive) != true)
+                            .accessibilityLabel("归档模式：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".archive")
                     }
                 }.padding(20).background(.background, in: RoundedRectangle(cornerRadius: 14))
             }
