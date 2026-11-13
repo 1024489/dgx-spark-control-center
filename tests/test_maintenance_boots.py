@@ -1,6 +1,9 @@
 """维护原电源与稳定新boot证据；重启和关机、服务恢复分别判定。"""
 import copy
 import time
+import sqlite3
+import subprocess
+import threading
 import unittest
 from unittest.mock import patch
 import test_maintenance_power as power
@@ -57,3 +60,22 @@ class MaintenanceBootTests(unittest.TestCase):
         self.new_boot();report=self.observe();(self.root/'ssh/known_hosts').write_text('changed original trust')
         with self.assertRaises(ValueError):self.save(report)
         self.assertNotIn('maintenance-reboot-evidence',self.service.tasks.checkpoints(self.task['id']))
+    def test_current_unreachable_state_does_not_erase_old_reboot_evidence_or_confirm_poweroff(self):
+        self.new_boot();self.save(self.observe());old=copy.deepcopy(self.service.tasks.checkpoints(self.task['id'])['maintenance-reboot-evidence']);self.now+=2
+        with patch.object(self.service.power_transport,'exchange',side_effect=subprocess.TimeoutExpired('fixture-status',2)):report=self.observe()
+        self.assertFalse(report['power_confirmed']);self.assertEqual(report['boots']['worker']['status'],'unavailable');self.save(report);self.assertEqual(self.service.tasks.checkpoints(self.task['id'])['maintenance-reboot-evidence'],old);self.assertTrue(self.locks())
+    def test_sql_reader_wait_cannot_publish_expired_boot_samples(self):
+        self.new_boot();report=self.observe();blocker=sqlite3.connect(self.service.tasks.path);blocker.execute('BEGIN');blocker.execute('SELECT * FROM tasks').fetchall();started=threading.Event();errors=[]
+        def save():
+            started.set()
+            try:self.save(report)
+            except Exception as error:errors.append(error)
+        thread=threading.Thread(target=save);thread.start()
+        try:self.assertTrue(started.wait(2));time.sleep(.08);self.assertTrue(thread.is_alive());self.now+=40
+        finally:blocker.rollback();blocker.close();thread.join(3)
+        self.assertFalse(thread.is_alive());self.assertTrue(errors);self.assertNotIn('maintenance-reboot-evidence',self.service.tasks.checkpoints(self.task['id']));self.assertTrue(self.locks())
+    def test_poweroff_request_with_stable_new_boot_only_reports_current_online(self):
+        self.perform('cancel','uid:501');self.root_actions=['poweroff']
+        with patch('time.time',side_effect=lambda:self.now):
+            value=self.call(params=dict(action='poweroff',nodes=['worker'],registry_revision=1));self.assertTrue(value['ok'],value);self.plan=value['result'];self.task=self.service.maintenance_store.submit_maintenance('uid:501','poweroff-boots',{k:self.plan[k] for k in ('preview_id','plan_sha256','control_generation')},self.authority);self.perform()
+        original=self.service.tasks.checkpoints(self.task['id'])['maintenance-intent:worker']['request']['params'];self.power_values[original['action_id']].update(phase='sent',current_boot=NEW_BOOT);self.now+=65;report=self.observe();self.assertFalse(report['power_confirmed']);self.assertEqual(report['boots']['worker']['status'],'online_after_poweroff');self.save(report);self.assertNotIn('maintenance-reboot-evidence',self.service.tasks.checkpoints(self.task['id']));self.assertTrue(self.locks())
