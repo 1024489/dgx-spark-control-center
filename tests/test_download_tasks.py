@@ -253,3 +253,39 @@ class DownloadTaskTests(unittest.TestCase):
     def test_expired_observation_between_verify_and_register_prevents_asset(self):self.reject_registration('expired')
     def test_wrong_verify_boot_prevents_asset(self):self.reject_registration('boot')
     def test_verification_receipt_differs_from_original_prevents_asset(self):self.reject_registration('receipt')
+
+    def test_old_progress_cannot_replace_new_success_but_new_integrity_failure_is_kept(self):
+        task_id=self.running();complete=self.report(task_id);complete['updated_at']=1010.;self.store.save_download_report(task_id,complete)
+        old=self.report(task_id,'running');old['updated_at']=1005.;self.store.save_download_report(task_id,old)
+        self.assertEqual(self.store.download(task_id)['report'],complete);self.assertEqual(self.store.get(task_id)['status'],'verifying')
+        same_time=dict(old,committed_bytes=8,updated_at=1010.);self.store.save_download_report(task_id,same_time);self.assertEqual(self.store.download(task_id)['report'],complete)
+        changed=dict(complete,state='needs_attention',receipt=None,reason='authority_or_integrity_unconfirmed',updated_at=1011.);self.store.save_download_report(task_id,changed)
+        self.assertEqual(self.store.download(task_id)['report'],changed);self.assertEqual(self.store.get(task_id)['status'],'needs_attention')
+
+    def test_later_report_cannot_roll_back_committed_bytes(self):
+        task_id=self.running();first=self.report(task_id,'running');self.store.save_download_report(task_id,first)
+        with self.assertRaises(ValueError):self.store.save_download_report(task_id,dict(first,committed_bytes=0,updated_at=1011.))
+        self.assertEqual(self.store.download(task_id)['report'],first)
+
+    def reject_registration_wait(self,change):
+        task_id=self.running();self.store.save_download_report(task_id,self.report(task_id));self.store.record_download_verify(task_id,self.authority);verified=self.verification(task_id);received=self.now
+        original=sqlite3.connect;reader=original(self.path);reader.execute('BEGIN');reader.execute('SELECT * FROM tasks').fetchall();waiting=threading.Event();result=[]
+        def connect(*args,**kwargs):
+            db=original(*args,**kwargs);db.set_trace_callback(lambda sql:waiting.set() if sql in ('BEGIN EXCLUSIVE','COMMIT') else None);return db
+        def register():
+            try:result.append(self.store.register_download(task_id,verified,received,self.authority))
+            except ValueError:result.append('rejected')
+        try:
+            with patch('core.database.sqlite3.connect',side_effect=connect):
+                thread=threading.Thread(target=register);thread.start();self.assertTrue(waiting.wait(timeout=3))
+                if change=='role':self.state['role']='operator'
+                elif change=='read_only':self.state['read_only']=True
+                else:self.now=1121.
+                reader.rollback();reader.close();reader=None;thread.join(timeout=4)
+            self.assertFalse(thread.is_alive());self.assertEqual(result,['rejected']);self.assertEqual(self.count('download_assets'),0);self.assertEqual(self.count('resource_locks'),2);self.assertEqual(self.store.get(task_id)['status'],'verifying')
+        finally:
+            if reader is not None:reader.rollback();reader.close()
+
+    def test_register_sql_wait_then_role_revocation_keeps_asset_private(self):self.reject_registration_wait('role')
+    def test_register_sql_wait_then_readonly_keeps_asset_private(self):self.reject_registration_wait('read_only')
+    def test_register_sql_wait_then_observation_expiry_keeps_asset_private(self):self.reject_registration_wait('expired')
