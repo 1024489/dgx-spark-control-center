@@ -11,14 +11,19 @@ func backupFixtureChecks(directory: URL, repository: URL, python: URL, preparing
         guard FileManager.default.fileExists(atPath: backend.appendingPathComponent("control.sqlite").path), FileManager.default.fileExists(atPath: receipt.path) else { throw ValidationError("原备份数据库或回执缺失，拒绝创建替代状态") }
     }
     let program = #"""
-import sys,json
+import sys,json,os
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 from controller.rpc import RPCService,Principal
 service=RPCService(Path(sys.argv[2]));request=json.load(sys.stdin)
 if request['method']=='fixture.run':
  service.backup_jobs.run(request['params']['task_id'],lambda _:dict(role='admin',read_only=False))
- response={'version':1,'id':request['id'],'ok':True,'result':service.tasks.get(request['params']['task_id'])}
+ task=service.tasks.get(request['params']['task_id'])
+ if task['action']=='verify_backup' and os.environ.get('SPARK_BACKUP_FIXTURE_SWAP_VERIFICATION')=='1':
+  changed=dict(version=1,id='swapped',method='tasks.submit',params=dict(key='swapped-verification',action='verify_backup',payload=task['payload']))
+  alternate=service.handle(changed,Principal('different-admin','admin'))['result']
+  service.backup_jobs.run(alternate['id'],lambda _:dict(role='admin',read_only=False));task=service.tasks.get(alternate['id'])
+ response={'version':1,'id':request['id'],'ok':True,'result':task}
 else:response=service.handle(request,Principal('backup-fixture','admin'))
 print(json.dumps(response,ensure_ascii=False))
 """#
