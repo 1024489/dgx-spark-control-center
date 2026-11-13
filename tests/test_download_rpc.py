@@ -118,6 +118,14 @@ class DownloadRPCTests(unittest.TestCase):
         self.assertTrue(self.call('system.capabilities')['result']['download_resume']);self.ready=False;self.assertFalse(self.call('system.capabilities')['result']['download_resume'])
         self.ready=True;self.roles[self.admin.identity]='operator';self.assertFalse(self.call('system.capabilities')['result']['download_resume'])
 
+    def test_integral_timestamp_from_native_json_keeps_original_download_plan_hash(self):
+        plan=self.preview();payload=self.data.payload(plan);payload['checked_at']=int(payload['checked_at']);response=self.call('tasks.submit',dict(key='integral',action='download_model',payload=payload))
+        self.assertTrue(response['ok'],response)
+
+    def test_integral_timestamp_from_native_json_keeps_original_resume_plan_hash(self):
+        task,request=self.resume_plan();request['payload']['checked_at']=int(request['payload']['checked_at']);response=self.call('tasks.submit',request)
+        self.assertTrue(response['ok'],response);self.assertEqual(self.service.tasks.get(task['id'])['status'],'queued')
+
     def test_resume_rpc_rebuilds_plan_and_replays_accepted_request_after_expiry(self):
         task,request=self.resume_plan();response=self.call('tasks.submit',request);self.assertTrue(response['ok'],response);control=response['result'];self.assertEqual(control['action'],'resume_download');self.assertEqual(self.service.tasks.get(task['id'])['status'],'queued')
         self.ready=False;self.data.now=1121.;self.assertEqual(self.call('tasks.submit',request)['result'],control);self.assertEqual(self.data.count('tasks'),2)
