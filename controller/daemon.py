@@ -110,6 +110,9 @@ class ControllerServer:
             self.alert_worker = threading.Thread(target=self.work_alerts, name='spark-alerts', daemon=True)
             self.alert_worker_state = {'status': 'starting'}
             self.service.alert_health = lambda: dict(self.alert_worker_state, alive=self.alert_worker.is_alive())
+            self.schedule_worker = threading.Thread(target=self.work_schedules, name='spark-schedules', daemon=True)
+            self.schedule_worker_state = {'status': 'starting'}
+            self.service.schedule_health = lambda: dict(self.schedule_worker_state, alive=self.schedule_worker.is_alive())
         except BaseException:
             self.lock.close()
             raise
@@ -117,7 +120,22 @@ class ControllerServer:
     def serve_forever(self):
         self.worker.start()
         self.alert_worker.start()
+        self.schedule_worker.start()
         self.server.serve_forever(poll_interval=.1)
+
+    def schedule_roles(self):
+        return {'uid:'+str(uid):role for uid,role in self.roles.items() if type(uid) is int and uid>=0}
+
+    def work_schedules(self):
+        while not self.stopping.is_set():
+            try:
+                summary=self.service.poll_schedules(self.schedule_roles())
+                self.schedule_worker_state=dict(summary,status='ready',at=time.time())
+            except Exception:
+                self.schedule_worker_state={'status':'degraded','at':time.time(),'message':'预约判定或持久入队未完成，请核对记录'}
+                print('预约调度发生异常，请核对原预约记录',file=sys.stderr,flush=True)
+            self.service.schedule_wakeup.wait(1)
+            self.service.schedule_wakeup.clear()
 
     def work_alerts(self):
         while not self.stopping.is_set():
@@ -170,6 +188,10 @@ class ControllerServer:
                     break
                 cursor = (task['created_at'], task['id'])
                 try:
+                    rejection=self.service.scheduled_task_rejection(task['id'],self.schedule_roles())
+                    if rejection:
+                        self.service.tasks.fail_if_queued(task['id'],'预约执行检查未通过（'+rejection+'），未执行')
+                        continue
                     if task['action'] == 'inspect':
                         self.inspect(task['id'])
                     elif task['action'] == 'verify_model_files':
@@ -220,10 +242,12 @@ class ControllerServer:
             return
         self.stopping.set()
         self.service.alert_wakeup.set()
+        self.service.schedule_wakeup.set()
         self.server.shutdown()
         self.worker.join(timeout=10)
         self.alert_worker.join(timeout=15)
-        if self.worker.is_alive() or self.alert_worker.is_alive():
+        self.schedule_worker.join(timeout=10)
+        if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive():
             raise RuntimeError('后台任务尚未结束，保留服务锁等待进程退出')
         self.server.server_close()
         self.path.unlink(missing_ok=True)

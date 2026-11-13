@@ -23,6 +23,7 @@ from .recipe_assessments import AssessmentStore, RecipeAssessments, check_payloa
 from .recipe_runtime import RuntimeStore, RecipeRuntimes, check_payload as runtime_payload
 from .model_validation_tasks import ModelValidationStore,ModelValidations,check_payload as model_payload
 from .diagnostic_access import DiagnosticAccessStore
+from .schedules import ACTIONS as SCHEDULE_ACTIONS, ScheduleStore, check_payload as schedule_payload
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,8 @@ def inspect_local():
 class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'recipes.assessment.preview', 'recipes.assessment.get', 'recipes.assessments', 'modes.list', 'modes.get', 'modes.preflight',
              'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'recipes.model.preview','recipes.model.get','recipes.model.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv',
-             'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list'}
+             'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
+             'schedules.list', 'schedules.get', 'schedules.runs'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -72,6 +74,9 @@ class RPCService:
         self.alerts = AlertStore(root / 'control.sqlite')
         self.alert_wakeup = threading.Event()
         self.alert_health = lambda: {'status': 'not_started', 'alive': False}
+        self.schedules = ScheduleStore(root / 'control.sqlite')
+        self.schedule_wakeup = threading.Event()
+        self.schedule_health = lambda: {'status': 'not_started', 'alive': False}
         self.recipes = RecipeStore(root / 'control.sqlite')
         self.file_check_store = FileCheckStore(root / 'control.sqlite')
         self.assessment_store = AssessmentStore(root / 'control.sqlite')
@@ -89,12 +94,20 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.21.0')
+        self.server_version = metadata.get('version', '0.22.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
         registry = self.registry.get()
         return build_catalog(registry, self.fleet.collect(registry['nodes'])) if registry else {'nodes': {}, 'services': {}}
+
+    def poll_schedules(self, roles, *, now=None):
+        return self.schedules.tick(roles,read_only=self.read_only,execute_modes=self.execute_modes,generation=self.control_generation,now=now)
+
+    def scheduled_task_rejection(self, task_id, roles, *, now=None):
+        task=self.tasks.get(task_id)
+        return self.schedules.task_rejection(task_id,roles,read_only=self.read_only,
+            execute_modes=self.execute_modes if task['action']=='apply_mode' else False,generation=self.control_generation,now=now)
 
     def poll_alerts(self, *, now=None):
         rules = [rule for rule in self.alerts.rules() if rule['document']['enabled']]
@@ -183,6 +196,8 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
             if method == 'diagnostics.access.list' and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '诊断访问审计需要管理员权限')
+            if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in SCHEDULE_ACTIONS and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '预约配置变更需要管理员权限')
             if method in self.WRITES and (self.read_only or principal.role == 'viewer'):
                 return self.error(request_id, 'forbidden', '观察身份或只读服务禁止写操作')
             if method.startswith(('modes.', 'registry.')) and method in self.WRITES and principal.role != 'admin':
@@ -208,6 +223,16 @@ class RPCService:
         return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': code, 'message': message}}
 
     def dispatch(self, method, p, principal):
+        if method == 'schedules.list':
+            fields(p, (), ('limit','before','include_archived'))
+            return self.schedules.listing(p.get('limit',100),p.get('before'),p.get('include_archived',False))
+        if method == 'schedules.get':
+            fields(p, ('schedule_id','revision'))
+            return self.schedules.definition(text(p['schedule_id'],'预约ID',128),positive(p['revision'],'预约修订'))
+        if method == 'schedules.runs':
+            fields(p, (), ('limit','before','schedule_id'))
+            schedule_id=text(p['schedule_id'],'预约ID',128) if 'schedule_id' in p else None
+            return self.schedules.runs(p.get('limit',100),p.get('before'),schedule_id)
         if method == 'diagnostics.access.list':
             fields(p, (), ('limit', 'before'))
             return self.diagnostic_access.list(p.get('limit', 100), p.get('before'))
@@ -235,6 +260,9 @@ class RPCService:
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
+                    'schedules': True, 'schedule_task_actions': sorted(SCHEDULE_ACTIONS) if principal.role=='admin' and not self.read_only else [],
+                    'scheduled_actions': ([] if self.read_only or principal.role not in ('admin','operator') else ['apply_mode','inspect'] if self.execute_modes else ['inspect']),
+                    'schedule_timezones': ['Asia/Shanghai','UTC'], 'schedule_monitor': self.schedule_health(),
                     'alerts': True, 'alert_task_actions': sorted(action for action in ALERT_ACTIONS if not self.read_only and (principal.role == 'admin' or principal.role == 'operator' and action != 'alert_rule_save')),
                     'alert_monitor': self.alert_health(),
                     'usage_query': True,
@@ -357,6 +385,8 @@ class RPCService:
                 fields(p['payload'])
             elif action in CONFIGURATION_ACTIONS:
                 configuration_payload(action, p['payload'])
+            elif action in SCHEDULE_ACTIONS:
+                schedule_payload(action,p['payload'])
             elif action in ALERT_ACTIONS:
                 alert_payload(action, p['payload'])
             elif action in self.RECIPE_ACTIONS:
@@ -381,6 +411,10 @@ class RPCService:
                 return prior
             if action in CONFIGURATION_ACTIONS:
                 return self.configurations.perform(principal.identity, key, action, p['payload'])
+            if action in SCHEDULE_ACTIONS:
+                if action=='schedule_save' and p['payload']['document']['action']=='apply_mode' and not self.execute_modes: raise NotImplementedError()
+                task=self.schedules.perform(principal.identity,key,action,p['payload'],generation=self.control_generation)
+                self.schedule_wakeup.set();return task
             if action in ALERT_ACTIONS:
                 task = self.alerts.perform(principal.identity, key, action, p['payload'])
                 self.alert_wakeup.set()
@@ -415,6 +449,9 @@ class RPCService:
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
             fields(p, ('key', 'action', 'payload'))
+            if p['action'] in SCHEDULE_ACTIONS:
+                schedule_payload(p['action'],p['payload'])
+                return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p['action'] in ALERT_ACTIONS:
                 alert_payload(p['action'], p['payload'])
                 return self.tasks.withdraw(principal.identity, text(p['key'], '幂等键'), p['action'], p['payload'])
