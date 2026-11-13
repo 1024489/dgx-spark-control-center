@@ -1,5 +1,4 @@
 """节点登记目录只统计元数据；重叠、硬链接、稀疏文件及未知口径明确。"""
-import copy
 import hashlib
 import json
 import os
@@ -37,7 +36,7 @@ class StorageInventoryTests(unittest.TestCase):
         self.assertEqual(value['categories']['model_weights']['observed_logical_bytes'],9)
         self.assertTrue(total['overlap_detected']);self.assertEqual(total['nonexclusive_files'],1)
         self.assertEqual(value['roots']['models']['observed_files'],2)
-        self.assertNotIn('weights',json.dumps(value['roots']))
+        with patch('agents.storage_inventory.os.read',side_effect=AssertionError('只能统计元数据')):self.collect()
 
     def test_sparse_logical_bytes_and_allocated_blocks_are_separate(self):
         with (self.models/'sparse').open('wb') as stream:stream.truncate(32*1024*1024)

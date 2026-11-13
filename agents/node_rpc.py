@@ -12,6 +12,7 @@ from pathlib import Path
 from .readonly_probe import service_probe
 from .model_inventory import collect as collect_inventory
 from .model_runtime import collect as collect_runtime, read_docker_json
+from .storage_inventory import collect as collect_storage, validate_roots
 from .weight_files import anchor, build_manifest, canonical, hash_busy, _hash_weight_file as hash_weight_file, reader_lease, hash_request, settle_request
 
 
@@ -21,7 +22,8 @@ def number(value):
 
 class ReadOnlyNode:
     def __init__(self, policy, runner=subprocess.run):
-        if not isinstance(policy, dict) or set(policy) != {'version', 'node_id', 'kind', 'legacy_root', 'files', 'observers'}:
+        required={'version', 'node_id', 'kind', 'legacy_root', 'files', 'observers'}
+        if not isinstance(policy, dict) or not required<=set(policy)<=required|{'storage_roots'}:
             raise ValueError('节点采样策略字段无效')
         if not isinstance(policy['node_id'], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', policy['node_id']):
             raise ValueError('节点身份无效')
@@ -48,6 +50,7 @@ class ReadOnlyNode:
             probe = observer['probe']
             if not isinstance(probe, dict) or set(probe) != {'port', 'path'} or type(probe['port']) is not int or not 1 <= probe['port'] <= 65535 or probe['path'] not in ('/health', '/metrics'):
                 raise ValueError('容器观察探针无效')
+        validate_roots(policy.get('storage_roots',{}))
         self.policy, self.root, self.runner = policy, Path(root), runner
 
     def invoke(self, args):
@@ -177,13 +180,17 @@ class ReadOnlyNode:
 
     def handle(self, request):
         try:
-            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory', 'model.runtime', 'weights.manifest', 'weights.hash_file', 'weights.busy', 'weights.settle') or not isinstance(request['params'], dict):
+            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory', 'storage.inventory', 'model.runtime', 'weights.manifest', 'weights.hash_file', 'weights.busy', 'weights.settle') or not isinstance(request['params'], dict):
                 raise ValueError('此固定入口只允许已定义的只读查询')
             if request['method'] == 'model.runtime':
                 return {'version':1,'ok':True,'result':self.runtime(request['params'])}
             if request['method'].startswith('weights.'):
                 return {'version': 1, 'ok': True, 'result': self.weights(request['method'], request['params'])}
             if request['params'] != {}: raise ValueError('固定状态查询不接受参数')
+            if request['method']=='storage.inventory':
+                with reader_lease(Path.home()):
+                    self.check_pins();value=collect_storage(self.policy);self.check_pins()
+                return {'version':1,'ok':True,'result':dict(node_id=self.policy['node_id'],online=True,observed_at=time.time(),storage=value)}
             return {'version': 1, 'ok': True, 'result': self.inventory() if request['method'] == 'inventory' else self.status()}
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, http.client.HTTPException):
             return {'version': 1, 'ok': False, 'error': {'code': 'readonly_status_failed', 'message': '只读请求、源码身份或节点状态未通过校验'}}
