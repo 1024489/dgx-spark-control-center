@@ -24,6 +24,8 @@ func nodeStorageChecks() throws {
     let encoded = try JSONEncoder().encode(RPCValue.object(raw))
     let decoded = try JSONDecoder().decode(NodeStorageReport.self, from: encoded)
     expect(decoded.nodeID == "head" && decoded.registryRevision == 4, "真实JSON协议可解码节点身份")
+    var newlineNode = raw; newlineNode["node_id"] = .string("head\n")
+    rejects("节点身份末尾换行不能被正则结束锚点接受") { _ = try NodeStorageReport(raw: newlineNode) }
     var missing = raw; missing["status"] = .string("unavailable"); missing["storage"] = .null
     let missingReport = try NodeStorageReport(raw: missing)
     expect(missingReport.inventory == nil, "旧节点和连接失败不能转为零容量")
@@ -62,6 +64,9 @@ func nodeStorageChecks() throws {
     rejecting("文件系统可用空间不能超过总量") { $0["filesystems"] = .array([.object(["device": .int(1), "total_bytes": .int(100), "available_bytes": .int(101)])]) }
     rejecting("未知共享量不能同时报告独占空间") { inventory in
         if case var .object(images)? = inventory["docker_images"], case let .array(items)? = images["items"], case var .object(image) = items[0] { image["shared_bytes"] = .null; images["items"] = .array([.object(image)]); inventory["docker_images"] = .object(images) }
+    }
+    rejecting("镜像身份不能包含末尾控制字符") { inventory in
+        if case var .object(images)? = inventory["docker_images"], case let .array(items)? = images["items"], case var .object(image) = items[0] { image["id"] = .string("sha256:"+String(repeating: "a", count: 64)+"\n"); images["items"] = .array([.object(image)]); inventory["docker_images"] = .object(images) }
     }
     rejecting("目录路径不能包含上级跳转") { inventory in
         if case var .object(roots)? = inventory["roots"], case var .object(root)? = roots["models"] { root["path"] = .string("/tmp/../models"); roots["models"] = .object(root); inventory["roots"] = .object(roots) }
