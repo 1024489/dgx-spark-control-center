@@ -9,6 +9,7 @@ from core.system_versions import finite
 from .power_transport import boot, fingerprint, REFERENCES
 from .recipes import fields
 from .runtime_transport import RuntimeControlTransport
+from .node_client import NodeController
 
 AUX={'head':('spark-production-router','spark-vllm-dify-proxy','spark-deepseek-dify-proxy'),'worker':('spark-production-relay',)}
 PARAMS=REFERENCES|{'expected_boot','manifest_sha256','operation'}
@@ -101,15 +102,22 @@ class MaintenanceControlTransport(RuntimeControlTransport):
         if fingerprint(self.client().control)!=control:raise ValueError('维护准备控制来源在采样期间变化')
         result['checked_at']=time.time();return result
 
-    def exchange(self,node,request,context,*,original=None):
+    def check_context(self,context):
+        current=self.context(context['boot_ids'],context['power_nodes'],write=True)
+        if canonical({k:v for k,v in current.items() if k!='checked_at'})!=canonical({k:v for k,v in context.items() if k!='checked_at'}):raise ValueError('维护准备原来源或清单发生变化')
+        return self._source(context,True)
+
+    def action_client(self,store,task_id,context,admit):
+        return _MaintenanceActionClient(self,store,task_id,context,admit)
+
+    def exchange(self,node,request,context,*,original=None,admit=None):
         validate_context(context);fields(request,('version','id','method','params'));method=request['method'];params=request['params'];original=params if method=='maintenance.prepare' else original
         if node not in context['nodes'] or context['nodes'][node]['role']=='business' or type(request['version']) is not int or request['version']!=1 or not identifier(request['id']) or method not in ('maintenance.prepare','maintenance.status') or not isinstance(original,dict) or set(original)!=PARAMS or original['node_id']!=node or original['generation']!=context['generation'] or original['expected_boot']!=context['boot_ids'][node] or original['manifest_sha256']!=context['nodes'][node]['description']['manifest_sha256'] or dict(node_id=node,operation=original['operation']) not in context['operations'] or any(not isinstance(original[k],str) or re.fullmatch(r'[0-9a-f]{32}',original[k]) is None for k in ('task_id','action_id')):raise ValueError('维护准备只接受冻结的原节点、步骤和请求')
         if not isinstance(params,dict) or set(params)!=(PARAMS if method=='maintenance.prepare' else REFERENCES) or any(params[k]!=original[k] for k in params):raise ValueError('维护原请求不匹配')
         client=self._source(context,method=='maintenance.prepare')
         if method=='maintenance.prepare':
-            current=self.context(context['boot_ids'],context['power_nodes'],write=True)
-            if canonical({k:v for k,v in current.items() if k!='checked_at'})!=canonical({k:v for k,v in context.items() if k!='checked_at'}):raise ValueError('维护准备原来源或清单发生变化')
-            client=self._source(context,True)
+            client=self.check_context(context)
+            if admit is not None:admit()
         response=client.exchange(node,request,600 if method=='maintenance.prepare' else 45);self._source(context,False);role=context['nodes'][node]['role']
         if method=='maintenance.prepare':
             if 'result' in response:checked_preparation(response['result'],original,role)
@@ -124,6 +132,17 @@ class MaintenanceControlTransport(RuntimeControlTransport):
                 if value['status']=='succeeded' and (saved['ok'] is not True or saved.get('result',{}).get('phase')!='prepared'):raise ValueError('维护原状态不能冒认为已完成')
             elif value['status']=='succeeded':raise ValueError('维护成功状态没有原回执')
         return response
+
+
+class _MaintenanceActionClient(NodeController):
+    def __init__(self,transport,store,task_id,context,admit):
+        super().__init__(transport.root,store,task_id,home=transport.home,runner=transport.runner)
+        self.transport,self.context,self.admit=transport,context,admit
+
+    def exchange(self,node,request,timeout):
+        if request['method']=='action':self.transport.check_context(self.context);self.admit()
+        else:self.transport._source(self.context,False)
+        value=super().exchange(node,request,timeout);self.transport._source(self.context,False);return value
 
 
 def configure_maintenance_transport(service,root,*,home=None,runner=None):

@@ -21,10 +21,10 @@ class _MaintenanceClient:
 
 
 class MaintenanceDrainAdapter(LegacyModeAdapter):
-    def __init__(self,store,task_id,reader,client,roles,authority,**kwargs):
+    def __init__(self,store,task_id,reader,client,roles,authority,*,prepare=None,**kwargs):
         self.store,self.task_id,self.authority=store,task_id,authority
         with store.connect() as db:_,plan=store.task_plan(db,task_id)
-        self.plan=copy.deepcopy(plan)
+        self.plan=copy.deepcopy(plan);self.prepare=prepare
         client.tasks=_MaintenanceJournal(store,authority)
         super().__init__(plan['registry'],reader,_MaintenanceClient(client),roles,cancelled=lambda:store.cancel_requested(task_id),report=lambda message:store.progress(task_id,message),**kwargs)
 
@@ -52,6 +52,7 @@ class MaintenanceDrainAdapter(LegacyModeAdapter):
             task,plan=self.store.task_plan(db,self.task_id);self.store.holds(db,self.task_id,plan)
             if task['status']!='checking' or canonical(plan)!=canonical(self.plan):raise ValueError('维护排空不能重复执行或恢复补发')
         nodes=set(plan['impact']['affected_nodes'])|set(plan['impact']['guard_nodes'])
+        if plan['schema_version']==2 and not callable(self.prepare):raise ValueError('完整维护准备执行尚未绑定，不能降级跳过向量入口')
         if nodes!=set(self.roles.values()) or plan['coordinator_node']!=self.roles['head']:raise ValueError('固定排空入口角色与原影响锁范围不完整')
         steps=[dict(service=key,node=self.registry['services'][key]['node'],action='stop') for key in plan['impact']['dependency_stop_order']]
         for step in steps:self._spec(step)
@@ -61,6 +62,7 @@ class MaintenanceDrainAdapter(LegacyModeAdapter):
         self.store.begin_drain(self.task_id,dict(registry_revision=plan['registry']['revision'],entries=entries),self.authority)
         try:
             self.drain(dict(steps=steps))
+            if plan['schema_version']==2:self.prepare(self.roles['head'],'vector_block')
             for step in steps:
                 current=self._state();self._admit()
                 state=current['services'][step['service']]['state']
