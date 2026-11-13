@@ -1,5 +1,4 @@
 """预约修订和触发入队原子持久，实际执行前重核权限与时间窗口。"""
-import copy
 import os
 import tempfile
 import threading
@@ -133,6 +132,13 @@ class ScheduleTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool: results=list(pool.map(lambda _:self.tick(),range(8)))
         self.assertEqual(sum(r['submitted'] for r in results),1)
         self.assertEqual(len(self.runs()),1); self.assertEqual(len(self.service.tasks.list()),2)
+
+    def test_overlapping_mode_occurrences_do_not_queue_two_configuration_changes(self):
+        _,doc=self.prepare_mode();self.save(doc)
+        self.save(dict(doc,name='同一时间的第二个模式'),'second')
+        self.tick()
+        self.assertEqual([r['status'] for r in self.runs()],['skipped_overlap','submitted'])
+        self.assertEqual(len([t for t in self.service.tasks.list() if t['action']=='apply_mode']),1)
 
     def test_edit_does_not_change_already_accepted_original_occurrence(self):
         _,saved=self.save(); self.tick(); original=self.runs()[0]
