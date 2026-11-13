@@ -47,7 +47,8 @@ class MaintenanceControlTests(unittest.TestCase):
         self.hook('command');return subprocess.CompletedProcess(args,0,'','')
     def call(self,method='maintenance.prepare',params=None):
         import agents.maintenance_control as control
-        with patch.object(control,'read_docker_json',side_effect=self.read),patch.object(control,'probe_blocked',side_effect=lambda:self.blocked_probe):
+        def probe():self.hook('probe');return self.blocked_probe
+        with patch.object(control,'read_docker_json',side_effect=self.read),patch.object(control,'probe_blocked',side_effect=probe):
             return self.node.handle(dict(version=1,id='maintenance-control',method=method,params=self.params if params is None else params))
     def test_closed_description_is_readonly_and_has_exact_manifest_scope(self):
         self.power['enabled']=False;self.save_policy();v=self.call('maintenance.describe',{});self.assertTrue(v['ok'],v);v=v['result']
@@ -135,3 +136,10 @@ class MaintenanceControlTests(unittest.TestCase):
     def test_actual_route_mode_change_during_reload_is_not_confirmed(self):
         self.hook=lambda kind:self.raw['route'].update(mode='production') if kind=='reload' else None
         value=self.call();self.assertFalse(value['ok']);self.assertFalse(value['result']['vector_ingress_closed'])
+    def test_route_change_while_last_http_probe_waits_is_not_confirmed(self):
+        probes=[]
+        def change(kind):
+            if kind=='probe':
+                probes.append(1)
+                if len(probes)==2:self.raw['route'].update(mode='production')
+        self.hook=change;value=self.call();self.assertFalse(value['ok']);self.assertFalse(value['result']['vector_ingress_closed'])
