@@ -245,9 +245,11 @@ class DownloadStore(TaskStore):
     def result(db,task_id,report,asset_id=None):
         db.execute('INSERT OR REPLACE INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-result',canonical(DownloadStore.summary(report,asset_id))))
 
-    def save_download_report(self,task_id,report,*,observed_only=False):
+    def save_download_report(self,task_id,report,*,observed_only=False,owned_call=None):
         with self.connect(write=True) as db:
-            record=self._record(db,task_id);value=validate_download_report(report,record['spec']);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+            record=self._record(db,task_id)
+            if owned_call is not None and (not record['call_active'] or record['call_id']!=owned_call):return
+            value=validate_download_report(report,record['spec']);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
             if task['status'] in TERMINAL or (record['resume'] is not None and task['status'] in ('queued','checking')):return
             if not record['dispatched']:raise ValueError('尚未持久发送意图，不能接受节点进度')
             self.require_locks(db,task_id,record['spec'])
@@ -263,9 +265,10 @@ class DownloadStore(TaskStore):
             db.execute('UPDATE download_tasks SET report=? WHERE task_id=?',(canonical(value),task_id));db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));self.result(db,task_id,value)
             self._event(db,task_id,status,'节点下载进度 '+str(value['committed_bytes'])+'/'+str(value['total_bytes'])+' 字节；状态 '+value['state'])
 
-    def attention_download(self,task_id,*,pause=False):
+    def attention_download(self,task_id,*,pause=False,owned_call=None):
         with self.connect(write=True) as db:
             record=self._record(db,task_id);task=db.execute('SELECT status FROM tasks WHERE id=?',(task_id,)).fetchone()
+            if owned_call is not None and (not record['call_active'] or record['call_id']!=owned_call):return
             if task['status'] in TERMINAL:return
             if pause and record['command'] is None:db.execute("UPDATE download_tasks SET command='pause',command_id=?,command_ack=0 WHERE task_id=?",(uuid.uuid4().hex,task_id))
             if task['status']!='needs_attention':
@@ -485,12 +488,13 @@ class Downloads:
             try:self._close(task_id)
             except Exception:pass
 
-    def _signal(self,task_id):
+    def _signal(self,task_id,*,owned_call=None):
         record=self.store.download(task_id)
+        if owned_call is not None and (not record['call_active'] or record['call_id']!=owned_call):return False
         if record['command'] is None:return False
         if record['command']=='pause' and record['command_ack']:
             response=self._reference(record,'download.status')
-            if response['ok'] is True:self.store.save_download_report(task_id,response['result'],observed_only=True)
+            if response['ok'] is True:self.store.save_download_report(task_id,response['result'],observed_only=True,owned_call=owned_call)
             return False
         if record['command']=='cancel':
             try:
@@ -498,7 +502,7 @@ class Downloads:
             except Exception:pass
         response=self._reference(record,'download.signal',command=record['command'])
         if response['ok'] is True:
-            self.store.save_download_report(task_id,response['result'],observed_only=True);self.store.ack_download_signal(task_id,record['command_id'])
+            self.store.save_download_report(task_id,response['result'],observed_only=True,owned_call=owned_call);self.store.ack_download_signal(task_id,record['command_id'])
         return False
 
     def reconcile(self,task_id,*,stopping=None,poll_interval=1.,owned_call=None):
@@ -507,8 +511,8 @@ class Downloads:
         if self.store.get(task_id)['status'] in TERMINAL:return
         if record['call_active'] and owned_call!=record['call_id']:
             if record['command'] is not None:
-                try:self._signal(task_id)
-                except Exception:self.store.attention_download(task_id)
+                try:self._signal(task_id,owned_call=record['call_id'])
+                except Exception:self.store.attention_download(task_id,owned_call=record['call_id'])
             return
         acquired=None if owned_call==record['call_id'] and record['call_active'] else self.store.claim_reconcile_call(task_id)
         if acquired is None and not record['call_active']:return
