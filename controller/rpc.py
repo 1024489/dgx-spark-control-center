@@ -204,7 +204,10 @@ class RPCService:
         return dict(role=self.role_lookup(actor),read_only=self.read_only,downloads=self.download_enabled,generation=self.download_transport.topology['generation'] if self.download_transport is not None else None)
 
     def maintenance_authority(self,actor):
-        return dict(role=self.role_lookup(actor),read_only=self.read_only,power_maintenance=self.power_transport is not None and self.power_transport.ready(),execution_ready=False,generation=self.power_transport.topology['generation'] if self.power_transport is not None else None)
+        enabled=self.power_transport is not None and self.power_transport.ready()
+        value=dict(read_only=self.read_only,power_maintenance=enabled,execution_ready=False,generation=self.power_transport.topology['generation'] if self.power_transport is not None else None)
+        value['role']=self.role_lookup(actor)
+        return value
 
     @property
     def downloads(self):
@@ -366,7 +369,9 @@ class RPCService:
             return self.maintenance_store.create_preview(principal.identity,p,report,self.power_transport.topology['roles']['head'],self.maintenance_authority)
         if method=='maintenance.preview.get':
             fields(p,('preview_id',));plan=self.maintenance_store.get_preview(principal.identity,text(p['preview_id'],'维护预览ID',128))
-            return dict(plan=plan,expired=self.maintenance_store.clock()>plan['expires_at'],execution_available=False)
+            result=dict(plan=plan,expired=self.maintenance_store.clock()>plan['expires_at'],execution_available=False)
+            if self.role_lookup(principal.identity)!='admin':raise ValueError('持久维护确认计划需要当前管理员权限')
+            return result
         if method=='maintenance.power.preflight':
             baseline=self.dispatch('maintenance.impact',p,principal);nodes={};transport=self.power_transport
             for node in baseline['power_order']:
