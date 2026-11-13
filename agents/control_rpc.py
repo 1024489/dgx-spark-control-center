@@ -26,7 +26,7 @@ def require_downloads_settled(db,allow=None):
 
 def require_power_settled(db,allow=None):
     for row in db.execute("SELECT action_id,request FROM node_actions WHERE status IS NOT 'succeeded'"):
-        if row[0]!=allow and json.loads(row[1]).get('kind')=='power.schedule':raise ValueError('原电源安排尚未收尾，拒绝新增负载')
+        if row[0]!=allow and json.loads(row[1]).get('kind') in ('power.schedule','maintenance.prepare'):raise ValueError('原电源安排或维护步骤尚未收尾，拒绝新增负载')
 
 
 class ControlNode:

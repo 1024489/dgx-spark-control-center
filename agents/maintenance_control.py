@@ -2,7 +2,9 @@
 import hashlib
 import http.client
 import json
+import os
 import re
+import stat
 import time
 
 from core.database import canonical
@@ -29,7 +31,14 @@ def probe_blocked():
 
 
 def manifest(node):
-    read_policy(node);node.check_pins();value=json.loads((node.root/'manifest.json').read_text());containers=value.get('containers');role=node.policy['role']
+    read_policy(node);node.check_pins();descriptor=os.open(node.root/'manifest.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        info=os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size>1024*1024:raise ValueError('维护清单文件类型或大小无效')
+        raw=os.read(descriptor,1024*1024+1)
+        if len(raw)!=info.st_size or hashlib.sha256(raw).hexdigest()!=node.policy['manifest_sha256']:raise ValueError('维护清单读取内容与原摘要不符')
+    finally:os.close(descriptor)
+    value=json.loads(raw);containers=value.get('containers');role=node.policy['role']
     if role not in NAMES or value.get('role')!=role or not isinstance(containers,dict) or set(containers)!=NAMES[role]:raise ValueError('维护只支持明确登记的既有容器组合')
     ids=[]
     for name,spec in containers.items():
@@ -43,7 +52,8 @@ def describe(node):
     role=node.policy['role'];supported=True;containers={}
     try:containers=manifest(node)
     except ValueError:supported=False
-    return dict(ok=True,result=dict(protocol_version=1,node_id=node.policy['node_id'],generation=node.policy['generation'],manifest_sha256=node.policy['manifest_sha256'],supported=supported,enabled=supported and node.policy['enabled'] is True and node.policy.get('power',{}).get('enabled') is True,operations=(['vector_block','auxiliary_stop'] if role=='head' else ['auxiliary_stop']) if supported else [],auxiliary={name:containers[name] for name in AUX.get(role,())} if supported else {},reason='ready' if supported else 'unsupported_manifest'))
+    writer=node.writer_state()
+    return dict(ok=True,result=dict(protocol_version=1,node_id=node.policy['node_id'],generation=node.policy['generation'],manifest_sha256=node.policy['manifest_sha256'],supported=supported,enabled=supported and node.policy['enabled'] is True and node.policy.get('power',{}).get('enabled') is True and writer==dict(prepared=True,owner='manager',generation=node.policy['generation']),operations=(['vector_block','auxiliary_stop'] if role=='head' else ['auxiliary_stop']) if supported else [],auxiliary={name:containers[name] for name in AUX.get(role,())} if supported else {},reason='ready' if supported else 'unsupported_manifest'))
 
 
 def validate(node,params,reference=False):
@@ -69,6 +79,7 @@ def observed(node,params,containers):
         if params['operation']=='vector_block':
             route=raw.get('route')
             if not isinstance(route,dict) or route.get('verified') is not True or route.get('mode') not in ('head','production') or not values['spark-production-router']['running']:raise ValueError('向量路由来源未确认')
+        elif values['spark-production-router']['running'] and not probe_blocked():raise ValueError('向量入口未保持关闭')
     else:
         video=raw.get('video')
         if not isinstance(video,dict) or video.get('active') is not False or video.get('service_state')!='inactive' or video.get('blocked') is not True or video.get('error'):raise ValueError('视频未停止或入口未知')
@@ -97,7 +108,7 @@ def status(node,params):
 
 def run(node,params):
     validate(node,params);params=json.loads(canonical(params));encoded=canonical(dict(params,kind='maintenance.prepare'))
-    with operation_lock(node):
+    with operation_lock(node,power_action=params['action_id']):
         store=node.journal()
         with store.connect() as db:row=db.execute('SELECT * FROM node_actions WHERE action_id=?',(params['action_id'],)).fetchone()
         if row is not None:
@@ -114,11 +125,13 @@ def run(node,params):
         with store.connect(write=True,exclusive=True) as db:
             authority(node);db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',(params['action_id'],encoded,'running'));db.execute(SCHEMA)
         completed=[]
-        def step(name,request,effect,verify):
+        def step(name,request,effect,verify,check):
             observed(node,params,containers)
             with store.connect(write=True,exclusive=True) as db:
                 authority(node);db.execute('INSERT INTO maintenance_steps VALUES (?,?,?,?,NULL)',(params['action_id'],name,canonical(request),'running'))
-            observed(node,params,containers);effect()
+            observed(node,params,containers)
+            if not check():raise ValueError('维护写入前最后容器身份或运行状态改变')
+            effect()
             if not verify():raise ValueError('维护原步骤完成状态未确认')
             observed(node,params,containers)
             with store.connect(write=True) as db:db.execute("UPDATE maintenance_steps SET status='confirmed',result=? WHERE action_id=? AND name=?",(canonical(dict(confirmed=True)),params['action_id'],name))
@@ -126,19 +139,41 @@ def run(node,params):
         def command(args,timeout):
             result=node.runner(['/usr/bin/docker','--host=unix:///var/run/docker.sock',*args],capture_output=True,text=True,timeout=timeout,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'})
             if result.returncode:raise ValueError('固定维护命令回执未确认')
+            if not isinstance(result.stdout,str) or len(result.stdout.encode())>65536:raise ValueError('固定维护命令输出无效')
+            return result.stdout
         try:
             if params['operation']=='vector_block':
                 identity=containers['spark-production-router']['id']
-                step('vector-marker',dict(container_id=identity,marker=MARKER),lambda:command(['exec',identity,'touch',MARKER],10),probe_blocked)
-                mode=raw['route']['mode'];value={}
+                check=lambda:inspect(node,params,containers,'spark-production-router')
+                step('vector-marker',dict(container_id=identity,marker=MARKER),lambda:command(['exec',identity,'touch',MARKER],10),probe_blocked,check)
+                def workers():
+                    text=command(['top',identity,'-eo','pid,args'],10);values=set()
+                    for line in text.splitlines()[1:]:
+                        if 'nginx: worker process' in line:
+                            first=line.split(None,1)[0]
+                            if not first.isdigit() or int(first)<=0:raise ValueError('原nginx进程身份无效')
+                            values.add(int(first))
+                    if not values or len(values)>128:raise ValueError('nginx工作进程未知')
+                    return values
+                previous=workers();mode=raw['route']['mode']
                 def reload():
-                    result=node.invoke('route',mode);value.update(result)
-                step('vector-route-drain',dict(mode=mode,container_id=identity),reload,lambda:value.get('ok') is True and value.get('mode')==mode and value.get('old_connections_drained') is True and probe_blocked())
+                    command(['exec',identity,'nginx','-t','-c','/config/nginx.conf'],15)
+                    if not check():raise ValueError('重载前原入口已停止')
+                    command(['exec',identity,'nginx','-s','reload','-c','/config/nginx.conf'],15)
+                def drained():
+                    deadline=time.monotonic()+120
+                    while True:
+                        current=observed(node,params,containers)
+                        if current['route']['mode']!=mode:raise ValueError('维护期间路由模式变化')
+                        if not previous.intersection(workers()) and probe_blocked():return True
+                        if time.monotonic()>=deadline:return False
+                        time.sleep(1)
+                step('vector-route-drain',dict(mode=mode,container_id=identity,old_workers=sorted(previous)),reload,drained,check)
             else:
                 for name in AUX[role]:
                     if not inspect(node,params,containers,name):continue
                     identity=containers[name]['id'];signal='SIGQUIT' if name in ('spark-production-router','spark-production-relay') else 'SIGTERM'
-                    step('stop:'+name,dict(container_id=identity,signal=signal,timeout=-1),lambda:command(['stop','--signal',signal,'--timeout','-1',identity],120),lambda:not inspect(node,params,containers,name))
+                    step('stop:'+name,dict(container_id=identity,signal=signal,timeout=-1),lambda:command(['stop','--signal',signal,'--timeout','-1',identity],120),lambda:not inspect(node,params,containers,name),lambda:inspect(node,params,containers,name))
             result=dict(protocol_version=1,**params,phase='prepared',steps=completed,vector_ingress_closed=role=='head',auxiliary_stopped=params['operation']=='auxiliary_stop',services_restored=False,power_confirmed=False,business_verified=False);response=dict(ok=True,result=result);state='succeeded'
         except Exception:
             response=dict(ok=False,error=dict(code='needs_attention',message='原维护步骤或回执未确认，保留原意图；未重发或恢复'),result=dict(protocol_version=1,**params,phase='unconfirmed',steps=completed,vector_ingress_closed=False,auxiliary_stopped=False,services_restored=False,power_confirmed=False,business_verified=False));state='unconfirmed'
