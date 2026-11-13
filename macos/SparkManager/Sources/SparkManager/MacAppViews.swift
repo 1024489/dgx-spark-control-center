@@ -5,7 +5,7 @@ import SparkCore
 
 enum AppPage: String, CaseIterable, Identifiable {
     case overview = "运行总览", resources = "设备资源", models = "模型资产", services = "服务目录"
-    case modes = "运行模式", tasks = "任务中心", usage = "API用量", connections = "连接设置", alerts = "告警与诊断", storage = "存储与备份"
+    case modes = "运行模式", tasks = "任务中心", usage = "API用量", connections = "连接设置", alerts = "告警与诊断", storage = "存储与备份", maintenance = "维护与更新"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -19,9 +19,13 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .connections: return "network"
         case .alerts: return "bell.badge"
         case .storage: return "externaldrive"
+        case .maintenance: return "wrench.and.screwdriver"
         }
     }
-    var key: KeyEquivalent { KeyEquivalent(Character(String(((Self.allCases.firstIndex(of: self) ?? 0)+1)%10))) }
+    var shortcut: String? {
+        guard let index = Self.allCases.firstIndex(of: self), index < 10 else { return nil }
+        return String((index + 1) % 10)
+    }
 }
 
 enum AppAppearance: String, CaseIterable {
@@ -73,7 +77,11 @@ struct SparkCommands: Commands {
                 .keyboardShortcut("k", modifiers: .command)
             Divider()
             ForEach(AppPage.allCases) { page in
-                Button(page.rawValue) { show(page) }.keyboardShortcut(page.key, modifiers: .command)
+                if let shortcut = page.shortcut {
+                    Button(page.rawValue) { show(page) }.keyboardShortcut(KeyEquivalent(Character(shortcut)), modifiers: .command)
+                } else {
+                    Button(page.rawValue) { show(page) }
+                }
             }
             Divider()
             Button("刷新设备与管理状态") { Task { await store.refresh(force: true); await store.refreshControl() } }

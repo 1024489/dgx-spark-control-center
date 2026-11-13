@@ -136,8 +136,8 @@ final class AppStore: ObservableObject {
     }
 
     func searchDocuments() -> [SearchDocument] {
-        let pages = AppPage.allCases.enumerated().map { offset, item in
-            SearchDocument(kind: .page, objectId: item.rawValue, title: item.rawValue, subtitle: "打开页面 · ⌘\(offset+1)")
+        let pages = AppPage.allCases.map { item in
+            SearchDocument(kind: .page, objectId: item.rawValue, title: item.rawValue, subtitle: "打开页面" + (item.shortcut.map { " · ⌘" + $0 } ?? ""))
         }
         return GlobalSearchCatalog.documents(config: config, catalog: serviceCatalog, inventory: modelInventory, recipes: recipes, modes: modes, tasks: tasks, pages: pages)
     }
