@@ -8,7 +8,7 @@ import stat
 import time
 
 from core.database import canonical
-from core.downloads import MAX_INTEGER, download_hosts, validate_download_manifest
+from core.downloads import MAX_INTEGER, download_hosts, validate_download_manifest, validate_download_policy
 from .download_network import MAX_BLOCK
 from .download_staging import DownloadStaging, identity, private
 from .download_worker import fetch_block_isolated
@@ -37,17 +37,7 @@ class _SpaceLow(ValueError):
 
 
 def validate_policy(value):
-    if not isinstance(value,dict) or set(value)!={'enabled','roots','allowed_hosts','reserve_bytes','component_digest'} or type(value['enabled']) is not bool or type(value['reserve_bytes']) is not int or not 1024**3<=value['reserve_bytes']<=MAX_INTEGER or not isinstance(value['component_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',value['component_digest']):raise ValueError('独立下载策略格式无效')
-    roots=value['roots']
-    if not isinstance(roots,dict) or len(roots)>16:raise ValueError('下载根登记数量无效')
-    if roots or value['allowed_hosts']:download_hosts(value['allowed_hosts'])
-    elif value['allowed_hosts']!=[]:raise ValueError('下载来源必须为明确列表')
-    for key,spec in roots.items():
-        if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}',key) or not isinstance(spec,dict) or set(spec)!={'path','identity'}:raise ValueError('下载根字段无效')
-        path=spec['path'];info=spec['identity']
-        if not isinstance(path,str) or not 1<len(path)<=4096 or not path.startswith('/') or str(Path(path))!=path or '..' in Path(path).parts or any(ord(c)<32 or ord(c)==127 for c in path) or not isinstance(info,dict) or set(info)!={'device','inode'} or any(type(v) is not int or v<0 for v in info.values()):raise ValueError('下载根路径或身份无效')
-    paths=[Path(spec['path']) for spec in roots.values()]
-    if any(a.is_relative_to(b) or b.is_relative_to(a) for i,a in enumerate(paths) for b in paths[i+1:]):raise ValueError('下载根不能重叠')
+    validate_download_policy(value)
 
 
 def component_pins(node):
@@ -85,7 +75,7 @@ def component_pins(node):
     check();return check
 
 
-def authority(node,policy_sha,pins,boot=None):
+def read_policy(node):
     fd=os.open(node.state_dir/'policy.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     try:
         before=private(fd)
@@ -94,6 +84,11 @@ def authority(node,policy_sha,pins,boot=None):
         if identity(before)!=identity(private(fd)) or identity((node.state_dir/'policy.json').lstat())!=identity(before) or len(raw)!=before.st_size:raise ValueError('下载策略读取期间变化')
         current=json.loads(raw)
     finally:os.close(fd)
+    return current
+
+
+def authority(node,policy_sha,pins,boot=None):
+    current=read_policy(node)
     if hashlib.sha256(canonical(current).encode()).hexdigest()!=policy_sha or canonical(current)!=canonical(node.policy) or current['enabled'] is not True or current.get('downloads',{}).get('enabled') is not True:raise ValueError('下载控制策略已关闭或改变')
     node.check_pins();node.require_writer();pins()
     if boot is not None and read_boot_id()!=boot:raise ValueError('下载执行节点已重启')
@@ -239,3 +234,29 @@ def reference(node,params,*,signal=False):
                 db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),params['action_id']))
                 db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),params['action_id']))
     return _response(_row(store,params['action_id']))
+
+
+def describe(node):
+    if node.policy['role'] not in ('head','worker'):raise ValueError('该节点不支持下载目录')
+    config=node.policy.get('downloads');validate_policy(config);node.check_pins();pins=component_pins(node);pins()
+    if canonical(read_policy(node))!=canonical(node.policy):raise ValueError('下载目录描述期间策略改变')
+    for spec in config['roots'].values():_root_members(node,spec)
+    value=dict(schema_version=1,node_id=node.policy['node_id'],generation=node.policy['generation'],boot_id=read_boot_id(),policy_sha256=hashlib.sha256(canonical(node.policy).encode()).hexdigest(),**{key:config[key] for key in ('component_digest','roots','allowed_hosts','reserve_bytes','enabled')})
+    if canonical(read_policy(node))!=canonical(node.policy):raise ValueError('下载目录描述期间策略改变')
+    pins();return dict(ok=True,result=json.loads(canonical(value)))
+
+
+def verify(node,params):
+    if not isinstance(params,dict) or set(params)!={'node_id','generation','task_id','action_id','request_sha256','expected_boot'} or not isinstance(params['expected_boot'],str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',params['expected_boot']):raise ValueError('原下载核验请求无效')
+    ref={key:value for key,value in params.items() if key!='expected_boot'};response=reference(node,ref);result=response['result']
+    if result['state']!='succeeded' or result['receipt'] is None:raise ValueError('只有已完成的原下载候选可以重新核验')
+    with operation_lock(node,download_action=params['action_id']):
+        store=_store(node);row=_row(store,params['action_id']);original=json.loads(row['request']);pins=component_pins(node)
+        def guard():return authority(node,original['policy_sha256'],pins,params['expected_boot'])
+        guard();require_settled(node.state_dir/'runtime')
+        binding={key:original[key] for key in ('node_id','generation','registry_sha256','actor_key_sha256')}
+        with DownloadStaging(spec=original['root'],task_id=original['task_id'],manifest=original['manifest'],allowed_hosts=node.policy['downloads']['allowed_hosts'],binding=binding,guard=guard) as stage:
+            receipt=stage.publish()
+            if canonical(receipt)!=canonical(result['receipt']):raise ValueError('原完整下载候选发生变化')
+            guard();stage.progress()
+        guard();return dict(ok=True,result=dict(schema_version=1,node_id=params['node_id'],generation=params['generation'],task_id=params['task_id'],action_id=params['action_id'],request_sha256=params['request_sha256'],manifest_sha256=result['manifest_sha256'],boot_id=params['expected_boot'],receipt=receipt,verified_at=time.time()))

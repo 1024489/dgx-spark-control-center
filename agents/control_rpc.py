@@ -237,7 +237,7 @@ class ControlNode:
                                                   'runtime_probes': runtime_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager',
                                                   'model_probe_protocol': 1 if model_supported else None, 'model_validation_bindings': ['qwen'] if model_supported else [],
                                                   'model_probes': model_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager',
-                                                  'download_protocol':1 if download_supported else None,'download_roots':sorted(self.policy.get('downloads',{}).get('roots',{})),
+                                                  'download_protocol':1 if download_supported else None,'download_roots':sorted(self.policy.get('downloads',{}).get('roots',{})),'download_features':['catalog','verify'] if download_supported else [],
                                                   'downloads':download_supported and self.policy['enabled'] and self.policy.get('downloads',{}).get('enabled') is True and writer.get('prepared') is True and writer.get('owner')=='manager'}}
             elif request['method'] == 'action': result = self.action(request['params'])
             elif request['method'] == 'receipt': result = {'ok': True, 'result': self.receipt(request['params'])}
@@ -253,6 +253,12 @@ class ControlNode:
             elif request['method'] in ('download.status','download.signal'):
                 from .download_control import reference
                 result=reference(self,request['params'],signal=request['method']=='download.signal')
+            elif request['method']=='download.describe' and request['params']=={}:
+                from .download_control import describe
+                result=describe(self)
+            elif request['method']=='download.verify':
+                from .download_control import verify
+                result=verify(self,request['params'])
             else: raise ValueError('不支持的固定节点操作')
             return dict(result, version=1, id=request_id)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
