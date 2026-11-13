@@ -1,5 +1,6 @@
 """下载开关参与全部关闭配置与引导预检，缺省兼容旧关闭配置。"""
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -40,3 +41,9 @@ class DownloadConfigurationTests(unittest.TestCase):
         node=takeover_fixture.TakeoverTests();node.setUp();self.addCleanup(node.doCleanups);path=node.state/'policy.json';policy=json.loads(path.read_text());policy['downloads']=dict(enabled=True,roots={},allowed_hosts=[],reserve_bytes=1024**3,component_digest=node.digest);path.write_text(json.dumps(policy));before=path.read_bytes()
         with self.assertRaises(ValueError):packaging.setup.writer_context(node.home,'head','owner-one')
         self.assertEqual(path.read_bytes(),before);self.assertFalse((node.state/'takeover.json').exists())
+
+    def test_started_service_validation_rejects_enabled_or_unknown_download_state(self):
+        bundle=install_fixture.payload()
+        for value in (True,0,None,'false'):
+            def run(command,**kwargs):return subprocess.CompletedProcess(command,0,json.dumps(dict(version=1,id='installation-check',ok=True,result=dict(component_digest=bundle['digest'],server_version=bundle['version'],execute_modes=False,download_models=value,worker=dict(alive=True)))), '')
+            with self.subTest(value=value),self.assertRaises(ValueError):install_fixture.installer.verify_started(Path('/isolated-release'),bundle,run)

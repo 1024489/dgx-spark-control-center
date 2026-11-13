@@ -15,21 +15,24 @@ class DownloadRPCTests(unittest.TestCase):
     def setUp(self):
         self.data=fixture.DownloadTaskTests();self.data.setUp();self.addCleanup(self.data.doCleanups);self.data.actor='uid:'+str(os.geteuid());self.root=self.data.path.parent
         self.service=RPCService(self.root);self.admin=Principal(self.data.actor,'admin');self.roles={self.admin.identity:'admin'};self.service.role_lookup=lambda actor:self.roles.get(actor);self.ready=True;self.calls=[];self.gate=None;self.node_complete=False
+        self.node_calls=[]
         owner=self
         class Transport:
-            topology={'generation':'owner-one'}
+            topology={'generation':'owner-one','roles':{'head':'head','worker':'worker','business':'business'}}
             def ready(self):return owner.ready
-            def catalog(self,node,write=False):return copy.deepcopy(owner.data.catalog)
+            def catalog(self,node,write=False):return dict(copy.deepcopy(owner.data.catalog),node_id=node)
             def exchange(self,node,request,spec,*,cancel_event=None):
                 owner.calls.append(request['method']);task_id=request['params']['task_id']
+                owner.node_calls.append((node,request['method']))
+                def report(state):return dict(owner.data.report(task_id,state),node_id=node)
                 if request['method']=='download.run':
                     while owner.gate is not None and not owner.gate.wait(.01):
                         if cancel_event is not None and cancel_event.is_set():raise ValueError('本次调用已中断')
-                    owner.node_complete=True;return dict(ok=True,result=owner.data.report(task_id))
-                if request['method']=='download.verify':return dict(ok=True,result=owner.data.verification(task_id))
+                    owner.node_complete=True;return dict(ok=True,result=report('succeeded'))
+                if request['method']=='download.verify':return dict(ok=True,result=dict(owner.data.verification(task_id),node_id=node))
                 state='succeeded' if owner.node_complete else 'running'
                 if request['method'] in ('download.signal','download.close'):state='succeeded' if owner.node_complete else 'cancelled' if request['method']=='download.close' else 'paused'
-                return dict(ok=True,result=owner.data.report(task_id,state))
+                return dict(ok=True,result=report(state))
         self.transport=Transport();self.service.download_transport=self.transport
 
     def call(self,method,params=None,principal=None):
@@ -135,3 +138,30 @@ class DownloadRPCTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):ControllerServer(self.root,self.service,roles={})
             self.assertEqual(self.service.download_authority(self.admin.identity)['role'],'admin')
         finally:server.shutdown();thread.join(timeout=3)
+
+    def test_hidden_downloads_do_not_hide_older_visible_tasks_from_operator_list(self):
+        visible=self.service.tasks.submit(self.admin.identity,'old-inspection','inspect',{});self.data.now=1001.;self.submit()
+        result=self.call('tasks.list',dict(limit=1),Principal(self.admin.identity,'operator'));self.assertTrue(result['ok'],result);self.assertEqual([task['id'] for task in result['result']],[visible['id']])
+
+    def test_paused_sent_download_cancel_is_closed_by_real_daemon(self):
+        task=self.submit();store=self.service.download_store;store.claim_download(task['id'],self.service.download_authority);store.begin_download(task['id'],self.service.download_authority);store.save_download_report(task['id'],self.data.report(task['id'],'paused'))
+        server=ControllerServer(self.root,self.service);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            self.assertTrue(self.call('tasks.cancel',dict(task_id=task['id']))['ok']);deadline=time.monotonic()+4
+            while time.monotonic()<deadline:
+                if store.get(task['id'])['status']=='cancelled':break
+                time.sleep(.02)
+            self.assertEqual(store.get(task['id'])['status'],'cancelled');self.assertIn('download.close',self.calls);self.assertEqual(self.data.count('resource_locks'),0)
+        finally:server.shutdown();thread.join(timeout=3)
+
+    def test_other_node_long_download_does_not_starve_original_cancel(self):
+        document=copy.deepcopy(self.data.document);document['nodes']['head']=dict(label='另一下载节点',role='spark',reserved_memory_gib=4);self.data.registry.save(document,1)
+        plan=self.call('downloads.preview',dict(node_id='head',root_id='weights',manifest=self.data.manifest))['result'];old=self.call('tasks.submit',dict(key='head-original',action='download_model',payload=self.data.payload(plan)))['result'];store=self.service.download_store;store.claim_download(old['id'],self.service.download_authority);store.begin_download(old['id'],self.service.download_authority);store.attention_download(old['id'])
+        self.gate=threading.Event();active=self.submit('worker-active');server=ControllerServer(self.root,self.service);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            deadline=time.monotonic()+3
+            while ('worker','download.run') not in self.node_calls and time.monotonic()<deadline:time.sleep(.01)
+            self.assertIn(('worker','download.run'),self.node_calls);self.assertTrue(self.call('tasks.cancel',dict(task_id=old['id']))['ok']);deadline=time.monotonic()+4
+            while store.get(old['id'])['status']!='cancelled' and time.monotonic()<deadline:time.sleep(.02)
+            self.assertEqual(store.get(old['id'])['status'],'cancelled');self.assertIn(('head','download.close'),self.node_calls);self.assertNotIn(('worker','download.close'),self.node_calls);self.assertNotEqual(store.get(active['id'])['status'],'succeeded')
+        finally:self.gate.set();server.shutdown();thread.join(timeout=3)
