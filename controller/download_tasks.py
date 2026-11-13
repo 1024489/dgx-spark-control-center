@@ -145,7 +145,8 @@ class DownloadStore(TaskStore):
     @staticmethod
     def validate_attempt(db,task,record,authority):
         authorized(authority,task['actor'],record['spec']['generation'])
-        DownloadStore.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'],fresh=record['resume'] is None)
+        payload=json.loads(task['payload']) if isinstance(task['payload'],str) else task['payload']
+        DownloadStore.validate_plan(db,task['actor'],payload,record['plan'],fresh=record['resume'] is None)
         if record['resume'] is not None:
             plan=record['resume']['plan'];DownloadStore.validate_resume_plan(db,plan['actor'],{k:plan[k] for k in RESUME_PAYLOAD},plan,record,authority)
 
