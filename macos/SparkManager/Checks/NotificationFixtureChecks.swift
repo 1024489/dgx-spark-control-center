@@ -3,7 +3,7 @@ import CryptoKit
 import SparkCore
 
 @MainActor
-func notificationFixtureChecks(directory: URL, preparing: Bool, probePersistence: Bool = false, preparingRetry: Bool = false, readingV1: Bool = false) async throws {
+func notificationFixtureChecks(directory: URL, preparing: Bool, probePersistence: Bool = false, preparingRetry: Bool = false, readingV1: Bool = false, resumingRetry: Bool = false) async throws {
     let scope = try AlertNotificationScope(controller: node(), identity: "notification-fixture")
     let preparedURL = directory.appendingPathComponent("prepared.local.json")
     let stateURL = directory.appendingPathComponent("notification-" + scope.key + ".local.json")
@@ -37,8 +37,13 @@ func notificationFixtureChecks(directory: URL, preparing: Bool, probePersistence
             guard ledger.retryRecord(id: id)?.count == 1 else { throw ValidationError("原通知再次提示审计未保留") }
         }
         guard try store.load(scope: scope) == ledger, ledger.pending.isEmpty else { throw ValidationError("原发送意图未确认持久") }
-        try write(["scope": scope.key, "notice_id": id, "pid": ProcessInfo.processInfo.processIdentifier,
-                   "sha256": digest(Data(contentsOf: stateURL)), "system_calls": 0], to: preparedURL)
+        var manifest: [String: Any] = ["scope": scope.key, "notice_id": id, "pid": ProcessInfo.processInfo.processIdentifier,
+                                      "sha256": digest(try Data(contentsOf: stateURL)), "system_calls": 0]
+        if preparingRetry, let retry = ledger.retryRecord(id: id) {
+            manifest["schema_version"] = 2; manifest["retry_count"] = retry.count
+            manifest["retry_last_at"] = retry.lastAt; manifest["retry_prior_state"] = retry.priorState.rawValue
+        }
+        try write(manifest, to: preparedURL)
         print("首原生进程已保存原通知意图后退出；没有调用系统通知。")
         return
     }
@@ -49,6 +54,13 @@ func notificationFixtureChecks(directory: URL, preparing: Bool, probePersistence
           ledger.notices[0].id == id, ledger.notices[0].state == .attempting, ledger.pending.isEmpty else { throw ValidationError("原进程、原范围或原通知意图不匹配") }
     let original = try Data(contentsOf: stateURL)
     guard prepared["sha256"] as? String == digest(original) else { throw ValidationError("原通知状态字节已变化") }
+    if resumingRetry || prepared["schema_version"] != nil {
+        let document = try JSONSerialization.jsonObject(with: original) as! [String: Any]
+        guard prepared["schema_version"] as? Int == 2, document["schemaVersion"] as? Int == 2,
+              let retry = ledger.retryRecord(id: id), prepared["retry_count"] as? Int == retry.count,
+              prepared["retry_last_at"] as? Double == retry.lastAt,
+              prepared["retry_prior_state"] as? String == retry.priorState.rawValue else { throw ValidationError("原v2通知审计未按声明次数、时间和原状态恢复") }
+    }
     if readingV1 {
         let document = try JSONSerialization.jsonObject(with: original) as! [String: Any]
         guard document["schemaVersion"] as? Int == 1, ledger.retryRecord(id: id) == nil,

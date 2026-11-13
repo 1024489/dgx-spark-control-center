@@ -396,13 +396,14 @@ try FileManager.default.removeItem(at: journalDirectory)
 try FileManager.default.removeItem(at: unifiedDirectory)
 print("原生连接与状态合约通过：\(checks) 项")
 
-if CommandLine.arguments.contains("--notification-prepare") || CommandLine.arguments.contains("--notification-resume") || CommandLine.arguments.contains("--notification-fault") || CommandLine.arguments.contains("--notification-retry-prepare") || CommandLine.arguments.contains("--notification-format-read") {
+if CommandLine.arguments.contains("--notification-prepare") || CommandLine.arguments.contains("--notification-resume") || CommandLine.arguments.contains("--notification-fault") || CommandLine.arguments.contains("--notification-retry-prepare") || CommandLine.arguments.contains("--notification-format-read") || CommandLine.arguments.contains("--notification-retry-resume") {
     let paths = Array(CommandLine.arguments.dropFirst())
     guard paths.count == 2 else { fatalError("通知验收需要阶段和私有目录") }
     try await notificationFixtureChecks(directory: URL(fileURLWithPath: paths[1]),
                                        preparing: ["--notification-prepare", "--notification-retry-prepare"].contains(paths[0]),
                                        probePersistence: paths[0] == "--notification-fault",
-                                       preparingRetry: paths[0] == "--notification-retry-prepare", readingV1: paths[0] == "--notification-format-read")
+                                       preparingRetry: paths[0] == "--notification-retry-prepare", readingV1: paths[0] == "--notification-format-read",
+                                       resumingRetry: paths[0] == "--notification-retry-resume")
     exit(0)
 }
 
