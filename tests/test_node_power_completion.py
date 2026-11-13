@@ -57,3 +57,21 @@ class NodePowerCompletionTests(unittest.TestCase):
         try:self.assertTrue(entered.wait(2));thread.join(.06);self.assertTrue(thread.is_alive());self.node_state['boot_id']=fixture.BOOT
         finally:blocker.rollback();blocker.close();thread.join(3)
         self.assertFalse(thread.is_alive());self.assertFalse(results[0]['ok']);self.assertEqual(self.completed_rows(),0)
+    def assert_last_sample_cannot_publish_after(self,mutate):
+        self.sent();count=[]
+        def state():
+            count.append(1)
+            if len(count)==2:mutate()
+            return dict(self.node_state)
+        self.node.power_state=state;self.assertFalse(self.complete()['ok']);self.assertEqual(self.completed_rows(),0)
+        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions WHERE action_id=?',(self.params['action_id'],)).fetchone()[0],'running')
+    def test_final_status_wait_cannot_outlive_enabled_revocation(self):
+        def revoke():self.node.policy['enabled']=False;self.save_policy()
+        self.assert_last_sample_cannot_publish_after(revoke)
+    def test_final_status_wait_cannot_outlive_writer_handoff(self):
+        def handoff():
+            path=self.state_dir/'writer.json';value=json.loads(path.read_text());value['owner']='handoff';path.write_text(json.dumps(value))
+        self.assert_last_sample_cannot_publish_after(handoff)
+    def test_final_status_wait_cannot_outlive_original_helper_identity(self):
+        def replace():self.node.power_identity=lambda expected:dict(sha256=self.sha,device=1,inode=3)
+        self.assert_last_sample_cannot_publish_after(replace)
