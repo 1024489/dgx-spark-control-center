@@ -67,6 +67,7 @@ func notificationRetryChecks() throws {
     try recovery.observe(active: [], checked: [recovered], now: 121)
     let recoveryID = recovery.pending[0].id
     try recovery.beginDelivery(id: recoveryID); try recovery.finishDelivery(id: recoveryID, accepted: false)
+    let failedRecovery = recovery
     let recoveryReview = try recovery.retryReview(id: recoveryID, now: 130)
     try recovery.retry(recoveryReview, incident: recovered, now: 131)
     expect(recovery.pending.first?.kind == .recovered && recovery.pending.first?.id == recoveryID, "恢复通知失败也只重排原恢复，不伪造新触发")
@@ -98,4 +99,14 @@ func notificationRetryChecks() throws {
         if restartFailure.pending.first?.id != id || restartFailure.retryRecord(id: id)?.count != 1 { gaps.append("重建基线后未重排原失败通知") }
     } catch { gaps.append("重建基线后合法显式重试被拒绝") }
     expect(gaps.isEmpty, "通知失败恢复矩阵：" + gaps.joined(separator: "；"))
+    var closedAcrossRestart = failedRecovery
+    closedAcrossRestart.setEnabled(false); closedAcrossRestart.setEnabled(true)
+    try closedAcrossRestart.observe(active: [], checked: [], now: 140)
+    var recoveryRetained = false
+    do {
+        let retainedReview = try closedAcrossRestart.retryReview(id: recoveryID, now: 141)
+        try closedAcrossRestart.retry(retainedReview, incident: recovered, now: 142)
+        recoveryRetained = closedAcrossRestart.pending.first?.id == recoveryID
+    } catch {}
+    expect(recoveryRetained, "关闭再启用后仍保留已关闭恢复通知的原引用，可显式重试失败记录")
 }
