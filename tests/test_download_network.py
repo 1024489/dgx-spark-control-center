@@ -61,7 +61,8 @@ class DownloadNetworkTests(unittest.TestCase):
             def read1(self,*args):
                 part=super().read1(*args)
                 if self.length==0:
-                    self._close_conn();owner.transports[-1].close()
+                    if not self.isclosed():self._close_conn()
+                    owner.transports[-1].close()
                 return part
         def factory(host,timeout):
             connection=original(host,timeout);connection.response_class=Response;return connection

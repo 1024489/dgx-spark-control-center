@@ -97,7 +97,7 @@ def fetch_block(url,*,total_size,offset,length,allowed_hosts,etag=None,deadline=
             observed=headers.get('etag');observed=observed if strong_etag(observed) else None
             if etag is not None and etag!=observed:raise ValueError('下载来源验证器变化，停止续传')
             body=bytearray()
-            while True:
+            while not response.isclosed():
                 transport.settimeout(remaining(deadline,clock));part=response.read1(min(65536,wanted+1-len(body)))
                 if not part:break
                 body.extend(part)
