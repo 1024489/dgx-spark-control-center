@@ -66,6 +66,11 @@ class PowerTransportTests(unittest.TestCase):
         spec=self.spec();result=self.transport.exchange('worker',self.request(),spec)
         self.assertTrue(result['ok']);self.assertFalse(result['result']['power_confirmed']);self.assertFalse(result['result']['business_verified'])
         command,request,kwargs=next(item for item in reversed(self.calls) if item[1]['method']=='power.schedule');self.assertIn(str(self.root/'ssh/control_ed25519'),command);self.assertIn('StrictHostKeyChecking=yes',command);self.assertNotIn('shell',kwargs);self.assertEqual(request,self.request())
+    def test_node_011_keeps_original_power_protocol_and_complete_cancel_wire(self):
+        self.version='0.11.0';spec=self.spec();self.assertTrue(self.transport.exchange('worker',self.request(),spec)['ok'])
+        self.control['power_maintenance']=False;self.write('control.json',self.control)
+        self.assertTrue(self.transport.exchange('worker',self.request('power.cancel'),spec)['ok'])
+        sent=[request for _,request,_ in self.calls if request['method']=='power.cancel'];self.assertEqual(sent,[dict(self.request('power.cancel'),params=self.params())])
     def test_closed_node_returns_closed_description_without_root_identity(self):
         self.enabled=False;self.description.update(enabled=False,actions=[],reason='closed',root=None)
         result=self.transport.catalog('worker');self.assertFalse(result['enabled']);self.assertIsNone(result['helper_sha256']);self.assertIsNone(result['expected_boot'])

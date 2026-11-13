@@ -41,6 +41,9 @@ class MaintenancePreviewRPCTests(unittest.TestCase):
         p=self.preview();payload={key:p[key] for key in ('preview_id','plan_sha256','control_generation')}
         result=self.call('tasks.submit',dict(key='new-power',action='maintain_power',payload=payload));self.assertFalse(result['ok'])
         caps=self.call('system.capabilities',{})['result'];self.assertTrue(caps.get('maintenance_previews'));self.assertEqual(caps['maintenance_actions'],[])
+    def test_node_011_preview_is_persistent_but_does_not_enable_execution(self):
+        self.version='0.11.0';plan=self.preview();self.assertEqual(plan['nodes']['worker']['component_version'],'0.11.0')
+        self.assertFalse(self.call('maintenance.preview.get',dict(preview_id=plan['preview_id']))['result']['execution_available'])
     def test_unknown_scope_and_injected_execution_fields_never_create_preview(self):
         base=dict(action='reboot',nodes=['worker'],registry_revision=1)
         for change in [dict(nodes=['business']),dict(force=True),dict(command='shutdown'),dict(registry_revision=2)]:
