@@ -84,6 +84,35 @@ func backupDownloadChecks() async throws {
             expect(false, "中断不能发布文件")
         } catch { expect(!FileManager.default.fileExists(atPath: failed.path), "中断或取消不发布部分文件") }
     }
+    let selected = ProcessInfo.processInfo.environment["SPARK_BACKUP_CASE"]
+    for manipulation in selected.map({ [$0] }) ?? ["replace", "modify", "permissions", "cancel"] {
+        let substituted = directory.appendingPathComponent(manipulation+".sparkbackup")
+        var complete = false
+        let download = Task {
+            try await BackupDownload.download(artifact: artifact, to: substituted, fetch: { offset, length in
+                try backupChunk(data, artifact: artifact, offset: offset, count: length)
+            }, check: {
+                if complete {
+                    if manipulation == "cancel" { withUnsafeCurrentTask { $0?.cancel() }; return }
+                    let name = try FileManager.default.contentsOfDirectory(atPath: directory.path).first { $0.hasPrefix(".spark-backup-") }!
+                    let stage = directory.appendingPathComponent(name), file = stage.appendingPathComponent("archive.partial")
+                    if manipulation == "permissions" { try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: stage.path) }
+                    else if manipulation == "modify" {
+                        let handle = try FileHandle(forWritingTo: file); defer { try? handle.close() }
+                        try handle.write(contentsOf: Data(repeating: 120, count: data.count)); try handle.synchronize()
+                    } else { try FileManager.default.removeItem(at: file); try Data("substituted".utf8).write(to: file) }
+                }
+            }, progress: { done, total in complete = done == total })
+        }
+        do { try await download.value; expect(false, "发布必须拒绝最终等待期间变化或取消："+manipulation) }
+        catch { expect(!FileManager.default.fileExists(atPath: substituted.path), "最终核对失败不发布："+manipulation) }
+    }
     let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
     expect(remaining == ["saved.sparkbackup"], "下载结束不残留临时文件或目录")
+}
+
+func backupScheduleChecks() throws {
+    let document: [String: RPCValue] = ["name": .string("每日管理备份"), "description": .string(""), "action": .string("create_backup"), "payload": .object([:]), "first_run_at": .number(2_000_000_000), "interval_seconds": .int(86400), "timezone": .string("Asia/Shanghai"), "enabled": .bool(true), "grace_seconds": .int(60)]
+    try ScheduledDefinition.validateDocument(document)
+    expect(true, "预约支持管理员精确空参数备份")
 }
