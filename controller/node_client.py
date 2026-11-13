@@ -76,7 +76,11 @@ class NodeController:
         return value['result']
 
     def call(self, node, operation, target='', *, expected_boot=None, require_blocked=False):
-        if self.control['enabled'] is not True or self.tasks is None or not identifier(self.task_id): raise ValueError('协调器控制能力尚未启用或任务未绑定')
+        if self.control['enabled'] is not True:raise ValueError('协调器模式控制能力尚未启用')
+        return self._recorded_call(node,operation,target,expected_boot=expected_boot,require_blocked=require_blocked)
+
+    def _recorded_call(self, node, operation, target='', *, expected_boot=None, require_blocked=False):
+        if self.tasks is None or not identifier(self.task_id):raise ValueError('协调器任务未绑定')
         self.command(node)
         if not isinstance(operation, str) or not operation or len(operation) > 80 or not isinstance(target, str) or len(target) > 128 or type(require_blocked) is not bool:
             raise ValueError('固定节点动作字段无效')

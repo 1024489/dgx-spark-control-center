@@ -3,6 +3,7 @@ import copy
 
 from core.database import canonical
 from .legacy import LegacyModeAdapter
+from .node_client import NodeController
 from .power_transport import boot
 
 
@@ -12,13 +13,20 @@ class _MaintenanceJournal:
     def checkpoint(self,*args):self.store.checkpoint(*args)
 
 
+class _MaintenanceClient:
+    def __init__(self,client):self.client=client
+    def call(self,*args,**kwargs):
+        if self.client.control.get('power_maintenance') is not True:raise ValueError('维护电源独立开关未启用')
+        return NodeController._recorded_call(self.client,*args,**kwargs)
+
+
 class MaintenanceDrainAdapter(LegacyModeAdapter):
     def __init__(self,store,task_id,reader,client,roles,authority,**kwargs):
         self.store,self.task_id,self.authority=store,task_id,authority
         with store.connect() as db:_,plan=store.task_plan(db,task_id)
         self.plan=copy.deepcopy(plan)
-        super().__init__(plan['registry'],reader,client,roles,cancelled=lambda:store.cancel_requested(task_id),report=lambda message:store.progress(task_id,message),**kwargs)
         client.tasks=_MaintenanceJournal(store,authority)
+        super().__init__(plan['registry'],reader,_MaintenanceClient(client),roles,cancelled=lambda:store.cancel_requested(task_id),report=lambda message:store.progress(task_id,message),**kwargs)
 
     def _spec(self,step,**kwargs):
         if step.get('action')!='stop' or step.get('service') not in self.plan['impact']['dependency_stop_order']:raise ValueError('维护只接受原影响范围内停止步骤')
