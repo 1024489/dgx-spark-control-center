@@ -40,6 +40,25 @@ func downloadChecks() throws {
     }
     expect(!operation.permitsSubmit(closedCaps), "独立下载开关关闭不允许新执行")
     let task = try downloadTask(dlObject(fixture["paused_task"])), resume = try ModelDownloadResumePlan(raw: dlObject(fixture["resume_plan"]))
+    try task.validateDownloadReference(task)
+    var advanced = try dlObject(fixture["paused_task"]); advanced["status"] = .string("running")
+    try downloadTask(advanced).validateDownloadReference(task)
+    expect(true, "原下载引用允许状态推进但保持原身份和完整参数")
+    for (field, value) in [("id", RPCValue.string(String(repeating: "f", count: 32))), ("actor", .string("uid:502")), ("idem_key", .string("another-key")), ("action", .string("inspect"))] {
+        var changed = try dlObject(fixture["paused_task"]); changed[field] = value
+        rejects("下载引用不能替换原身份："+field) { try downloadTask(changed).validateDownloadReference(task) }
+    }
+    var substitutedManifest = try dlObject(task.payload["manifest"]); substitutedManifest["source_revision"] = .string(String(repeating: "b", count: 40))
+    for (field, value) in [("node_id", RPCValue.string("head")), ("root_id", .string("another-root")), ("plan_sha256", .string(String(repeating: "f", count: 64))), ("manifest", .object(substitutedManifest))] {
+        var changed = try dlObject(fixture["paused_task"]), payload = try dlObject(changed["payload"])
+        payload[field] = value; changed["payload"] = .object(payload)
+        rejects("同编号下载引用不能替换原完整参数："+field) { try downloadTask(changed).validateDownloadReference(task) }
+    }
+    let controlReference = try downloadTask(dlObject(fixture["resume_control"]))
+    try controlReference.validateDownloadReference(controlReference)
+    var changedControl = try dlObject(fixture["resume_control"]), controlPayload = try dlObject(changedControl["payload"])
+    controlPayload["task_id"] = .string(String(repeating: "f", count: 32)); changedControl["payload"] = .object(controlPayload)
+    rejects("下载控制引用不能替换原下载编号") { try downloadTask(changedControl).validateDownloadReference(controlReference) }
     let continuing = try OperationSubmission(resume: resume, task: task, identity: operation.identity, controller: node(), receivedAt: received, now: received)
     expect(continuing.action == .resumeDownload && continuing.payload["task_id"] == .string(task.id) && continuing.payload.count == 3, "续传只引用原任务及原确认，不另造下载")
     let pause = try OperationSubmission(action: .pauseDownload, payload: ["task_id": .string(task.id)], identity: operation.identity, controller: node(), now: received)
