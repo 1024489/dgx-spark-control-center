@@ -1,9 +1,13 @@
 """真实私有文件和SQLite提交意图验证；不访问正式节点或已有模型目录。"""
 import copy
 import hashlib
+import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -159,3 +163,48 @@ class DownloadStagingTests(unittest.TestCase):
         with self.session() as session:
             session.recover_file(0);session.append(0,self.reply(4));(self.folder/'payload/unknown').write_bytes(b'other')
             with self.assertRaises(ValueError):session.publish()
+
+    def test_member_added_after_final_scan_cannot_publish_verified_asset(self):
+        self.first()
+        with self.session() as session:
+            session.recover_file(0);session.append(0,self.reply(4));original=session._payload_members;calls=[0]
+            def scan():
+                result=original();calls[0]+=1
+                if calls[0]==2:(self.folder/'payload/unknown-after-scan').write_bytes(b'other')
+                return result
+            with patch.object(session,'_payload_members',side_effect=scan),self.assertRaises(ValueError):session.publish()
+            self.assertIsNone(session.db.execute("SELECT value FROM metadata WHERE name='published'").fetchone()[0])
+
+    def test_member_added_after_publication_invalidates_current_progress(self):
+        self.first()
+        with self.session() as session:
+            session.recover_file(0);session.append(0,self.reply(4));session.publish();(self.folder/'payload/unknown-after-publication').write_bytes(b'other')
+            with self.assertRaises(ValueError):session.progress()
+
+    def test_sql_wait_permission_or_content_change_never_delivers_publication(self):
+        for kind in ['exclusive_guard','commit_guard','commit_content']:
+            with self.subTest(kind=kind):
+                self.task=hashlib.md5(kind.encode()).hexdigest();self.folder=self.root/('download-'+self.task);self.file=self.folder/'payload/model/weights.bin';self.first();allowed=[True]
+                with self.session(guard=lambda:allowed[0]) as session:
+                    session.recover_file(0);session.append(0,self.reply(4));original=session._payload_members;calls=[0];ready=threading.Event();committing=threading.Event();errors=[];threads=[]
+                    def hold():
+                        try:
+                            with sqlite3.connect(self.folder/'state.sqlite',timeout=1) as db:
+                                db.execute('BEGIN EXCLUSIVE' if kind=='exclusive_guard' else 'BEGIN');db.execute('SELECT * FROM metadata').fetchall();ready.set()
+                                if kind=='exclusive_guard':time.sleep(.1)
+                                elif not committing.wait(timeout=2):raise AssertionError('未到达COMMIT等待窗口')
+                                if kind=='commit_content':self.file.write_bytes(b'XXXXXXXX')
+                                else:allowed[0]=False
+                                db.rollback()
+                        except BaseException as error:errors.append(error);ready.set()
+                    def scan():
+                        result=original();calls[0]+=1
+                        if calls[0]==2:
+                            thread=threading.Thread(target=hold);threads.append(thread);thread.start();self.assertTrue(ready.wait(timeout=2))
+                        return result
+                    session.db.set_trace_callback(lambda sql:committing.set() if sql=='COMMIT' else None)
+                    try:
+                        with patch.object(session,'_payload_members',side_effect=scan),self.assertRaises(ValueError):session.publish()
+                    finally:
+                        for thread in threads:thread.join(timeout=3);self.assertFalse(thread.is_alive())
+                    self.assertEqual(errors,[]);self.assertIsNone(session.db.execute("SELECT value FROM metadata WHERE name='published'").fetchone()[0])
