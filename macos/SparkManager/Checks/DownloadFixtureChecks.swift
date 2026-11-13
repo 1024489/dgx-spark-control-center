@@ -77,7 +77,7 @@ print(json.dumps(response,ensure_ascii=False))
             try journal.clearPending(pending); try journal.saveOperation(operation); let control: ManagedTask = try call("tasks.submit", operation.parameters); try operation.validateAccepted(control, identity: caps.identity)
             record["resume_key"] = .string(operation.key); record["resume_control_id"] = .string(control.id); record["phase"] = .string("resume-accepted")
         } else {
-            guard phase == "recover", original.action == .resumeDownload, record["resume_key"] == .string(original.key), record["resume_control_id"] == .string(task.id) else { throw ValidationError("原续传控制申请被替换") }
+            guard phase == "recover", original.action == .resumeDownload, original.payload["task_id"] == .string(taskID), record["resume_key"] == .string(original.key), record["resume_control_id"] == .string(task.id) else { throw ValidationError("原续传控制申请被替换") }
             let replay: ManagedTask = try call("tasks.submit", original.parameters); guard replay.id == task.id else { throw ValidationError("续传重试新建控制任务") }
             let completed: ManagedTask = try call("fixture.run", ["task_id": .string(taskID)]), values: [String: RPCValue] = try call("tasks.result", ["task_id": .string(taskID)])
             let progress = try ModelDownloadProgress(task: completed, checkpoints: values)
