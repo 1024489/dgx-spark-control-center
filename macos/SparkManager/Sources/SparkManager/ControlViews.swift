@@ -206,7 +206,7 @@ struct TaskListView: View {
                     }
                     Spacer(); Text(taskStatus(task.status)).font(.callout)
                     Button("查看进度") { selected = task }
-                    if task.canRequestCancel {
+                    if task.canRequestCancel && task.action != "download_model" {
                         Button("请求取消") { Task { await store.cancelTask(task) } }
                     }
                 }.padding(18).background(.background, in: RoundedRectangle(cornerRadius: 12))
@@ -249,6 +249,10 @@ struct TaskDetails: View {
     @ControlState private var loading = false
     let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     var body: some View {
+        if ManagedOperation(rawValue: task.action)?.isDownloadOperation == true { ModelDownloadTaskDetailsView(reference: task) }
+        else { standardBody }
+    }
+    private var standardBody: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack { Text("任务进度").font(.title2.bold()); Spacer(); Button("关闭") { dismiss() } }
             Text(task.id).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)

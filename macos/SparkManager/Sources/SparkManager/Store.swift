@@ -315,6 +315,31 @@ final class AppStore: ObservableObject {
         return (accepted, accepted ? nil : "本次清理结果尚未确认，请在主窗口核对原待确认请求。")
     }
 
+    func submitDownload(_ operation: OperationSubmission, generation: UUID) async -> Bool {
+        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+        do {
+            guard operation.action.isDownloadOperation, generation == controlGeneration, pendingSubmission == nil, submissionStorageError == nil,
+                  let current = capabilities, operation.permitsSubmit(current), operation.matchesController(try management().node) else { throw ValidationError("原下载连接、身份、能力或待确认状态已变化") }
+            try operation.validateForRetry(identity: current.identity)
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送下载请求：" + error.localizedDescription; return false }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
+    func cancelDownload(_ task: ManagedTask, controller: NodeConnection, identity: String, generation: UUID) async -> Bool {
+        do {
+            guard generation == controlGeneration, try management().node == controller, capabilities?.identity == identity, task.action == "download_model" else { throw ValidationError("原下载连接或身份已变化") }
+            let client = ManagementClient(node: controller), current: ControllerCapabilities = try await client.call("system.capabilities")
+            guard generation == controlGeneration, current.identity == identity, current.allowsDownload(.pauseDownload) else { throw ValidationError("当前身份或组件不允许取消原下载") }
+            let original: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
+            guard generation == controlGeneration, original.id == task.id, original.actor == task.actor, original.action == task.action, original.idemKey == task.idemKey, original.payload == task.payload, original.canRequestCancel else { throw ValidationError("原下载状态或身份已变化，请重新读取") }
+            let response: ManagedTask = try await client.call("tasks.cancel", ["task_id": .string(task.id)])
+            guard response.id == task.id, response.actor == task.actor, response.action == task.action, response.idemKey == task.idemKey, response.payload == task.payload else { throw ValidationError("原取消结果尚未确认，请查询同一任务") }
+            if generation == controlGeneration { submissionNotice = "原下载取消申请已提交；是否已经关闭请查询原任务。"; await refreshControl() }
+            return true
+        } catch { if generation == controlGeneration { submissionNotice = "下载取消尚未确认：" + error.localizedDescription }; return false }
+    }
+
     func downloadBackup(_ artifact: BackupArtifact, to destination: URL, controller: NodeConnection, identity: String, generation: UUID) async {
         guard !backupDownloading else { return }
         let scope = BackupTransferScope(controller: controller, identity: identity, generation: generation)
@@ -548,6 +573,11 @@ final class AppStore: ObservableObject {
             let values: [String: RPCValue] = try await ManagementClient(node: submission.controller).call("tasks.result", ["task_id": .string(task.id)])
             let outcome = try AlertOperationOutcome(task: task, checkpoints: values)
             configurationNotice = outcome.operation.displayName + "已完成；告警记录已更新，未执行设备动作"
+        }
+        if case .operation(let operation) = submission, [.pauseDownload, .resumeDownload].contains(operation.action) {
+            let values: [String: RPCValue] = try await ManagementClient(node: submission.controller).call("tasks.result", ["task_id": .string(task.id)])
+            let outcome = try ModelDownloadControlOutcome(task: task, checkpoints: values)
+            configurationNotice = outcome.operation == .pauseDownload ? "暂停申请已受理；请在原下载任务确认节点是否已暂停" : "续传申请已受理；原下载已重新排队，结果请查询原任务"
         }
         let cleanup = clearResolvedSubmission(submission)
         submissionNotice = (configurationNotice ?? "协调节点已受理任务，可在任务中心查看进度") + cleanup

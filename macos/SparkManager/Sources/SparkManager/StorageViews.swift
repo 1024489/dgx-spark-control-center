@@ -41,6 +41,7 @@ struct StorageConsoleView: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            ModelDownloadConsoleView()
             NodeStorageConsoleView()
             GroupBox("协调节点存储") {
                 VStack(alignment: .leading, spacing: 12) {
