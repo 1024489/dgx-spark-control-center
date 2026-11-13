@@ -212,6 +212,25 @@ extension ControllerCapabilities {
     }
 }
 
+extension OperationSubmission {
+    public func validateAlertRules(_ rules: [AlertRule], catalogRevision: Int?) throws {
+        guard action == .alertRuleSave, rules.count <= 256, Set(rules.map(\.id)).count == rules.count else { throw ValidationError("当前规则目录无效") }
+        try checkAlertPayload(action, payload); try validateCatalogRevision(catalogRevision)
+        guard case let .string(id)? = payload["rule_id"], case let .int(expected)? = payload["expected_revision"] else { throw ValidationError("缺少原规则身份及修订") }
+        if expected == 0 { guard !rules.contains(where: { $0.id == id }), rules.count < 256 else { throw ValidationError("规则已存在或数量达上限，请重新读取") } }
+        else {
+            guard let current = rules.first(where: { $0.id == id }), current.revision == expected else { throw ValidationError("告警规则已变化，请重新读取原修订") }
+            try current.validateEditable()
+        }
+    }
+    public func validateAlertIncident(_ incident: AlertIncident) throws {
+        guard action == .alertAcknowledge || action == .alertSilence else { throw ValidationError("原请求不是告警管理动作") }
+        let seconds: Int
+        if action == .alertSilence { seconds = try alertInteger(payload["seconds"], minimum: 0, maximum: 86400) } else { seconds = 0 }
+        guard try incident.parameters(action: action, seconds: seconds) == payload else { throw ValidationError("原告警事件版本或状态已变化，请重新读取") }
+    }
+}
+
 public struct AlertOperationOutcome {
     public let operation: ManagedOperation
     public let rule: AlertRule?
