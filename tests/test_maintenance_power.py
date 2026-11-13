@@ -3,6 +3,8 @@ import copy
 import hashlib
 import json
 import subprocess
+import sqlite3
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -86,3 +88,23 @@ class MaintenancePowerTests(unittest.TestCase):
         self.lost='vector_block'
         with self.assertRaises(UnconfirmedNodeAction):self.perform()
         self.assertEqual(self.power_effects,[]);self.assertTrue(self.locks());self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'needs_attention')
+    def test_local_abort_update_failure_still_cancels_every_persisted_original(self):
+        self.both();self.unknown_node='head'
+        def break_update(node,method):
+            if method=='power.schedule' and node=='head':
+                with self.service.tasks.connect(write=True) as db:db.execute("CREATE TRIGGER reject_abort BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT,'fixture update unavailable'); END")
+        self.after=break_update
+        with self.assertRaises((UnconfirmedNodeAction,sqlite3.DatabaseError)):self.perform()
+        self.assertEqual(self.power_effects[-2:],[('head','power.cancel'),('worker','power.cancel')]);self.assertTrue(self.locks());self.assertNotEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
+    def test_final_cancel_waits_for_sql_readers_before_current_admin_check(self):
+        self.perform();self.service.maintenance_store.request_cancel(self.task['id'],'uid:501',self.authority)
+        original=self.service.tasks.checkpoints(self.task['id'])['maintenance-intent:worker']['request']['params'];value=self.power_values[original['action_id']];value.update(phase='cancelled',execution_revoked=True,timer_stop_confirmed=True);self.service.maintenance_store.record_power_result(self.task['id'],'worker',value)
+        blocker=sqlite3.connect(self.service.tasks.path);blocker.execute('BEGIN');blocker.execute('SELECT * FROM tasks').fetchall();started=threading.Event();errors=[]
+        def finish():
+            started.set()
+            try:self.service.maintenance_store.finish_cancel(self.task['id'],'uid:501',self.authority)
+            except Exception as error:errors.append(error)
+        thread=threading.Thread(target=finish);thread.start()
+        try:self.assertTrue(started.wait(2));time.sleep(.08);self.assertTrue(thread.is_alive());self.actor_role='viewer'
+        finally:blocker.rollback();blocker.close();thread.join(3)
+        self.assertFalse(thread.is_alive());self.assertTrue(errors);self.assertTrue(self.locks());self.assertNotEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
