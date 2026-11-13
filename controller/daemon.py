@@ -107,6 +107,7 @@ class ControllerServer:
             self.server = Server(str(self.path), Handler)
             os.chmod(self.path, 0o600)
             self.service.tasks.reconcile_interrupted()
+            self.service.download_store.reconcile_download_calls()
             self.service.backup_store.reconcile()
             self.service.storage_jobs.reconcile()
             roles=self.service.download_transport.topology.get('roles',{}) if self.service.download_transport is not None else {}

@@ -84,17 +84,17 @@ class DownloadJobsTests(unittest.TestCase):
         self.assertEqual([r['method'] for r in self.calls].count('download.run'),1)
 
     def test_reconcile_after_coordinator_restart_reads_original_without_restart(self):
-        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.latest=self.fixture.report(self.task_id,'running')
+        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.store.reconcile_download_calls();self.latest=self.fixture.report(self.task_id,'running')
         self.jobs.reconcile(self.task_id)
         self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual([r['method'] for r in self.calls],['download.status']);self.assertEqual(self.fixture.count('resource_locks'),2)
 
     def test_reconcile_completed_node_requires_new_verify_before_asset(self):
-        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.latest=self.fixture.report(self.task_id)
+        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.store.reconcile_download_calls();self.latest=self.fixture.report(self.task_id)
         self.jobs.reconcile(self.task_id)
         self.assertEqual(self.store.get(self.task_id)['status'],'succeeded');self.assertEqual([r['method'] for r in self.calls],['download.status','download.verify'])
 
     def reconcile_revoked(self,change):
-        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.latest=self.fixture.report(self.task_id,'running');self.fixture.state.update(change)
+        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.store.reconcile_download_calls();self.latest=self.fixture.report(self.task_id,'running');self.fixture.state.update(change)
         self.jobs.reconcile(self.task_id);self.assertEqual(self.store.download(self.task_id)['command'],'pause');self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual(self.fixture.count('resource_locks'),2)
         self.assertEqual([r['method'] for r in self.calls],['download.signal']);self.assertEqual(self.fixture.count('download_assets'),0)
 
@@ -104,7 +104,7 @@ class DownloadJobsTests(unittest.TestCase):
     def cancel_during_verify(self,recovery):
         self.on_verify=lambda:self.store.signal_download(self.task_id,'cancel',self.fixture.authority)
         if recovery:
-            self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.latest=self.fixture.report(self.task_id);self.node_completed=True;self.jobs.reconcile(self.task_id)
+            self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.store.reconcile_download_calls();self.latest=self.fixture.report(self.task_id);self.node_completed=True;self.jobs.reconcile(self.task_id)
         else:self.jobs.run(self.task_id,poll_interval=.01)
         self.assertTrue(self.closed);self.assertEqual(self.store.get(self.task_id)['status'],'cancelled');self.assertEqual(self.fixture.count('resource_locks'),0);self.assertEqual(self.fixture.count('download_assets'),0)
         self.assertEqual(self.store.download(self.task_id)['report']['state'],'succeeded');self.assertEqual(self.calls[-1]['method'],'download.close')

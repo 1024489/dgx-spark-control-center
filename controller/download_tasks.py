@@ -18,7 +18,7 @@ CONTROL_ACTIONS={'pause_download'}
 CONFIRM_SECONDS=120
 SCHEMA='''CREATE TABLE IF NOT EXISTS download_tasks(
 task_id TEXT PRIMARY KEY REFERENCES tasks(id),plan TEXT NOT NULL,spec TEXT NOT NULL,
-command TEXT,dispatched INTEGER NOT NULL DEFAULT 0,report TEXT,command_id TEXT,command_ack INTEGER NOT NULL DEFAULT 0,node_id TEXT);
+command TEXT,dispatched INTEGER NOT NULL DEFAULT 0,report TEXT,command_id TEXT,command_ack INTEGER NOT NULL DEFAULT 0,node_id TEXT,call_id TEXT,call_active INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS download_assets(seq INTEGER PRIMARY KEY AUTOINCREMENT,
 task_id TEXT NOT NULL UNIQUE REFERENCES download_tasks(task_id),verification TEXT NOT NULL,registered_at REAL NOT NULL,summary TEXT NOT NULL);'''
 PAYLOAD=('node_id','root_id','manifest','checked_at','plan_sha256')
@@ -54,7 +54,7 @@ class DownloadStore(TaskStore):
         with self.connect() as db:db.executescript(SCHEMA)
         with self.connect(write=True) as db:
             columns={row['name'] for row in db.execute('PRAGMA table_info(download_tasks)')}
-            for name,definition in (('command_id','TEXT'),('command_ack','INTEGER NOT NULL DEFAULT 0'),('node_id','TEXT')):
+            for name,definition in (('command_id','TEXT'),('command_ack','INTEGER NOT NULL DEFAULT 0'),('node_id','TEXT'),('call_id','TEXT'),('call_active','INTEGER NOT NULL DEFAULT 0')):
                 if name not in columns:db.execute('ALTER TABLE download_tasks ADD COLUMN '+name+' '+definition)
             for row in db.execute('SELECT task_id FROM download_tasks WHERE command IS NOT NULL AND command_id IS NULL').fetchall():db.execute('UPDATE download_tasks SET command_id=? WHERE task_id=?',(uuid.uuid4().hex,row['task_id']))
             while True:
@@ -141,11 +141,29 @@ class DownloadStore(TaskStore):
             task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();record=self._record(db,task_id)
             if task is None or task['action']!=ACTION or task['status']!='checking' or record['command'] is not None or record['dispatched']:raise ValueError('下载不在首次发送前检查阶段')
             self.require_locks(db,task_id,record['spec']);authorized(authority,task['actor'],record['spec']['generation']);self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'])
-            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-intent',canonical(dict(action_id=record['spec']['request']['action_id'],request_sha256=record['spec']['request_sha256'],method='download.run',started_at=time.time()))))
-            db.execute('UPDATE download_tasks SET dispatched=1 WHERE task_id=?',(task_id,));db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','原节点下载意图已持久，等待节点受理和进度')
+            call_id=uuid.uuid4().hex
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-intent',canonical(dict(action_id=record['spec']['request']['action_id'],request_sha256=record['spec']['request_sha256'],call_id=call_id,method='download.run',started_at=time.time()))))
+            db.execute('UPDATE download_tasks SET dispatched=1,call_id=?,call_active=1 WHERE task_id=?',(call_id,task_id));db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','原节点下载意图已持久，等待节点受理和进度')
         record=self.download(task_id);authorized(authority,task['actor'],record['spec']['generation'])
         with self.connect() as db:self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'])
         return record
+
+    def finish_download_call(self,task_id,call_id):
+        with self.connect(write=True) as db:db.execute('UPDATE download_tasks SET call_active=0 WHERE task_id=? AND call_id=?',(task_id,call_id))
+
+    def claim_reconcile_call(self,task_id):
+        with self.connect(write=True) as db:
+            record=self._record(db,task_id);task=db.execute('SELECT status FROM tasks WHERE id=?',(task_id,)).fetchone()
+            if record['call_active'] or not record['dispatched'] or task['status'] not in ('needs_attention','paused','verifying'):return None
+            self.require_locks(db,task_id,record['spec']);call_id=uuid.uuid4().hex;db.execute('UPDATE download_tasks SET call_id=?,call_active=1 WHERE task_id=?',(call_id,task_id));return call_id
+
+    def reconcile_download_calls(self):
+        # 只在协调服务取得单实例锁后调用，证明旧协调进程已退出，不推断远端已停止。
+        with self.connect(write=True) as db:
+            for row in db.execute('SELECT d.task_id,t.status FROM download_tasks d JOIN tasks t ON t.id=d.task_id WHERE d.call_active=1').fetchall():
+                db.execute('UPDATE download_tasks SET call_active=0 WHERE task_id=?',(row['task_id'],))
+                if row['status'] not in TERMINAL:
+                    db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(row['task_id'],));self._event(db,row['task_id'],'needs_attention','原协调调用已退出，远端状态尚未确认；未重发下载且保留资源锁')
 
     @staticmethod
     def summary(report,asset_id=None):
@@ -369,7 +387,21 @@ class Downloads:
             self.store.save_download_report(task_id,response['result'],observed_only=True);self.store.ack_download_signal(task_id,record['command_id'])
         return False
 
-    def reconcile(self,task_id,*,stopping=None,poll_interval=1.):
+    def reconcile(self,task_id,*,stopping=None,poll_interval=1.,owned_call=None):
+        record=self.store.download(task_id)
+        if self.store.get(task_id)['status'] in TERMINAL:return
+        if record['call_active'] and owned_call!=record['call_id']:
+            if record['command'] is not None:
+                try:self._signal(task_id)
+                except Exception:self.store.attention_download(task_id)
+            return
+        acquired=None if owned_call==record['call_id'] and record['call_active'] else self.store.claim_reconcile_call(task_id)
+        if acquired is None and not record['call_active']:return
+        try:self._reconcile(task_id,stopping=stopping,poll_interval=poll_interval)
+        finally:
+            if acquired is not None:self.store.finish_download_call(task_id,acquired)
+
+    def _reconcile(self,task_id,*,stopping=None,poll_interval=1.):
         if self.store.get(task_id)['status'] in TERMINAL:return
         record=self.store.download(task_id)
         if not record['dispatched']:return
@@ -399,14 +431,15 @@ class Downloads:
         except ValueError:return
         try:record=self.store.begin_download(task_id,self.authority)
         except Exception:
-            self.store.attention_download(task_id);return
-        done=threading.Event();stop=threading.Event();outcome=[];request=dict(version=1,id=uuid.uuid4().hex,method='download.run',params=record['spec']['request'])
+            current=self.store.download(task_id);self.store.finish_download_call(task_id,current['call_id']);self.store.attention_download(task_id);return
+        done=threading.Event();stop=threading.Event();outcome=[];request=dict(version=1,id=record['call_id'],method='download.run',params=record['spec']['request'])
         def invoke():
             try:outcome.append(self._exchange(request,record['spec'],cancel_event=stop))
             except Exception:outcome.append(None)
             finally:done.set()
-        thread=threading.Thread(target=invoke,name='download-call');thread.start()
+        thread=threading.Thread(target=invoke,name='download-call')
         try:
+            thread.start()
             while not done.wait(poll_interval):
                 if self.store.get(task_id)['status'] in TERMINAL:
                     stop.set();continue
@@ -426,11 +459,13 @@ class Downloads:
                 if shutting_down or revoked:stop.set()
             if stopping is not None and stopping.is_set():self.store.attention_download(task_id);return
             if self.store.get(task_id)['status'] in TERMINAL:return
-            if outcome[0] is None or outcome[0]['ok'] is not True:self.reconcile(task_id,stopping=stopping,poll_interval=poll_interval);return
+            if outcome[0] is None or outcome[0]['ok'] is not True:self.reconcile(task_id,stopping=stopping,poll_interval=poll_interval,owned_call=record['call_id']);return
             self.store.save_download_report(task_id,outcome[0]['result'])
             command=self.store.download(task_id)['command']
-            if command=='cancel' or (command=='pause' and outcome[0]['result']['state']!='paused'):self.reconcile(task_id,stopping=stopping,poll_interval=poll_interval)
+            if command=='cancel' or (command=='pause' and outcome[0]['result']['state']!='paused'):self.reconcile(task_id,stopping=stopping,poll_interval=poll_interval,owned_call=record['call_id'])
             elif outcome[0]['result']['state']=='succeeded':self._verify(task_id,stopping=stopping,poll_interval=poll_interval)
         except Exception:self._attention_or_close(task_id)
         finally:
-            stop.set();thread.join()
+            stop.set()
+            if thread.ident is not None:thread.join()
+            self.store.finish_download_call(task_id,record['call_id'])
