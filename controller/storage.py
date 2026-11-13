@@ -194,7 +194,11 @@ class StorageJobs:
         if not plan['eligible'] or plan['plan_sha256']!=payload['plan_sha256'] or not 0<=time.time()-payload['checked_at']<=120:raise ValueError('清理预览已变化、被引用或超过确认期限')
     def settle(self,task_id):
         intent=self.store.intent(task_id)
-        if intent is None:self.store.abort(task_id);return
+        if intent is None and self.store.get(task_id)['status'] in TERMINAL:return
+        if intent is None:
+            try:self.store.abort(task_id)
+            except ValueError:self.store.attention(task_id)
+            return
         if intent['phase']!='prepared':return
         plan=intent['payload'];name=plan['backup_id']+'.sparkbackup';stage='.retiring-'+task_id+'.sparkbackup'
         try:
@@ -205,7 +209,7 @@ class StorageJobs:
                 if original and not staged:
                     actual=directory.inspect(name,plan['sha256'])
                     if actual[:4]!=plan['file_identity'][:4]:raise ValueError('原备份身份不符')
-                    self.store.abort(task_id,actual)
+                    directory.sync();self.store.abort(task_id,actual)
                 elif staged and not original:
                     actual=directory.inspect(stage,plan['sha256'])
                     if actual[:4]!=plan['file_identity'][:4]:raise ValueError('原暂存身份不符')
@@ -233,16 +237,16 @@ class StorageJobs:
                 if not self.store.prepare(task_id,plan,authority):return
                 directory.verify_named(name,plan['file_identity'])
                 if directory.exists(stage):raise ValueError('清理暂存已存在，不能覆盖')
+                self.store.check_locks(task_id)
                 current=authority(task['actor'])
                 if current['role']!='admin' or current['read_only'] or not 0<=time.time()-payload['checked_at']<=120:raise ValueError('最后清理确认已过期或权限变化')
-                self.store.check_locks(task_id)
                 directory.verify_named(plan['retained_backup_id']+'.sparkbackup',plan['retained_backup']['file_identity'])
                 directory.verify_named(name,plan['file_identity']);os.rename(name,stage,src_dir_fd=directory.fd,dst_dir_fd=directory.fd);directory.sync()
                 actual=directory.inspect(stage,plan['sha256'])
                 if actual[:4]!=plan['file_identity'][:4]:raise ValueError('清理暂存不属于原文件')
+                self.store.check_locks(task_id)
                 current=authority(task['actor'])
                 if current['role']!='admin' or current['read_only'] or not 0<=time.time()-payload['checked_at']<=120:raise ValueError('删除前清理权限或确认过期')
-                self.store.check_locks(task_id)
                 directory.verify_named(plan['retained_backup_id']+'.sparkbackup',plan['retained_backup']['file_identity'])
                 directory.verify_named(stage,actual);os.unlink(stage,dir_fd=directory.fd);directory.sync();self.store.finish(task_id)
         except (OSError,ValueError):self.settle(task_id)
