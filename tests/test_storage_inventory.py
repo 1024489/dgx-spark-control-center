@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from agents import storage_inventory as storage
 from agents.node_rpc import ReadOnlyNode
+from core.node_storage import validate_storage
 
 
 class StorageInventoryTests(unittest.TestCase):
@@ -28,7 +29,8 @@ class StorageInventoryTests(unittest.TestCase):
     def docker(self):
         return dict(LayersSize=150,Images=[dict(Id='sha256:'+'a'*64,Size=100,SharedSize=50,Containers=1,Labels={'SECRET':'do-not-return'}),dict(Id='sha256:'+'b'*64,Size=100,SharedSize=50,Containers=0)],Volumes=[dict(Name='private-volume')])
     def collect(self,roots=None,**kwargs):
-        return storage.collect(dict(self.policy,storage_roots=roots if roots is not None else {'models':self.register()}),docker_reader=lambda **_:self.docker(),**kwargs)
+        value=storage.collect(dict(self.policy,storage_roots=roots if roots is not None else {'models':self.register()}),docker_reader=lambda **_:self.docker(),**kwargs)
+        validate_storage(value);return value
 
     def test_overlapping_roots_and_hardlinks_have_deduplicated_node_totals(self):
         (self.models/'weight').write_bytes(b'weights');os.link(self.models/'weight',self.models/'same-weight')
@@ -65,6 +67,10 @@ class StorageInventoryTests(unittest.TestCase):
         def fail(**kwargs):raise OSError('Docker不可达')
         value=storage.collect(dict(self.policy,storage_roots={}),docker_reader=fail)
         self.assertEqual(value['docker_images']['status'],'unavailable');self.assertIsNone(value['docker_images']['layers_bytes'])
+
+    def test_unsupported_node_does_not_scan_directories_or_contact_docker(self):
+        result=storage.collect(dict(kind='dify'),docker_reader=lambda **_:self.fail('不应请求Docker'))
+        validate_storage(result);self.assertFalse(result['supported']);self.assertIsNone(result['unique_registered_files'])
 
     def test_docker_layer_size_is_not_sum_of_image_sizes_and_private_fields_filtered(self):
         value=self.collect();images=value['docker_images'];self.assertEqual(images['layers_bytes'],150)
