@@ -163,6 +163,13 @@ class AlertStoreTests(unittest.TestCase):
         self.assertEqual(self.incident()['id'], first['id'])
         self.assertEqual(self.store.states()[0]['reason'], 'catalog_changed')
 
+    def test_missing_collector_payload_does_not_recover_existing_incident(self):
+        self.save(rule('collector_error', for_seconds=0, recover_seconds=0))
+        self.evaluate(100, {'n': {'online': False}}); first = self.incident()
+        self.evaluate(110, {'n': {'node_id': 'n', 'online': True, 'observed_at': 110}})
+        self.assertIsNone(self.store.incident(first['id'])['resolved_at'])
+        self.evaluate(120); self.assertEqual(self.store.incident(first['id'])['close_reason'], 'recovered')
+
     def test_failure_rolls_back_configuration_task_events_and_shared_keys(self):
         from unittest.mock import patch
         with patch.object(self.store, '_event', side_effect=sqlite3.OperationalError('注入事务失败')):
@@ -237,3 +244,10 @@ class AlertMeasurementTests(unittest.TestCase):
                 data = samples(); data['n']['services']['engine'].update(state=state, ready=ready, num_requests_waiting=waiting)
                 with self.subTest(state=state, waiting=waiting):
                     self.assertIsNone(measure(rule('queue_waiting'), registry(), data, now=100)['value'])
+
+    def test_spark_collection_requires_explicit_fresh_resource_envelope(self):
+        for resources in (None, [], {}, {'errors': False, 'sampled_at': 100}, {'errors': {}, 'sampled_at': 1}, {'errors': {}, 'sampled_at': 200}):
+            with self.subTest(resources=resources):
+                self.assertEqual(measure(rule('collector_error'), registry(), samples(resources=resources), now=100)['value'], 1)
+        data = registry(); data['nodes']['n']['role'] = 'integration'
+        self.assertEqual(measure(rule('collector_error'), data, samples(resources=None), now=100)['value'], 0)
