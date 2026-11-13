@@ -1,5 +1,7 @@
 """真实Unix身份及独立维护后台；Node/Root/设备仍为明确夹具。"""
 import os
+import json
+import subprocess
 import threading
 import time
 import unittest
@@ -65,3 +67,17 @@ class MaintenanceDaemonTests(unittest.TestCase):
         task=self.submit();self.wait_status(task['id'],('verifying',));self.cancel_fail={'worker'};self.socket_call('tasks.cancel',dict(task_id=task['id']));self.wait_status(task['id'],('needs_attention',));time.sleep(.35)
         self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel')]);self.assertTrue(any('原维护取消未完成' in row['message'] for row in self.service.tasks.events(task['id'])));self.cancel_fail=set();self.socket_call('tasks.cancel',dict(task_id=task['id']));self.wait_status(task['id'],('cancelled',));self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel'),('worker','power.cancel')])
         cancels=[request['params']['action_id'] for _,request,_ in self.calls if request['method']=='power.cancel'];self.assertEqual(len(set(cancels)),1)
+    def test_blocked_readonly_status_cannot_starve_new_original_cancel(self):
+        started=threading.Event();release=threading.Event();runner=self.service.power_transport.runner
+        def blocked_status(command,**kwargs):
+            if json.loads(kwargs['input'])['method']=='power.status':
+                started.set()
+                if not release.wait(kwargs['timeout']):raise subprocess.TimeoutExpired(command,kwargs['timeout'])
+            return runner(command,**kwargs)
+        self.service.power_transport.runner=blocked_status
+        try:
+            task=self.submit();self.wait_status(task['id'],('verifying',));self.assertTrue(started.wait(2));self.assertTrue(self.socket_call('tasks.cancel',dict(task_id=task['id']))['ok'])
+            until=time.monotonic()+3
+            while time.monotonic()<until and ('worker','power.cancel') not in self.power_effects:time.sleep(.02)
+            self.assertIn(('worker','power.cancel'),self.power_effects);self.assertEqual(sum(method=='power.schedule' for _,method in self.power_effects),1)
+        finally:release.set()
