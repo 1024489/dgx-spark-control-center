@@ -26,7 +26,7 @@ def checked_request(command, raw):
         raise ValueError('管理请求字段无效')
     method, params = request['method'], request['params']
     if method not in READS:
-        if method not in ('tasks.submit', 'tasks.withdraw') or params.get('action') not in WRITES:
+        if method not in ('tasks.submit', 'tasks.withdraw') or not isinstance(params.get('action'),str) or params['action'] not in WRITES:
             raise ValueError('隔离入口不允许该动作')
         if method == 'tasks.withdraw' and params['action'] == 'inspect':
             raise ValueError('不提供诊断撤销')
