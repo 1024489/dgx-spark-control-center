@@ -33,21 +33,21 @@ class PowerControlReleaseTests(unittest.TestCase):
         files={name:(ROOT/name).read_text() for name in (*CONTROL_FILES,'agents/power_control.py')}
         digest=hashlib.sha256(canonical(files).encode()).hexdigest()
         self.policy['downloads']=dict(enabled=False,roots={},allowed_hosts=[],reserve_bytes=8*1024**3,component_digest=digest)
-        self.bundle=dict(version='0.10.0',files=files,digest=digest,policy=self.policy)
+        self.bundle=dict(version='0.10.1',files=files,digest=digest,policy=self.policy)
     def test_provision_latest_complete_package_and_closed_root_pin(self):
         fixture=provisioning.ProvisionControlTests();fixture.setUp()
         provisioning.provision.provision_controls(fixture.config,fixture.control,fixture.invoke)
         bundles=[request['bundle'] for _,request in fixture.calls if request['action']=='install_control']
         self.assertEqual(len(bundles),3)
         for bundle in bundles:
-            self.assertEqual(bundle['version'],'0.10.0');self.assertEqual(set(bundle['files']),set(self.bundle['files']))
+            self.assertEqual(bundle['version'],'0.10.1');self.assertEqual(set(bundle['files']),set(self.bundle['files']))
             self.assertEqual(bundle['policy']['power'],self.policy['power'])
             self.assertFalse(bundle['policy']['enabled'])
-        self.assertEqual(set(setup.control_files('0.10.0')),set(self.bundle['files']))
+        self.assertEqual(set(setup.control_files('0.10.1')),set(self.bundle['files']))
         self.assertEqual(set(setup.control_files('0.9.0')),set(CONTROL_FILES))
     def test_actual_complete_installed_entry_stays_closed_and_does_not_create_intent(self):
         result=setup.install_control(self.bundle,self.home,self.fixture.run_entry)
-        self.assertEqual(result['version'],'0.10.0')
+        self.assertEqual(result['version'],'0.10.1')
         caps=setup.control_caps(self.home,'worker','owner-one',self.bundle['digest'],self.fixture.run_entry)
         self.assertEqual(caps['power_protocol'],1);self.assertIs(caps['power_maintenance'],False)
         self.assertIs(caps['downloads'],False);self.assertIs(caps['model_probes'],False)
@@ -89,11 +89,11 @@ class PowerControlReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):setup.install_control(self.bundle,self.home,self.fixture.run_entry)
         self.assertEqual(path.read_bytes(),before)
     def test_cpu_protocol_accepts_new_release_and_retains_exact_digest_pin(self):
-        fixture=cpu.RuntimeTransportTests();fixture.setUp();self.addCleanup(fixture.doCleanups);fixture.component_version='0.10.0';spec=fixture.spec()
+        fixture=cpu.RuntimeTransportTests();fixture.setUp();self.addCleanup(fixture.doCleanups);fixture.component_version='0.10.1';spec=fixture.spec()
         self.assertTrue(fixture.transport.exchange('worker',fixture.request(),spec)['ok']);fixture.digest='f'*64
         with self.assertRaises(ValueError):fixture.transport.exchange('worker',fixture.request(),spec)
     def test_gpu_protocol_accepts_new_release_and_retains_exact_digest_pin(self):
-        fixture=gpu.ModelTransportTests();fixture.setUp();self.addCleanup(fixture.doCleanups);fixture.component_version='0.10.0';spec=fixture.spec()
+        fixture=gpu.ModelTransportTests();fixture.setUp();self.addCleanup(fixture.doCleanups);fixture.component_version='0.10.1';spec=fixture.spec()
         self.assertTrue(fixture.transport.exchange('worker',fixture.request(),spec)['ok']);fixture.digest='f'*64
         with self.assertRaises(ValueError):fixture.transport.exchange('worker',fixture.request(),spec)
     def test_download_protocol_accepts_new_release_and_retains_exact_digest_pin(self):
@@ -101,13 +101,13 @@ class PowerControlReleaseTests(unittest.TestCase):
         original=fixture.runner
         def runner(command,**kwargs):
             response=original(command,**kwargs);value=json.loads(response.stdout)
-            if json.loads(kwargs['input'])['method']=='capabilities':value['result']['component_version']='0.10.0'
+            if json.loads(kwargs['input'])['method']=='capabilities':value['result']['component_version']='0.10.1'
             return subprocess.CompletedProcess(command,response.returncode,canonical(value),response.stderr)
         fixture.transport.runner=runner
         spec=fixture.spec();self.assertTrue(fixture.transport.exchange('worker',fixture.request(),spec)['ok']);fixture.digest='f'*64
         with self.assertRaises(ValueError):fixture.transport.exchange('worker',fixture.request(),spec)
     def test_mode_runtime_accepts_new_release_with_manager_identity(self):
         fixture=modes.RuntimeTests();fixture.setUp();self.addCleanup(fixture.doCleanups)
-        fixture.defects={node:dict(component_version='0.10.0') for node in ('head','worker','business')}
+        fixture.defects={node:dict(component_version='0.10.1') for node in ('head','worker','business')}
         fixture.runtime.configure_execution(fixture.service,fixture.root,home=fixture.home,runner=fixture.runner)
         self.assertIsNotNone(fixture.service.mode_adapter_factory)
