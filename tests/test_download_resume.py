@@ -101,3 +101,14 @@ class DownloadResumeTests(unittest.TestCase):
     def test_late_old_progress_cannot_overwrite_resume_queue(self):
         self.paused();old=copy.deepcopy(self.node_report);plan=self.preview();self.submit(plan);self.store.save_download_report(self.task_id,old)
         self.assertEqual(self.store.get(self.task_id)['status'],'queued');self.assertEqual(self.data.count('resource_locks'),2)
+
+    def test_pause_after_resume_queued_is_delivered_without_starting_new_attempt(self):
+        self.paused();self.submit(self.preview());self.store.signal_download(self.task_id,'pause',self.authority)
+        self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertIn(self.task_id,self.store.pending_downloads());self.assertEqual(self.store.queued_downloads(),[])
+        with self.assertRaises(ValueError):self.preview()
+        self.jobs.run(self.task_id);self.assertEqual([r['method'] for r in self.calls],['download.status'])
+
+    def test_paused_report_with_unacknowledged_pause_remains_pending_for_node_fence(self):
+        self.paused();self.store.signal_download(self.task_id,'pause',self.authority);self.store.save_download_report(self.task_id,self.node_report)
+        self.assertEqual(self.store.get(self.task_id)['status'],'paused');self.assertIn(self.task_id,self.store.pending_downloads())
+        self.store.ack_download_signal(self.task_id,self.store.download(self.task_id)['command_id']);self.assertNotIn(self.task_id,self.store.pending_downloads())
