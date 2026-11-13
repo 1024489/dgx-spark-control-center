@@ -176,7 +176,6 @@ class AlertStore(TaskStore):
 
     @classmethod
     def _close(cls, db, incident, now, reason):
-        now = max(now, incident['opened_at'])
         db.execute('UPDATE alert_incidents SET resolved_at=?,close_reason=?,version=version+1 WHERE id=?', (now, reason, incident['id']))
         cls._alert_event(db, incident['rule_id'], incident['id'], reason, now)
 
@@ -250,7 +249,9 @@ class AlertStore(TaskStore):
                 value, sample_at, reason = evidence['value'], evidence['sample_at'], evidence['reason']
                 if state['last_at'] is not None and (now < state['last_at'] or now-state['last_at'] > MAX_GAP):
                     state['pending_since'] = state['recover_since'] = None
-                    if now < state['last_at']: value, reason = None, 'clock_regressed'
+                    if now < state['last_at']:
+                        state['sample_at'] = None
+                        value, reason = None, 'clock_regressed'
                 if value is not None and state['sample_at'] is not None and sample_at <= state['sample_at']: value, reason = None, 'duplicate'
                 if value is None:
                     if state['status'] != 'unknown': self._alert_event(db, rule['id'], incident['id'] if incident else None, 'unknown', now, {'reason': reason})
