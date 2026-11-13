@@ -248,10 +248,12 @@ class ControlNode:
                 model_supported = self.policy['role'] == 'worker' and Path(__file__).with_name('model_control.py').is_file()
                 download_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('download_control.py').is_file()
                 power_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('power_control.py').is_file()
+                maintenance_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('maintenance_control.py').is_file()
                 writer = self.writer_state()
                 result = {'ok': True, 'result': {'node_id': self.policy['node_id'], 'role': self.policy['role'], 'enabled': self.policy['enabled'], 'generation': self.policy['generation'],
                                                   'component_digest': component.get('digest'), 'component_version': component.get('version'), 'writer': writer,
                                                   'power_protocol':1 if power_supported else None,'power_maintenance':power_supported and self.policy['enabled'] and self.policy.get('power',{}).get('enabled') is True and writer.get('prepared') is True and writer.get('owner')=='manager',
+                                                  'maintenance_protocol':1 if maintenance_supported else None,'maintenance_preparation':maintenance_supported and self.policy['enabled'] and self.policy.get('power',{}).get('enabled') is True and writer==dict(prepared=True,owner='manager',generation=self.policy['generation']),
                                                   'runtime_probe_protocol': 1 if runtime_supported else None,
                                                   'runtime_probes': runtime_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager',
                                                   'model_probe_protocol': 1 if model_supported else None, 'model_validation_bindings': ['qwen'] if model_supported else [],

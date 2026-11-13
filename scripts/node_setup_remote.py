@@ -105,6 +105,7 @@ def control_files(version):
     if tuple(map(int,version.split('.'))) >= (0,9,0):
         names+=('agents/download_control.py','agents/download_network.py','agents/download_worker.py','agents/download_staging.py','agents/storage_inventory.py','core/downloads.py')
     if tuple(map(int,version.split('.'))) >= (0,10,0):names+=('agents/power_control.py',)
+    if tuple(map(int,version.split('.'))) >= (0,11,0):names+=('agents/maintenance_control.py',)
     return names
 
 
@@ -226,6 +227,8 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
                 expected_caps.update(downloads=False,download_protocol=1 if bundle['policy']['role'] in ('head','worker') else None,download_roots=sorted(bundle['policy'].get('downloads',{}).get('roots',{})))
             if tuple(map(int,bundle['version'].split('.'))) >= (0,10,0):
                 expected_caps.update(power_maintenance=False,power_protocol=1 if bundle['policy']['role'] in ('head','worker') else None)
+            if tuple(map(int,bundle['version'].split('.'))) >= (0,11,0):
+                expected_caps.update(maintenance_preparation=False,maintenance_protocol=1 if bundle['policy']['role'] in ('head','worker') else None)
             valid = result.get('id') == request['id'] and caps.get('enabled') is False and all(caps.get(key) == value for key, value in expected_caps.items())
         else:
             valid = caps.get('online') is True
@@ -498,7 +501,7 @@ def control_caps(home, node_id, generation, digest, run, *, enabled=False):
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager-control/current/spark_control.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('保护准备的控制入口未返回能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3'):
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0'):
         raise ValueError('保护准备的节点、版本或关闭状态未通过')
     return caps
 

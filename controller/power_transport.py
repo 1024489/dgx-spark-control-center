@@ -36,8 +36,8 @@ class PowerControlTransport(RuntimeControlTransport):
         if node not in (client.control['roles']['head'],client.control['roles']['worker']):raise ValueError('电源通道只能针对登记Spark控制节点')
         if write and client.control.get('power_maintenance') is not True:raise ValueError('协调电源独立开关未启用')
         caps=client.capabilities(node)
-        if caps.get('component_version') not in ('0.10.1','0.10.2','0.10.3') or type(caps.get('power_protocol')) is not int or caps['power_protocol']!=1 or type(caps.get('power_maintenance')) is not bool or not isinstance(caps.get('component_digest'),str) or re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']) is None:raise ValueError('电源节点组件或撤销恢复协议不受支持')
-        if write and caps['component_version']!='0.10.3':raise ValueError('新电源安排需要支持完整原请求撤销的修正版Node组件')
+        if caps.get('component_version') not in ('0.10.1','0.10.2','0.10.3','0.11.0') or type(caps.get('power_protocol')) is not int or caps['power_protocol']!=1 or type(caps.get('power_maintenance')) is not bool or not isinstance(caps.get('component_digest'),str) or re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']) is None:raise ValueError('电源节点组件或撤销恢复协议不受支持')
+        if write and caps['component_version'] not in ('0.10.3','0.11.0'):raise ValueError('新电源安排需要支持完整原请求撤销的修正版Node组件')
         if write and (caps['enabled'] is not True or caps['power_maintenance'] is not True or caps.get('writer')!={'prepared':True,'owner':'manager','generation':client.control['generation']}):raise ValueError('电源节点未独立启用或交接')
         return caps
 
@@ -77,7 +77,7 @@ class PowerControlTransport(RuntimeControlTransport):
             if any(current[key]!=spec[key] for key in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','helper_sha256','allowed_uid','expected_boot','expires_at')) or original['action'] not in current['actions']:raise ValueError('电源原来源、授权窗口或启动身份改变')
             client=self.client()
             if self.pin(client,node)!=spec['transport_pin'] or fingerprint(client.control)!=spec['control_sha256'] or client.control.get('power_maintenance') is not True:raise ValueError('电源发送前控制配置已变化')
-        wire=dict(request,params=dict(original)) if method=='power.cancel' and caps['component_version']=='0.10.3' else request
+        wire=dict(request,params=dict(original)) if method=='power.cancel' and caps['component_version'] in ('0.10.3','0.11.0') else request
         response=client.exchange(node,wire,45)
         latest=self.client()
         if self.pin(latest,node)!=spec['transport_pin'] or self.capabilities(latest,node,False)['component_digest']!=spec['component_digest']:raise ValueError('电源回执返回期间控制连接或组件变化')
