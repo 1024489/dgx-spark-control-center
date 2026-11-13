@@ -167,7 +167,7 @@ class MaintenanceControlTests(unittest.TestCase):
     def test_auxiliary_restart_during_later_stop_never_confirms_all_stopped(self):
         self.assertTrue(self.call()['ok']);self.params.update(action_id='aux-restart',operation='auxiliary_stop')
         def restart(kind):
-            if kind=='command' and any(op=='stop' for op,_ in self.effects):
+            if kind=='command' and sum(op=='stop' for op,_ in self.effects)>=2:
                 identity=self.manifest['containers']['spark-production-router']['id'];self.items[identity]['State'].update(Running=True,Status='running');self.raw['containers']['spark-production-router']['running']=True
         self.hook=restart;value=self.call();self.assertFalse(value['ok']);self.assertFalse(value['result']['auxiliary_stopped'])
     def sqlite_publish_wait(self,change):
