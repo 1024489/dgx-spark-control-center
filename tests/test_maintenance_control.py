@@ -62,6 +62,7 @@ class MaintenanceControlTests(unittest.TestCase):
     def test_busy_models_video_unknown_or_identity_drift_prevents_aux_stop(self):
         self.set_role('worker')
         for kind in ('model','video','identity'):
+            self.params['action_id']='busy-'+kind
             old=copy.deepcopy(self.raw)
             if kind=='model':self.raw['engines']['qwen']['running']=True
             elif kind=='video':self.raw['video']['active']=True
@@ -97,3 +98,31 @@ class MaintenanceControlTests(unittest.TestCase):
         self.assertTrue(self.call()['ok']);count=len(self.effects)
         for change in (dict(operation='auxiliary_stop'),dict(task_id='another')):
             with self.subTest(change=change):self.assertFalse(self.call(params=dict(self.params,**change))['ok']);self.assertEqual(len(self.effects),count)
+    def test_pending_preparation_blocks_new_open_and_runtime_but_allows_original_status(self):
+        self.set_role('worker');self.hook=lambda kind:(_ for _ in ()).throw(TimeoutError('停止回执丢失')) if kind=='command' else None
+        self.assertFalse(self.call()['ok']);self.hook=lambda _:None;before=list(self.effects)
+        self.node.invoke=lambda operation,target='':self.effects.append(('unexpected',operation)) or dict(ok=True)
+        params=dict(node_id='worker',generation='owner-one',task_id='new-task',action_id='new-open',operation='open',target='all',expected_boot=BOOT,require_blocked=False)
+        self.assertFalse(self.call('action',params)['ok']);self.assertEqual(self.effects,before)
+        from agents.runtime_control import operation_lock
+        with self.assertRaises(ValueError):
+            with operation_lock(self.node):pass
+    def test_identity_change_after_step_intent_prevents_stop(self):
+        self.set_role('worker')
+        def change(kind):
+            if kind!='status':return
+            with self.node.journal().connect() as db:
+                table=db.execute("SELECT 1 FROM sqlite_master WHERE name='maintenance_steps'").fetchone()
+                if table and db.execute('SELECT COUNT(*) FROM maintenance_steps').fetchone()[0]:self.items[self.manifest['containers']['spark-production-relay']['id']]['Image']='sha256:'+'b'*64
+        self.hook=change;self.assertFalse(self.call()['ok']);self.assertEqual(self.effects,[])
+    def test_reopened_vector_gate_prevents_head_auxiliary_stop(self):
+        self.assertTrue(self.call()['ok']);self.params.update(action_id='aux-reopened',operation='auxiliary_stop');self.blocked_probe=False;before=list(self.effects)
+        self.assertFalse(self.call()['ok']);self.assertEqual(self.effects,before)
+    def test_description_does_not_advertise_enabled_without_manager_writer(self):
+        self.node.writer_state=lambda:dict(prepared=True,owner='legacy',generation='owner-one')
+        self.assertFalse(self.call('maintenance.describe',{})['result']['enabled'])
+    def test_manifest_read_cannot_bind_replaced_bytes_to_original_hash(self):
+        original=self.node.check_pins
+        def replace():
+            original();changed=copy.deepcopy(self.manifest);changed['containers']['spark-production-router']['id']='f'*64;(self.legacy/'manifest.json').write_text(canonical(changed))
+        with patch.object(self.node,'check_pins',side_effect=replace):self.assertFalse(self.call('maintenance.describe',{})['result']['supported'])
