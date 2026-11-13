@@ -86,7 +86,8 @@ class MaintenancePower(MaintenancePreparations):
         for node in nodes:
             if closed(receipts.get(node,dict(phase='unconfirmed'))):continue
             try:
-                deadline=time.monotonic()+min(10,cutoff(node)-time.time())
+                # 原截止只决定紧急顺序；过窗仍须沿原意图查询/停止并建立撤销fence。
+                remaining=cutoff(node)-time.time();deadline=time.monotonic()+(min(10,remaining) if remaining>0 else 10)
                 value=self.exchange_original(node,'power.cancel',plan,intents[node],deadline);results[node]=value
                 if not closed(value):raise UnconfirmedNodeAction('原电源取消或timer停止未确认')
             except Exception as error:errors.append(error)
