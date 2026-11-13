@@ -48,6 +48,10 @@ func scheduleChecks() throws {
     var missed = run; missed["status"] = .string("missed"); missed["reason"] = .string("expired"); missed["task_id"] = .null; missed["task_status"] = .null
     let missedRun = try ScheduledRun(raw: missed)
     expect(missedRun.taskId == nil, "错过窗口保留未执行状态")
+    expect(missedRun.isKnownNotSubmitted, "已知错过状态可显示未执行")
+    var futureRun = run; futureRun["status"] = .string("completed_v2"); futureRun["task_status"] = .string("succeeded")
+    let unknown = try ScheduledRun(raw: futureRun)
+    expect(!unknown.isKnownNotSubmitted && unknown.taskStatus == "succeeded", "未来状态不能推定未执行或隐去任务结果")
     var contradictory = run; contradictory["status"] = .string("missed"); contradictory["reason"] = .string("expired")
     rejects("错过窗口不能携带已执行任务") { _ = try ScheduledRun(raw: contradictory) }
     contradictory = run; contradictory["reason"] = .string("expired")
