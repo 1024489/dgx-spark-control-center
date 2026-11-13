@@ -7,6 +7,7 @@ import unittest
 import test_download_packaging as packaging
 import test_provision_controls as provision_fixture
 import test_install as install_fixture
+import test_takeover as takeover_fixture
 
 
 class DownloadConfigurationTests(unittest.TestCase):
@@ -34,3 +35,8 @@ class DownloadConfigurationTests(unittest.TestCase):
         self.fixture.bad_preflight={'download_models':True}
         with self.assertRaises(ValueError):provision_fixture.provision.provision_controls(self.config,self.control,self.fixture.invoke)
         self.assertEqual([request['action'] for node,request in self.fixture.calls],['control_preflight'])
+
+    def test_writer_preparation_refuses_latent_enabled_download_profile(self):
+        node=takeover_fixture.TakeoverTests();node.setUp();self.addCleanup(node.doCleanups);path=node.state/'policy.json';policy=json.loads(path.read_text());policy['downloads']=dict(enabled=True,roots={},allowed_hosts=[],reserve_bytes=1024**3,component_digest=node.digest);path.write_text(json.dumps(policy));before=path.read_bytes()
+        with self.assertRaises(ValueError):packaging.setup.writer_context(node.home,'head','owner-one')
+        self.assertEqual(path.read_bytes(),before);self.assertFalse((node.state/'takeover.json').exists())
