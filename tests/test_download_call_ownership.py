@@ -1,5 +1,6 @@
 """续传前必须证明原协调调用已结束；旧调用不能清除新调用的占用。"""
 import unittest
+import sqlite3
 from unittest.mock import patch
 import test_download_tasks as fixture
 import test_download_jobs as job_fixture
@@ -34,3 +35,13 @@ class DownloadCallOwnershipTests(unittest.TestCase):
         data=job_fixture.DownloadJobsTests();data.setUp();self.addCleanup(data.doCleanups)
         with patch('controller.download_tasks.threading.Thread.start',side_effect=RuntimeError('合成启动失败')):data.jobs.run(data.task_id,poll_interval=.01)
         self.assertFalse(data.store.download(data.task_id)['call_active']);self.assertEqual(data.store.get(data.task_id)['status'],'needs_attention');self.assertEqual(data.fixture.count('resource_locks'),2)
+
+    def test_finished_call_sql_failure_is_retried_without_repeating_download(self):
+        data=job_fixture.DownloadJobsTests();data.setUp();self.addCleanup(data.doCleanups);data.on_run=lambda:(_ for _ in ()).throw(ValueError('合成回执丢失'))
+        with data.store.connect(write=True) as db:db.execute("CREATE TRIGGER fail_call_finish BEFORE UPDATE OF call_active ON download_tasks WHEN NEW.call_active=0 BEGIN SELECT RAISE(ABORT,'synthetic finish failure'); END")
+        try:data.jobs.run(data.task_id,poll_interval=.01)
+        except sqlite3.Error:pass
+        self.assertTrue(data.store.download(data.task_id)['call_active']);self.assertEqual(data.fixture.count('resource_locks'),2)
+        with data.store.connect(write=True) as db:db.execute('DROP TRIGGER fail_call_finish')
+        data.latest=data.fixture.report(data.task_id);data.jobs.reconcile(data.task_id)
+        self.assertFalse(data.store.download(data.task_id)['call_active']);self.assertEqual(data.store.get(data.task_id)['status'],'succeeded');self.assertEqual([r['method'] for r in data.calls].count('download.run'),1)
