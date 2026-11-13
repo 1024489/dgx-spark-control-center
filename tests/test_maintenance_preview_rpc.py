@@ -50,8 +50,7 @@ class MaintenancePreviewRPCTests(unittest.TestCase):
         store=self.service.maintenance_store;original=store.get_preview;entered=threading.Event();results=[]
         def waiting(*args):
             entered.set();return original(*args)
-        with store.connect() as db:
-            db.execute('BEGIN EXCLUSIVE')
+        with store.connect(write=True,exclusive=True) as db:
             with patch.object(store,'get_preview',side_effect=waiting):
                 thread=threading.Thread(target=lambda:results.append(self.call('maintenance.preview.get',dict(preview_id=p['preview_id']))))
                 thread.start()
