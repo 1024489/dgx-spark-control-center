@@ -127,13 +127,13 @@ class MaintenanceImpactRPCTests(unittest.TestCase):
         self.assertIn({'code': 'stop_capability_unavailable', 'object': 'video'}, value['warnings'])
 
     def test_directory_drift_during_sampling_rejects_original_preview(self):
-        def collect(_nodes):
+        def collect(_nodes, **_kwargs):
             doc = copy.deepcopy(self.doc); doc['nodes']['worker']['label'] = '变化'; self.service.registry.save(doc, 1)
             return self.observed
         with patch.object(self.service.fleet, 'collect', side_effect=collect): self.assertFalse(self.call()['ok'])
 
     def test_fleet_drift_during_sampling_rejects_original_preview(self):
-        def collect(_nodes):
+        def collect(_nodes, **_kwargs):
             config = copy.deepcopy(self.config); config['local_node'] = 'worker'; config['peers'].pop('worker'); config['peers']['head'] = dict(host='192.0.2.9', user='spark', port=22)
             self.fleet.write_text(json.dumps(config)); return self.observed
         with patch.object(self.service.fleet, 'collect', side_effect=collect): self.assertFalse(self.call()['ok'])
@@ -143,6 +143,21 @@ class MaintenanceImpactRPCTests(unittest.TestCase):
             self.fleet.write_text(json.dumps(config))
             with patch.object(self.service.fleet, 'collect', side_effect=AssertionError('协调身份未知不得采样')) as read:
                 self.assertFalse(self.call()['ok']); read.assert_not_called()
+
+    def test_temporary_fleet_change_cannot_supply_another_source_under_original_digest(self):
+        original_collect = self.service.fleet.collect; used = []
+        changed = copy.deepcopy(self.config); changed['peers']['worker']['host'] = '192.0.2.99'
+        def collect(nodes, **kwargs):
+            self.fleet.write_text(json.dumps(changed))
+            try: return original_collect(nodes, **kwargs)
+            finally: self.fleet.write_text(json.dumps(self.config))
+        def read(node, config, *, method='status'):
+            used.append(copy.deepcopy(config)); return self.observed[node]
+        with patch.object(self.service.fleet, 'collect', side_effect=collect), patch.object(self.service.fleet, 'read', side_effect=read):
+            response = self.call()
+        self.assertTrue(response['ok'], response)
+        self.assertEqual(len(used), len(self.doc['nodes']))
+        self.assertTrue(all(config == self.config for config in used), '不得把临时B配置采样绑定到原A摘要')
 
     def test_existing_related_lock_is_reported_and_preserved(self):
         task = self.service.tasks.submit('prior', 'prior-key', 'inspect', {})
