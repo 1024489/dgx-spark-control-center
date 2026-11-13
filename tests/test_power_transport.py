@@ -147,6 +147,25 @@ class PowerTransportTests(unittest.TestCase):
         for value in (True,0,None,'false'):
             with self.subTest(value=value),self.assertRaises(ValueError):setup_fixture.setup.closed_control(dict(base,power_maintenance=value))
 
+    def test_final_schedule_admission_can_refuse_after_network_checks(self):
+        spec=self.spec();admissions=[]
+        def admit():
+            admissions.append(len(self.calls));raise ValueError('原维护已取消')
+        with self.assertRaisesRegex(ValueError,'原维护已取消'):self.transport.exchange('worker',self.request(),spec,admit=admit)
+        self.assertEqual(len(admissions),1);self.assertFalse(any(r['method']=='power.schedule' for _,r,_ in self.calls))
+
+    def test_admission_cannot_replace_trust_and_then_send_to_changed_source(self):
+        spec=self.spec()
+        def admit():(self.root/'ssh/known_hosts').write_text('changed trust')
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec,admit=admit)
+        self.assertFalse(any(r['method']=='power.schedule' for _,r,_ in self.calls))
+
+    def test_schedule_admission_is_after_last_network_check_and_before_same_client_send(self):
+        spec=self.spec();order=[]
+        self.after=lambda method:order.append(method)
+        result=self.transport.exchange('worker',self.request(),spec,admit=lambda:order.append('admit'))
+        self.assertTrue(result['ok']);self.assertEqual(order.count('admit'),1);self.assertEqual(order[order.index('admit')+1],'power.schedule')
+
 
 class PowerPreflightRPCTests(unittest.TestCase):
     write=PowerTransportTests.write
