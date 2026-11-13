@@ -100,6 +100,14 @@ public struct AlertRuleDraft: Equatable {
         recoverSeconds = try alertInteger(rule.document["recover_seconds"], minimum: 0, maximum: 86400); isEnabled = rule.isEnabled
     }
     public static func parseThreshold(_ text: String) throws -> Double { try RegistryDraft.parseBudget(text) }
+    public func checkedParameters(catalog: ServiceCatalog, replacing original: AlertRule?) throws -> [String: RPCValue] {
+        let payload = try parameters(catalog: catalog)
+        if let original {
+            guard original.id == ruleId, original.revision == expectedRevision else { throw ValidationError("原规则身份或修订已变化") }
+            guard original.document != (try alertObject(payload["document"])) || original.catalogRevision != catalogRevision else { throw ValidationError("配置及目录绑定均未变化，无需保存新修订") }
+        } else { guard expectedRevision == 0 else { throw ValidationError("编辑规则缺少原配置") } }
+        return payload
+    }
     public func parameters(catalog: ServiceCatalog) throws -> [String: RPCValue] {
         guard catalog.registryRevision == catalogRevision else { throw ValidationError("登记目录已变化，请重新核对规则") }
         if metric.targetsService { guard catalog.services[target] != nil else { throw ValidationError("请选择已登记的服务") } }
