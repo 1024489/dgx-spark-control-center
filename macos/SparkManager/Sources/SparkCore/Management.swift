@@ -55,6 +55,9 @@ public struct ControllerCapabilities: Decodable {
     public let modelRecoveryRequests: Bool?
     public let recoverRecipeModel: Bool?
     public let configurationTaskActions: [String]?
+    public let alerts: Bool?
+    public let alertTaskActions: [String]?
+    public let alertMonitor: AlertMonitorStatus?
 }
 
 public struct ModeRevision: Decodable, Identifiable {
@@ -151,6 +154,9 @@ public struct ManagedTask: Decodable, Identifiable {
         case "mode_archive": return "归档模式配置"
         case "mode_delete": return "删除未引用模式"
         case "registry_save": return "保存登记目录"
+        case "alert_rule_save": return "保存告警规则"
+        case "alert_acknowledge": return "确认告警"
+        case "alert_silence": return "设置告警静默"
         case "recipe_save": return "保存模型配方"
         case "recipe_clone": return "复制模型配方"
         case "recipe_archive": return "归档模型配方"
