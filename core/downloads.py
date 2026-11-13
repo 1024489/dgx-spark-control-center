@@ -62,11 +62,11 @@ def validate_download_report(value,spec,*,verification=False):
         validate_download_receipt(value['receipt'],spec)
     else:
         states={'creating','running','paused','needs_attention','cancelled','succeeded'};reasons={'network_or_source_unconfirmed','authority_or_integrity_unconfirmed','insufficient_space','pause_requested','cancel_requested'}
-        if value['root_id']!=request['root_id'] or value['state'] not in states or type(value['committed_bytes']) is not int or type(value['total_bytes']) is not int or value['total_bytes']!=manifest['total_bytes'] or not 0<=value['committed_bytes']<=value['total_bytes'] or type(value['initialized']) is not bool or (not value['initialized'] and value['committed_bytes']!=0):raise ValueError('下载状态、偏移或总量无效')
+        if value['root_id']!=request['root_id'] or not isinstance(value['state'],str) or value['state'] not in states or type(value['committed_bytes']) is not int or type(value['total_bytes']) is not int or value['total_bytes']!=manifest['total_bytes'] or not 0<=value['committed_bytes']<=value['total_bytes'] or type(value['initialized']) is not bool or (not value['initialized'] and value['committed_bytes']!=0):raise ValueError('下载状态、偏移或总量无效')
         if value['state']=='succeeded':
             if not value['initialized'] or value['reason'] is not None or value['committed_bytes']!=value['total_bytes']:raise ValueError('下载成功状态缺少完整提交')
             validate_download_receipt(value['receipt'],spec)
-        elif value['receipt'] is not None or (value['reason'] is not None and value['reason'] not in reasons) or (value['state'] in ('creating','running') and value['reason'] is not None):raise ValueError('下载非成功状态包含候选或未知结论')
+        elif value['receipt'] is not None or (value['reason'] is not None and (not isinstance(value['reason'],str) or value['reason'] not in reasons)) or (value['state'] in ('creating','running') and value['reason'] is not None):raise ValueError('下载非成功状态包含候选或未知结论')
     return json.loads(canonical(value))
 
 

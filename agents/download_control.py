@@ -8,7 +8,7 @@ import stat
 import time
 
 from core.database import canonical
-from core.downloads import MAX_INTEGER, download_hosts, validate_download_manifest, validate_download_policy
+from core.downloads import MAX_INTEGER, validate_download_manifest, validate_download_policy
 from .download_network import MAX_BLOCK
 from .download_staging import DownloadStaging, identity, private
 from .download_worker import fetch_block_isolated
@@ -252,6 +252,8 @@ def verify(node,params):
     if result['state']!='succeeded' or result['receipt'] is None:raise ValueError('只有已完成的原下载候选可以重新核验')
     with operation_lock(node,download_action=params['action_id']):
         store=_store(node);row=_row(store,params['action_id']);original=json.loads(row['request']);pins=component_pins(node)
+        result=json.loads(row['result'])
+        if row['request_sha256']!=params['request_sha256'] or result['state']!='succeeded' or result['receipt'] is None:raise ValueError('原下载状态在核验取锁期间变化')
         def guard():return authority(node,original['policy_sha256'],pins,params['expected_boot'])
         guard();require_settled(node.state_dir/'runtime')
         binding={key:original[key] for key in ('node_id','generation','registry_sha256','actor_key_sha256')}

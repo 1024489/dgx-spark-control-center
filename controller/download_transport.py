@@ -38,6 +38,8 @@ class DownloadControlTransport(RuntimeControlTransport):
         methods={'download.run','download.resume','download.status','download.signal','download.verify'}
         if type(request['version']) is not int or request['version']!=1 or method not in methods or not isinstance(request['id'],str) or not request['id'] or not isinstance(params,dict):raise ValueError('只允许固定下载协议')
         full={'node_id','generation','task_id','action_id','expected_boot','root_id','manifest','manifest_sha256','registry_sha256','actor_key_sha256'}
+        frozen={key:value for key,value in original.items() if key!='expected_boot'};frozen.update(kind='download',policy_sha256=spec['policy_sha256'],root=spec['root'])
+        if hashlib.sha256(canonical(frozen).encode()).hexdigest()!=spec['request_sha256']:raise ValueError('内部下载意图指纹与完整请求不符，未发送')
         required=full if method in ('download.run','download.resume') else {'node_id','generation','task_id','action_id','request_sha256'}|({'command'} if method=='download.signal' else {'expected_boot'} if method=='download.verify' else set())
         if set(params)!=required or any(params.get(key)!=original[key] for key in ('node_id','generation','task_id','action_id')) or params['node_id']!=node or any(not isinstance(params[k],str) or not re.fullmatch(r'[0-9a-f]{32}',params[k]) for k in ('task_id','action_id')):raise ValueError('下载请求与原任务、节点或动作不符')
         if method in ('download.run','download.resume'):
@@ -46,6 +48,13 @@ class DownloadControlTransport(RuntimeControlTransport):
             if manifest['manifest_sha256']!=params['manifest_sha256']:raise ValueError('下载完整清单指纹不符')
         elif params['request_sha256']!=spec['request_sha256']:raise ValueError('原下载请求指纹不符')
         if method=='download.signal' and params['command'] not in ('pause','cancel'):raise ValueError('只支持原下载暂停或取消')
+        if method=='download.status':
+            client=self.client()
+            if self.pin(client,node)!=spec['transport_pin'] or self.capabilities(client,node,False)['component_digest']!=spec['component_digest']:raise ValueError('原下载状态控制身份或组件改变')
+            response=client.exchange(node,request,30)
+            if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('下载状态读取期间控制连接改变')
+            if response['ok'] is True:validate_download_report(response['result'],spec)
+            return response
         current=self.catalog(node,write=method in ('download.run','download.resume','download.verify'))
         if any(current[key]!=spec[key] for key in ('node_id','generation','component_digest','policy_sha256','transport_pin','allowed_hosts','reserve_bytes')) or current['roots'].get(spec['root_id'])!=spec['root']:raise ValueError('原下载组件、策略、目录或连接已改变')
         if 'expected_boot' in params and (params['expected_boot']!=spec['expected_boot'] or current['expected_boot']!=spec['expected_boot']):raise ValueError('下载执行启动身份未确认')
