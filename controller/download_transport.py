@@ -36,6 +36,7 @@ class DownloadControlTransport(RuntimeControlTransport):
     def exchange(self,node,request,spec):
         fields(request,('version','id','method','params'));method=request['method'];params=request['params'];original=spec['request']
         methods={'download.run','download.resume','download.status','download.signal','download.verify'}
+        if not isinstance(spec['root_id'],str) or spec['root_id']!=original['root_id']:raise ValueError('下载计划根编号与原请求根不符，未发送')
         if type(request['version']) is not int or request['version']!=1 or method not in methods or not isinstance(request['id'],str) or not request['id'] or not isinstance(params,dict):raise ValueError('只允许固定下载协议')
         full={'node_id','generation','task_id','action_id','expected_boot','root_id','manifest','manifest_sha256','registry_sha256','actor_key_sha256'}
         frozen={key:value for key,value in original.items() if key!='expected_boot'};frozen.update(kind='download',policy_sha256=spec['policy_sha256'],root=spec['root'])
