@@ -11,6 +11,8 @@ import unittest
 
 from agents.download_control import CONTROL_FILES
 from core.database import canonical
+from core.downloads import validate_download_manifest
+from writer_fixture import prepare_writer
 
 ROOT=Path(__file__).resolve().parent.parent
 def load(name,path):
@@ -51,7 +53,26 @@ class DownloadPackagingTests(unittest.TestCase):
             def run(command,**kwargs):return subprocess.run(command,env=dict(os.environ,HOME=str(home)),**kwargs)
             receipt=setup.install_control(bundle,home,run);self.assertEqual(receipt['version'],'0.9.0');self.assertFalse(receipt['control_enabled'])
             entry=home/'.local/share/sparkmanager-control/current/spark_control.py'
+            command=[sys.executable,'-B',str(entry)]
             def request(method,params):
-                result=run([sys.executable,'-B',str(entry)],input=canonical(dict(version=1,id='closed',method=method,params=params)),capture_output=True,text=True,timeout=4);self.assertEqual(result.returncode,0,result.stderr);return json.loads(result.stdout)
-            caps=request('capabilities',{})['result'];self.assertEqual(caps['download_protocol'],1);self.assertFalse(caps['downloads']);self.assertEqual(caps['download_roots'],[])
+                result=run(command,input=canonical(dict(version=1,id='closed',method=method,params=params)),capture_output=True,text=True,timeout=4);self.assertEqual(result.returncode,0,result.stderr);return json.loads(result.stdout)
+            caps=request('capabilities',{})['result'];self.assertEqual(caps['download_protocol'],1);self.assertFalse(caps['downloads']);self.assertEqual(caps['download_roots'],[]);self.assertIn('close',caps['download_features'])
             self.assertFalse(request('download.run',{})['ok']);self.assertFalse((home/'.local/state/sparkmanager-control/actions.sqlite').exists())
+            # 同一真实安装包的独立进程先关闭、再收到原run；仅boot读取使用夹具。
+            root=home/'downloads';root.mkdir(mode=0o700);info=root.stat();spec=dict(path=str(root),identity=dict(device=info.st_dev,inode=info.st_ino));state=home/'.local/state/sparkmanager-control'
+            policy['enabled']=True;policy['downloads'].update(enabled=True,roots={'weights':spec},allowed_hosts=['models.example.org']);prepare_writer(policy,state)
+            (state/'policy.json').write_text(canonical(policy));(state/'policy.json').chmod(0o600)
+            boot='11111111-2222-3333-4444-555555555555';marker=home/'unexpected-network'
+            program='import sys\nfrom pathlib import Path\nsys.path.insert(0,'+repr(str(entry.parent.resolve()))+')\nfrom agents import download_control as dc\ndc.read_boot_id=lambda:'+repr(boot)+'\ndef forbidden(*args,**kwargs):\n Path('+repr(str(marker))+').write_text("unexpected")\n raise AssertionError("关闭原任务不得请求网络")\ndc.fetch_block_isolated=forbidden\nfrom agents.control_rpc import main\nmain()\n'
+            command=[sys.executable,'-I','-B','-c',program]
+            manifest=dict(schema_version=1,source_revision='a'*40,files=[dict(path='model.bin',url='https://models.example.org/file',size=8,sha256=hashlib.sha256(b'abcdefgh').hexdigest())])
+            params=dict(node_id='worker',generation='owner-one',task_id='1'*32,action_id='2'*32,expected_boot=boot,root_id='weights',manifest=manifest,manifest_sha256=validate_download_manifest(manifest,allowed_hosts=['models.example.org'])['manifest_sha256'],registry_sha256='b'*64,actor_key_sha256='c'*64)
+            frozen={key:value for key,value in params.items() if key!='expected_boot'};frozen.update(kind='download',policy_sha256=hashlib.sha256(canonical(policy).encode()).hexdigest(),root=spec);sha=hashlib.sha256(canonical(frozen).encode()).hexdigest()
+            closed=request('download.close',dict(params,request_sha256=sha));self.assertTrue(closed['ok'],closed);self.assertEqual(closed['result']['state'],'cancelled')
+            for method in ('download.run','download.resume'):
+                response=request(method,params);self.assertTrue(response['ok'],response);self.assertEqual(response['result'],closed['result'])
+            self.assertFalse(marker.exists());self.assertEqual(list(root.iterdir()),[])
+            policy['enabled']=False;policy['downloads']['enabled']=False;(state/'policy.json').write_text(canonical(policy))
+            owner=json.loads((state/'writer.json').read_text());owner['owner']='legacy';(state/'writer.json').write_text(canonical(owner))
+            ref={key:params[key] for key in ('node_id','generation','task_id','action_id')};ref['request_sha256']=sha
+            self.assertEqual(request('download.status',ref)['result'],closed['result'])
