@@ -23,7 +23,7 @@ class SystemFixture:
         elif args[0] == '/usr/bin/systemd-run':
             self.timer = next(value.split('=', 1)[1] for value in args if value.startswith('--unit=')) + '.timer'; output = ''
         elif args[0] == '/usr/bin/systemctl' and args[1] == 'show':
-            output = 'Id=' + str(self.timer or args[-1]) + '\nLoadState=loaded\nActiveState=active\nSubState=waiting\nTransient=yes\n'
+            output = 'Id=' + str(self.timer or args[-1]) + ('\nLoadState=loaded\nActiveState=active\nSubState=waiting\nTransient=yes\n' if self.timer else '\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nTransient=no\n')
         elif args[0] == '/usr/bin/systemctl' and args[1] == 'stop': self.timer = None; output = ''
         elif args[0] == '/usr/sbin/shutdown': output = ''
         else: raise AssertionError('测试禁止未声明的命令：' + str(args))
