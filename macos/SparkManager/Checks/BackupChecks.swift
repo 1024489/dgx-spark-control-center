@@ -28,6 +28,12 @@ func backupChecks() throws {
     try page.validate(limit: 20, before: 2)
     rejects("备份分页必须早于原游标") { try page.validate(limit: 20, before: 1) }
     rejects("重复备份不可展示") { _ = try BackupPage(raw: ["schema_version": .int(1), "items": .array([.object(raw), .object(raw)]), "next_before": .null]) }
+    let generation = UUID(), scope = BackupTransferScope(controller: node(), identity: "uid:501", generation: generation)
+    expect(scope.matches(controller: node(), identity: "uid:501", generation: generation), "下载展示绑定原连接身份及代际")
+    expect(!scope.matches(controller: node(), identity: "uid:502", generation: generation), "切身份不能展示旧下载结果")
+    expect(!scope.matches(controller: node(), identity: "uid:501", generation: UUID()), "重开连接代际不能接收旧回填")
+    var other = node(); other.host = "192.0.2.200"
+    expect(!scope.matches(controller: other, identity: "uid:501", generation: generation), "切协调节点不能展示旧下载结果")
     let caps = try backupCaps(), viewer = try backupCaps("viewer"), missing = try backupCaps(actions: [])
     let create = try OperationSubmission(action: .createBackup, payload: [:], identity: "uid:501", controller: node())
     let verify = try OperationSubmission(action: .verifyBackup, payload: artifact.verificationPayload, identity: "uid:501", controller: node())
