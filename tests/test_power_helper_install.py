@@ -193,4 +193,39 @@ class PowerHelperInstallTests(unittest.TestCase):
                     else: installer.uninstall()
                 self.assertTrue(failed[0]); self.assertEqual(self.snapshot(), before)
                 self.assertFalse(pending.exists())
+    def test_recovery_reentry_does_not_skip_failed_directory_sync_of_restored_file(self):
+        self.install(); before = self.snapshot(); installer = self.installer(); original = installer.write
+        def write(path, content, mode):
+            original(path, content, mode)
+            if path == self.paths()['helper']: raise SystemExit(42)
+        with patch.object(installer, 'write', side_effect=write), self.assertRaises(SystemExit):
+            installer.install(self.bundle('0.1.1'), expected_digest=self.bundle('0.1.1')['digest'], **self.identity)
+        original_sync = installer.sync
+        def sync(directory):
+            if directory == self.paths()['helper'].parent: raise OSError('原文件已改名恢复但目录仍不可同步')
+            original_sync(directory)
+        with patch.object(installer, 'sync', side_effect=sync):
+            with self.assertRaises(OSError): installer.recover()
+            self.assertEqual(self.paths()['helper'].read_bytes(), before['helper'])
+            with self.assertRaises(OSError): installer.recover()
+            self.assertTrue((installer.state/'pending-install.json').exists())
+        installer.recover(); self.assertEqual(self.snapshot(), before)
+    def test_archive_reuse_repeats_failed_durability_barrier(self):
+        self.install(); installer = self.installer(); original = installer.sync; archive = installer.state/'releases'
+        def sync(directory):
+            if directory == archive: raise OSError('归档已改名但目录同步失败')
+            original(directory)
+        with patch.object(installer, 'sync', side_effect=sync):
+            with self.assertRaises(OSError): installer.archive(self.bundle('0.1.2'))
+            self.assertTrue((archive/(self.bundle('0.1.2')['digest']+'.json')).exists())
+            with self.assertRaises(OSError): installer.archive(self.bundle('0.1.2'))
+        installer.archive(self.bundle('0.1.2'))
+    def test_new_state_and_helper_directories_sync_their_parent_entries(self):
+        installer = self.installer(); original = installer.sync; synced = []
+        def sync(directory): synced.append(directory); original(directory)
+        with patch.object(installer, 'sync', side_effect=sync):
+            installer.install(self.bundle(), expected_digest=self.bundle()['digest'], **self.identity)
+        self.assertIn(installer.state.parent, synced)
+        self.assertIn(self.paths()['helper'].parent.parent, synced)
+        self.assertIn(self.root.parent, synced)
 
