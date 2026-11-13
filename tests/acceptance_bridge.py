@@ -3,16 +3,40 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import sys
 import threading
+import time
 
 control_command = 'python3 -B .local/share/sparkmanager/current/spark_rpc.py'
 READS = frozenset(('system.capabilities', 'catalog.get', 'modes.list', 'recipes.list',
                   'tasks.list', 'tasks.get', 'tasks.find', 'tasks.events', 'tasks.result',
-                  'schedules.list', 'schedules.get', 'schedules.runs'))
-WRITES = frozenset(('schedule_save', 'schedule_archive', 'inspect'))
+                  'schedules.list', 'schedules.get', 'schedules.runs',
+                  'backups.list','backups.get','backups.chunk','backups.access'))
+WRITES = frozenset(('schedule_save', 'schedule_archive', 'inspect','create_backup','verify_backup'))
+
+
+def validate_backup_products(directory,kind):
+    info=directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:raise ValueError('隔离产物目录必须私有且不能为链接')
+    for path in directory.iterdir():
+        try:info=path.lstat()
+        except FileNotFoundError:continue
+        if kind=='backups':
+            if re.fullmatch(r'\.backup-[A-Za-z0-9_-]+',path.name):validate_backup_products(path,'stage');continue
+            allowed=path.name=='.publication.lock' or re.fullmatch(r'[0-9a-f]{32}\.sparkbackup',path.name)
+        elif kind=='restore-checks':
+            if not re.fullmatch(r'[0-9a-f]{32}',path.name):raise ValueError('隔离恢复编号无效')
+            validate_backup_products(path,'restore');continue
+        elif kind=='restore':
+            if path.name=='original-configuration':validate_backup_products(path,'configuration');continue
+            allowed=path.name in {'RESTORE_OFFLINE.json','control.sqlite','restore-report.json'}
+        elif kind=='configuration':allowed=path.name in {'fleet.json','control.json','known_hosts'}
+        else:allowed=path.name in {'control.sqlite','control.sqlite-journal','control.sqlite-wal','control.sqlite-shm','archive'}
+        if not allowed or not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1 or info.st_mode&0o077:
+            raise ValueError('隔离产物包含未知文件、链接或非私有成员')
 
 
 def validate_fixture_root(root):
@@ -36,22 +60,30 @@ def validate_fixture_root(root):
         for path in backend.iterdir():
             try: info = path.lstat()
             except FileNotFoundError: continue
+            if path.name in {'backups','restore-checks'}:
+                validate_backup_products(path,path.name);continue
             if path.name not in allowed or info.st_uid != os.geteuid() or not (stat.S_ISREG(info.st_mode) or (path.name=='control.sock' and stat.S_ISSOCK(info.st_mode))) or info.st_nlink != 1:
                 raise ValueError('隔离backend包含链接或非验收配置')
     return root
 
 
 def should_suppress(root, request, response):
-    if request['method'] != 'tasks.submit' or request['params'].get('action') != 'schedule_save': return False
+    action=request.get('params',{}).get('action')
+    if request['method'] != 'tasks.submit' or action not in ('schedule_save','create_backup'): return False
+    statuses={'succeeded'} if action=='schedule_save' else {'queued','checking','running','verifying','succeeded'}
     if response.get('version') != 1 or response.get('id') != request['id'] or response.get('ok') is not True: return False
     task = response.get('result')
     if (not isinstance(task,dict) or not isinstance(task.get('id'),str) or not task['id']
-            or task.get('status') != 'succeeded' or task.get('actor') != 'uid:'+str(os.geteuid())
-            or task.get('action') != 'schedule_save' or task.get('idem_key') != request['params'].get('key')
+            or task.get('status') not in statuses or task.get('actor') != 'uid:'+str(os.geteuid())
+            or task.get('action') != action or task.get('idem_key') != request['params'].get('key')
             or task.get('payload') != request['params'].get('payload')): return False
-    try: (root/'suppress-next-save').unlink()
+    try: (root/('suppress-next-save' if action=='schedule_save' else 'suppress-next-backup')).unlink()
     except FileNotFoundError: return False
     return True
+
+
+def response_delay(root,request,response):
+    return 3 if request['method']=='backups.chunk' and response.get('ok') is True and (root/'delay-backup-chunks').exists() else 0
 
 
 def checked_request(command, raw):
@@ -88,6 +120,7 @@ def main():
         response = rpc_exchange(root/'backend/control.sock', request)
         # 故障标记只在隔离夹具使用：服务端已受理后抑制一次保存回执。
         if should_suppress(root,request,response): return 74
+        time.sleep(response_delay(root,request,response))
         sys.stdout.write(json.dumps(response,ensure_ascii=False)+'\n'); return 0
     from controller.rpc import RPCService
     backend = root/'backend'; backend.mkdir(mode=0o700, exist_ok=True)
