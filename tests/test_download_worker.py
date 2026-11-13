@@ -1,6 +1,5 @@
 """独立网络子进程必须限制总耗时和输出，并回收自己创建的进程组。"""
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -52,6 +51,14 @@ class DownloadWorkerTests(unittest.TestCase):
             with self.subTest(body=body),self.assertRaises(ValueError):self.run_script(body,timeout=.2)
             self.assertLess(time.monotonic()-started,2)
 
+    def test_actual_fetcher_blocked_in_resolver_is_killed_by_parent(self):
+        marker=self.root/'dns-entered'
+        prefix='import sys,time\nsys.path.insert(0,'+repr(str(Path(download_worker.__file__).resolve().parent.parent))+')\nfrom agents import download_worker as m,download_network as n\n'
+        body=prefix+'def blocked(*a,**kw):\n open('+repr(str(marker))+',"w").write("entered")\n time.sleep(30)\nn.socket.getaddrinfo=blocked\nm.worker_main()\n'
+        started=time.monotonic()
+        with self.assertRaises(ValueError):self.run_script(body,timeout=.4)
+        self.assertEqual(marker.read_text(),'entered');self.assertLess(time.monotonic()-started,2)
+
     def test_output_flood_is_bounded_and_process_is_reaped(self):
         with self.assertRaises(ValueError):self.run_script('import sys\nsys.stdout.buffer.write(b"x"*(5*1024*1024))\nsys.stdout.buffer.flush()\n')
 
@@ -66,7 +73,7 @@ class DownloadWorkerTests(unittest.TestCase):
         self.assertEqual(self.run_script(body)['data'],b'efgh')
         with self.assertRaises(ValueError):self.run_script(prefix+'m.fetch_block=lambda *a,**kw:(_ for _ in ()).throw(ValueError("secret-signature"))\nm.worker_main()\n')
 
-    def test_parent_deathless_timeout_kills_descendant_in_same_group(self):
+    def test_timeout_kills_descendant_in_same_group(self):
         pidfile=self.root/'descendant.pid'
         body='import subprocess,sys,time\np=subprocess.Popen([sys.executable,"-c","import time;time.sleep(30)"])\nopen('+repr(str(pidfile))+',"w").write(str(p.pid))\ntime.sleep(30)\n'
         with self.assertRaises(ValueError):self.run_script(body,timeout=.3)

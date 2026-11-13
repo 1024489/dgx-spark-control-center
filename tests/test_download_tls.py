@@ -3,12 +3,16 @@ import http.server
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from agents.download_network import PinnedHTTPSConnection, fetch_block
+from agents import download_worker
 
 
 class DownloadTLSTests(unittest.TestCase):
@@ -30,7 +34,10 @@ class DownloadTLSTests(unittest.TestCase):
                 self.send_response(206);self.send_header('Content-Range','bytes '+str(start)+'-'+str(end)+'/8')
                 self.send_header('Content-Length',str(len(body)));self.send_header('ETag','"changed"' if owner.mode=='changed' else '"original"')
                 self.send_header('Connection','close');self.end_headers()
-                try:self.wfile.write(body[:2] if owner.mode=='truncated' else body);self.wfile.flush()
+                try:
+                    if owner.mode=='trickle':
+                        for value in body:self.wfile.write(bytes([value]));self.wfile.flush();time.sleep(.2)
+                    else:self.wfile.write(body[:2] if owner.mode=='truncated' else body);self.wfile.flush()
                 except OSError:pass
                 self.close_connection=True
             def log_message(self,*args):pass
@@ -71,3 +78,26 @@ class DownloadTLSTests(unittest.TestCase):
         for mode in ['truncated','changed']:
             self.mode=mode
             with self.subTest(mode=mode),self.assertRaises(ValueError):self.fetch(offset=4,etag=first['etag'])
+
+    def isolated(self,*,offset=0,etag=None,timeout=2):
+        # 子进程只在测试中固定拨本机端口并信任临时CA，TLS仍校验原DNS主机名。
+        code='''import sys,ssl,socket,functools
+sys.path.insert(0,ROOT)
+from agents import download_worker as m,download_network as n
+def factory(host,timeout):
+ context=ssl.create_default_context(cafile=CERT)
+ context.set_alpn_protocols(['http/1.1'])
+ return n.PinnedHTTPSConnection(host,timeout=timeout,context=context,resolver=lambda *a,**kw:[(socket.AF_INET,socket.SOCK_STREAM,6,'',('93.184.216.34',443))],connector=lambda address,**kw:socket.create_connection(ADDRESS,**kw))
+m.fetch_block=functools.partial(n.fetch_block,connection_factory=factory)
+m.worker_main()
+'''
+        code=code.replace('ROOT',repr(str(Path(download_worker.__file__).resolve().parent.parent))).replace('CERT',repr(str(self.cert))).replace('ADDRESS',repr(self.server.server_address))
+        with patch.object(download_worker,'worker_command',return_value=[sys.executable,'-I','-c',code]):
+            return download_worker.fetch_block_isolated('https://models.example.org/file',total_size=8,offset=offset,length=4,allowed_hosts=['models.example.org'],etag=etag,timeout=timeout)
+
+    def test_real_tls_cross_process_two_ranges_and_trickle_total_deadline(self):
+        first=self.isolated();second=self.isolated(offset=4,etag=first['etag'])
+        self.assertEqual(first['data']+second['data'],b'abcdefgh')
+        self.mode='trickle';started=time.monotonic()
+        with self.assertRaises(ValueError):self.isolated(timeout=.4)
+        self.assertLess(time.monotonic()-started,2);self.assertEqual(len(self.requests),3)
