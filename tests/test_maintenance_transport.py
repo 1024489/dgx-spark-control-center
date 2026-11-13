@@ -3,6 +3,7 @@ import hashlib
 import json
 import subprocess
 import unittest
+from unittest.mock import patch
 from core.database import canonical
 import test_node_client as base
 
@@ -84,3 +85,12 @@ class MaintenanceTransportTests(unittest.TestCase):
         c=self.context()
         for change in [dict(boot_ids={}),dict(power_nodes=['business']),dict(power_nodes=['worker','worker']),dict(operations=c['operations']+[dict(node_id='head',operation='auxiliary_stop')])]:
             with self.subTest(change=change),self.assertRaises(ValueError):validate_context(dict(c,**change))
+    def test_last_capability_wait_cannot_send_prepare_after_control_closes(self):
+        c=self.context();armed=[False];original=self.transport.context
+        def context(*args,**kwargs):
+            value=original(*args,**kwargs);armed[0]=True;return value
+        def close(node,method):
+            if armed[0] and node=='business' and method=='capabilities':self.control['power_maintenance']=False;self.write('control.json',self.control)
+        self.after=close
+        with patch.object(self.transport,'context',side_effect=context),self.assertRaises(ValueError):self.transport.exchange('head',self.request(),c)
+        self.assertFalse(any(r['method']=='maintenance.prepare' for _,r,_ in self.calls))
