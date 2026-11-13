@@ -112,3 +112,14 @@ class DownloadResumeTests(unittest.TestCase):
         self.paused();self.store.signal_download(self.task_id,'pause',self.authority);self.store.save_download_report(self.task_id,self.node_report)
         self.assertEqual(self.store.get(self.task_id)['status'],'paused');self.assertIn(self.task_id,self.store.pending_downloads())
         self.store.ack_download_signal(self.task_id,self.store.download(self.task_id)['command_id']);self.assertNotIn(self.task_id,self.store.pending_downloads())
+
+    def test_pause_after_claim_before_node_intent_reuses_exact_original_locks(self):
+        task=self.data.submit();self.task_id=task['id'];self.store.claim_download(self.task_id,self.authority);self.store.signal_download(self.task_id,'pause',self.authority)
+        plan=self.preview();self.assertEqual(plan['method'],'download.run');self.submit(plan);self.store.claim_download(self.task_id,self.authority);record=self.store.begin_download(self.task_id,self.authority)
+        self.assertTrue(record['dispatched']);self.assertEqual(self.data.count('resource_locks'),2);self.assertEqual(self.calls,[])
+
+    def test_incomplete_original_locks_cannot_be_repaired_by_resume(self):
+        task=self.data.submit();self.task_id=task['id'];self.store.claim_download(self.task_id,self.authority);self.store.signal_download(self.task_id,'pause',self.authority)
+        with self.store.connect(write=True) as db:db.execute("DELETE FROM resource_locks WHERE task_id=? AND resource='node:worker'",(self.task_id,))
+        with self.assertRaises(ValueError):self.preview()
+        self.assertEqual(self.data.count('resource_locks'),1);self.assertEqual(self.data.count('tasks'),1)
