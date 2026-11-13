@@ -125,15 +125,19 @@ def run(node,params):
         with store.connect(write=True,exclusive=True) as db:
             authority(node);db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',(params['action_id'],encoded,'running'));db.execute(SCHEMA)
         completed=[]
+        def current():
+            value=observed(node,params,containers)
+            if params['operation']=='vector_block' and value['route']['mode']!=raw['route']['mode']:raise ValueError('原维护向量路由模式发生变化')
+            return value
         def step(name,request,effect,verify,check):
-            observed(node,params,containers)
+            current()
             with store.connect(write=True,exclusive=True) as db:
                 authority(node);db.execute('INSERT INTO maintenance_steps VALUES (?,?,?,?,NULL)',(params['action_id'],name,canonical(request),'running'))
-            observed(node,params,containers)
+            current()
             if not check():raise ValueError('维护写入前最后容器身份或运行状态改变')
             effect()
             if not verify():raise ValueError('维护原步骤完成状态未确认')
-            observed(node,params,containers)
+            current()
             with store.connect(write=True) as db:db.execute("UPDATE maintenance_steps SET status='confirmed',result=? WHERE action_id=? AND name=?",(canonical(dict(confirmed=True)),params['action_id'],name))
             completed.append(name)
         def command(args,timeout):
@@ -144,7 +148,8 @@ def run(node,params):
         try:
             if params['operation']=='vector_block':
                 identity=containers['spark-production-router']['id']
-                check=lambda:inspect(node,params,containers,'spark-production-router')
+                def check():
+                    running=inspect(node,params,containers,'spark-production-router');current();return running
                 step('vector-marker',dict(container_id=identity,marker=MARKER),lambda:command(['exec',identity,'touch',MARKER],10),probe_blocked,check)
                 def workers():
                     text=command(['top',identity,'-eo','pid,args'],10);values=set()
@@ -163,8 +168,7 @@ def run(node,params):
                 def drained():
                     deadline=time.monotonic()+120
                     while True:
-                        current=observed(node,params,containers)
-                        if current['route']['mode']!=mode:raise ValueError('维护期间路由模式变化')
+                        current()
                         if not previous.intersection(workers()) and probe_blocked():return True
                         if time.monotonic()>=deadline:return False
                         time.sleep(1)
