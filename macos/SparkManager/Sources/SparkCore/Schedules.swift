@@ -46,6 +46,7 @@ public struct ScheduledDefinition: Decodable {
         guard [RPCValue.string("Asia/Shanghai"), .string("UTC")].contains(d["timezone"]) else { throw ValidationError("预约时区不支持") }
         let payload = try scheduleObject(d["payload"])
         switch d["action"] {
+        case .string("create_backup"): guard payload.isEmpty else { throw ValidationError("预约备份必须为空参数") }
         case .string("inspect"): guard payload.isEmpty else { throw ValidationError("巡检预约必须为空参数") }
         case .string("apply_mode"):
             guard Set(payload.keys) == ["mode_id", "revision", "control_generation"] else { throw ValidationError("预约模式须绑定确切修订与控制版本") }

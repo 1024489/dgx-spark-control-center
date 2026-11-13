@@ -26,15 +26,23 @@ public enum BackupDownload {
         defer { unlinkat(parentFD, stageName, AT_REMOVEDIR) }
         let stageFD = openat(parentFD, stageName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard stageFD >= 0 else { throw ValidationError("不能打开私有下载目录") }; defer { close(stageFD) }
+        var stageInfo = stat(); guard fstat(stageFD, &stageInfo) == 0 else { throw ValidationError("下载目录身份未知") }
+        func checkStage() throws {
+            var current = stat(), named = stat()
+            guard fstat(stageFD, &current) == 0, current.st_mode & S_IFMT == S_IFDIR, current.st_uid == geteuid(), current.st_mode & 0o077 == 0,
+                  current.st_dev == stageInfo.st_dev, current.st_ino == stageInfo.st_ino,
+                  fstatat(parentFD, stageName, &named, AT_SYMLINK_NOFOLLOW) == 0, named.st_dev == current.st_dev, named.st_ino == current.st_ino else { throw ValidationError("私有下载目录被替换或权限已变化") }
+        }
+        try checkStage()
         let descriptor = openat(stageFD, "archive.partial", O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { throw ValidationError("不能创建私有备份文件") }
         defer { unlinkat(stageFD, "archive.partial", 0) }
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true); defer { try? file.close() }
         var offset = 0, digest = SHA256()
         while offset < artifact.bytes {
-            try Task.checkCancellation(); try await check()
+            try Task.checkCancellation(); try await check(); try Task.checkCancellation()
             let response = try await fetch(offset, 65_536)
-            try Task.checkCancellation(); try await check()
+            try Task.checkCancellation(); try await check(); try Task.checkCancellation()
             let bytes = try response.validatedData(for: artifact, offset: offset, requestedLength: 65_536)
             try file.write(contentsOf: bytes); digest.update(data: bytes); offset += bytes.count
             await progress(offset, artifact.bytes)
@@ -50,8 +58,17 @@ public enum BackupDownload {
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1, info.st_mode & 0o077 == 0,
               info.st_size == artifact.bytes, count == artifact.bytes, readback.finalize().map({ String(format: "%02x", $0) }).joined() == artifact.sha256 else { throw ValidationError("下载文件读回或身份核对未通过") }
-        try Task.checkCancellation(); try await check(); try checkParent()
+        try Task.checkCancellation(); try await check(); try Task.checkCancellation(); try checkParent(); try checkStage()
+        var current = stat(), named = stat()
+        guard fstat(descriptor, &current) == 0, current.st_dev == info.st_dev, current.st_ino == info.st_ino,
+              current.st_size == info.st_size, current.st_mode == info.st_mode, current.st_uid == info.st_uid, current.st_nlink == 1,
+              current.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec, current.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec,
+              current.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec, current.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec,
+              fstatat(stageFD, "archive.partial", &named, AT_SYMLINK_NOFOLLOW) == 0, named.st_dev == current.st_dev, named.st_ino == current.st_ino else { throw ValidationError("备份文件在发布检查期间发生变化") }
         guard renameatx_np(stageFD, "archive.partial", parentFD, name, UInt32(RENAME_EXCL)) == 0 else { throw ValidationError("备份文件未发布，目标可能已存在") }
+        guard fstatat(parentFD, name, &named, AT_SYMLINK_NOFOLLOW) == 0, named.st_dev == current.st_dev, named.st_ino == current.st_ino,
+              named.st_mode == current.st_mode, named.st_size == current.st_size,
+              named.st_mtimespec.tv_sec == current.st_mtimespec.tv_sec, named.st_mtimespec.tv_nsec == current.st_mtimespec.tv_nsec else { throw ValidationError("已发布文件身份未确认，请检查目标位置") }
         guard fsync(parentFD) == 0 else { throw ValidationError("文件已发布但目录同步未确认，请检查目标位置") }
         try checkParent()
     }
