@@ -285,8 +285,21 @@ public struct AlertNotificationLedger: Codable, Equatable {
                   (incident.resolvedAt == nil) == (incident.closeReason == nil) else { throw ValidationError("告警包含不支持字段或时间状态无效，未生成通知") }
         }
         if !baselineEstablished {
-            known = try Dictionary(uniqueKeysWithValues: active.map { ($0.id, try NoticeObservation($0, baseline: true)) })
-            highWatermark = active.map(\.seq).max() ?? 0; baselineEstablished = true
+            let retryIDs = Set(retryCandidates.map(\.incidentId))
+            var baseline = known.filter { retryIDs.contains($0.key) }
+            for id in baseline.keys { baseline[id]?.observed = false }
+            for incident in active {
+                var current = try NoticeObservation(incident, baseline: true)
+                if let previous = baseline[incident.id] {
+                    guard previous.matches(incident), incident.version >= previous.version,
+                          incident.version != previous.version || current.fingerprint == previous.fingerprint,
+                          previous.closeReason == nil || current.closeReason == previous.closeReason else { throw ValidationError("原告警身份、版本或关闭状态回退，请重新核对来源") }
+                    current.firingSent = previous.firingSent
+                }
+                baseline[incident.id] = current
+            }
+            known = baseline
+            highWatermark = known.values.map(\.seq).max() ?? 0; baselineEstablished = true
             return
         }
         for id in known.keys { known[id]?.observed = false }
