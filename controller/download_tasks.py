@@ -285,7 +285,8 @@ class Downloads:
     def _verify(self,task_id,*,stopping=None,poll_interval=1.):
         record=self.store.download(task_id);request=self.store.record_download_verify(task_id,self.authority);task=self.store.get(task_id);done=threading.Event();stop=threading.Event();outcome=[]
         def invoke():
-            try:outcome.append(self._exchange(request,record['spec'],cancel_event=stop))
+            try:
+                response=self._exchange(request,record['spec'],cancel_event=stop);outcome.append((response,time.time()))
             except Exception:outcome.append(None)
             finally:done.set()
         thread=threading.Thread(target=invoke,name='download-verify');thread.start()
@@ -301,8 +302,8 @@ class Downloads:
                     except Exception:self.store.attention_download(task_id)
                     stop.set()
             if self.store.get(task_id)['status'] in TERMINAL:return
-            if (stopping is not None and stopping.is_set()) or self.store.download(task_id)['command'] is not None or outcome[0] is None or outcome[0]['ok'] is not True:raise ValueError('原节点新鲜核验尚未确认')
-            self.store.register_download(task_id,outcome[0]['result'],time.time(),self.authority)
+            if (stopping is not None and stopping.is_set()) or self.store.download(task_id)['command'] is not None or outcome[0] is None or outcome[0][0]['ok'] is not True:raise ValueError('原节点新鲜核验尚未确认')
+            self.store.register_download(task_id,outcome[0][0]['result'],outcome[0][1],self.authority)
         finally:
             stop.set();thread.join()
 
