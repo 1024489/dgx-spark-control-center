@@ -12,7 +12,8 @@ from core.database import Database, canonical
 from .writer_guard import current_owner, render_wrapper
 
 SCHEMA = '''CREATE TABLE IF NOT EXISTS node_actions(
-action_id TEXT PRIMARY KEY,request TEXT NOT NULL,status TEXT NOT NULL,result TEXT);'''
+action_id TEXT PRIMARY KEY,request TEXT NOT NULL,status TEXT NOT NULL,result TEXT);
+CREATE TABLE IF NOT EXISTS power_completions(action_id TEXT PRIMARY KEY REFERENCES node_actions(action_id),request TEXT NOT NULL,result TEXT NOT NULL);'''
 
 
 def identity(value):
@@ -280,6 +281,12 @@ class ControlNode:
             elif request['method'] in ('power.status','power.cancel'):
                 from .power_control import reference
                 result=reference(self,request['params'],cancel=request['method']=='power.cancel')
+            elif request['method']=='power.complete':
+                from .power_control import complete
+                result=complete(self,request['params'])
+            elif request['method']=='power.completion':
+                from .power_control import completion
+                result=completion(self,request['params'])
             elif request['method'] in ('runtime.probe', 'runtime.recover'):
                 from .runtime_control import run
                 result = run(self, request['params'], recover=request['method'] == 'runtime.recover')

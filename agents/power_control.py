@@ -140,8 +140,50 @@ def original(node,params):
 def save(store,action_id,value):
     settled=value['phase']=='rejected' or value['phase']=='cancelled' and value['timer_stop_confirmed']
     result=dict(ok=True,result=value)
-    with store.connect(write=True) as db:db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?',('succeeded' if settled else 'running',canonical(result),action_id))
+    with store.connect(write=True) as db:
+        completed=db.execute('SELECT 1 FROM power_completions WHERE action_id=?',(action_id,)).fetchone() is not None
+        db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?',('succeeded' if settled or completed else 'running',canonical(result),action_id))
     return result
+
+
+def completion_guard(node,request,recovery_boot):
+    current=read_policy(node)
+    if current['enabled'] is not True:raise ValueError('原电源保护收尾需要当前节点控制授权')
+    node.check_pins();node.require_writer()
+    if node.power_identity(request['helper_pin']['sha256'])!=request['helper_pin']:raise ValueError('原Root来源已变化')
+    if node.power_state().get('boot_id')!=recovery_boot:raise ValueError('恢复启动身份已变化')
+
+
+def completion(node,params):
+    validate(node,params)
+    with operation_lock(node,closing_power=True):
+        read_policy(node);store,row,request=original(node,params)
+        with store.connect() as db:marker=db.execute('SELECT result FROM power_completions WHERE action_id=?',(params['action_id'],)).fetchone()
+        return dict(ok=True,result=dict(protocol_version=1,scope='power_interlock_status',**params,completion=json.loads(marker[0]) if marker else None))
+
+
+def complete(node,params):
+    if not isinstance(params,dict) or set(params)!=REFERENCES|{'recovery_id','recovery_boot'} or not isinstance(params['recovery_id'],str) or re.fullmatch(r'[0-9a-f]{32}',params['recovery_id']) is None or not boot(params['recovery_boot']):raise ValueError('原电源保护收尾请求无效')
+    refs={key:params[key] for key in REFERENCES};validate(node,refs);encoded=canonical(params)
+    with operation_lock(node,closing_power=True):
+        read_policy(node);store,row,request=original(node,refs)
+        with store.connect() as db:prior=db.execute('SELECT request,result FROM power_completions WHERE action_id=?',(params['action_id'],)).fetchone()
+        if prior is not None:
+            if prior['request']!=encoded:raise ValueError('原电源保护已经绑定另一收尾请求')
+            return dict(ok=True,result=json.loads(prior['result']))
+        if params['recovery_boot']==request['params']['expected_boot']:raise ValueError('仍为原启动，不能关闭电源保护')
+        completion_guard(node,request,params['recovery_boot'])
+        receipts=[checked_receipt(root_call(node,'status',refs),request['params']) for _ in range(2)]
+        if any(value['current_boot']!=params['recovery_boot'] or value['phase'] not in ('firing','sent') for value in receipts):raise ValueError('原Root发送阶段和当前新启动未确认')
+        with store.connect(write=True,exclusive=True) as db:
+            current=db.execute('SELECT request FROM node_actions WHERE action_id=?',(params['action_id'],)).fetchone()
+            if current is None or current[0]!=row['request'] or db.execute("SELECT 1 FROM node_actions WHERE action_id<>? AND status<>'succeeded'",(params['action_id'],)).fetchone():raise ValueError('原Node意图或其他未收尾动作发生变化')
+            completion_guard(node,request,params['recovery_boot']);now=time.time()
+            if not number(now):raise ValueError('原电源收尾记录时钟无效')
+            result=dict(protocol_version=1,scope='power_interlock_release',**params,original_expected_boot=request['params']['expected_boot'],root_receipt=receipts[-1],interlock_released=True,completed_at=now,power_confirmed=False,services_restored=False,business_verified=False)
+            db.execute('INSERT INTO power_completions VALUES (?,?,?)',(params['action_id'],encoded,canonical(result)))
+            db.execute("UPDATE node_actions SET status='succeeded' WHERE action_id=?",(params['action_id'],))
+        return dict(ok=True,result=result)
 
 
 def describe(node):
