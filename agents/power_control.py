@@ -71,6 +71,9 @@ def state(node):
     idle=idle and isinstance(engines,dict) and all(isinstance(item,dict) and item.get('running') is False for item in engines.values())
     if node.policy['role']=='head':
         gates=raw.get('gates');blocked=isinstance(gates,dict) and set(gates)=={'qwen','deepseek'} and all(value=='blocked' for value in gates.values())
+        # 停止的代理不能再docker exec读标记；仅以已登记且身份一致的停止入口补足证据。
+        ingress={'spark-vllm-dify-proxy','spark-deepseek-dify-proxy','spark-production-router'}
+        blocked=blocked or bool(idle and ingress<=set(containers))
     else:
         video=raw.get('video');blocked=isinstance(video,dict) and video.get('blocked') is True
         idle=idle and isinstance(video,dict) and video.get('active') is False and video.get('service_state')=='inactive' and not video.get('error')
@@ -161,7 +164,7 @@ def schedule(node,params):
         request=dict(kind='power.schedule',params=params,helper_pin=pin,policy_sha256=hashlib.sha256(canonical(node.policy).encode()).hexdigest())
         with store.connect(write=True) as db:db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',(params['action_id'],canonical(request),'running'))
         try:
-            guard(node,params,pin);info=root_description(node,pin,params['expected_boot']);guard(node,None,pin)
+            guard(node,params,pin);info=root_description(node,pin,params['expected_boot']);guard(node,params,pin)
             if not info['enabled'] or params['action'] not in info['actions']:raise ValueError('root授权在提交期间关闭')
             return save(store,params['action_id'],checked_receipt(root_call(node,'schedule',params),params))
         except Exception:
