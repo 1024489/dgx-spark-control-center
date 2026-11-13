@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from acceptance_bridge import checked_request, control_command
 
@@ -52,6 +53,7 @@ class AcceptanceBridgeTests(unittest.TestCase):
     def test_real_daemon_exits_after_signal_and_releases_socket(self):
         with tempfile.TemporaryDirectory(prefix='bridge-exit-', dir='/private/tmp') as temporary:
             root = Path(temporary)
+            (root/'.sparkmanager-fixture').write_text('sparkmanager.gui-fixture.v1\n')
             process = subprocess.Popen([sys.executable, str(Path(__file__).with_name('acceptance_bridge.py')), 'serve', os.environ['SPARK_ACCEPTANCE_REPOSITORY'], str(root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 deadline = time.monotonic()+5
@@ -65,3 +67,34 @@ class AcceptanceBridgeTests(unittest.TestCase):
             finally:
                 if process.poll() is None: process.kill()
                 process.communicate(timeout=5)
+
+    def test_backend_symlink_is_rejected_without_touching_target(self):
+        from acceptance_bridge import validate_fixture_root
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+            root = Path(temporary); (root/'.sparkmanager-fixture').write_text('sparkmanager.gui-fixture.v1\n')
+            sentinel = root/'sentinel'; sentinel.mkdir(); (sentinel/'keep').write_text('unchanged')
+            (root/'backend').symlink_to(sentinel, target_is_directory=True)
+            with self.assertRaises(ValueError): validate_fixture_root(root)
+            self.assertEqual(sorted(p.name for p in sentinel.iterdir()), ['keep'])
+
+    def test_unmarked_root_is_rejected(self):
+        from acceptance_bridge import validate_fixture_root
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+            with self.assertRaises(ValueError): validate_fixture_root(Path(temporary))
+
+    def test_failed_or_mismatched_save_does_not_consume_fault_marker(self):
+        from acceptance_bridge import should_suppress
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+            root = Path(temporary); marker = root/'suppress-next-save'; marker.touch()
+            request = checked_request(control_command, self.encoded('tasks.submit', dict(action='schedule_save',key='k',payload={})))
+            for response in [dict(ok=False), dict(version=1,id='wrong',ok=True,result={})]:
+                self.assertFalse(should_suppress(root, request, response)); self.assertTrue(marker.exists())
+
+    def test_only_one_concurrent_successful_save_consumes_fault_marker(self):
+        from acceptance_bridge import should_suppress
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+            root=Path(temporary); (root/'suppress-next-save').touch()
+            request=checked_request(control_command,self.encoded('tasks.submit',dict(action='schedule_save',key='k',payload={})))
+            response=dict(version=1,id='acceptance',ok=True,result=dict(id='task',actor='uid:'+str(os.geteuid()),action='schedule_save',idem_key='k',payload={},status='succeeded'))
+            with ThreadPoolExecutor(max_workers=8) as pool: results=list(pool.map(lambda _:should_suppress(root,request,response),range(32)))
+            self.assertEqual(sum(results),1)
