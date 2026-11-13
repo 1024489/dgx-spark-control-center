@@ -49,7 +49,7 @@ class ScheduleTests(unittest.TestCase):
     def test_capabilities_roles_and_supported_actions_are_explicit(self):
         caps = self.call('system.capabilities')['result']
         self.assertTrue(caps.get('schedules')); self.assertEqual(caps['schedule_task_actions'], ['schedule_archive','schedule_save'])
-        self.assertEqual(caps['scheduled_actions'], ['inspect']); self.assertEqual(caps['schedule_timezones'], ['Asia/Shanghai','UTC'])
+        self.assertEqual(caps['scheduled_actions'], ['create_backup','inspect']); self.assertEqual(caps['schedule_timezones'], ['Asia/Shanghai','UTC'])
         for principal in [Principal('operator','operator'), Principal('viewer','viewer')]:
             self.assertEqual(self.call('system.capabilities',principal=principal)['result']['schedule_task_actions'], [])
             request={'key':'denied','action':'schedule_save','payload':{'document':self.document()}}
