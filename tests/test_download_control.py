@@ -114,3 +114,28 @@ class DownloadControlTests(unittest.TestCase):
     def test_capabilities_separate_downloads_from_other_control_switches(self):
         caps=self.call('capabilities',{})['result'];self.assertEqual(caps['download_protocol'],1);self.assertFalse(caps['downloads']);self.assertEqual(caps['download_roots'],['weights'])
         self.enable();self.assertTrue(self.call('capabilities',{})['result']['downloads'])
+
+    def test_accepted_cancel_survives_network_failure_and_cannot_be_resumed(self):
+        self.enable()
+        def cancel_then_fail(params):
+            with self.node.journal().connect() as db:sha=db.execute('SELECT request_sha256 FROM download_requests').fetchone()[0]
+            ref=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=sha,command='cancel')
+            self.assertTrue(self.call('download.signal',ref)['ok']);raise ValueError('受理取消后的合成断网')
+        self.fetch_hook=cancel_then_fail;result=self.call();self.assertEqual(result['result']['state'],'cancelled')
+        self.fetch_hook=None;self.assertEqual(self.call('download.resume')['result']['state'],'cancelled');self.assertEqual(self.calls,[0])
+
+    def test_unacknowledged_cancel_is_settled_before_resume_not_cleared(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'));first=self.call();value=first['result'];value['state']='running'
+        with self.node.journal().connect(write=True) as db:db.execute("UPDATE download_requests SET command='cancel',result=?",(canonical(value),))
+        self.fetch_hook=None;result=self.call('download.resume');self.assertEqual(result['result']['state'],'cancelled');self.assertEqual(self.calls,[0])
+
+    def test_paused_download_blocks_other_node_mutations_until_cancelled(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'));first=self.call()
+        from agents.runtime_control import operation_lock
+        with self.assertRaises(ValueError):
+            with operation_lock(self.node):pass
+        action=dict(node_id='worker',generation='owner-one',task_id='other',action_id='other',operation='start',target='qwen',expected_boot=BOOT,require_blocked=True)
+        denied=self.call('action',action);self.assertFalse(denied['ok']);self.assertEqual(denied['error']['code'],'control_rejected')
+        ref=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=first['result']['request_sha256'],command='cancel')
+        self.assertEqual(self.call('download.signal',ref)['result']['state'],'cancelled')
+        with operation_lock(self.node):pass
