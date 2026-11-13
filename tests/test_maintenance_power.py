@@ -20,7 +20,7 @@ class MaintenancePowerTests(unittest.TestCase):
     receipt=preparation.PreparedServicesTests.receipt
     authority=preparation.PreparedServicesTests.authority
     def setUp(self):
-        self.power_effects=[];self.power_values={};self.reject_node=None;self.unknown_node=None;self.lose_node=None;self.cancel_fail=set()
+        self.power_effects=[];self.power_values={};self.reject_node=None;self.unknown_node=None;self.lose_node=None;self.cancel_fail=set();self.elapsed=None;self.power_times=[]
         preparation.PreparedServicesTests.setUp(self)
         from controller.maintenance_power import MaintenancePower
         self.executor=MaintenancePower(self.service,self.authority)
@@ -28,13 +28,18 @@ class MaintenancePowerTests(unittest.TestCase):
         request=json.loads(kwargs['input']);method=request['method'];p=request['params']
         if method not in ('power.schedule','power.status','power.cancel'):return preparation.PreparedServicesTests.runner(self,command,**kwargs)
         self.calls.append((p['node_id'],request,kwargs));node=p['node_id'];action=p['action_id']
+        self.power_times.append((node,method,self.elapsed,kwargs['timeout']))
         if method=='power.schedule':
             self.power_effects.append((node,method));now=time.time();phase='rejected' if self.reject_node==node else 'unconfirmed' if self.unknown_node==node else 'arranged'
             self.power_values[action]=dict(p,protocol_version=1,phase=phase,unit='spark-maint-'+hashlib.sha256((node+':'+action).encode()).hexdigest(),created_at=now,not_before=now+60,cancel_before=now+55,current_boot=p['expected_boot'],execution_revoked=False,timer_stop_confirmed=False,power_confirmed=False,business_verified=False)
-            if self.lose_node==node:raise subprocess.TimeoutExpired(command,45)
+            if self.lose_node==node:
+                if self.elapsed is not None:self.elapsed+=kwargs['timeout']
+                raise subprocess.TimeoutExpired(command,kwargs['timeout'])
         elif method=='power.cancel':
             self.power_effects.append((node,method))
-            if node in self.cancel_fail:raise subprocess.TimeoutExpired(command,45)
+            if node in self.cancel_fail:
+                if self.elapsed is not None:self.elapsed+=kwargs['timeout']
+                raise subprocess.TimeoutExpired(command,kwargs['timeout'])
             if action not in self.power_values:
                 now=time.time();self.power_values[action]=dict(p,protocol_version=1,phase='cancelled',unit='spark-maint-'+hashlib.sha256((node+':'+action).encode()).hexdigest(),created_at=now,not_before=now+60,cancel_before=now+55,current_boot=p['expected_boot'],execution_revoked=True,timer_stop_confirmed=True,power_confirmed=False,business_verified=False)
             else:self.power_values[action].update(phase='cancelled',execution_revoked=True,timer_stop_confirmed=True)
@@ -56,7 +61,7 @@ class MaintenancePowerTests(unittest.TestCase):
     def test_second_node_unknown_cancels_both_originals_without_repeating_schedule(self):
         self.both();self.unknown_node='head'
         with self.assertRaises(UnconfirmedNodeAction):self.perform()
-        self.assertEqual(self.power_effects,[('worker','power.schedule'),('head','power.schedule'),('head','power.cancel'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled');self.assertFalse(self.locks())
+        self.assertEqual(self.power_effects,[('worker','power.schedule'),('head','power.schedule'),('worker','power.cancel'),('head','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled');self.assertFalse(self.locks())
         self.assertTrue(self.service.tasks.checkpoints(self.task['id'])['maintenance-result']['service_recovery_required'])
     def test_lost_first_arrangement_reply_cancels_original_and_never_arranges_head(self):
         self.both();self.lose_node='worker'
@@ -65,7 +70,7 @@ class MaintenancePowerTests(unittest.TestCase):
     def test_one_failed_cancel_does_not_skip_other_node_and_keeps_all_locks(self):
         self.both();self.unknown_node='head';self.cancel_fail={'head'}
         with self.assertRaises(UnconfirmedNodeAction):self.perform()
-        self.assertEqual(self.power_effects[-2:],[('head','power.cancel'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'needs_attention');self.assertTrue(self.locks())
+        self.assertEqual(self.power_effects[-2:],[('worker','power.cancel'),('head','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'needs_attention');self.assertTrue(self.locks())
     def test_rejected_original_is_already_closed_and_only_arranged_worker_needs_cancel(self):
         self.both();self.reject_node='head'
         with self.assertRaises(UnconfirmedNodeAction):self.perform()
@@ -95,7 +100,7 @@ class MaintenancePowerTests(unittest.TestCase):
                 with self.service.tasks.connect(write=True) as db:db.execute("CREATE TRIGGER reject_abort BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT,'fixture update unavailable'); END")
         self.after=break_update
         with self.assertRaises((UnconfirmedNodeAction,sqlite3.DatabaseError)):self.perform()
-        self.assertEqual(self.power_effects[-2:],[('head','power.cancel'),('worker','power.cancel')]);self.assertTrue(self.locks());self.assertNotEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
+        self.assertEqual(self.power_effects[-2:],[('worker','power.cancel'),('head','power.cancel')]);self.assertTrue(self.locks());self.assertNotEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
     def test_final_cancel_waits_for_sql_readers_before_current_admin_check(self):
         self.perform();self.service.maintenance_store.request_cancel(self.task['id'],'uid:501',self.authority)
         original=self.service.tasks.checkpoints(self.task['id'])['maintenance-intent:worker']['request']['params'];value=self.power_values[original['action_id']];value.update(phase='cancelled',execution_revoked=True,timer_stop_confirmed=True);self.service.maintenance_store.record_power_result(self.task['id'],'worker',value)
@@ -118,3 +123,13 @@ class MaintenancePowerTests(unittest.TestCase):
         try:self.assertTrue(started.wait(2));time.sleep(.08);self.assertTrue(thread.is_alive());self.actor_role='viewer'
         finally:blocker.rollback();blocker.close();thread.join(3)
         self.assertFalse(thread.is_alive());self.assertTrue(errors);self.assertFalse(self.service.tasks.cancel_requested(self.task['id']))
+    def test_slow_second_arrangement_is_bounded_and_cancelled_before_first_timer_deadline(self):
+        self.both();self.lose_node='head';self.elapsed=0.;start=time.time()
+        with patch('time.monotonic',side_effect=lambda:self.elapsed),patch('time.time',side_effect=lambda:start+self.elapsed):
+            with self.assertRaises(UnconfirmedNodeAction):self.perform()
+        self.assertLess(self.elapsed,40);self.assertTrue(all(timeout<=10 for _,_,_,timeout in self.power_times));self.assertEqual(self.power_effects[-2:],[('worker','power.cancel'),('head','power.cancel')])
+    def test_one_slow_cancel_keeps_other_original_within_shared_budget(self):
+        self.both();self.unknown_node='head';self.cancel_fail={'worker'};self.elapsed=0.;start=time.time()
+        with patch('time.monotonic',side_effect=lambda:self.elapsed),patch('time.time',side_effect=lambda:start+self.elapsed):
+            with self.assertRaises(UnconfirmedNodeAction):self.perform()
+        self.assertLessEqual(self.elapsed,20);self.assertEqual(self.power_effects[-2:],[('worker','power.cancel'),('head','power.cancel')]);self.assertTrue(self.locks())
