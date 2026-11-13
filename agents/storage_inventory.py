@@ -22,7 +22,7 @@ def validate_roots(roots):
     for key,spec in roots.items():
         if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}',key) or not isinstance(spec,dict) or set(spec)!={'category','path','identity'}:raise ValueError('登记存储字段无效')
         path=spec['path'];identity=spec['identity']
-        if spec['category'] not in CATEGORIES or not isinstance(path,str) or not 1<len(path)<=4096 or not Path(path).is_absolute() or str(Path(path))!=path or '..' in Path(path).parts or any(ord(c)<32 for c in path):raise ValueError('登记存储类别或路径无效')
+        if spec['category'] not in CATEGORIES or not isinstance(path,str) or not 1<len(path)<=4096 or Path(path).anchor!='/' or str(Path(path))!=path or '..' in Path(path).parts or any(ord(c)<32 for c in path):raise ValueError('登记存储类别或路径无效')
         if not isinstance(identity,dict) or set(identity)!={'device','inode'} or not all(integer(v) for v in identity.values()):raise ValueError('登记目录身份无效')
 
 
@@ -145,4 +145,4 @@ def collect(policy,*,docker_reader=None,clock=time.monotonic,max_entries=20000):
     totals=None
     if any(r['status']!='unavailable' for r in reports.values()):
         totals=dict(metrics(global_files),overlap_detected=any(r['overlap_detected'] for r in reports.values()),nonexclusive_files=sum(r[4]>1 for r in global_files.values()))
-    return dict(schema_version=1,scope='registered_roots_and_docker_images',sampled_at=observed,supported=True,complete=all(r['complete'] for r in reports.values()) and images['complete'],roots=reports,categories=categories,filesystems=sorted(filesystems.values(),key=lambda x:x['device']),unique_registered_files=totals,docker_images=images,limitations=['metadata_is_not_atomic_snapshot','allocated_bytes_are_not_exclusive_reclaimable_bytes','image_sizes_include_shared_layers','docker_build_cache_volumes_and_container_writable_layers_not_included'])
+    return dict(schema_version=1,scope='registered_roots_and_docker_images',sampled_at=observed,supported=True,complete=all(r['complete'] for r in reports.values()) and images['complete'],roots=reports,categories=categories,filesystems=sorted(filesystems.values(),key=lambda x:x['device']),unique_registered_files=totals,docker_images=images,limitations=['metadata_is_not_atomic_snapshot','allocated_bytes_are_not_exclusive_reclaimable_bytes','image_sizes_include_shared_layers','category_totals_can_overlap','directory_and_docker_metrics_may_overlap','docker_build_cache_volumes_and_container_writable_layers_not_included'])
