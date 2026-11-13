@@ -3,10 +3,29 @@
 import argparse
 import hashlib
 import json
+import os
+import signal
 from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+
+
+
+def run_check(command,log,timeout=30):
+    # Swift与直接Python协议子进程属于本次独立进程组，异常时一并回收。
+    with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True) as process:
+        def stop():
+            try:os.killpg(process.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+        try:
+            try:stdout,stderr=process.communicate(timeout=timeout)
+            except BaseException:
+                stop();stdout,stderr=process.communicate();log.write_text(stdout+stderr);raise
+            log.write_text(stdout+stderr)
+            return subprocess.CompletedProcess(command,process.returncode,stdout,stderr)
+        finally:
+            stop();process.wait()
 
 
 def main():
@@ -26,8 +45,7 @@ def main():
             nonlocal count
             count+=1
             command=[str(args.checks_binary.resolve()),'--download-'+phase,str(directory),str(args.repository.resolve()),str(args.python.resolve())]
-            outcome=subprocess.run(command,capture_output=True,text=True,timeout=30)
-            (root/(case+'-'+str(count)+'-'+phase+'.log')).write_text(outcome.stdout+outcome.stderr)
+            outcome=run_check(command,root/(case+'-'+str(count)+'-'+phase+'.log'))
             if (outcome.returncode==0)!=success:raise AssertionError('原生阶段返回不符：'+case+'/'+phase)
         run('prepare')
         if case=='repeated_resume':run('resume')
