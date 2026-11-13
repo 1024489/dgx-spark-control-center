@@ -166,6 +166,7 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 4, 0): allowed.add('agents/model_inventory.py')
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 7, 0): allowed.add('agents/weight_files.py')
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 8, 0): allowed.add('agents/model_runtime.py')
+    if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 10, 0): allowed.add('agents/storage_inventory.py')
     if not isinstance(files, dict) or set(files) != allowed or not all(isinstance(v, str) and len(v.encode()) <= 200000 for v in files.values()):
         raise ValueError('节点组件包路径或内容无效')
     encoded = json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
@@ -683,6 +684,24 @@ def configure_reader(fleet, host_lines, home):
     return {'configured': True}
 
 
+def discover_storage_roots(roots):
+    if not isinstance(roots,dict) or len(roots)>128:raise ValueError('登记存储目录数量无效')
+    pinned={}
+    for key,spec in roots.items():
+        if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}',key) or not isinstance(spec,dict) or set(spec)!={'category','path'}:raise ValueError('登记存储请求字段无效')
+        path=spec['path']
+        if spec['category'] not in ('model_weights','node_logs','node_caches') or not isinstance(path,str) or not 1<len(path)<=4096 or Path(path).anchor!='/' or str(Path(path))!=path or '..' in Path(path).parts or any(ord(c)<32 for c in path):raise ValueError('登记存储类别或路径无效')
+        descriptor=os.open('/',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for name in Path(path).parts[1:]:
+                child=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=descriptor);os.close(descriptor);descriptor=child
+            info=os.fstat(descriptor)
+            pinned[key]=dict(spec,identity=dict(device=info.st_dev,inode=info.st_ino))
+        except OSError as error:raise ValueError('登记目录不可访问或经过符号链接') from error
+        finally:os.close(descriptor)
+    return dict(roots=pinned)
+
+
 def discover(home, node_id, kind, observers, run=subprocess.run, *, preserve_observers=False):
     if kind not in ('spark', 'dify') or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', node_id) or not isinstance(observers, dict):
         raise ValueError('发现请求字段无效')
@@ -700,15 +719,24 @@ def discover(home, node_id, kind, observers, run=subprocess.run, *, preserve_obs
         argv = item['Config'].get('Cmd') or []
         allowed = ('--gpu-memory-utilization', '--max-model-len', '--tensor-parallel-size')
         parameters[binding] = {flag: argv[i + 1] for i, flag in enumerate(argv[:-1]) if flag in allowed}
+    storage=None;reader_policy=Path(home)/'.local/state/sparkmanager-node/policy.json'
+    if reader_policy.exists() or reader_policy.is_symlink():
+        info=reader_policy.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1 or info.st_size>1024*1024:raise ValueError('原节点登记策略身份无效')
+        previous=json.loads(reader_policy.read_text())
+        if isinstance(previous,dict) and previous.get('node_id')==node_id and previous.get('kind')==kind and previous.get('legacy_root')==str(root):storage=previous.get('storage_roots')
     with prepared_reader_policy(home, node_id) as preserved:
         if preserved is not None:
             previous = json.loads(preserved)
             if previous.get('node_id') != node_id or previous.get('kind') != kind or previous.get('legacy_root') != str(root) or any(previous.get('files', {}).get(name) != digest for name, digest in files.items()) or (not preserve_observers and previous.get('observers') != registered):
                 raise ValueError('重新发现与已准备保护的身份或观察登记不匹配')
             files = previous['files']; registered = previous['observers']
+            storage=previous.get('storage_roots')
     host_key = Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text().strip()
+    policy={'version': 1, 'node_id': node_id, 'kind': kind, 'legacy_root': str(root), 'files': files, 'observers': registered}
+    if storage is not None:policy['storage_roots']=storage
     return {'home': str(home), 'host_key': public_parts(host_key),
-            'policy': {'version': 1, 'node_id': node_id, 'kind': kind, 'legacy_root': str(root), 'files': files, 'observers': registered},
+            'policy': policy,
             'parameters': parameters}
 
 
@@ -721,9 +749,11 @@ def main():
               'prepare_writer': {'node_id', 'generation', 'component_digest'}, 'restore_writer': {'node_id', 'generation'},
               'transition_writer': {'node_id', 'generation', 'component_digest', 'expected_owner', 'owner'}}
     fields['ownership_preflight'] = {'control'}
+    fields['discover_storage_roots'] = {'roots'}
     fields['check_writer_transition'] = fields['transition_writer']
     if action not in fields or set(request) != fields[action]: raise ValueError('不支持的固定引导操作')
     if action == 'install': result = install_node(request['bundle'], home)
+    elif action == 'discover_storage_roots':result=discover_storage_roots(request['roots'])
     elif action == 'authorize': result = authorize_reader(request['public_key'], home)
     elif action == 'reader_key': result = prepare_reader(home)
     elif action == 'configure': result = configure_reader(request['fleet'], request['host_lines'], home)

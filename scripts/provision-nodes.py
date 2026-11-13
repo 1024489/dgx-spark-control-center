@@ -82,11 +82,18 @@ def provision(config, invoke=remote, discover_only=False):
         if value.get('policy', {}).get('node_id') != node['id'] or not isinstance(value.get('host_key'), str) or not value['host_key'].startswith('ssh-ed25519 '):
             raise ValueError('已认证连接返回的节点策略或主机公钥无效')
         discovered[node['id']] = value
+        if 'storage_roots' in node:
+            requested=node['storage_roots'];reply=invoke(node,{'action':'discover_storage_roots','roots':requested})
+            roots=reply.get('roots') if isinstance(reply,dict) else None
+            if not isinstance(requested,dict) or not isinstance(roots,dict) or set(roots)!=set(requested):raise ValueError('存储根目录发现范围不符')
+            for key,spec in roots.items():
+                if not isinstance(spec,dict) or set(spec)!={'category','path','identity'} or {k:spec[k] for k in ('category','path')}!=requested[key] or not isinstance(spec['identity'],dict) or set(spec['identity'])!={'device','inode'} or not all(type(v) is int and v>=0 for v in spec['identity'].values()):raise ValueError('存储目录发现身份不符')
+            discovered[node['id']]['policy']['storage_roots']=roots
     if discover_only: return {'stage': 'discovered', 'discoveries': discovered}
-    files = {name: (ROOT / name).read_text() for name in ('agents/node_rpc.py', 'agents/readonly_probe.py', 'agents/model_inventory.py', 'agents/weight_files.py', 'agents/model_runtime.py')}
+    files = {name: (ROOT / name).read_text() for name in ('agents/node_rpc.py', 'agents/readonly_probe.py', 'agents/model_inventory.py', 'agents/weight_files.py', 'agents/model_runtime.py', 'agents/storage_inventory.py')}
     digest = hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
     for node in nodes:
-        bundle = {'version': '0.9.0', 'digest': digest, 'files': files, 'policy': discovered[node['id']]['policy']}
+        bundle = {'version': '0.10.0', 'digest': digest, 'files': files, 'policy': discovered[node['id']]['policy']}
         receipt = invoke(node, {'action': 'install', 'bundle': bundle})
         if receipt.get('node_id') != node['id'] or receipt.get('readonly') is not True or receipt.get('digest') != digest:
             raise ValueError('节点安装身份与只读能力未通过')
