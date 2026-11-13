@@ -57,7 +57,7 @@ def component_pins(node):
             saved[name]=identity(before);contents[name]=raw.decode()
         finally:os.close(descriptor)
     read('release.json');release=json.loads(contents.pop('release.json'))
-    if not isinstance(release,dict) or set(release)!={'version','digest'} or release['version'] not in ('0.9.0','0.10.0','0.10.1','0.10.2'):raise ValueError('下载组件版本不受支持')
+    if not isinstance(release,dict) or set(release)!={'version','digest'} or release['version'] not in ('0.9.0','0.10.0','0.10.1','0.10.2','0.10.3'):raise ValueError('下载组件版本不受支持')
     names=CONTROL_FILES+(('agents/power_control.py',) if release['version']!='0.9.0' else ())
     for name in names:read(name)
     digest=hashlib.sha256(canonical(contents).encode()).hexdigest()
