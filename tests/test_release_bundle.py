@@ -27,7 +27,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command,0,'{}','')
             with patch('sys.argv',['deploy','--config',str(config),'--node','head']),patch.object(deploy.subprocess,'run',side_effect=run),contextlib.redirect_stdout(io.StringIO()):
                 deploy.main()
-            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.33.0')
+            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.34.0')
             self.assertIn('controller/maintenance_drain.py', bundle['files']);self.assertIn('controller/maintenance_tasks.py', bundle['files']);self.assertIn('core/maintenance.py', bundle['files']);self.assertIn('controller/power_transport.py',bundle['files'])
             self.assertIn('core/node_storage.py', bundle['files'])
             self.assertIn('controller/storage.py', bundle['files'])
@@ -54,4 +54,4 @@ class ReleaseBundleTests(unittest.TestCase):
                 self.assertEqual(result.returncode,0,result.stderr)
 
     def test_development_fallback_version_matches_release(self):
-        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.33.0')
+        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.34.0')
