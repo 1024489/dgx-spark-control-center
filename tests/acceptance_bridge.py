@@ -25,7 +25,10 @@ def validate_backup_products(directory,kind):
         try:info=path.lstat()
         except FileNotFoundError:continue
         if kind=='backups':
-            if re.fullmatch(r'\.backup-[A-Za-z0-9_-]+',path.name):validate_backup_products(path,'stage');continue
+            if re.fullmatch(r'\.backup-[A-Za-z0-9_-]+',path.name):
+                try:validate_backup_products(path,'stage')
+                except FileNotFoundError:pass
+                continue
             allowed=path.name=='.publication.lock' or re.fullmatch(r'[0-9a-f]{32}\.sparkbackup',path.name)
         elif kind=='restore-checks':
             if not re.fullmatch(r'[0-9a-f]{32}',path.name):raise ValueError('隔离恢复编号无效')
