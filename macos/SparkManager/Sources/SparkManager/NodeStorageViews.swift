@@ -6,7 +6,7 @@ private func nodeStorageSize(_ bytes: Int?) -> String { bytes.map { ByteCountFor
 private func nodeStorageStatus(_ state: String) -> String {
     ["available": "已读取登记范围", "partial": "仅取得部分数据", "unavailable": "未取得数据", "unsupported": "当前节点不支持", "not_configured": "尚未登记目录"][state] ?? "状态尚未识别"
 }
-private func nodeStorageKind(_ kind: String) -> String { ["model_weights": "模型权重", "node_logs": "节点日志", "node_caches": "节点缓存"][kind] ?? kind }
+private func nodeStorageKind(_ kind: String) -> String { ["model_weights": "模型权重目录", "node_logs": "节点日志目录", "node_caches": "节点缓存目录"][kind] ?? kind }
 private func nodeStorageReason(_ reason: String) -> String {
     ["directory_overlap": "重复目录已跳过", "symlink_skipped": "符号链接已跳过", "nested_mount_skipped": "嵌套挂载已跳过", "depth_budget_exceeded": "目录层级超过本次统计上限", "directory_changed": "目录在统计时发生变化", "invalid_file_metadata": "部分文件元数据无效", "file_changed": "文件在统计时发生变化", "special_file_skipped": "特殊文件已跳过", "entry_unavailable": "部分条目无法读取", "root_identity_changed": "登记目录身份已变化", "root_unavailable": "登记目录无法读取", "time_budget_exceeded": "达到本次统计时间上限", "entry_budget_exceeded": "达到本次条目统计上限", "metadata_overflow": "容量超过支持范围"][reason] ?? "存在当前版本尚未识别的统计限制"
 }
@@ -33,6 +33,7 @@ struct NodeStorageConsoleView: View {
         GroupBox("节点资产容量") {
             VStack(alignment: .leading, spacing: 12) {
                 Text("按设备读取已登记的权重、日志、缓存目录和Docker镜像空间；未登记或未取得的数据不按零计算。选择设备后点击读取。").font(.callout)
+                Text("分类统计登记目录内的全部文件，可能包含配置或下载缓存，不等同于有效模型权重。目录交叉时不能直接相加。").font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Picker("容量设备", selection: Binding(get: { selected }, set: { selected = $0; report = nil; error = nil; imagePage = 0 })) {
                         if nodes.isEmpty { Text("尚无可选Spark设备").tag("") }
