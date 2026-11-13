@@ -131,9 +131,9 @@ class DownloadStore(TaskStore):
             self.require_locks(db,task_id,record['spec']);authorized(authority,task['actor'],record['spec']['generation']);self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'])
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-intent',canonical(dict(action_id=record['spec']['request']['action_id'],request_sha256=record['spec']['request_sha256'],method='download.run',started_at=time.time()))))
             db.execute('UPDATE download_tasks SET dispatched=1 WHERE task_id=?',(task_id,));db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','原节点下载意图已持久，等待节点受理和进度')
-        authorized(authority,task['actor'],record['spec']['generation'])
+        record=self.download(task_id);authorized(authority,task['actor'],record['spec']['generation'])
         with self.connect() as db:self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'])
-        return self.download(task_id)
+        return record
 
     @staticmethod
     def summary(report,asset_id=None):
