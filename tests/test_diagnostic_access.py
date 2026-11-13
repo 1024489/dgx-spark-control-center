@@ -3,11 +3,13 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from controller.rpc import Principal, RPCService
+from controller.daemon import ControllerServer, rpc_exchange
 from core.database import canonical
 
 
@@ -108,6 +110,34 @@ class DiagnosticAccessTests(unittest.TestCase):
         self.assertFalse(result['ok']); self.assertEqual(result['error']['code'], 'internal_error')
         self.assertNotIn('private-database-detail', json.dumps(result)); self.assertNotIn('result', result)
         self.assertEqual(self.records()['items'], [])
+
+    def test_real_unix_socket_audits_kernel_authenticated_identity(self):
+        self.service.tasks.claim(self.task['id'], ['inspection'])
+        for state in ['running', 'verifying', 'succeeded']:
+            self.service.tasks.transition(self.task['id'], state, '合成诊断阶段')
+        self.service.read_only = True
+        server = ControllerServer(self.root, self.service, roles={os.geteuid(): 'admin'})
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            def call(method, params):
+                return rpc_exchange(server.path, {'version': 1, 'id': 'real-peer', 'method': method, 'params': params})
+            task_before = self.service.tasks.get(self.task['id'])
+            events_before = self.service.tasks.events(self.task['id'])
+            for _ in range(2):
+                response = call('tasks.result', {'task_id': self.task['id']})
+                self.assertTrue(response['ok'], response); self.assertEqual(response['result'], self.result)
+            page = call('diagnostics.access.list', {'limit': 1})['result']
+            self.assertEqual(page['items'][0]['actor'], 'uid:' + str(os.geteuid()))
+            self.assertEqual(page['items'][0]['seq'], 2); self.assertEqual(page['next_before'], 2)
+            previous = call('diagnostics.access.list', {'limit': 1, 'before': 2})['result']
+            self.assertEqual(previous['items'][0]['seq'], 1); self.assertIsNone(previous['next_before'])
+            self.assertFalse(call('tasks.result', {'task_id': self.task['id'], 'actor': 'forged'})['ok'])
+            self.assertEqual(len(self.records()['items']), 2)
+            self.assertEqual(self.service.tasks.get(self.task['id']), task_before)
+            self.assertEqual(self.service.tasks.events(self.task['id']), events_before)
+        finally:
+            server.shutdown(); thread.join(5)
+        self.assertFalse(thread.is_alive())
 
 
 if __name__ == '__main__':
