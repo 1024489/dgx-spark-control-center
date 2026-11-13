@@ -88,7 +88,7 @@ class PowerInstallation:
 
     def read(self, path, mode):
         if not self.directory(path.parent): return None
-        try: descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try: descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError: return None
         except OSError as error: raise ValueError('组件文件不是可读取普通文件') from error
         try:
