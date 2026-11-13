@@ -110,10 +110,9 @@ struct StorageConsoleView: View {
         guard current, !previewing, let controller, let generation, let identity = caps?.identity else { return }
         previewing = true; defer { previewing = false }
         do {
-            let plan: StorageCleanupPlan = try await ManagementClient(node: controller).call("storage.cleanup.preview", artifact.previewParameters)
-            try plan.validate(artifact: artifact)
+            let preview = try await StorageCleanupPlan.read(artifact: artifact, fetch: { try await ManagementClient(node: controller).call("storage.cleanup.preview", artifact.previewParameters) })
             guard current, generation == store.controlGeneration else { return }
-            review = StorageReview(artifact: artifact, plan: plan, receivedAt: Date(), controller: controller, identity: identity, generation: generation)
+            review = StorageReview(artifact: artifact, plan: preview.plan, receivedAt: preview.requestStartedAt, controller: controller, identity: identity, generation: generation)
         } catch { if generation == store.controlGeneration { self.error = error.localizedDescription } }
     }
 }

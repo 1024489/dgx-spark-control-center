@@ -138,6 +138,13 @@ public struct StorageCleanupPlan: Decodable {
     public func validate(artifact: StorageArtifact) throws {
         guard backupId == artifact.id, sha256 == artifact.sha256, bytes == artifact.bytes else { throw ValidationError("清理预览不属于所选归档") }
     }
+    public static func read(artifact: StorageArtifact, fetch: () async throws -> Self, now: () -> Date = Date.init) async throws -> (plan: Self, requestStartedAt: Date) {
+        let started = now()
+        let plan = try await fetch()
+        try Task.checkCancellation(); try plan.validate(artifact: artifact)
+        guard started.timeIntervalSince1970.isFinite, (0...120).contains(now().timeIntervalSince(started)) else { throw ValidationError("读取清理预览已超过确认期限，请重新检查") }
+        return (plan, started)
+    }
 }
 
 public extension ControllerCapabilities {
