@@ -13,7 +13,7 @@ func acceptanceWorkspaceChecks() throws {
     rejects("未标记目录不能接管为验收") { _ = try AcceptanceWorkspace.resolve(arguments: ["app", "--acceptance-directory", base.path], defaultDirectory: normal) }
     try Data("sparkmanager.acceptance.v1\n".utf8).write(to: base.appendingPathComponent(".sparkmanager-acceptance"))
     let chosen = try AcceptanceWorkspace.resolve(arguments: ["app", "--acceptance-directory", base.path], defaultDirectory: normal)
-    expect(chosen == base, "仅显式指定且标记的私有目录进入验收")
+    expect(chosen.path == base.path, "仅显式指定且标记的私有目录进入验收")
     rejects("不能用正式目录作为验收目录") { _ = try AcceptanceWorkspace.resolve(arguments: ["app", "--acceptance-directory", base.path], defaultDirectory: base) }
     rejects("重复验收参数不猜测选择") { _ = try AcceptanceWorkspace.resolve(arguments: ["app", "--acceptance-directory", base.path, "--acceptance-directory", base.path], defaultDirectory: normal) }
     let link = base.appendingPathComponent("link")
