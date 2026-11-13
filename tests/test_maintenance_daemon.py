@@ -2,6 +2,8 @@
 import os
 import json
 import subprocess
+import sys
+from pathlib import Path
 import threading
 import time
 import unittest
@@ -81,3 +83,35 @@ class MaintenanceDaemonTests(unittest.TestCase):
             while time.monotonic()<until and ('worker','power.cancel') not in self.power_effects:time.sleep(.02)
             self.assertIn(('worker','power.cancel'),self.power_effects);self.assertEqual(sum(method=='power.schedule' for _,method in self.power_effects),1)
         finally:release.set()
+    def test_sigterm_process_waits_for_inflight_maintenance_cleanup_before_exit(self):
+        preview=self.socket_call('maintenance.preview',dict(action='reboot',nodes=['worker'],registry_revision=1));self.assertTrue(preview['ok'],preview);plan=preview['result'];self.stop()
+        self.service.maintenance_store.submit_maintenance(plan['actor'],'shutdown-maintenance',{k:plan[k] for k in ('preview_id','plan_sha256','control_generation')},self.authority)
+        program=r'''
+import signal,sys,threading,time
+from pathlib import Path
+from types import SimpleNamespace
+root=Path(sys.argv[1]);sys.path.insert(0,sys.argv[2])
+from controller.rpc import RPCService
+from controller.daemon import ControllerServer
+from controller.maintenance_power import MaintenancePower
+service=RPCService(root);service.power_transport=SimpleNamespace(ready=lambda:True,topology=dict(generation='owner-one'));service.preparation_transport=SimpleNamespace(ready=lambda:True)
+def cleanup(self,task_id):
+ self.store.claim_maintenance(task_id,self.authority);(root/'maintenance-cleanup-started').write_text('fixture')
+ assert server.stopping.wait(8)
+ time.sleep(11.2)
+ (root/'maintenance-cleanup-finished').write_text('fixture cleanup complete');self.store.abort_arrangements(task_id)
+MaintenancePower.execute=cleanup
+server=ControllerServer(root,service);stopped=threading.Event()
+signal.signal(signal.SIGTERM,lambda *_:stopped.set())
+thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+try:assert stopped.wait(20)
+finally:server.shutdown();thread.join()
+'''
+        process=subprocess.Popen([sys.executable,'-I','-B','-c',program,str(self.root),str(Path(__file__).resolve().parents[1])],cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            until=time.monotonic()+3
+            while time.monotonic()<until and not (self.root/'maintenance-cleanup-started').exists():time.sleep(.02)
+            self.assertTrue((self.root/'maintenance-cleanup-started').exists());process.terminate();out,err=process.communicate(timeout=20)
+            self.assertEqual(process.returncode,0,err);self.assertTrue((self.root/'maintenance-cleanup-finished').exists())
+        finally:
+            if process.poll() is None:process.kill();process.wait()
