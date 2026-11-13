@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import stat
 import time
+import zipfile
 
 from core.database import canonical
 from .backups import ManagementBackup, MAX_DATABASE, MAX_CONFIG, private_read, private_directory
@@ -111,7 +112,8 @@ class BackupJobs:
 
     def published(self,task_id):
         path=self.root/'backups'/(self.engine.identifier(task_id)+'.sparkbackup')
-        return self.engine.inspect(task_id) if path.exists() or path.is_symlink() else None
+        try:return self.engine.inspect(task_id) if path.exists() or path.is_symlink() else None
+        except zipfile.BadZipFile as exc:raise ValueError('原预约归档ZIP损坏，不能补记') from exc
 
     def run(self,task_id,authority,*,before_effect=None,published=None):
         task=self.store.get(task_id)
