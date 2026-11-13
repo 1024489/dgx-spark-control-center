@@ -54,6 +54,54 @@ class DownloadControlTests(unittest.TestCase):
         result=self.call('download.status',dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=self.request_sha))
         return result
 
+    def close_params(self):
+        params=self.params();frozen={key:value for key,value in params.items() if key!='expected_boot'}
+        frozen.update(kind='download',policy_sha256=hashlib.sha256(canonical(self.policy).encode()).hexdigest(),root=self.config['roots']['weights'])
+        return dict(params,request_sha256=hashlib.sha256(canonical(frozen).encode()).hexdigest())
+
+    def test_close_before_arrival_persists_cancel_and_late_run_never_creates_payload(self):
+        self.enable();params=self.close_params();closed=self.call('download.close',params)
+        self.assertTrue(closed['ok'],closed);value=closed['result'];self.assertEqual(value['state'],'cancelled');self.assertFalse(value['initialized']);self.assertEqual(value['committed_bytes'],0)
+        self.node=self.make_node();self.assertEqual(self.call()['result'],value);self.assertEqual(self.call('download.resume')['result'],value)
+        self.assertEqual(self.call('download.close',params)['result'],value);self.assertEqual(self.calls,[]);self.assertEqual(list(self.downloads.iterdir()),[])
+        with self.node.journal().connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM node_actions').fetchone()[0],1)
+            self.assertEqual(db.execute('SELECT status FROM node_actions').fetchone()[0],'succeeded')
+            self.assertEqual(db.execute('SELECT command FROM download_requests').fetchone()[0],'cancel')
+
+    def test_close_requires_full_original_binding_and_authority_before_creating_metadata(self):
+        self.assertFalse(self.call('download.close',self.close_params())['ok']);self.assertFalse((self.state/'actions.sqlite').exists());self.enable();params=self.close_params()
+        for changes in [dict(request_sha256='f'*64),dict(actor_key_sha256='f'*64),dict(root_id='unknown'),dict(expected_boot='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')]:
+            with self.subTest(changes=changes):
+                self.assertFalse(self.call('download.close',dict(params,**changes))['ok']);self.assertFalse((self.state/'actions.sqlite').exists())
+        self.assertEqual(self.calls,[]);self.assertEqual(list(self.downloads.iterdir()),[])
+
+    def test_close_preserves_paused_files_and_completed_download_evidence(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'));first=self.call();self.fetch_hook=None
+        path=self.downloads/('download-'+'1'*32)/'payload/weights.bin';before=path.stat();closed=self.call('download.close',self.close_params())
+        self.assertTrue(closed['ok'],closed);self.assertEqual(closed['result']['state'],'cancelled');self.assertTrue(closed['result']['initialized']);self.assertEqual(path.stat(),before)
+        self.assertEqual(self.call('download.resume')['result'],closed['result']);self.assertEqual(self.calls,[0])
+
+    def test_close_completed_download_returns_original_success_without_false_cancellation(self):
+        self.enable();first=self.call();closed=self.call('download.close',self.close_params())
+        self.assertTrue(closed['ok'],closed);self.assertEqual(closed['result'],first['result']);self.assertEqual(self.calls,[0,4*1024*1024])
+
+    def test_close_cannot_acknowledge_while_original_worker_holds_operation_lock(self):
+        self.enable();entered=threading.Event();release=threading.Event();results=[]
+        self.fetch_hook=lambda params:(entered.set(),release.wait(timeout=4));thread=threading.Thread(target=lambda:results.append(self.call()));thread.start()
+        try:
+            self.assertTrue(entered.wait(timeout=3));self.assertFalse(self.call('download.close',self.close_params())['ok'])
+            params=self.close_params();ref={key:params[key] for key in ('node_id','generation','task_id','action_id','request_sha256')}
+            self.assertTrue(self.call('download.signal',dict(ref,command='cancel'))['ok'])
+        finally:release.set();thread.join(timeout=5);self.assertFalse(thread.is_alive())
+        self.assertEqual(results[0]['result']['state'],'cancelled');self.assertEqual(self.call('download.close',self.close_params())['result'],results[0]['result'])
+
+    def test_close_does_not_resolve_or_modify_original_gpu_attention_record(self):
+        self.enable();request=canonical(dict(kind='model.probe'))
+        with self.node.journal().connect(write=True) as db:db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',('original-gpu',request,'unconfirmed'))
+        closed=self.call('download.close',self.close_params());self.assertTrue(closed['ok'],closed);self.assertEqual(closed['result']['state'],'cancelled')
+        with self.node.journal().connect() as db:self.assertEqual(tuple(db.execute('SELECT request,status,result FROM node_actions WHERE action_id=?',('original-gpu',)).fetchone()),(request,'unconfirmed',None))
+
     def fetch(self,url,**params):
         self.calls.append(params['offset'])
         if self.fetch_hook is not None:self.fetch_hook(params)
