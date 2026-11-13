@@ -11,6 +11,8 @@ func diagnosticLocalAuditChecks() async throws {
     var renamed = node(); renamed.label = "不同显示名称"
     let same = try DiagnosticLocalReference(controller: renamed, identity: "uid:PRIVATE_IDENTITY", taskId: reference.taskId, packageSha256: reference.packageSha256)
     let other = try DiagnosticLocalReference(controller: node(), identity: "uid:other", taskId: reference.taskId, packageSha256: reference.packageSha256)
+    let historyScope = try DiagnosticLocalReference.scope(controller: node(), identity: "uid:PRIVATE_IDENTITY")
+    expect(historyScope == reference.scopeKey, "重启后可按原连接身份查询本机历史，无须伪造预览引用")
     expect(reference == same && reference.scopeKey != other.scopeKey, "本机诊断范围绑定真实连接和身份，不绑定显示名称")
     rejects("本机诊断引用拒绝非原任务编号") { _ = try DiagnosticLocalReference(controller: node(), identity: "uid:501", taskId: "wrong", packageSha256: reference.packageSha256) }
     rejects("本机诊断引用拒绝无效包摘要") { _ = try DiagnosticLocalReference(controller: node(), identity: "uid:501", taskId: reference.taskId, packageSha256: "wrong") }
@@ -125,6 +127,32 @@ func diagnosticLocalAuditChecks() async throws {
         if full?.entries.count != 4096 || full?.unconfirmedExports.isEmpty != true { gaps.append("最后原意图没有保留终态") }
     } catch { gaps.append("最后原意图无法写入终态") }
     expect(gaps.isEmpty, "本机诊断持久与容量矩阵：" + gaps.joined(separator: "；"))
+    let work = AlertNotificationWork(); work.start()
+    var releaseWrite: CheckedContinuation<Void, Never>?, inFlightOutcome: DiagnosticExportOutcome?
+    let operation = Task { @MainActor in
+        await work.perform {
+            inFlightOutcome = try? await DiagnosticExportDispatcher.export(reference: reference,
+                begin: { try store.beginExport($0, now: 180) }, finish: { _ = try store.finishExport($0, result: $1, now: 181) },
+                check: { try Task.checkCancellation() }, write: { await withCheckedContinuation { releaseWrite = $0 } })
+        }
+    }
+    for _ in 0..<100 {
+        if releaseWrite != nil { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    expect(releaseWrite != nil, "所属导出工作已进入原文件写入阶段")
+    let stopped = work.stop(), stoppedAt = ProcessInfo.processInfo.systemUptime
+    var released = false
+    let finishWrite = Task { @MainActor in
+        try? await Task.sleep(nanoseconds: 80_000_000); released = true; releaseWrite?.resume()
+    }
+    await stopped?.value
+    let wasStarted = await operation.value
+    await finishWrite.value
+    expect(wasStarted && released && ProcessInfo.processInfo.systemUptime - stoppedAt >= 0.05 && inFlightOutcome?.state == .saved && inFlightOutcome?.auditConfirmed == true, "退出等待原写入及审计收尾，取消不把已保存文件改称失败")
+    var startedAfterStop = false
+    let acceptedAfterStop = await work.perform { startedAfterStop = true }
+    expect(!acceptedAfterStop && !startedAfterStop, "退出后不再受理新的诊断工作")
     let locked = open(root.appendingPathComponent("diagnostic-access.lock").path, O_RDWR | O_NOFOLLOW)
     guard locked >= 0 else { fatalError("验收无法打开原锁") }
     defer { close(locked) }
