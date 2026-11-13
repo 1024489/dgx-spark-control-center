@@ -270,6 +270,13 @@ class RPCService:
             if method in ('recipes.runtime.recover','recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw') and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
+            # 读取可能等库；维护详情与缓存回执交付前重新核当前身份。
+            sensitive=method in ('tasks.submit','tasks.withdraw') and request['params'].get('action')==MAINTENANCE_ACTION
+            if method in ('tasks.get','tasks.result','tasks.events','tasks.cancel'):
+                sensitive=self.tasks.get(request['params']['task_id'])['action']==MAINTENANCE_ACTION
+            elif method=='tasks.find':sensitive=result['task'] is not None and result['task']['action']==MAINTENANCE_ACTION
+            if sensitive and (principal.role!='admin' or self.role_lookup(principal.identity)!='admin' or method in self.WRITES and self.read_only):return self.error(request_id,'forbidden','维护任务交付需要当前管理员及相应服务权限')
+            if method=='tasks.list' and (principal.role!='admin' or self.role_lookup(principal.identity)!='admin'):result=[task for task in result if task['action'] not in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION)]
             return {'version': 1, 'id': request_id, 'ok': True, 'result': result}
         except NotImplementedError:
             return self.error(request_id, 'unsupported', '该能力尚未接管或未配置，服务器拒绝执行')
@@ -658,7 +665,7 @@ class RPCService:
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
             if p.get('action')==MAINTENANCE_ACTION:
-                fields(p,('key','action','payload'));maintenance_payload(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
+                fields(p,('key','action','payload'));maintenance_payload(p['payload']);return self.maintenance_store.withdraw_maintenance(principal.identity,text(p['key'],'幂等键'),p['payload'],self.maintenance_authority)
             if p.get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS):
                 fields(p,('key','action','payload'));(download_payload if p['action']==DOWNLOAD_ACTION else check_resume_payload if p['action']=='resume_download' else check_control_payload)(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p.get('action')==STORAGE_ACTION:

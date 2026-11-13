@@ -89,6 +89,10 @@ class MaintenanceStore(TaskStore):
     def get_preview(self,actor,preview_id):
         with self.connect() as db:return self.preview(db,actor,preview_id)[1]
 
+    def withdraw_maintenance(self,actor,key,payload,authority):
+        check_payload(payload)
+        return self.withdraw(actor,key,ACTION,payload,before_write=lambda:self.permission(actor,authority))
+
     @staticmethod
     def preview(db,actor,preview_id):
         row=db.execute('SELECT * FROM maintenance_previews WHERE id=?',(preview_id,)).fetchone()

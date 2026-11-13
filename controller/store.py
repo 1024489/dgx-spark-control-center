@@ -92,11 +92,12 @@ class TaskStore(Database):
             result = dict(row); result['payload'] = json.loads(result['payload'])
             return result
 
-    def withdraw(self, actor, key, action, payload):
+    def withdraw(self, actor, key, action, payload, *, before_write=None):
         if not all(isinstance(value, str) and 0 < len(value) <= 200 for value in (actor, key, action)):
             raise ValueError('请求身份、幂等键或动作无效')
         encoded = canonical(payload)
-        with self.connect(write=True) as db:
+        with self.connect(write=True,exclusive=before_write is not None) as db:
+            if before_write is not None:before_write()
             self.reject_recovery_key(db, actor, key)
             task = db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?', (actor, key)).fetchone()
             if task is not None:
