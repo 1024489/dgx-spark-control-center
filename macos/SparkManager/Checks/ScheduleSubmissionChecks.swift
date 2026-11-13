@@ -43,6 +43,11 @@ func scheduleSubmissionChecks() throws {
     guard case var .object(futureBefore) = definition(2) else { throw ValidationError("测试格式无效") }
     var futureDocument = document; futureDocument["future_policy"] = .bool(true)
     futureBefore["future_field"] = .int(1); futureBefore["document"] = .object(futureDocument)
+    let currentFuture = try ScheduledDefinition(raw: futureBefore)
+    let editRevisionTwo = try OperationSubmission(action: .scheduleSave, payload: ["schedule_id": .string("schedule-1"), "expected_revision": .int(2), "document": .object(document)], identity: create.identity, controller: node())
+    rejects("提交或重试前新读到未来字段必须阻止覆盖") { try editRevisionTwo.validateCurrentSchedule(currentFuture) }
+    try archive.validateCurrentSchedule(currentFuture)
+    rejects("已不存在的原预约不能提交编辑") { try editRevisionTwo.validateCurrentSchedule(nil) }
     let futureArchive = try ScheduleConfigurationOutcome(task: task(archive), checkpoints: ["schedule": .object(["operation": .string("schedule_archive"), "before": .object(futureBefore), "after": .object(["id": .string("schedule-1"), "revision": .int(2), "archived": .bool(true)])])])
     expect(futureArchive.archived, "未知配置可按精确CAS归档，不覆盖正文且能清原提交")
     rejects("编辑预约必须成对携带CAS") { _ = try OperationSubmission(action: .scheduleSave, payload: ["document": .object(document), "schedule_id": .string("s")], identity: create.identity, controller: node()) }
