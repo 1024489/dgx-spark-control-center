@@ -154,3 +154,12 @@ class MaintenancePowerTests(unittest.TestCase):
         self.after=delay
         with patch('time.monotonic',side_effect=lambda:self.elapsed),patch('time.time',side_effect=lambda:start+self.elapsed),patch.object(self.service.maintenance_store,'record_arrangements',side_effect=sql_wait),patch.object(self.service.maintenance_store,'abort_arrangements',side_effect=sql_wait),self.assertRaises(UnconfirmedNodeAction):self.perform()
         second=[r for r in self.power_times if r[0]=='head' and r[1]=='power.cancel'];self.assertTrue(second);self.assertGreaterEqual(second[0][3],2);self.assertTrue(self.locks())
+    def test_admin_cancel_keeps_snapshot_when_database_becomes_exclusive_before_request(self):
+        self.perform();blocker=sqlite3.connect(self.service.tasks.path);connect=sqlite3.connect;request=self.service.maintenance_store.request_cancel
+        def blocked_request(*args):blocker.execute('BEGIN EXCLUSIVE');return request(*args)
+        def fast_connect(*args,**kwargs):kwargs['timeout']=.03;return connect(*args,**kwargs)
+        try:
+            with patch.object(self.service.maintenance_store,'request_cancel',side_effect=blocked_request),patch('core.database.sqlite3.connect',side_effect=fast_connect),self.assertRaises((sqlite3.Error,UnconfirmedNodeAction)):self.perform('cancel','uid:501')
+            self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel')])
+        finally:blocker.rollback();blocker.close()
+        self.assertTrue(self.locks());self.assertNotEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
