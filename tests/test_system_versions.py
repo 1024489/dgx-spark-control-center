@@ -13,6 +13,16 @@ class SystemVersionTests(unittest.TestCase):
     def snapshot(self,at=100):return make_snapshot('head',1,'a'*64,inventory(at),at+2)
     def test_complete_snapshot_roundtrip_has_bound_source_and_digest(self):
         value=self.snapshot();self.assertEqual(validate_snapshot(value),value);self.assertEqual(value['node_id'],'head');self.assertEqual(len(value['sha256']),64)
+    def test_native_json_integer_spelling_preserves_equivalent_time_and_digest(self):
+        original=make_snapshot('head',1,'a'*64,inventory(100.0),102.0)
+        returned=copy.deepcopy(original)
+        returned['received_at']=102;returned['inventory']['sampled_at']=100;returned['inventory']['completed_at']=101
+        self.assertEqual(validate_snapshot(returned),original)
+        self.assertEqual(original['schema_version'],2)
+    def test_timestamp_hash_does_not_round_away_submicrosecond_difference(self):
+        before=make_snapshot('head',1,'a'*64,inventory(100.0000001),102)
+        after=make_snapshot('head',1,'a'*64,inventory(100.0000002),102)
+        self.assertNotEqual(before['sha256'],after['sha256'])
     def test_unknown_is_not_equal_even_when_both_values_missing(self):
         a=inventory();a['values']['bios_version']=None;a['issues']['bios_version']='unavailable';a['complete']=False;validate_inventory(a)
         b=copy.deepcopy(a);b.update(sampled_at=110,completed_at=111)
