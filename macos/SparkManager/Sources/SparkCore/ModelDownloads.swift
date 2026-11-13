@@ -203,11 +203,11 @@ public extension ControllerCapabilities {
 public extension OperationSubmission {
     init(download plan: ModelDownloadPlan, identity: String, controller: NodeConnection, receivedAt: Date, now: Date = Date()) throws {
         try downloadRequire(identity == plan.actor && (0...120).contains(now.timeIntervalSince(receivedAt)))
-        key = UUID().uuidString; action = .downloadModel; payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(plan.parameters)); self.identity = identity; self.controller = controller; createdAt = now; catalogRevision = nil; runtimePlanVersion = nil; modelPlanVersion = nil; try validate()
+        key = UUID().uuidString; action = .downloadModel; payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(plan.parameters)); self.identity = identity; self.controller = controller; createdAt = receivedAt; catalogRevision = nil; runtimePlanVersion = nil; modelPlanVersion = nil; try validate()
     }
     init(resume plan: ModelDownloadResumePlan, task: ManagedTask, identity: String, controller: NodeConnection, receivedAt: Date, now: Date = Date()) throws {
         try plan.validate(task: task); try downloadRequire(identity == plan.actor && (0...120).contains(now.timeIntervalSince(receivedAt)))
-        key = UUID().uuidString; action = .resumeDownload; payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(plan.parameters)); self.identity = identity; self.controller = controller; createdAt = now; catalogRevision = nil; runtimePlanVersion = nil; modelPlanVersion = nil; try validate()
+        key = UUID().uuidString; action = .resumeDownload; payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(plan.parameters)); self.identity = identity; self.controller = controller; createdAt = receivedAt; catalogRevision = nil; runtimePlanVersion = nil; modelPlanVersion = nil; try validate()
     }
     func validateDownloadPreview(_ plan: ModelDownloadPlan) throws {
         try downloadRequire(action == .downloadModel && identity == plan.actor && payload == JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(plan.parameters)))
