@@ -68,6 +68,16 @@ class DownloadRPCTests(unittest.TestCase):
         self.roles[self.admin.identity]='operator';self.assertFalse(self.call('downloads.preview',dict(node_id='worker',root_id='weights',manifest=self.data.manifest))['ok']);self.roles[self.admin.identity]='admin'
         plan=self.preview();self.service.read_only=True;self.assertFalse(self.call('tasks.submit',dict(key='readonly',action='download_model',payload=self.data.payload(plan)))['ok']);self.assertEqual(self.data.count('tasks'),0)
 
+    def test_stale_admin_principal_cannot_read_downloads_after_live_role_revocation(self):
+        task=self.submit();self.roles[self.admin.identity]='operator'
+        for method,params in [('downloads.assets',{}),('downloads.manifest',dict(task_id=task['id'])),('tasks.get',dict(task_id=task['id'])),('tasks.find',dict(key='download'))]:
+            with self.subTest(method=method):self.assertEqual(self.call(method,params)['error']['code'],'forbidden')
+        self.assertEqual(self.call('tasks.list')['result'],[]);self.assertFalse(self.call('system.capabilities')['result']['download_models'])
+
+    def test_catalog_remains_readable_when_new_downloads_are_closed(self):
+        self.ready=False;result=self.call('downloads.catalog',dict(node_id='worker'));self.assertTrue(result['ok'],result)
+        self.assertEqual(result['result']['catalog']['roots'],self.data.catalog['roots']);self.assertFalse(result['result']['can_download']);self.assertEqual(self.data.count('tasks'),0)
+
     def test_withdrawal_works_while_execution_closed_and_blocks_original_submit(self):
         plan=self.preview();request=dict(key='withdrawn',action='download_model',payload=self.data.payload(plan));self.ready=False
         response=self.call('tasks.withdraw',request);self.assertTrue(response['ok'],response);self.assertTrue(response['result']['withdrawn']);self.ready=True
