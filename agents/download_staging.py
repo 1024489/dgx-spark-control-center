@@ -47,6 +47,7 @@ class DownloadStaging:
 
     def __enter__(self):
         try:
+            if self.policy_guard is not None and self.policy_guard() is not True:raise ValueError('下载尚未获得写入权限')
             self.rootfd=open_directory(self.spec['path']);info=private(self.rootfd,directory=True)
             if pair(info)!=self.spec['identity']:raise ValueError('下载根目录身份已变化')
             self.lockfd=os.open('.download.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600,dir_fd=self.rootfd)
