@@ -63,7 +63,7 @@ class RPCService:
              'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
-    READS=READS|{'downloads.preview','downloads.assets','downloads.asset','downloads.manifest'}
+    READS=READS|{'downloads.catalog','downloads.preview','downloads.assets','downloads.asset','downloads.manifest'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -220,8 +220,9 @@ class RPCService:
                 raise ValueError('不支持的固定操作')
             if principal.role not in ('admin', 'operator', 'viewer'):
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
-            if (method.startswith('downloads.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS))) and principal.role!='admin':return self.error(request_id,'forbidden','模型下载及控制申请需要管理员权限')
-            if principal.role!='admin' and method in ('tasks.get','tasks.result','tasks.events','tasks.cancel','tasks.find'):
+            download_admin=principal.role=='admin' and self.role_lookup(principal.identity)=='admin'
+            if (method.startswith('downloads.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS))) and not download_admin:return self.error(request_id,'forbidden','模型下载及控制申请需要管理员权限')
+            if not download_admin and method in ('tasks.get','tasks.result','tasks.events','tasks.cancel','tasks.find'):
                 target=self.tasks.find(principal.identity,request['params'].get('key')) if method=='tasks.find' else self.tasks.get(request['params'].get('task_id'))
                 if target is not None and target['action'] in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS):return self.error(request_id,'forbidden','下载任务详情需要管理员权限')
             if (method.startswith(('backups.','storage.')) or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (*BACKUP_ACTIONS,STORAGE_ACTION))) and principal.role!='admin':
@@ -258,6 +259,10 @@ class RPCService:
         return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': code, 'message': message}}
 
     def dispatch(self, method, p, principal):
+        if method=='downloads.catalog':
+            fields(p,('node_id',));node=text(p['node_id'],'下载节点',128);registry=self.registry.get()
+            if registry is None or registry['nodes'].get(node,{}).get('role')!='spark':raise ValueError('只能查询已登记Spark节点的下载目录')
+            return dict(catalog=self.downloads.transport.catalog(node,write=False),can_download=self.download_enabled)
         if method=='downloads.preview':
             fields(p,('node_id','root_id','manifest'))
             if not self.download_enabled:raise NotImplementedError()
@@ -295,8 +300,8 @@ class RPCService:
                     'control_generation': self.control_generation if self.execute_modes else None, 'control_message': self.control_message,
                     'inspect': principal.role != 'viewer' and not self.read_only,
                     'registered_catalog': True, 'model_inventory': True, 'model_source_preview': True,
-                    'download_tasks':True,'download_models':principal.role=='admin' and self.download_enabled,'download_resume':False,'download_monitor':self.download_health(),
-                    'download_task_actions':([DOWNLOAD_ACTION,*sorted(DOWNLOAD_CONTROLS)] if principal.role=='admin' and not self.read_only else []),
+                    'download_tasks':True,'download_models':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and self.download_enabled,'download_resume':False,'download_monitor':self.download_health(),
+                    'download_task_actions':([DOWNLOAD_ACTION,*sorted(DOWNLOAD_CONTROLS)] if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only else []),
                     'model_recipes': True, 'author_recipes': principal.role == 'admin' and not self.read_only, 'deploy_models': False,
                     'verify_model_files': principal.role == 'admin' and not self.read_only,
                     'model_assessments': True, 'assess_recipes': principal.role == 'admin' and not self.read_only,
@@ -580,7 +585,7 @@ class RPCService:
         if method == 'tasks.list':
             fields(p, (), ('limit',))
             tasks=self.tasks.list(p.get('limit',100),summary=True)
-            return tasks if principal.role=='admin' else [task for task in tasks if task['action'] not in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS)]
+            return tasks if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' else [task for task in tasks if task['action'] not in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS)]
         if method in ('tasks.get', 'tasks.result', 'tasks.cancel', 'tasks.events'):
             fields(p, ('task_id',), ('after',) if method == 'tasks.events' else ())
             task_id = text(p['task_id'], '任务 ID')
