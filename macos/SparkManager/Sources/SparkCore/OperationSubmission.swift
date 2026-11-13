@@ -1,6 +1,8 @@
 import Foundation
 
 public enum ManagedOperation: String, Codable {
+    case createBackup = "create_backup"
+    case verifyBackup = "verify_backup"
     case inspect = "inspect"
     case scheduleSave = "schedule_save"
     case scheduleArchive = "schedule_archive"
@@ -26,12 +28,15 @@ public enum ManagedOperation: String, Codable {
         switch self { case .recoverRecipeRuntime: return "recipes.runtime"; case .recoverRecipeModel: return "recipes.model"; default: return nil }
     }
 
+    public var isBackupOperation: Bool { [.createBackup, .verifyBackup].contains(self) }
     public var isModeConfiguration: Bool { [.modeSave, .modeClone, .modeArchive].contains(self) }
     public var isAlertOperation: Bool { [.alertRuleSave, .alertAcknowledge, .alertSilence].contains(self) }
     public var isScheduleConfiguration: Bool { [.scheduleSave, .scheduleArchive].contains(self) }
 
     public var displayName: String {
         switch self {
+        case .createBackup: return "创建管理备份"
+        case .verifyBackup: return "核验备份离线恢复"
         case .inspect: return "管理节点只读诊断"
         case .scheduleSave: return "保存预约配置"
         case .scheduleArchive: return "归档预约配置"
@@ -111,6 +116,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
         if action == .inspect { return capabilities.inspect && ["admin", "operator"].contains(capabilities.role) }
+        if action.isBackupOperation { return capabilities.allowsBackup(action) }
         if action.isScheduleConfiguration { return capabilities.allowsScheduleConfiguration(action, payload: payload) }
         if action.isAlertOperation { return capabilities.allowsAlertOperation(action) }
         if action == .registrySave { return capabilities.allowsConfiguration(action) }
@@ -140,6 +146,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
         if action == .inspect { return false }
+        if action.isBackupOperation { return capabilities.allowsBackup(action) }
         if action.isScheduleConfiguration { return capabilities.schedules == true && capabilities.role == "admin" && capabilities.scheduleTaskActions?.contains(action.rawValue) == true }
         if action.isAlertOperation { return capabilities.allowsAlertOperation(action) }
         if action == .registrySave { return capabilities.allowsConfiguration(action) }
@@ -189,6 +196,13 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         guard action == .verifyRecipeRuntime ? runtimePlanVersion.map({ [1, 2].contains($0) }) == true : runtimePlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带运行时计划版本") }
         guard action == .verifyRecipeModel ? modelPlanVersion == 1 : modelPlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带GPU计划版本") }
         switch action {
+        case .createBackup:
+            try fields(payload, required: [])
+            guard catalogRevision == nil else { throw ValidationError("备份不能携带目录修订") }
+        case .verifyBackup:
+            try fields(payload, required: ["backup_id", "sha256"])
+            let id = try text(payload["backup_id"], maximum: 32), digest = try text(payload["sha256"], maximum: 64)
+            guard id.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil, digest.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil, catalogRevision == nil else { throw ValidationError("备份核验身份或摘要无效") }
         case .inspect:
             try fields(payload, required: [])
             guard catalogRevision == nil else { throw ValidationError("只读诊断不能携带目录修订") }

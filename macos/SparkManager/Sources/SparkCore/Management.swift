@@ -60,6 +60,10 @@ public struct ControllerCapabilities: Decodable {
     public let alertMonitor: AlertMonitorStatus?
     public let diagnosticAccessAudit: Bool?
     public let diagnosticAccessOperations: [String]?
+    public let backups: Bool?
+    public let backupTaskActions: [String]?
+    public let backupDownload: Bool?
+    public let backupChunkBytes: Int?
     public let schedules: Bool?
     public let scheduleTaskActions: [String]?
     public let scheduledActions: [String]?
@@ -155,6 +159,8 @@ public struct ManagedTask: Decodable, Identifiable {
     public var displayName: String {
         switch action {
         case "inspect": return "管理节点只读诊断"
+        case "create_backup": return "创建管理备份"
+        case "verify_backup": return "核验备份离线恢复"
         case "schedule_save": return "保存预约配置"
         case "schedule_archive": return "归档预约配置"
         case "apply_mode": return "应用运行模式"
