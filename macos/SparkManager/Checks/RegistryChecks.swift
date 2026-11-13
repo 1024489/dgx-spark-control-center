@@ -100,4 +100,46 @@ func registryChecks() throws {
     expect(outcome.after.revision == 4 && outcome.after.nodes["head_node"]?.label == "新名称", "目录成功结果核对原CAS及完整新正文")
     rejects("目录错修订回执不显示成功") { _ = try RegistryConfigurationOutcome(task: task, checkpoints: report(newDocument, revision: 5)) }
     rejects("目录错正文回执不显示成功") { _ = try RegistryConfigurationOutcome(task: task, checkpoints: report(document, revision: 4)) }
+    try registryJournalChecks()
+}
+
+private func registryJournalChecks() throws {
+    let nodes = Dictionary(uniqueKeysWithValues: (0..<32).map { ("node_\($0)", RegistryNodeSpec(label: "设备\($0)", role: "spark", reservedMemoryGib: 1)) })
+    var services: [String: RegistryServiceSpec] = [:]
+    for index in 0..<128 {
+        services["service_\(index)"] = RegistryServiceSpec(label: "服务\(index)", node: "node_0", driver: "legacy_engine",
+            members: nodes.mapValues { _ in "engine_\(index)" }, allocations: nodes.mapValues { _ in .gib(1) },
+            claims: Dictionary(uniqueKeysWithValues: (0..<16).map { ("resource_\($0)", "group_\($0)") }), actions: ["start", "stop"])
+    }
+    let draft = RegistryDraft(revision: 1, nodes: nodes, services: services)
+    let operation = try OperationSubmission(action: .registrySave, payload: draft.parameters(), identity: "uid:test", controller: node())
+    let wire = try RPCCodec.request(id: UUID().uuidString, method: "tasks.submit", params: operation.parameters)
+    expect(wire.count > 65_536 && wire.count < 1024*1024, "合法32节点128服务目录超过旧64KiB主记录限制但可编码为管理请求")
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("spark-large-registry-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let journal = SubmissionJournal(directory: directory), pending = PendingSubmission.operation(operation)
+    try journal.saveOperation(operation); try journal.confirmPendingDurable(pending)
+    let recovered = try SubmissionJournal(directory: directory).loadPending()
+    expect(recovered == pending, "大目录重开后保留完整正文认证身份连接及原请求键")
+    let original = try Data(contentsOf: journal.fileURL)
+    let attributes = try FileManager.default.attributesOfItem(atPath: journal.fileURL.path)
+    expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600, "扩容后的原请求仍以私有权限保存")
+    var oversized = draft
+    for id in oversized.services.keys {
+        oversized.services[id]?.claims = Dictionary(uniqueKeysWithValues: (0..<64).map { ("resource_\($0)", String(repeating: "x", count: 120)) })
+    }
+    let tooLarge = try OperationSubmission(action: .registrySave, payload: oversized.parameters(), identity: "uid:test", controller: node())
+    rejects("超过RPC上限的目录请求不能编码") { _ = try RPCCodec.request(id: UUID().uuidString, method: "tasks.submit", params: tooLarge.parameters) }
+    rejects("超大新请求不得覆盖已有大目录主记录") { try journal.saveOperation(tooLarge) }
+    let retained = try Data(contentsOf: journal.fileURL)
+    expect(retained == original, "拒绝新请求后原大目录记录逐字节保留")
+    try journal.clearPending(pending)
+    rejects("超过RPC上限的目录请求在空槽也必须拒绝持久保存") { try journal.saveOperation(tooLarge) }
+    expect(!FileManager.default.fileExists(atPath: journal.fileURL.path), "拒绝网络超限请求时不留下无法提交的新记录")
+    try original.write(to: journal.fileURL)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.fileURL.path)
+    let handle = try FileHandle(forWritingTo: journal.fileURL)
+    try handle.truncate(atOffset: 2*1024*1024+1); try handle.close()
+    rejects("超过新主记录上限的文件仍拒绝读取") { _ = try journal.loadPending() }
 }
