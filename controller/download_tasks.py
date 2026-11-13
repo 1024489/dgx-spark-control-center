@@ -18,7 +18,7 @@ CONTROL_ACTIONS={'pause_download'}
 CONFIRM_SECONDS=120
 SCHEMA='''CREATE TABLE IF NOT EXISTS download_tasks(
 task_id TEXT PRIMARY KEY REFERENCES tasks(id),plan TEXT NOT NULL,spec TEXT NOT NULL,
-command TEXT,dispatched INTEGER NOT NULL DEFAULT 0,report TEXT,command_id TEXT,command_ack INTEGER NOT NULL DEFAULT 0);
+command TEXT,dispatched INTEGER NOT NULL DEFAULT 0,report TEXT,command_id TEXT,command_ack INTEGER NOT NULL DEFAULT 0,node_id TEXT);
 CREATE TABLE IF NOT EXISTS download_assets(seq INTEGER PRIMARY KEY AUTOINCREMENT,
 task_id TEXT NOT NULL UNIQUE REFERENCES download_tasks(task_id),verification TEXT NOT NULL,registered_at REAL NOT NULL,summary TEXT NOT NULL);'''
 PAYLOAD=('node_id','root_id','manifest','checked_at','plan_sha256')
@@ -54,9 +54,13 @@ class DownloadStore(TaskStore):
         with self.connect() as db:db.executescript(SCHEMA)
         with self.connect(write=True) as db:
             columns={row['name'] for row in db.execute('PRAGMA table_info(download_tasks)')}
-            for name,definition in (('command_id','TEXT'),('command_ack','INTEGER NOT NULL DEFAULT 0')):
+            for name,definition in (('command_id','TEXT'),('command_ack','INTEGER NOT NULL DEFAULT 0'),('node_id','TEXT')):
                 if name not in columns:db.execute('ALTER TABLE download_tasks ADD COLUMN '+name+' '+definition)
             for row in db.execute('SELECT task_id FROM download_tasks WHERE command IS NOT NULL AND command_id IS NULL').fetchall():db.execute('UPDATE download_tasks SET command_id=? WHERE task_id=?',(uuid.uuid4().hex,row['task_id']))
+            while True:
+                row=db.execute('SELECT task_id,spec FROM download_tasks WHERE node_id IS NULL LIMIT 1').fetchone()
+                if row is None:break
+                db.execute('UPDATE download_tasks SET node_id=? WHERE task_id=?',(json.loads(row['spec'])['node_id'],row['task_id']))
             if 'summary' not in {row['name'] for row in db.execute('PRAGMA table_info(download_assets)')}:db.execute('ALTER TABLE download_assets ADD COLUMN summary TEXT')
             while True:
                 row=db.execute('SELECT a.*,d.plan FROM download_assets a JOIN download_tasks d ON d.task_id=a.task_id WHERE a.summary IS NULL ORDER BY a.seq LIMIT 1').fetchone()
@@ -115,7 +119,7 @@ class DownloadStore(TaskStore):
                 params=dict(node_id=plan['node_id'],generation=spec['generation'],task_id=task_id,action_id=action_id,expected_boot=spec['expected_boot'],root_id=plan['root_id'],manifest=plan['manifest'],manifest_sha256=plan['manifest_sha256'],registry_sha256=plan['registry_sha256'],actor_key_sha256=hashlib.sha256(actor.encode()).hexdigest())
                 frozen={k:v for k,v in params.items() if k!='expected_boot'};frozen.update(kind='download',policy_sha256=spec['policy_sha256'],root=spec['root']);spec.update(request=params,request_sha256=sha(frozen))
                 db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(task_id,actor,key,ACTION,encoded,'queued',time.time()))
-                db.execute('INSERT INTO download_tasks(task_id,plan,spec) VALUES (?,?,?)',(task_id,canonical(plan),canonical(spec)))
+                db.execute('INSERT INTO download_tasks(task_id,plan,spec,node_id) VALUES (?,?,?,?)',(task_id,canonical(plan),canonical(spec),plan['node_id']))
                 db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-plan',canonical(dict(plan_sha256=plan['plan_sha256'],node_id=plan['node_id'],root_id=plan['root_id'],manifest_sha256=plan['manifest_sha256'],total_bytes=plan['total_bytes'],request_sha256=spec['request_sha256']))))
                 self._event(db,task_id,'queued','下载任务已持久受理；尚未创建节点目录或下载文件')
         return self.get(task_id)
@@ -208,13 +212,13 @@ class DownloadStore(TaskStore):
                 for status in ('queued','checking','running','verifying','succeeded'):self._event(db,control_id,status,'暂停申请已持久记录；节点暂停结果请查询原下载任务')
         return self.get(control_id)
 
-    def queued_downloads(self,limit=100,after=None):
+    def queued_downloads(self,limit=100,after=None,*,node=None):
         with self.connect() as db:
-            rows=db.execute("SELECT id,created_at FROM tasks WHERE action=? AND status='queued' AND (? IS NULL OR (created_at,id)>(?,?)) ORDER BY created_at,id LIMIT ?",(ACTION,None if after is None else after[0],None if after is None else after[0],None if after is None else after[1],limit)).fetchall()
+            rows=db.execute("SELECT t.id,t.created_at FROM tasks t JOIN download_tasks d ON d.task_id=t.id WHERE t.action=? AND t.status='queued' AND (? IS NULL OR d.node_id=?) AND (? IS NULL OR (t.created_at,t.id)>(?,?)) ORDER BY t.created_at,t.id LIMIT ?",(ACTION,node,node,None if after is None else after[0],None if after is None else after[0],None if after is None else after[1],limit)).fetchall()
             return [dict(row) for row in rows]
 
-    def pending_downloads(self,limit=100):
-        with self.connect() as db:return [row['id'] for row in db.execute("SELECT t.id FROM tasks t JOIN download_tasks d ON d.task_id=t.id WHERE t.status='needs_attention' AND d.dispatched=1 ORDER BY t.created_at,t.id LIMIT ?",(limit,))]
+    def pending_downloads(self,limit=100,*,node=None):
+        with self.connect() as db:return [row['id'] for row in db.execute("SELECT t.id FROM tasks t JOIN download_tasks d ON d.task_id=t.id WHERE (t.status='needs_attention' OR (t.status='paused' AND d.command='cancel')) AND d.dispatched=1 AND (? IS NULL OR d.node_id=?) ORDER BY t.created_at,t.id LIMIT ?",(node,node,limit))]
 
     def ack_download_signal(self,task_id,command_id):
         with self.connect(write=True) as db:db.execute('UPDATE download_tasks SET command_ack=1 WHERE task_id=? AND command_id=?',(task_id,command_id))

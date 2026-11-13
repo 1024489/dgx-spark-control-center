@@ -109,8 +109,11 @@ class ControllerServer:
             self.service.tasks.reconcile_interrupted()
             self.service.backup_store.reconcile()
             self.service.storage_jobs.reconcile()
-            self.download_worker=threading.Thread(target=self.work_downloads,name='spark-downloads',daemon=True);self.download_worker_state={'status':'starting'}
-            self.service.download_health=lambda:dict(self.download_worker_state,alive=self.download_worker.is_alive())
+            roles=self.service.download_transport.topology.get('roles',{}) if self.service.download_transport is not None else {}
+            nodes=sorted({roles[key] for key in ('head','worker') if key in roles}) or [None]
+            self.download_worker_states={node:{'status':'starting'} for node in nodes}
+            self.download_workers={node:threading.Thread(target=self.work_downloads,args=(node,),name='spark-downloads-'+str(node),daemon=True) for node in nodes}
+            self.service.download_health=self.download_health
             self.worker = threading.Thread(target=self.work, name='spark-worker', daemon=True)
             self.worker_state = {'status': 'starting'}
             self.service.worker_health = lambda: dict(self.worker_state, alive=self.worker.is_alive())
@@ -129,30 +132,35 @@ class ControllerServer:
         self.worker.start()
         self.alert_worker.start()
         self.schedule_worker.start()
-        self.download_worker.start()
+        for worker in self.download_workers.values():worker.start()
         self.server.serve_forever(poll_interval=.1)
 
     def schedule_roles(self):
         return {'uid:'+str(uid):role for uid,role in self.roles.items() if type(uid) is int and uid>=0}
 
-    def work_downloads(self):
+    def download_health(self):
+        nodes={str(node):dict(self.download_worker_states[node],alive=worker.is_alive()) for node,worker in self.download_workers.items()}
+        status='degraded' if any(state['status']=='degraded' for state in nodes.values()) else 'starting' if any(state['status']=='starting' for state in nodes.values()) else 'ready'
+        return dict(status=status,alive=all(state['alive'] for state in nodes.values()),nodes=nodes)
+
+    def work_downloads(self,node):
         cursor=None;reconciled_at=0
         while not self.stopping.is_set():
             try:
                 if self.service.download_transport is not None:
                     if time.monotonic()-reconciled_at>=3:
-                        for task_id in self.service.download_store.pending_downloads():
+                        for task_id in self.service.download_store.pending_downloads(node=node):
                             if self.stopping.is_set():break
                             self.service.downloads.reconcile(task_id,stopping=self.stopping)
                         reconciled_at=time.monotonic()
-                    batch=self.service.download_store.queued_downloads(after=cursor)
+                    batch=self.service.download_store.queued_downloads(after=cursor,node=node)
                     if not batch:cursor=None
                     for task in batch:
                         if self.stopping.is_set():break
                         cursor=(task['created_at'],task['id']);self.service.downloads.run(task['id'],stopping=self.stopping)
-                self.download_worker_state={'status':'ready','at':time.time()}
+                self.download_worker_states[node]={'status':'ready','at':time.time()}
             except Exception:
-                self.download_worker_state={'status':'degraded','at':time.time(),'message':'下载后台核对未完成，保留原请求和资源锁'}
+                self.download_worker_states[node]={'status':'degraded','at':time.time(),'message':'下载后台核对未完成，保留原请求和资源锁'}
                 print('下载后台发生异常，请核对原任务记录',file=sys.stderr,flush=True)
             self.service.download_wakeup.wait(.2);self.service.download_wakeup.clear()
 
@@ -313,8 +321,8 @@ class ControllerServer:
         self.worker.join(timeout=10)
         self.alert_worker.join(timeout=15)
         self.schedule_worker.join(timeout=10)
-        self.download_worker.join(timeout=15)
-        if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive() or self.download_worker.is_alive():
+        for worker in self.download_workers.values():worker.join(timeout=15)
+        if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive() or any(worker.is_alive() for worker in self.download_workers.values()):
             raise RuntimeError('后台任务尚未结束，保留服务锁等待进程退出')
         self.server.server_close()
         self.path.unlink(missing_ok=True)

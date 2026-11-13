@@ -146,7 +146,7 @@ def verify_started(release, bundle, run):
             result = {}
         if result.get('ok') is True:
             caps = result.get('result', {})
-            if result.get('version') != 1 or result.get('id') != 'installation-check' or caps.get('component_digest') != bundle['digest'] or caps.get('server_version') != bundle['version'] or caps.get('execute_modes') is not False or caps.get('verify_recipe_runtime', False) is not False or caps.get('verify_recipe_model',False) is not False:
+            if result.get('version') != 1 or result.get('id') != 'installation-check' or caps.get('component_digest') != bundle['digest'] or caps.get('server_version') != bundle['version'] or caps.get('execute_modes') is not False or caps.get('verify_recipe_runtime', False) is not False or caps.get('verify_recipe_model',False) is not False or caps.get('download_models',False) is not False:
                 raise ValueError('已启动服务的组件身份或保护状态不匹配')
             if caps.get('worker', {}).get('alive') is True:
                 return

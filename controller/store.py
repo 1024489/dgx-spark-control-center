@@ -110,17 +110,19 @@ class TaskStore(Database):
                 db.execute('INSERT INTO submission_withdrawals VALUES (?,?,?,?,?)', (actor, key, action, encoded, time.time()))
             return {'withdrawn': True, 'task': None}
 
-    def list(self, limit=100, status=None, after=None, *, summary=False):
+    def list(self, limit=100, status=None, after=None, *, summary=False, exclude_actions=()):
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError('任务条数超出范围')
+        if not isinstance(exclude_actions,(tuple,list)) or len(exclude_actions)>32 or any(not isinstance(action,str) for action in exclude_actions):raise ValueError('任务可见动作范围无效')
+        visibility=' AND action NOT IN ('+','.join('?' for action in exclude_actions)+')' if exclude_actions else ''
         with self.connect() as db:
             if status is None:
-                rows = db.execute('SELECT id FROM tasks ORDER BY created_at DESC,id DESC LIMIT ?', (limit,)).fetchall()
+                rows = db.execute('SELECT id FROM tasks WHERE 1=1'+visibility+' ORDER BY created_at DESC,id DESC LIMIT ?', (*exclude_actions,limit)).fetchall()
             elif after is None:
-                rows = db.execute('SELECT id FROM tasks WHERE status=? ORDER BY created_at,id LIMIT ?', (status, limit)).fetchall()
+                rows = db.execute('SELECT id FROM tasks WHERE status=?'+visibility+' ORDER BY created_at,id LIMIT ?', (status,*exclude_actions,limit)).fetchall()
             else:
-                rows = db.execute('SELECT id FROM tasks WHERE status=? AND (created_at,id)>(?,?) ORDER BY created_at,id LIMIT ?',
-                                  (status, after[0], after[1], limit)).fetchall()
+                rows = db.execute('SELECT id FROM tasks WHERE status=? AND (created_at,id)>(?,?)'+visibility+' ORDER BY created_at,id LIMIT ?',
+                                  (status,after[0],after[1],*exclude_actions,limit)).fetchall()
         result=[]
         for row in rows:
             task=self.get(row['id'])

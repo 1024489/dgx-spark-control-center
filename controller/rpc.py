@@ -584,8 +584,8 @@ class RPCService:
             return {'task': self.tasks.find(principal.identity, text(p['key'], '幂等键'))}
         if method == 'tasks.list':
             fields(p, (), ('limit',))
-            tasks=self.tasks.list(p.get('limit',100),summary=True)
-            return tasks if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' else [task for task in tasks if task['action'] not in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS)]
+            excluded=() if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' else (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS)
+            return self.tasks.list(p.get('limit',100),summary=True,exclude_actions=excluded)
         if method in ('tasks.get', 'tasks.result', 'tasks.cancel', 'tasks.events'):
             fields(p, ('task_id',), ('after',) if method == 'tasks.events' else ())
             task_id = text(p['task_id'], '任务 ID')
