@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', required=True, type=Path)
-    parser.add_argument('--version', default='0.1.1')
+    parser.add_argument('--version', default='0.1.2')
     args = parser.parse_args()
     try:
         spec = importlib.util.spec_from_file_location('power_package_installer', ROOT/'scripts/power_helper_install.py')
