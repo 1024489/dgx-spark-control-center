@@ -135,7 +135,8 @@ public struct NodeStorageInventory {
         if available.isEmpty { try nsRequire(raw["unique_registered_files"] == .null); uniqueCounts = nil; nonexclusiveFiles = nil; overlapDetected = nil }
         else {
             let total = try nsObject(raw["unique_registered_files"]); try nsFields(total, nodeStorageCountKeys.union(["overlap_detected", "nonexclusive_files"]))
-            let counts = try NodeStorageCounts(total, unknown: false); try counts.validate(members: available.map(\.counts)); uniqueCounts = counts
+            let counts = try NodeStorageCounts(total, unknown: false); try counts.validate(members: available.map(\.counts))
+            try counts.validate(members: categories.values.filter { ["available", "partial"].contains($0.status) }.map(\.counts)); uniqueCounts = counts
             nonexclusiveFiles = try nsInt(total["nonexclusive_files"], maximum: counts.files!); overlapDetected = try nsBool(total["overlap_detected"])
         }
         try nsRequire(complete == (roots.values.allSatisfy(\.complete) && dockerComplete))
