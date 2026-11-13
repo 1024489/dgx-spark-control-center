@@ -17,6 +17,13 @@ class PowerCompletionReleaseTests(unittest.TestCase):
     def test_012_still_accepts_original_power_schedule_and_full_cancel(self):
         fixture=transport.PowerTransportTests();fixture.setUp();self.addCleanup(fixture.doCleanups);fixture.version='0.12.0';spec=fixture.spec();self.assertTrue(fixture.transport.exchange('worker',fixture.request(),spec)['ok']);fixture.transport.exchange('worker',fixture.request('power.cancel'),spec)
         sent=[request for _,request,_ in fixture.calls if request['method']=='power.cancel'];self.assertEqual(sent[-1]['params'],fixture.params())
+    def test_installer_refuses_wrong_or_open_completion_capability(self):
+        for change in (dict(power_completion=True),dict(power_completion_protocol=None)):
+            fixture=power.PowerControlReleaseTests();fixture.setUp();self.addCleanup(fixture.doCleanups);fixture.bundle['version']='0.12.0'
+            def runner(command,**kwargs):
+                result=fixture.fixture.run_entry(command,**kwargs);body=json.loads(result.stdout);body['result'].update(change);return subprocess.CompletedProcess(command,result.returncode,json.dumps(body),result.stderr)
+            with self.subTest(change=change),self.assertRaises(RuntimeError):power.setup.install_control(fixture.bundle,fixture.home,runner)
+            self.assertFalse((fixture.home/'.local/share/sparkmanager-control/current').exists())
     def test_012_maintains_preparation_and_persistent_full_plan(self):
         fixture=preparation.PreparedRPCTests();fixture.setUp();self.addCleanup(fixture.doCleanups);fixture.bad={node:dict(component_version='0.12.0') for node in ('head','worker','business')};value=fixture.call();self.assertTrue(value['ok'],value);self.assertEqual(value['result']['nodes']['worker']['component_version'],'0.12.0')
     def test_012_keeps_cpu_gpu_download_and_mode_protocols(self):
