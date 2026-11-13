@@ -17,7 +17,7 @@ from controller.rpc import RPCService
 class BackupTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
-        self.root=Path(self.tmp.name)/'source';self.root.mkdir(mode=0o700)
+        self.root=Path(self.tmp.name).resolve()/'source';self.root.mkdir(mode=0o700)
         self.service=RPCService(self.root)
         self.task=self.service.tasks.submit('uid:501','old-task','inspect',{})
         self.service.tasks.claim(self.task['id'],['node:worker'])
