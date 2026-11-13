@@ -1,6 +1,7 @@
 import Foundation
 
 public enum ManagedOperation: String, Codable {
+    case inspect = "inspect"
     case applyMode = "apply_mode"
     case modeSave = "mode_save"
     case modeClone = "mode_clone"
@@ -28,6 +29,7 @@ public enum ManagedOperation: String, Codable {
 
     public var displayName: String {
         switch self {
+        case .inspect: return "管理节点只读诊断"
         case .applyMode: return "应用运行模式"
         case .modeSave: return "保存模式配置"
         case .modeClone: return "复制模式配置"
@@ -103,6 +105,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
 
     public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
+        if action == .inspect { return capabilities.inspect && ["admin", "operator"].contains(capabilities.role) }
         if action.isAlertOperation { return capabilities.allowsAlertOperation(action) }
         if action == .registrySave { return capabilities.allowsConfiguration(action) }
         if action.isModeConfiguration { return capabilities.allowsModeConfiguration(action) }
@@ -130,6 +133,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
 
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
+        if action == .inspect { return capabilities.inspect && ["admin", "operator"].contains(capabilities.role) }
         if action.isAlertOperation { return capabilities.allowsAlertOperation(action) }
         if action == .registrySave { return capabilities.allowsConfiguration(action) }
         if action.isModeConfiguration { return capabilities.allowsModeConfiguration(action) }
@@ -178,6 +182,9 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         guard action == .verifyRecipeRuntime ? runtimePlanVersion.map({ [1, 2].contains($0) }) == true : runtimePlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带运行时计划版本") }
         guard action == .verifyRecipeModel ? modelPlanVersion == 1 : modelPlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带GPU计划版本") }
         switch action {
+        case .inspect:
+            try fields(payload, required: [])
+            guard catalogRevision == nil else { throw ValidationError("只读诊断不能携带目录修订") }
         case .alertRuleSave, .alertAcknowledge, .alertSilence: try checkAlertPayload(action, payload)
         case .registrySave: _ = try RegistryDraft(payload: payload)
         case .modeSave, .modeClone, .modeArchive:
