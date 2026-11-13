@@ -104,6 +104,7 @@ def control_files(version):
                   'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py')
     if tuple(map(int,version.split('.'))) >= (0,9,0):
         names+=('agents/download_control.py','agents/download_network.py','agents/download_worker.py','agents/download_staging.py','agents/storage_inventory.py','core/downloads.py')
+    if tuple(map(int,version.split('.'))) >= (0,10,0):names+=('agents/power_control.py',)
     return names
 
 
@@ -133,6 +134,7 @@ def install_control(bundle, home, run=subprocess.run):
     if not isinstance(bundle, dict) or not isinstance(bundle.get('policy'), dict) or bundle['policy'].get('enabled') is not False:
         raise ValueError('控制组件只能安装关闭状态的策略')
     if 'downloads' in bundle['policy'] and bundle['policy']['downloads'].get('enabled') is not False:raise ValueError('下载能力必须独立保持关闭')
+    if 'power' in bundle['policy'] and (not isinstance(bundle['policy']['power'],dict) or bundle['policy']['power'].get('enabled') is not False):raise ValueError('电源能力必须独立保持关闭')
     home = Path(home).resolve(); base = home / '.local/share/sparkmanager-control'; state = home / '.local/state/sparkmanager-control'
     with setup_lock(base, 'install.lock'), setup_lock(state, 'operation.lock'):
         check_runtime_idle(state)
@@ -140,6 +142,7 @@ def install_control(bundle, home, run=subprocess.run):
         if policy.is_symlink(): raise ValueError('控制策略不能为符号链接')
         if policy.exists():
             current = json.loads(policy.read_text())
+            if current.get('power',{}).get('enabled',False) is not False:raise ValueError('现有电源能力仍启用，拒绝替换')
             if current.get('enabled') is not False or any(current.get(field) != bundle['policy'].get(field) for field in ('generation', 'node_id', 'role')):
                 raise ValueError('现有控制仍启用或控制身份不同，拒绝替换')
         writer = state / 'writer.json'; takeover = state / 'takeover.json'
@@ -221,6 +224,8 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
                 expected_caps.update(model_probes=False, model_probe_protocol=1 if worker else None, model_validation_bindings=['qwen'] if worker else [])
             if tuple(map(int,bundle['version'].split('.'))) >= (0,9,0):
                 expected_caps.update(downloads=False,download_protocol=1 if bundle['policy']['role'] in ('head','worker') else None,download_roots=sorted(bundle['policy'].get('downloads',{}).get('roots',{})))
+            if tuple(map(int,bundle['version'].split('.'))) >= (0,10,0):
+                expected_caps.update(power_maintenance=False,power_protocol=1 if bundle['policy']['role'] in ('head','worker') else None)
             valid = result.get('id') == request['id'] and caps.get('enabled') is False and all(caps.get(key) == value for key, value in expected_caps.items())
         else:
             valid = caps.get('online') is True
@@ -406,6 +411,7 @@ def writer_context(home, node_id, generation, *, allow_enabled=False):
     if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('控制策略身份或权限无效')
     policy = json.loads(path.read_text())
     if 'downloads' in policy and (not isinstance(policy['downloads'],dict) or policy['downloads'].get('enabled') is not False):raise ValueError('保护交接前必须独立关闭下载能力')
+    if 'power' in policy and (not isinstance(policy['power'],dict) or policy['power'].get('enabled') is not False):raise ValueError('保护交接前必须独立关闭电源能力')
     if policy.get('node_id') != node_id or policy.get('generation') != generation or type(policy.get('enabled')) is not bool or (not allow_enabled and policy['enabled'] is not False) or policy.get('role') not in ('head', 'worker', 'business'):
         raise ValueError('保护准备只能针对当前关闭的控制策略')
     business = policy['role'] == 'business'; root = home / ('spark-mode-dify' if business else 'spark-mode')
@@ -492,7 +498,7 @@ def control_caps(home, node_id, generation, digest, run, *, enabled=False):
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager-control/current/spark_control.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('保护准备的控制入口未返回能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0','0.9.0'):
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0','0.9.0','0.10.0'):
         raise ValueError('保护准备的节点、版本或关闭状态未通过')
     return caps
 

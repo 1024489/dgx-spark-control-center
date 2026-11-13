@@ -45,7 +45,7 @@ def component_pins(node):
     try:anchor=pair(private(fd,directory=True))
     finally:os.close(fd)
     saved={};contents={}
-    for name in (*CONTROL_FILES,'release.json'):
+    def read(name):
         path=root/name
         if any(parent.is_symlink() for parent in path.parents if parent==root or root in parent.parents):raise ValueError('下载组件路径不能经过链接')
         descriptor=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
@@ -56,9 +56,12 @@ def component_pins(node):
             if identity(before)!=identity(private(descriptor)) or identity(path.lstat())!=identity(before) or len(raw)!=before.st_size:raise ValueError('下载组件读取期间变化')
             saved[name]=identity(before);contents[name]=raw.decode()
         finally:os.close(descriptor)
-    release=json.loads(contents.pop('release.json'))
+    read('release.json');release=json.loads(contents.pop('release.json'))
+    if not isinstance(release,dict) or set(release)!={'version','digest'} or release['version'] not in ('0.9.0','0.10.0'):raise ValueError('下载组件版本不受支持')
+    names=CONTROL_FILES+(('agents/power_control.py',) if release['version']=='0.10.0' else ())
+    for name in names:read(name)
     digest=hashlib.sha256(canonical(contents).encode()).hexdigest()
-    if release!={'version':'0.9.0','digest':digest} or digest!=node.policy['downloads']['component_digest']:raise ValueError('下载组件与登记摘要不符')
+    if release['digest']!=digest or digest!=node.policy['downloads']['component_digest']:raise ValueError('下载组件与登记摘要不符')
     directories={name:pair((root/name).lstat()) for name in ('agents','core')}
     def check():
         fd=open_directory(str(root))

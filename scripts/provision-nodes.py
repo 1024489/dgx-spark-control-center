@@ -22,7 +22,7 @@ CONTROL_FILES = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_g
                  'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py',
                  'agents/model_control.py', 'agents/model_sandbox.py', 'agents/model_inference.py', 'agents/weight_files.py',
                  'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py',
-                 'agents/download_control.py','agents/download_network.py','agents/download_worker.py','agents/download_staging.py','agents/storage_inventory.py','core/downloads.py')
+                 'agents/download_control.py','agents/download_network.py','agents/download_worker.py','agents/download_staging.py','agents/storage_inventory.py','core/downloads.py','agents/power_control.py')
 
 
 def control_source():
@@ -158,6 +158,7 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
     files, digest = control_source()
     if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
     from agents.download_control import validate_policy
+    power=dict(enabled=False,helper_sha256=hashlib.sha256((ROOT/'agents/power_worker.py').read_bytes()).hexdigest())
     for node in nodes:
         options=node.get('downloads',{})
         if not isinstance(options,dict) or set(options)-{'roots','allowed_hosts','reserve_bytes'}:raise ValueError('下载引导只接受根、来源和空间保留配置')
@@ -170,10 +171,11 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
             if not isinstance(roots,dict) or set(roots)!=set(requested) or any(not isinstance(spec,dict) or set(spec)!={'path','identity'} or spec['path']!=requested[key]['path'] for key,spec in roots.items()):raise ValueError('下载目录发现范围或路径不符')
             proposed['roots']=roots;validate_policy(proposed)
         discovered[node['id']]['policy']['downloads']=proposed
+        discovered[node['id']]['policy']['power']=dict(power)
     if discover_only: return {'stage': 'discovered', 'control_enabled': False, 'discoveries': discovered, 'preflight': before}
     installed = {}
     for node in nodes:
-        bundle = {'version': '0.9.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
+        bundle = {'version': '0.10.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
         receipt = invoke(node, {'action': 'install_control', 'bundle': bundle})
         if receipt.get('node_id') != node['id'] or receipt.get('control_enabled') is not False or receipt.get('digest') != digest or receipt.get('version') != bundle['version']:
             raise ValueError('控制组件安装身份或关闭状态未通过')
