@@ -142,3 +142,22 @@ class DownloadResumeTests(unittest.TestCase):
     def test_old_parallel_pause_failure_cannot_overwrite_new_resume_queue(self):self.late_pause_reply(False)
 
     def test_old_parallel_pause_report_cannot_overwrite_new_resume_call(self):self.late_pause_reply(True)
+
+    def revoked_resume_actor(self,at_verify):
+        self.paused();resumer='uid:502';state=copy.deepcopy(self.data.state)
+        def authority(actor):return copy.deepcopy(self.data.state if actor==self.actor else state if actor==resumer else {})
+        self.jobs.authority=authority;plan=self.jobs.resume_preview(resumer,self.task_id);self.store.perform_resume(resumer,'resume',self.payload(plan),plan,authority)
+        def exchange(node,request,spec,**kwargs):
+            self.calls.append(request)
+            if request['method']=='download.resume':
+                if not at_verify:state['role']='operator'
+                return dict(ok=True,result=self.data.report(self.task_id))
+            if request['method']=='download.verify':state['role']='operator';return dict(ok=True,result=self.data.verification(self.task_id))
+            return dict(ok=True,result=self.node_report)
+        self.jobs.transport.exchange=exchange;self.jobs.run(self.task_id,poll_interval=.01)
+        self.assertEqual(self.data.count('download_assets'),0);self.assertEqual(self.data.count('resource_locks'),2);self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention')
+        if not at_verify:self.assertNotIn('download.verify',[request['method'] for request in self.calls])
+
+    def test_resume_actor_revoked_before_verify_cannot_publish_asset(self):self.revoked_resume_actor(False)
+
+    def test_resume_actor_revoked_at_asset_commit_cannot_publish_asset(self):self.revoked_resume_actor(True)
