@@ -84,4 +84,18 @@ func notificationRetryChecks() throws {
     rejects("v2缺少重试审计字段不能按空记录加载") {
         let missing = try JSONDecoder().decode(AlertNotificationLedger.self, from: JSONSerialization.data(withJSONObject: missingAudit)); try missing.validate()
     }
+    var gaps: [String] = []
+    var silentFailure = try unresolved(.failed)
+    try silentFailure.observe(active: [noticeIncident("retry", seq: 1, version: 2, silenced: true)], checked: [], now: 115)
+    try silentFailure.observe(active: [noticeIncident("retry", seq: 1, version: 3)], checked: [], now: 116)
+    if !silentFailure.pending.isEmpty || silentFailure.notices[0].state != .failed { gaps.append("失败记录经静默/解除静默自动重排，绕过显式确认") }
+    var restartFailure = try unresolved(.failed)
+    restartFailure.setEnabled(false); restartFailure.setEnabled(true)
+    try restartFailure.observe(active: [incident], checked: [], now: 119)
+    let restartedReview = try restartFailure.retryReview(id: id, now: 120)
+    do {
+        try restartFailure.retry(restartedReview, incident: incident, now: 121)
+        if restartFailure.pending.first?.id != id || restartFailure.retryRecord(id: id)?.count != 1 { gaps.append("重建基线后未重排原失败通知") }
+    } catch { gaps.append("重建基线后合法显式重试被拒绝") }
+    expect(gaps.isEmpty, "通知失败恢复矩阵：" + gaps.joined(separator: "；"))
 }
