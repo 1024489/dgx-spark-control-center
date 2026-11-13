@@ -11,7 +11,7 @@ import test_download_tasks as fixture
 class DownloadJobsTests(unittest.TestCase):
     def setUp(self):
         self.fixture=fixture.DownloadTaskTests();self.fixture.setUp();self.addCleanup(self.fixture.doCleanups);self.store=self.fixture.store
-        self.calls=[];self.on_run=None;self.latest=None;self.delayed=False;self.stop_seen=False;self.failed_status=False;self.closed=False
+        self.calls=[];self.on_run=None;self.latest=None;self.delayed=False;self.stop_seen=False;self.failed_status=False;self.closed=False;self.pause_completes=False;self.finished=threading.Event()
         self.jobs=Downloads(self.store,self,self.fixture.authority);plan=self.fixture.preview();self.task_id=self.fixture.submit(plan)['id']
 
     def catalog(self,node,write=False):return copy.deepcopy(self.fixture.catalog)
@@ -23,14 +23,19 @@ class DownloadJobsTests(unittest.TestCase):
             if self.on_run:self.on_run()
             if self.delayed:
                 self.assertIsNotNone(cancel_event)
-                if not cancel_event.wait(timeout=3):raise AssertionError('本次调用未被回收')
+                for unused in range(300):
+                    if self.finished.wait(timeout=.01):return dict(ok=True,result=self.latest)
+                    if cancel_event.is_set():break
+                else:raise AssertionError('本次调用未被回收')
                 self.stop_seen=True;raise subprocess.TimeoutExpired('fixed',3)
             return dict(ok=True,result=self.fixture.report(self.task_id))
         if method=='download.status':
             if self.failed_status:return dict(ok=False,error=dict(code='control_rejected'))
             return dict(ok=True,result=self.latest)
         if method=='download.signal':
-            self.latest=self.fixture.report(self.task_id,'paused' if request['params']['command']=='pause' else 'cancelled');return dict(ok=True,result=self.latest)
+            self.latest=self.fixture.report(self.task_id,'paused' if request['params']['command']=='pause' else 'cancelled')
+            if self.pause_completes:self.finished.set()
+            return dict(ok=True,result=self.latest)
         if method=='download.close':
             self.closed=True;self.latest=self.fixture.report(self.task_id,'cancelled');return dict(ok=True,result=self.latest)
         if method=='download.verify':return dict(ok=True,result=self.fixture.verification(self.task_id))
@@ -58,6 +63,12 @@ class DownloadJobsTests(unittest.TestCase):
         self.jobs.run(self.task_id,poll_interval=.01)
         self.assertTrue(self.stop_seen);self.assertEqual(self.fixture.count('resource_locks'),2);self.assertEqual(self.fixture.count('download_assets'),0)
         self.assertEqual(self.store.download(self.task_id)['command'],'pause');self.assertIn('download.signal',[r['method'] for r in self.calls])
+        self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention')
+
+    def test_user_pause_waits_for_original_run_response_and_preserves_paused_state(self):
+        self.delayed=True;self.pause_completes=True;self.on_run=lambda:self.store.signal_download(self.task_id,'pause',self.fixture.authority)
+        self.jobs.run(self.task_id,poll_interval=.01)
+        self.assertFalse(self.stop_seen);self.assertEqual(self.store.get(self.task_id)['status'],'paused');self.assertEqual(self.fixture.count('resource_locks'),2);self.assertEqual(self.fixture.count('download_assets'),0)
 
     def test_shutdown_keeps_unconfirmed_remote_intent_and_reaps_local_call(self):
         self.delayed=True;stopping=threading.Event();self.on_run=stopping.set

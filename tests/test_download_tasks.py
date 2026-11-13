@@ -309,3 +309,11 @@ class DownloadTaskTests(unittest.TestCase):
     def test_same_report_revision_with_conflicting_content_is_rejected(self):
         task_id=self.running();first=self.report(task_id,'running');self.store.save_download_report(task_id,first)
         with self.assertRaises(ValueError):self.store.save_download_report(task_id,dict(first,updated_at=1011.))
+
+    def test_asset_summary_migration_preserves_original_registered_asset(self):
+        task_id=self.running();self.store.save_download_report(task_id,self.report(task_id));self.store.record_download_verify(task_id,self.authority);original=self.store.register_download(task_id,self.verification(task_id),self.now,self.authority)
+        with self.store.connect(write=True) as db:
+            db.execute('ALTER TABLE download_assets RENAME TO previous_assets')
+            db.execute('CREATE TABLE download_assets(seq INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT NOT NULL UNIQUE REFERENCES download_tasks(task_id),verification TEXT NOT NULL,registered_at REAL NOT NULL)')
+            db.execute('INSERT INTO download_assets SELECT seq,task_id,verification,registered_at FROM previous_assets');db.execute('DROP TABLE previous_assets')
+        reopened=DownloadStore(self.path);self.assertEqual(reopened.asset(task_id),original);self.assertEqual(reopened.assets()[0]['asset_id'],task_id)
