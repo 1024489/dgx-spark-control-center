@@ -184,6 +184,14 @@ class DownloadTaskTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.begin_download(task['id'],delayed)
         record=self.store.download(task['id']);self.assertTrue(record['dispatched']);self.assertIn('download-intent',self.store.checkpoints(task['id']));self.assertEqual(self.count('resource_locks'),2)
 
+    def test_final_record_read_wait_cannot_return_expired_request_for_send(self):
+        task=self.submit();self.store.claim_download(task['id'],self.authority);original=self.store.download
+        def delayed(task_id):
+            result=original(task_id);self.now=1121.;return result
+        with patch.object(self.store,'download',side_effect=delayed):
+            with self.assertRaises(ValueError):self.store.begin_download(task['id'],self.authority)
+        self.assertTrue(original(task['id'])['dispatched']);self.assertEqual(self.count('resource_locks'),2)
+
     def test_paused_report_is_nonterminal_retains_both_locks_and_survives_restart(self):
         task_id=self.running();report=self.report(task_id,'paused');self.store.save_download_report(task_id,report)
         self.assertEqual(self.store.get(task_id)['status'],'paused');self.assertEqual(self.count('resource_locks'),2)
