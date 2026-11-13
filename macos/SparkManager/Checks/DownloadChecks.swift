@@ -54,6 +54,9 @@ func downloadChecks() throws {
     expect(complete.assetRegistered && complete.committedBytes == 8, "下载成功结果核对原任务和独立资产引用")
     var forged = try dlObject(fixture["succeeded_checkpoints"]), result = try dlObject(forged["download-result"]); result["task_id"] = .string(String(repeating: "f", count: 32)); forged["download-result"] = .object(result)
     rejects("其他下载进度不能冒用当前任务") { _ = try ModelDownloadProgress(task: downloadTask(dlObject(fixture["succeeded_task"])), checkpoints: forged) }
+    var wrongActionCheckpoint = try dlObject(fixture["succeeded_checkpoints"]), wrongActionResult = try dlObject(wrongActionCheckpoint["download-result"])
+    wrongActionResult["action_id"] = .string(String(repeating: "f", count: 32)); wrongActionCheckpoint["download-result"] = .object(wrongActionResult)
+    rejects("原节点动作不能被另一合法ID替换") { _ = try ModelDownloadProgress(task: downloadTask(dlObject(fixture["succeeded_task"])), checkpoints: wrongActionCheckpoint) }
     var verifyingTask = try dlObject(fixture["succeeded_task"]); verifyingTask["status"] = .string("verifying")
     let completeCheckpoint = try dlObject(fixture["succeeded_checkpoints"]), completeResult = try dlObject(completeCheckpoint["download-result"])
     for (field, value) in [("committed_bytes", RPCValue.int(4)), ("initialized", .bool(false)), ("reason", .string("insufficient_space"))] {
