@@ -26,7 +26,7 @@ from .diagnostic_access import DiagnosticAccessStore
 from .schedules import ACTIONS as SCHEDULE_ACTIONS, ScheduleStore, check_payload as schedule_payload
 from .storage import ACTION as STORAGE_ACTION, StorageStore, StorageJobs, check_payload as storage_payload
 from .backup_tasks import ACTIONS as BACKUP_ACTIONS, BackupStore, BackupJobs, CHUNK_BYTES, check_payload as backup_payload
-from .download_tasks import ACTION as DOWNLOAD_ACTION, CONTROL_ACTIONS as DOWNLOAD_CONTROLS,DownloadStore,Downloads,check_payload as download_payload,check_control_payload
+from .download_tasks import ACTION as DOWNLOAD_ACTION, CONTROL_ACTIONS as DOWNLOAD_CONTROLS,DownloadStore,Downloads,check_payload as download_payload,check_control_payload,check_resume_payload
 
 
 @dataclass(frozen=True)
@@ -63,7 +63,7 @@ class RPCService:
              'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
-    READS=READS|{'downloads.catalog','downloads.preview','downloads.assets','downloads.asset','downloads.manifest'}
+    READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -267,6 +267,10 @@ class RPCService:
             fields(p,('node_id','root_id','manifest'))
             if not self.download_enabled:raise NotImplementedError()
             return self.downloads.preview(principal.identity,p['node_id'],p['root_id'],p['manifest'])
+        if method=='downloads.resume.preview':
+            fields(p,('task_id',))
+            if not self.download_enabled:raise NotImplementedError()
+            return self.downloads.resume_preview(principal.identity,p['task_id'])
         if method=='downloads.assets':
             fields(p,(),('limit','before'));return self.download_store.assets(p.get('limit',100),p.get('before'))
         if method=='downloads.asset':
@@ -300,7 +304,7 @@ class RPCService:
                     'control_generation': self.control_generation if self.execute_modes else None, 'control_message': self.control_message,
                     'inspect': principal.role != 'viewer' and not self.read_only,
                     'registered_catalog': True, 'model_inventory': True, 'model_source_preview': True,
-                    'download_tasks':True,'download_models':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and self.download_enabled,'download_resume':False,'download_monitor':self.download_health(),
+                    'download_tasks':True,'download_models':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and self.download_enabled,'download_resume':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and self.download_enabled,'download_monitor':self.download_health(),
                     'download_task_actions':([DOWNLOAD_ACTION,*sorted(DOWNLOAD_CONTROLS)] if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only else []),
                     'model_recipes': True, 'author_recipes': principal.role == 'admin' and not self.read_only, 'deploy_models': False,
                     'verify_model_files': principal.role == 'admin' and not self.read_only,
@@ -464,6 +468,7 @@ class RPCService:
             if action == 'inspect':
                 fields(p['payload'])
             elif action==DOWNLOAD_ACTION:download_payload(p['payload'])
+            elif action=='resume_download':check_resume_payload(p['payload'])
             elif action in DOWNLOAD_CONTROLS:check_control_payload(p['payload'])
             elif action==STORAGE_ACTION:storage_payload(p['payload'])
             elif action in BACKUP_ACTIONS:
@@ -500,6 +505,10 @@ class RPCService:
                 task=self.download_store.submit_download(principal.identity,key,payload,plan,self.download_authority);self.download_wakeup.set();return task
             if action=='pause_download':
                 task=self.download_store.perform_pause(principal.identity,key,p['payload'],self.download_authority);self.download_wakeup.set();return task
+            if action=='resume_download':
+                if not self.download_enabled:raise NotImplementedError()
+                payload=p['payload'];plan=self.downloads.resume_preview(principal.identity,payload['task_id'],checked_at=payload['checked_at'])
+                task=self.download_store.perform_resume(principal.identity,key,payload,plan,self.download_authority);self.download_wakeup.set();return task
             if action==STORAGE_ACTION:
                 self.storage_jobs.check_submit(p['payload']);return self.tasks.submit(principal.identity,key,action,p['payload'])
             if action in BACKUP_ACTIONS:
@@ -545,7 +554,7 @@ class RPCService:
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
             if p.get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS):
-                fields(p,('key','action','payload'));(download_payload if p['action']==DOWNLOAD_ACTION else check_control_payload)(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
+                fields(p,('key','action','payload'));(download_payload if p['action']==DOWNLOAD_ACTION else check_resume_payload if p['action']=='resume_download' else check_control_payload)(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p.get('action')==STORAGE_ACTION:
                 fields(p,('key','action','payload'));storage_payload(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p.get('action') in BACKUP_ACTIONS:
