@@ -35,7 +35,7 @@ def snapshot_digest(value):
 
 
 def finite(value):
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    return type(value) in (int, float) and 0 <= value <= 253402300799 and math.isfinite(value)
 
 
 def version_text(value):
