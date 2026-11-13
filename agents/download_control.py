@@ -206,6 +206,10 @@ def close(node,params):
 
 
 def run(node,params,*,resume=False):
+    expected_revision=None
+    if resume:
+        if not isinstance(params,dict) or type(params.get('expected_report_revision')) is not int or not 1<=params['expected_report_revision']<=MAX_INTEGER:raise ValueError('续传必须绑定已确认的原报告修订')
+        params=dict(params);expected_revision=params.pop('expected_report_revision')
     manifest,policy_sha,pins,spec,encoded,sha=_prepare(node,params);config=node.policy['downloads'];action=params['action_id'];task=params['task_id']
     with operation_lock(node,download_action=action):
         authority(node,policy_sha,pins,params['expected_boot']);_root_members(node,spec);require_settled(node.state_dir/'runtime');store=_store(node)
@@ -215,15 +219,21 @@ def run(node,params,*,resume=False):
             original=db.execute('SELECT * FROM node_actions WHERE action_id=?',(action,)).fetchone()
             if row is not None:
                 if row['request']!=encoded or original is None or original['request']!=encoded:raise ValueError('下载原任务已绑定不同请求')
-                if not resume or json.loads(row['result'])['state'] in TERMINAL:
-                    if resume and json.loads(row['result'])['state']=='succeeded' and row['command']=='pause':db.execute('UPDATE download_requests SET command=NULL WHERE action_id=?',(action,))
-                    return _response(row)
+                value=json.loads(row['result'])
+                if not resume or value['state']=='cancelled':return _response(row)
+                authority(node,policy_sha,pins,params['expected_boot'])
                 if row['command']=='cancel':
+                    if value['state']=='succeeded':return _response(row)
                     value=json.loads(row['result']);value.update(report_revision=_next_revision(value),state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
                     db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),action))
                     db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),action))
                     return dict(ok=True,result=value)
-                db.execute('UPDATE download_requests SET command=NULL WHERE action_id=?',(action,))
+                if value['report_revision']!=expected_revision:raise ValueError('原下载报告已变化，旧续传请求未执行')
+                if value['state']=='succeeded' and row['command'] is None:return _response(row)
+                value.update(report_revision=_next_revision(value),updated_at=time.time())
+                db.execute('UPDATE download_requests SET command=NULL,result=? WHERE action_id=?',(canonical(value),action))
+                db.execute('UPDATE node_actions SET result=? WHERE action_id=?',(canonical(dict(ok=True,result=value)),action))
+                if value['state']=='succeeded':return dict(ok=True,result=value)
             else:
                 folder=Path(spec['path'])/('download-'+task)
                 if resume or original is not None or folder.exists() or folder.is_symlink():raise ValueError('没有可恢复的原下载意图或存在孤立目录')
@@ -276,6 +286,10 @@ def reference(node,params,*,signal=False):
         if value['state']!='cancelled':
             command='cancel' if latest['command']=='cancel' else params['command']
             db.execute('UPDATE download_requests SET command=? WHERE action_id=?',(command,params['action_id']))
+            if command=='pause' and latest['command']!=command:
+                value.update(report_revision=_next_revision(value),updated_at=time.time())
+                db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),params['action_id']))
+                db.execute('UPDATE node_actions SET result=? WHERE action_id=?',(canonical(dict(ok=True,result=value)),params['action_id']))
             if command=='cancel' and value['state'] in ('paused','needs_attention'):
                 value.update(report_revision=_next_revision(value),state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
                 db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),params['action_id']))
