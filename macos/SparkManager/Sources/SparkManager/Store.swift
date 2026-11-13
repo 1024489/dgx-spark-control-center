@@ -257,6 +257,33 @@ final class AppStore: ObservableObject {
         } catch { if generation == controlGeneration { controlError = error.localizedDescription } }
     }
 
+    func submitAlertOperation(_ action: ManagedOperation, payload: [String: RPCValue], controller: NodeConnection, identity: String, generation: UUID, reviewedAt: Date) async -> Bool {
+        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+        do {
+            guard action.isAlertOperation, generation == controlGeneration, pendingSubmission == nil, submissionStorageError == nil,
+                  let capabilities, capabilities.identity == identity, capabilities.allowsAlertOperation(action),
+                  try management().node == controller, (0...120).contains(Date().timeIntervalSince(reviewedAt)) else { throw ValidationError("告警确认、原连接、身份或能力已变化，请重新检查") }
+            let operation = try OperationSubmission(action: action, payload: payload, identity: identity, controller: controller)
+            try await validateCurrentAlert(operation, client: ManagementClient(node: controller), generation: generation)
+            guard !submissionInFlight, generation == controlGeneration, (0...120).contains(Date().timeIntervalSince(reviewedAt)) else { throw ValidationError("告警检查期间连接或确认已过期") }
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送告警管理请求：" + error.localizedDescription; return false }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
+    private func validateCurrentAlert(_ operation: OperationSubmission, client: ManagementClient, generation: UUID) async throws {
+        if operation.action == .alertRuleSave {
+            let snapshot: RegistrySnapshot = try await client.call("registry.get")
+            let registry = try RegistryDraft(snapshot: snapshot)
+            let rules: [AlertRule] = try await client.call("alerts.rules")
+            try operation.validateAlertRules(rules, catalogRevision: registry.revision == 0 ? nil : registry.revision)
+        } else {
+            let incident: AlertIncident = try await client.call("alerts.get", operation.payload.filter { $0.key == "incident_id" })
+            try operation.validateAlertIncident(incident)
+        }
+        guard generation == controlGeneration else { throw ValidationError("告警复核期间原连接已变化") }
+    }
+
     func cancelTask(_ task: ManagedTask) async {
         let generation = controlGeneration
         do {
@@ -387,6 +414,11 @@ final class AppStore: ObservableObject {
             let outcome = try RegistryConfigurationOutcome(task: task, checkpoints: values)
             configurationNotice = "目录修订\(outcome.after.revision)已保存；引用旧目录的模式和配方需重新核对，设备运行未变"
         }
+        if case .operation(let operation) = submission, operation.action.isAlertOperation {
+            let values: [String: RPCValue] = try await ManagementClient(node: submission.controller).call("tasks.result", ["task_id": .string(task.id)])
+            let outcome = try AlertOperationOutcome(task: task, checkpoints: values)
+            configurationNotice = outcome.operation.displayName + "已完成；告警记录已更新，未执行设备动作"
+        }
         let cleanup = clearResolvedSubmission(submission)
         submissionNotice = (configurationNotice ?? "协调节点已受理任务，可在任务中心查看进度") + cleanup
         if session == controlGeneration { await refreshControl(); await refreshRecipes() }
@@ -480,6 +512,10 @@ final class AppStore: ObservableObject {
             }
             try submission.validateForRetry(identity: current.identity)
             guard case .operation(let operation) = submission else { throw ValidationError("旧格式记录仅可查询原任务") }
+            if operation.action.isAlertOperation {
+                try await validateCurrentAlert(operation, client: client, generation: session)
+                try operation.validateForRetry(identity: current.identity)
+            }
             if operation.action == .registrySave {
                 let snapshot: RegistrySnapshot = try await client.call("registry.get")
                 let registry = try RegistryDraft(snapshot: snapshot)

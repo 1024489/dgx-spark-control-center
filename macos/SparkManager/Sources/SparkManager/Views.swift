@@ -55,6 +55,7 @@ struct ContentView: View {
                     else if page == "模型资产" { ModelInventoryView().environmentObject(store).id(store.controlGeneration) }
                     else if page == "API用量" { APIUsageView().environmentObject(store).id(store.controlGeneration) }
                     else if page == "设备资源" { overview; ResourceHistoryView() }
+                    else if page == "告警与诊断" { AlertConsoleView().environmentObject(store).id(store.controlGeneration) }
                     else { overview }
                 }.padding(28)
             }

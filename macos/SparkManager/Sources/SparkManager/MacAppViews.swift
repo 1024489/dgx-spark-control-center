@@ -4,7 +4,7 @@ import SparkCore
 
 enum AppPage: String, CaseIterable, Identifiable {
     case overview = "运行总览", resources = "设备资源", models = "模型资产", services = "服务目录"
-    case modes = "运行模式", tasks = "任务中心", usage = "API用量", connections = "连接设置"
+    case modes = "运行模式", tasks = "任务中心", usage = "API用量", connections = "连接设置", alerts = "告警与诊断"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -16,6 +16,7 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .tasks: return "checklist"
         case .usage: return "chart.bar.xaxis"
         case .connections: return "network"
+        case .alerts: return "bell.badge"
         }
     }
     var key: KeyEquivalent { KeyEquivalent(Character(String((Self.allCases.firstIndex(of: self) ?? 0)+1))) }
@@ -130,7 +131,7 @@ struct SparkSettingsView: View {
             }
             Section("窗口与监控") {
                 Text("关闭管理窗口后，应用继续运行并采样，可从菜单栏重新打开。退出应用停止本机监控，已受理的远端任务继续由协调服务处理。")
-                Text("快捷键：⌘K全局搜索，⌘R刷新，⌘1至⌘8切换页面，⌘,打开设置，⌘Q退出。").font(.caption).foregroundStyle(.secondary)
+                Text("快捷键：⌘K全局搜索，⌘R刷新，⌘1至⌘9切换页面，⌘,打开设置，⌘Q退出。").font(.caption).foregroundStyle(.secondary)
             }
             Section("应用信息") {
                 Text("版本 " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知") + " · 构建 " + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "未知"))

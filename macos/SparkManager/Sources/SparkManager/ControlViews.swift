@@ -222,6 +222,7 @@ struct TaskDetails: View {
     @ControlState private var result: String?
     @ControlState private var configurationResult: ModeConfigurationOutcome?
     @ControlState private var registryResult: RegistryConfigurationOutcome?
+    @ControlState private var alertResult: AlertOperationOutcome?
     @ControlState private var weightResult: WeightCheckResult?
     @ControlState private var weightResultLoaded = false
     @ControlState private var assessmentResult: RecipeAssessmentResult?
@@ -258,6 +259,7 @@ struct TaskDetails: View {
                     if let result { DisclosureGroup("只读诊断详情") { Text(result).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
                     if let configurationResult { ModeConfigurationResultView(outcome: configurationResult) }
                     if let registryResult { RegistryResultView(outcome: registryResult) }
+                    if let alertResult { AlertOperationResultView(outcome: alertResult) }
                     if let weightResult { WeightResultView(result: weightResult) }
                     if let assessmentResult { AssessmentResultView(result: assessmentResult) }
                     if let runtimeResult { RuntimeResultView(result: runtimeResult) }
@@ -296,6 +298,13 @@ struct TaskDetails: View {
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
             guard session == store.controlGeneration else { return }
             events = items; error = nil
+            if ManagedOperation(rawValue: task.action)?.isAlertOperation == true, alertResult == nil, items.last?.status == "succeeded" {
+                let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
+                let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                guard session == store.controlGeneration else { return }
+                guard current.id == task.id, current.actor == task.actor, current.action == task.action, current.idemKey == task.idemKey, current.payload == task.payload else { throw ValidationError("告警任务原身份或参数已变化") }
+                alertResult = try AlertOperationOutcome(task: current, checkpoints: values)
+            }
             if task.action == "registry_save", registryResult == nil, items.last?.status == "succeeded" {
                 let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
                 let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(task.id)])
