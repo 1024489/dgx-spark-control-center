@@ -1,5 +1,6 @@
 """续传申请复用原下载实体、锁和节点动作，单独审计申请并拒绝旧确认。"""
 import copy
+import threading
 import unittest
 from controller.download_tasks import Downloads
 import test_download_tasks as fixture
@@ -123,3 +124,21 @@ class DownloadResumeTests(unittest.TestCase):
         with self.store.connect(write=True) as db:db.execute("DELETE FROM resource_locks WHERE task_id=? AND resource='node:worker'",(self.task_id,))
         with self.assertRaises(ValueError):self.preview()
         self.assertEqual(self.data.count('resource_locks'),1);self.assertEqual(self.data.count('tasks'),1)
+
+    def late_pause_reply(self,start_new_call):
+        self.paused();self.store.signal_download(self.task_id,'pause',self.authority);old_call=self.store.claim_reconcile_call(self.task_id);entered=threading.Event();release=threading.Event();original=self.jobs.transport.exchange
+        def exchange(node,request,spec,**kwargs):
+            if request['method']=='download.signal':
+                entered.set();release.wait(3)
+                if not start_new_call:raise ValueError('合成旧暂停调用失败')
+            return original(node,request,spec,**kwargs)
+        self.jobs.transport.exchange=exchange;thread=threading.Thread(target=lambda:self.jobs.reconcile(self.task_id));thread.start()
+        try:
+            self.assertTrue(entered.wait(2));self.store.ack_download_signal(self.task_id,self.store.download(self.task_id)['command_id']);self.store.finish_download_call(self.task_id,old_call);self.submit(self.preview())
+            if start_new_call:self.store.claim_download(self.task_id,self.authority);self.store.begin_download(self.task_id,self.authority)
+        finally:release.set();thread.join(4)
+        self.assertFalse(thread.is_alive());self.assertEqual(self.store.get(self.task_id)['status'],'running' if start_new_call else 'queued')
+
+    def test_old_parallel_pause_failure_cannot_overwrite_new_resume_queue(self):self.late_pause_reply(False)
+
+    def test_old_parallel_pause_report_cannot_overwrite_new_resume_call(self):self.late_pause_reply(True)
