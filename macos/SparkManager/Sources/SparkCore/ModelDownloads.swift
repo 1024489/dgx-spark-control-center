@@ -166,6 +166,10 @@ public struct ModelDownloadProgress {
         try downloadFields(plan, ["plan_sha256", "node_id", "root_id", "manifest_sha256", "total_bytes", "request_sha256"])
         _ = try downloadText(value["action_id"], pattern: downloadID); _ = try downloadText(value["request_sha256"], pattern: downloadHash); _ = try downloadText(value["manifest_sha256"], pattern: downloadHash)
         try downloadRequire(task.action == "download_model" && value["task_id"] == .string(task.id) && value["node_id"] == task.payload["node_id"] && plan["node_id"] == task.payload["node_id"] && plan["root_id"] == task.payload["root_id"] && plan["plan_sha256"] == task.payload["plan_sha256"] && value["request_sha256"] == plan["request_sha256"] && value["manifest_sha256"] == plan["manifest_sha256"] && value["total_bytes"] == plan["total_bytes"] && value["deployable"] == .bool(false))
+        let manifestRaw = try downloadObject(task.payload["manifest"]), files = try downloadArray(manifestRaw["files"], maximum: 512)
+        let hosts = try files.map { file -> String in let raw = try downloadObject(file); let url = try downloadText(raw["url"], maximum: 4096); guard let host = URLComponents(string: url)?.host else { throw ValidationError("原清单来源缺失") }; return host }
+        let manifest = try ModelDownloadManifest(raw: manifestRaw, allowedHosts: Array(Set(hosts)).sorted())
+        try downloadRequire(value["manifest_sha256"] == .string(manifest.sha256) && value["total_bytes"] == .int(manifest.totalBytes))
         totalBytes = try downloadInt(value["total_bytes"]); committedBytes = try downloadInt(value["committed_bytes"], maximum: totalBytes); reportRevision = try downloadInt(value["report_revision"], minimum: 1); updatedAt = try downloadTime(value["updated_at"]); nodeState = try downloadText(value["node_state"])
         try downloadRequire(["creating", "running", "paused", "needs_attention", "succeeded", "cancelled"].contains(nodeState))
         let initialized = try downloadBool(value["initialized"]); try downloadRequire(initialized || committedBytes == 0)
@@ -187,11 +191,11 @@ public extension ControllerCapabilities {
 }
 public extension OperationSubmission {
     init(download plan: ModelDownloadPlan, identity: String, controller: NodeConnection, receivedAt: Date, now: Date = Date()) throws {
-        try downloadRequire(identity == plan.actor && (0...120).contains(now.timeIntervalSince(receivedAt)) && (plan.checkedAt...plan.expiresAt).contains(now.timeIntervalSince1970))
+        try downloadRequire(identity == plan.actor && (0...120).contains(now.timeIntervalSince(receivedAt)))
         key = UUID().uuidString; action = .downloadModel; payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(plan.parameters)); self.identity = identity; self.controller = controller; createdAt = now; catalogRevision = nil; runtimePlanVersion = nil; modelPlanVersion = nil; try validate()
     }
     init(resume plan: ModelDownloadResumePlan, task: ManagedTask, identity: String, controller: NodeConnection, receivedAt: Date, now: Date = Date()) throws {
-        try plan.validate(task: task); try downloadRequire(identity == plan.actor && (0...120).contains(now.timeIntervalSince(receivedAt)) && (plan.checkedAt...plan.expiresAt).contains(now.timeIntervalSince1970))
+        try plan.validate(task: task); try downloadRequire(identity == plan.actor && (0...120).contains(now.timeIntervalSince(receivedAt)))
         key = UUID().uuidString; action = .resumeDownload; payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(plan.parameters)); self.identity = identity; self.controller = controller; createdAt = now; catalogRevision = nil; runtimePlanVersion = nil; modelPlanVersion = nil; try validate()
     }
     func validateDownloadPreview(_ plan: ModelDownloadPlan) throws {
