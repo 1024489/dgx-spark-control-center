@@ -95,7 +95,10 @@ def measure(rule, registry, observed, *, now):
             return result(1, now, 'valid') if metric == 'collector_error' else result(reason='stale_or_missing')
         at, resources = sample['observed_at'], object_value(sample.get('resources'))
         if metric == 'node_unreachable': return result(0, at, 'valid')
-        if metric == 'collector_error': return result(int(bool(resources.get('errors')) or sample.get('identity_matches') is False), at, 'valid')
+        if metric == 'collector_error':
+            resource_at = resources.get('sampled_at')
+            invalid_resources = registry['nodes'][target]['role'] == 'spark' and (not isinstance(resources.get('errors'), dict) or not number(resource_at) or not 0 <= now-resource_at <= MAX_GAP)
+            return result(int(invalid_resources or bool(resources.get('errors')) or sample.get('identity_matches') is False), at, 'valid')
         if metric == 'memory_percent':
             memory = object_value(sample.get('memory')); total, available = memory.get('total'), memory.get('available')
             if not number(total) or not number(available) or total <= 0 or not 0 <= available <= total: return result()
