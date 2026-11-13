@@ -5,6 +5,7 @@ import threading
 import unittest
 
 from controller.download_tasks import Downloads
+from unittest.mock import patch
 import test_download_tasks as fixture
 
 
@@ -127,6 +128,21 @@ class DownloadJobsTests(unittest.TestCase):
         self.verify_delayed=True;self.on_verify=lambda:self.fixture.state.update(role='operator')
         self.jobs.run(self.task_id,poll_interval=.01)
         self.assertTrue(self.verify_stop_seen);self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual(self.store.download(self.task_id)['command'],'pause');self.assertEqual(self.fixture.count('download_assets'),0)
+
+    def test_verify_receive_time_is_frozen_before_monitor_authority_delay(self):
+        ready=threading.Event();checking=threading.Event();received=threading.Event();delayed=[False];original=self.fixture.authority
+        def verify():ready.set();self.assertTrue(checking.wait(timeout=2))
+        def authority(actor):
+            if ready.is_set() and not delayed[0]:
+                delayed[0]=True;checking.set();received.wait(timeout=.1);self.fixture.now=1121.
+            return original(actor)
+        def now():
+            value=self.fixture.now
+            if threading.current_thread().name=='download-verify':received.set()
+            return value
+        self.on_verify=verify;self.jobs.authority=authority
+        with patch('controller.download_tasks.time.time',side_effect=now):self.jobs.run(self.task_id,poll_interval=.01)
+        self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual(self.fixture.count('resource_locks'),2);self.assertEqual(self.fixture.count('download_assets'),0)
 
     def test_unconfirmed_close_never_finishes_cancel_or_releases_locks(self):
         self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.signal_download(self.task_id,'cancel',self.fixture.authority);self.latest=self.fixture.report(self.task_id,'running');original=self.exchange
