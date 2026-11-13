@@ -65,7 +65,7 @@ def validate(node,params,reference=False):
 def authority(node):
     current=read_policy(node);validate_policy(current.get('power'))
     if current['enabled'] is not True or current['power']['enabled'] is not True:raise ValueError('维护独立开关未开放')
-    node.check_pins();node.require_writer()
+    node.check_pins();node.require_writer();read_policy(node)
 
 
 def observed(node,params,containers):
