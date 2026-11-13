@@ -139,3 +139,14 @@ class DownloadControlTests(unittest.TestCase):
         ref=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=first['result']['request_sha256'],command='cancel')
         self.assertEqual(self.call('download.signal',ref)['result']['state'],'cancelled')
         with operation_lock(self.node):pass
+
+    def test_later_pause_never_downgrades_an_accepted_cancel(self):
+        self.enable();entered=threading.Event();release=threading.Event();results=[]
+        self.fetch_hook=lambda params:(entered.set(),release.wait(timeout=3));thread=threading.Thread(target=lambda:results.append(self.call()));thread.start()
+        try:
+            self.assertTrue(entered.wait(timeout=2))
+            with self.node.journal().connect() as db:sha=db.execute('SELECT request_sha256 FROM download_requests').fetchone()[0]
+            ref=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=sha)
+            self.assertTrue(self.call('download.signal',dict(ref,command='cancel'))['ok']);self.assertTrue(self.call('download.signal',dict(ref,command='pause'))['ok'])
+        finally:release.set();thread.join(timeout=4);self.assertFalse(thread.is_alive())
+        self.assertEqual(results[0]['result']['state'],'cancelled');self.fetch_hook=None;self.assertEqual(self.call('download.resume')['result']['state'],'cancelled');self.assertEqual(self.calls,[0])
