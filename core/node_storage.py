@@ -84,6 +84,7 @@ def validate_storage(value):
         if system['device'] in devices or system['available_bytes']>system['total_bytes']:raise ValueError('节点文件系统重复或容量矛盾')
         devices.add(system['device'])
     available=[r for r in roots.values() if r['status']!='unavailable']
+    if not devices<={r['identity']['device'] for r in available} or any(r['identity']['device'] not in devices for r in available if r['complete']):raise ValueError('节点文件系统与已核对目录设备不符')
     if available:
         fields(total,COUNTS|{'overlap_detected','nonexclusive_files'});counts(total,False);integer(total['nonexclusive_files'],total['observed_files'])
         if type(total['overlap_detected']) is not bool or any(not max(r[k] for r in available)<=total[k]<=sum(r[k] for r in available) for k in COUNTS):raise ValueError('节点去重总量不符')
