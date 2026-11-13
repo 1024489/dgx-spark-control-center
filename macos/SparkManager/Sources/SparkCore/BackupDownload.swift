@@ -50,20 +50,24 @@ public enum BackupDownload {
         let streamed = digest.finalize().map { String(format: "%02x", $0) }.joined()
         guard offset == artifact.bytes, streamed == artifact.sha256 else { throw ValidationError("下载归档的完整摘要不符") }
         try file.synchronize(); try file.seek(toOffset: 0)
+        func sameIdentity(_ left: stat, _ right: stat) -> Bool {
+            left.st_dev == right.st_dev && left.st_ino == right.st_ino && left.st_size == right.st_size && left.st_mode == right.st_mode && left.st_uid == right.st_uid && left.st_gid == right.st_gid && left.st_nlink == right.st_nlink &&
+            left.st_mtimespec.tv_sec == right.st_mtimespec.tv_sec && left.st_mtimespec.tv_nsec == right.st_mtimespec.tv_nsec &&
+            left.st_ctimespec.tv_sec == right.st_ctimespec.tv_sec && left.st_ctimespec.tv_nsec == right.st_ctimespec.tv_nsec
+        }
+        var beforeReadback = stat()
+        guard fstat(descriptor, &beforeReadback) == 0 else { throw ValidationError("下载文件读回前身份未知") }
         var readback = SHA256(), count = 0
         while let data = try file.read(upToCount: 65_536), !data.isEmpty {
             try Task.checkCancellation(); readback.update(data: data); count += data.count
             guard count <= artifact.bytes else { throw ValidationError("下载文件读回超限") }
         }
         var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1, info.st_mode & 0o077 == 0,
+        guard fstat(descriptor, &info) == 0, sameIdentity(beforeReadback, info), info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1, info.st_mode & 0o077 == 0,
               info.st_size == artifact.bytes, count == artifact.bytes, readback.finalize().map({ String(format: "%02x", $0) }).joined() == artifact.sha256 else { throw ValidationError("下载文件读回或身份核对未通过") }
         try Task.checkCancellation(); try await check(); try Task.checkCancellation(); try checkParent(); try checkStage()
         var current = stat(), named = stat()
-        guard fstat(descriptor, &current) == 0, current.st_dev == info.st_dev, current.st_ino == info.st_ino,
-              current.st_size == info.st_size, current.st_mode == info.st_mode, current.st_uid == info.st_uid, current.st_nlink == 1,
-              current.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec, current.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec,
-              current.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec, current.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec,
+        guard fstat(descriptor, &current) == 0, sameIdentity(current, info),
               fstatat(stageFD, "archive.partial", &named, AT_SYMLINK_NOFOLLOW) == 0, named.st_dev == current.st_dev, named.st_ino == current.st_ino else { throw ValidationError("备份文件在发布检查期间发生变化") }
         guard renameatx_np(stageFD, "archive.partial", parentFD, name, UInt32(RENAME_EXCL)) == 0 else { throw ValidationError("备份文件未发布，目标可能已存在") }
         guard fstatat(parentFD, name, &named, AT_SYMLINK_NOFOLLOW) == 0, named.st_dev == current.st_dev, named.st_ino == current.st_ino,
