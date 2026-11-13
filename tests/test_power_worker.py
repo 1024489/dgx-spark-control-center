@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 BOOT = '11111111-1111-4111-8111-111111111111'
 NEXT_BOOT = '22222222-2222-4222-8222-222222222222'
@@ -154,6 +155,21 @@ class PowerWorkerTests(unittest.TestCase):
         self.arranged(); self.wall += 60; self.mono += 60; self.os.foreign = ['reboot', 2000000000]
         self.assertEqual(self.queue().fire('action-1')['phase'], 'rejected'); self.assertEqual(self.power_calls(), [])
         self.assertFalse(any('-c' in args for args in self.os.calls))
+    def test_condition_change_after_durable_firing_intent_is_rechecked_before_power(self):
+        for case in ('policy', 'boot', 'expired', 'global'):
+            with self.subTest(case=case):
+                self.root = Path(self.tmp.name).resolve() / ('commit-' + case); self.os = SystemFixture()
+                self.wall = 1000.; self.mono = 200.; self.boot = BOOT; self.policy.update(enabled=True, expires_at=1300)
+                self.arranged(); self.wall += 60; self.mono += 60; queue = self.queue(); original = queue.phase
+                def committed(db, action_id, phase, **kwargs):
+                    original(db, action_id, phase, **kwargs)
+                    if phase == 'firing':
+                        if case == 'policy': self.policy['enabled'] = False
+                        elif case == 'boot': self.boot = NEXT_BOOT
+                        elif case == 'expired': self.wall += 31; self.mono += 31
+                        else: self.os.foreign = ['poweroff', 2000000000]
+                with patch.object(queue, 'phase', side_effect=committed): value = queue.fire('action-1')
+                self.assertEqual(value['phase'], 'rejected'); self.assertEqual(self.power_calls(), [])
     def test_private_storage_rejects_symlink_database_or_lock_and_public_directory(self):
         for case in ('database', 'lock', 'mode'):
             self.root = Path(self.tmp.name).resolve() / case; self.root.mkdir(mode=0o700)
