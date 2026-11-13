@@ -77,6 +77,8 @@ print(json.dumps(response,ensure_ascii=False))
     guard accepted.status == "queued" else { throw ValidationError("核验受理不是同步完成") }
     try journal.clearPending(.operation(verify))
     let verified: ManagedTask = try call("fixture.run", ["task_id": .string(accepted.id)])
+    try verify.validateAccepted(verified, identity: caps.identity)
+    guard verified.id == accepted.id else { throw ValidationError("核验完成任务编号不属于原受理记录") }
     let verification = try BackupTaskOutcome(task: verified, checkpoints: call("tasks.result", ["task_id": .string(verified.id)]))
     guard verification.restoreId == verified.id, verification.backupId == artifact.id, verification.sha256 == artifact.sha256, try journal.loadPending() == nil else { throw ValidationError("隔离核验或原journal不一致") }
     try record(directory.appendingPathComponent("verified.local.json"), ["original_key": original.key, "original_task_id": first.id, "verify_task_id": verified.id, "sha256": artifact.sha256, "bytes": artifact.bytes, "prepared_pid": pid, "verified_pid": ProcessInfo.processInfo.processIdentifier, "journal_empty": true, "device_operations": 0, "services_restored": false])
