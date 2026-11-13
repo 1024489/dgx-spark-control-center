@@ -1,10 +1,13 @@
 """完整准备来源、固定原请求及关闭后的原状态；传输与设备是夹具。"""
 import hashlib
+import copy
 import json
 import subprocess
 import unittest
 from unittest.mock import patch
 from core.database import canonical
+from controller.node_client import NodeController
+from controller.errors import UnconfirmedNodeAction
 import test_node_client as base
 
 BOOTS={n:f'{i:08x}-1111-4111-8111-111111111111' for i,n in enumerate(('head','worker','business'),1)}
@@ -94,3 +97,26 @@ class MaintenanceTransportTests(unittest.TestCase):
         self.after=close
         with patch.object(self.transport,'context',side_effect=context),self.assertRaises(ValueError):self.transport.exchange('head',self.request(),c)
         self.assertFalse(any(r['method']=='maintenance.prepare' for _,r,_ in self.calls))
+    def action_spy(self):
+        sent=[];original=self.runner
+        def runner(command,**kwargs):
+            request=json.loads(kwargs['input'])
+            if request['method']=='action':
+                sent.append(command[-2]);return subprocess.CompletedProcess(command,0,canonical(dict(version=1,id=request['id'],ok=True,result=dict(ok=True))),'')
+            return original(command,**kwargs)
+        self.transport.runner=runner;return sent
+    def test_temporary_constructor_fleet_cannot_send_to_unchecked_target(self):
+        context=self.context();sent=self.action_spy();changed=copy.deepcopy(self.fleet);changed['peers']['worker']['host']='192.0.2.99';self.write('fleet.json',changed)
+        client=self.transport.action_client(self.tasks,self.task['id'],context,lambda:None);self.write('fleet.json',self.fleet)
+        NodeController._recorded_call(client,'worker','stop','qwen',expected_boot=BOOTS['worker'],require_blocked=True);self.assertEqual(sent,['192.0.2.12'])
+    def test_key_replacement_during_last_admission_prevents_prepare(self):
+        context=self.context()
+        def replace():
+            path=self.root/'ssh/control_ed25519';path.write_text('new-private-identity')
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request('worker','auxiliary_stop'),context,admit=replace)
+        self.assertFalse(any(r['method']=='maintenance.prepare' for _,r,_ in self.calls))
+    def test_hosts_replacement_during_last_admission_prevents_action(self):
+        context=self.context();sent=self.action_spy()
+        client=self.transport.action_client(self.tasks,self.task['id'],context,lambda:(self.root/'ssh/known_hosts').write_text('new-trust-source'))
+        with self.assertRaises(UnconfirmedNodeAction):NodeController._recorded_call(client,'worker','stop','qwen',expected_boot=BOOTS['worker'],require_blocked=True)
+        self.assertEqual(sent,[])

@@ -18,7 +18,7 @@ class PreparedServicesTests(unittest.TestCase):
     call=rpc.PreparedRPCTests.call
     receipt=wire.MaintenanceTransportTests.receipt
     def setUp(self):
-        rpc.PreparedRPCTests.setUp(self);self.effects=[];self.cache={};self.lost=None;self.after_effect=lambda kind:None
+        rpc.PreparedRPCTests.setUp(self);self.effects=[];self.cache={};self.lost=None;self.after_effect=lambda kind:None;self.root_actions=['reboot']
         result=self.call();self.assertTrue(result['ok'],result);self.plan=result['result'];self.task=self.service.maintenance_store.submit_maintenance('uid:501','services',{k:self.plan[k] for k in ('preview_id','plan_sha256','control_generation')},self.authority)
         from controller.maintenance_preparation import MaintenancePreparations
         self.executor=MaintenancePreparations(self.service,self.authority)
@@ -36,7 +36,10 @@ class PreparedServicesTests(unittest.TestCase):
                 self.effects.append((node,p['operation'],''));result=self.receipt(p);self.cache[action]=dict(ok=True,result=copy.deepcopy(result));self.after_effect(p['operation'])
                 if self.lost==p['operation']:raise subprocess.TimeoutExpired(command,600)
             return subprocess.CompletedProcess(command,0,json.dumps(dict(version=1,id=request['id'],ok=True,result=result)),'')
-        return rpc.PreparedRPCTests.runner(self,command,**kwargs)
+        value=rpc.PreparedRPCTests.runner(self,command,**kwargs)
+        if method=='power.describe':
+            body=json.loads(value.stdout);body['result']['actions']=list(self.root_actions);body['result']['root']['actions']=list(self.root_actions);return subprocess.CompletedProcess(command,0,json.dumps(body),'')
+        return value
     def execute(self):
         def adapter(*args,**kwargs):return MaintenanceDrainAdapter(*args,sleep=lambda _:None,poll_interval=0,drain_timeout=.05,load_timeout=.05,**kwargs)
         with patch.object(self.service.fleet,'collect',side_effect=lambda nodes,**kwargs:self.reader.collect(nodes)),patch('controller.maintenance_preparation.MaintenanceDrainAdapter',side_effect=adapter):
@@ -71,3 +74,7 @@ class PreparedServicesTests(unittest.TestCase):
         with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM resource_locks').fetchone()[0],0)
     def test_mode_switch_stays_closed_and_no_entry_is_automatically_reopened(self):
         self.execute();self.assertFalse(load_control(self.root)['enabled']);self.assertFalse(any(op in ('start','open') for _,op,_ in self.effects))
+    def test_revoked_original_action_refuses_before_any_service_mutation(self):
+        self.root_actions=['poweroff']
+        with self.assertRaises(ValueError):self.execute()
+        self.assertEqual(self.effects,[])
