@@ -1,11 +1,15 @@
 """本地可审阅安装包，构建不调用sudo或部署设备。"""
 import hashlib
+import importlib.util
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 PROJECT = Path(__file__).parents[1]
 
@@ -38,3 +42,20 @@ class PowerHelperPackageTests(unittest.TestCase):
     def test_symlink_output_is_not_followed(self):
         target = Path(self.tmp.name)/'other'; target.mkdir(); self.output.symlink_to(target, target_is_directory=True)
         result = self.run_package(); self.assertNotEqual(result.returncode, 0); self.assertEqual(list(target.iterdir()), [])
+    def test_reuse_cannot_skip_failed_post_rename_parent_sync(self):
+        spec = importlib.util.spec_from_file_location('power_package_sync_probe', PROJECT/'scripts/package-power-helper.py')
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        original = module.os.fsync; parent = self.output.parent.stat()
+        def fsync(descriptor):
+            info = module.os.fstat(descriptor)
+            if self.output.exists() and (info.st_dev, info.st_ino) == (parent.st_dev, parent.st_ino): raise OSError('包已发布但父目录同步失败')
+            original(descriptor)
+        with patch('sys.argv', ['package', '--output-dir', str(self.output)]), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with patch.object(module.os, 'fsync', side_effect=fsync):
+                self.assertNotEqual(module.main(), 0); self.assertTrue(self.output.exists())
+                self.assertNotEqual(module.main(), 0, '相同包重入也必须完成原失败的目录同步')
+            self.assertEqual(module.main(), 0)
+    def test_missing_parent_is_not_implicitly_created(self):
+        self.output = Path(self.tmp.name)/'not-created'/'package'
+        result = self.run_package(); self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.parent.exists())
