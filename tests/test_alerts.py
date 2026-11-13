@@ -136,7 +136,7 @@ class AlertStoreTests(unittest.TestCase):
         self.assertIsNone(self.incident()['silenced_until'])
         self.save(rule(enabled=False), expected=1)
         old = self.store.incident(item['id'])
-        self.assertEqual(old['close_reason'], 'disabled'); self.assertEqual(old['rule']['enabled'], True)
+        self.assertEqual(old['close_reason'], 'disabled'); self.assertEqual(old['rule']['document']['enabled'], True)
         self.evaluate(150); self.assertEqual(self.store.incidents(active_only=True)['items'], [])
         self.assertEqual(self.store.states()[0]['status'], 'disabled')
         self.assertEqual(self.store.rule('pressure', 1)['document'], rule())
