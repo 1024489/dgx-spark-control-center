@@ -107,6 +107,13 @@ class DownloadJobsTests(unittest.TestCase):
     def test_cancel_during_run_verification_closes_completed_node_and_skips_asset(self):self.cancel_during_verify(False)
     def test_cancel_during_reconcile_verification_closes_completed_node_and_skips_asset(self):self.cancel_during_verify(True)
 
+    def test_concurrent_reconcile_closure_reaps_original_pending_call(self):
+        self.delayed=True
+        def close_elsewhere():
+            self.store.signal_download(self.task_id,'cancel',self.fixture.authority);self.jobs.reconcile(self.task_id)
+        self.on_run=close_elsewhere;self.jobs.run(self.task_id,poll_interval=.01)
+        self.assertTrue(self.closed);self.assertTrue(self.stop_seen);self.assertEqual(self.store.get(self.task_id)['status'],'cancelled');self.assertEqual(self.fixture.count('resource_locks'),0)
+
     def test_unconfirmed_close_never_finishes_cancel_or_releases_locks(self):
         self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.signal_download(self.task_id,'cancel',self.fixture.authority);self.latest=self.fixture.report(self.task_id,'running');original=self.exchange
         def denied(node,request,spec,**kwargs):
