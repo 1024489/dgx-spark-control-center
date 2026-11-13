@@ -1,7 +1,6 @@
 """持久维护计划、锁、原意图与取消；无网络或设备调用。"""
 import copy
 import hashlib
-import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -9,7 +8,6 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from core.database import canonical
 from core.maintenance import maintenance_impact
 from core.registry import RegistryStore
 from controller.errors import UnconfirmedNodeAction
@@ -29,7 +27,7 @@ class MaintenanceStoreTests(unittest.TestCase):
         registry=self.registry.get();observed=impact_fixture.samples(self.doc,self.now[0]);impact=maintenance_impact(registry,self.request,observed,'head',self.now[0]);impact.update(connection_sha256='e'*64,observed_lock_conflicts=[])
         nodes={node:dict(node_id=node,generation='gen-one',component_version='0.10.3',component_digest='a'*64,transport_pin='b'*64,control_sha256='c'*64,helper_sha256='d'*64,allowed_uid=501,expected_boot=BOOT,expires_at=self.now[0]+600,sampled_at=self.now[0],enabled=True,actions=['reboot','poweroff'],reason='ready',status='available') for node in self.request['nodes']}
         return dict(schema_version=1,impact=impact,nodes=nodes,checked_at=self.now[0],transport_enabled=True,execution_available=False,drain_verified=False,power_confirmed=False,business_verified=False)
-    def preview(self):return self.store.create_preview('admin',self.request,self.report(),'head')
+    def preview(self):return self.store.create_preview('admin',self.request,self.report(),'head',self.authority)
     def payload(self,preview):return {key:preview[key] for key in ('preview_id','plan_sha256','control_generation')}
     def submit(self,preview=None,key='original'):
         return self.store.submit_maintenance('admin',key,self.payload(preview or self.preview()),self.authority)
@@ -138,7 +136,7 @@ class MaintenanceStoreTests(unittest.TestCase):
             if kind=='lock':report['impact']['required_locks'].remove('entry:managed')
             elif kind=='node':report['nodes']['worker']['enabled']=False
             else:report['impact']['action']='poweroff'
-            with self.subTest(kind=kind),self.assertRaises(ValueError):self.store.create_preview('admin',self.request,report,'head')
+            with self.subTest(kind=kind),self.assertRaises(ValueError):self.store.create_preview('admin',self.request,report,'head',self.authority)
     def test_sqlite_wait_cannot_use_expired_preview_or_revoked_write_authority(self):
         p=self.preview();ready=threading.Event();errors=[]
         def submit():
@@ -154,7 +152,7 @@ class MaintenanceStoreTests(unittest.TestCase):
         report=self.report();request=copy.deepcopy(self.request);ready=threading.Event();errors=[]
         def preview():
             ready.set()
-            try:self.store.create_preview('admin',request,report,'head')
+            try:self.store.create_preview('admin',request,report,'head',self.authority)
             except BaseException as error:errors.append(error)
         blocker=sqlite3.connect(self.store.path);blocker.execute('BEGIN EXCLUSIVE');thread=threading.Thread(target=preview);thread.start()
         try:self.assertTrue(ready.wait(2));time.sleep(.06);self.assertTrue(thread.is_alive());self.now[0]+=40

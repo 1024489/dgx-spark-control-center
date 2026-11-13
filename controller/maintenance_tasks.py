@@ -61,13 +61,15 @@ class MaintenanceStore(TaskStore):
             if any(not isinstance(spec[key],str) or re.fullmatch(r'[0-9a-f]{64}',spec[key]) is None for key in ('component_digest','transport_pin','control_sha256','helper_sha256')) or not finite(spec['expires_at']) or not finite(spec['sampled_at']) or not -5<=plan['created_at']-spec['sampled_at']<=30:raise ValueError('维护节点原来源或授权时间无效')
         if plan['expires_at']!=min(plan['created_at']+120,min(spec['expires_at']-90 for spec in plan['nodes'].values())):raise ValueError('维护确认窗口不符')
 
-    def create_preview(self,actor,request,report,coordinator_node):
+    def create_preview(self,actor,request,report,coordinator_node,authority):
         text(actor,200)
         if any(report.get(key) is not False for key in ('execution_available','drain_verified','power_confirmed','business_verified')):raise ValueError('只接受尚未执行的维护预检查')
-        nodes=json.loads(canonical(report['nodes']));generations={value.get('generation') for value in nodes.values()}
+        nodes=json.loads(canonical(report['nodes']))
+        if not isinstance(nodes,dict) or not nodes or any(not isinstance(value,dict) or value.get('enabled') is not True or not finite(value.get('expires_at')) for value in nodes.values()):raise ValueError('维护节点电源授权未就绪')
+        generations={value.get('generation') for value in nodes.values()}
         if len(generations)!=1:raise ValueError('维护节点控制代次不一致')
         with self.connect(write=True,exclusive=True) as db:
-            registry=self.registry(db);now=self.clock()
+            registry=self.registry(db);self.permission(actor,authority);now=self.clock()
             plan=dict(schema_version=1,preview_id=uuid.uuid4().hex,actor=actor,request=json.loads(canonical(request)),registry=registry,impact=json.loads(canonical(report['impact'])),nodes=nodes,coordinator_node=coordinator_node,control_generation=next(iter(generations)),created_at=now,expires_at=min(now+120,min(value['expires_at']-90 for value in nodes.values())))
             plan['plan_sha256']=fingerprint(plan);self.validate_plan(plan)
             if not finite(self.clock()) or self.clock()>plan['expires_at']:raise ValueError('维护预检查在保存期间过期')

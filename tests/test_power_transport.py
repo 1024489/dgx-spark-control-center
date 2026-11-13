@@ -22,7 +22,7 @@ class PowerTransportTests(unittest.TestCase):
     def setUp(self):
         fixture.NodeClientTests.setUp(self)
         self.control.update(enabled=False,power_maintenance=True);self.write('control.json',self.control)
-        self.enabled=True;self.version='0.10.2';self.digest='a'*64;self.helper='b'*64;self.bad={};self.after=lambda _:None;self.lost=False
+        self.enabled=True;self.version='0.10.3';self.digest='a'*64;self.helper='b'*64;self.bad={};self.after=lambda _:None;self.lost=False
         self.now=time.time();self.expires=self.now+600
         self.description=dict(protocol_version=1,node_id='worker',generation='owner-one',enabled=True,actions=['reboot','poweroff'],reason='ready',root=dict(protocol_version=1,node_id='worker',generation='owner-one',enabled=True,actions=['reboot','poweroff'],reason='ready',allowed_uid=501,expires_at=self.expires,sampled_at=self.now,boot_id=BOOT,helper_sha256=self.helper))
         from controller.power_transport import PowerControlTransport

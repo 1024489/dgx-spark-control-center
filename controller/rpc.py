@@ -31,6 +31,7 @@ from .schedules import ACTIONS as SCHEDULE_ACTIONS, ScheduleStore, check_payload
 from .storage import ACTION as STORAGE_ACTION, StorageStore, StorageJobs, check_payload as storage_payload
 from .backup_tasks import ACTIONS as BACKUP_ACTIONS, BackupStore, BackupJobs, CHUNK_BYTES, check_payload as backup_payload
 from .download_tasks import ACTION as DOWNLOAD_ACTION, CONTROL_ACTIONS as DOWNLOAD_CONTROLS,DownloadStore,Downloads,check_payload as download_payload,check_control_payload,check_resume_payload
+from .maintenance_tasks import MaintenanceStore
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,8 @@ class RPCService:
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact','maintenance.power.preflight'}
+    READS=READS|{'maintenance.preview.get'}
+    WRITES=WRITES|{'maintenance.preview'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -84,6 +87,7 @@ class RPCService:
         self.diagnostic_access = DiagnosticAccessStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
+        self.maintenance_store=MaintenanceStore(root/'control.sqlite')
         self.configurations = ConfigurationStore(root / 'control.sqlite')
         self.alerts = AlertStore(root / 'control.sqlite')
         self.alert_wakeup = threading.Event()
@@ -199,6 +203,9 @@ class RPCService:
     def download_authority(self,actor):
         return dict(role=self.role_lookup(actor),read_only=self.read_only,downloads=self.download_enabled,generation=self.download_transport.topology['generation'] if self.download_transport is not None else None)
 
+    def maintenance_authority(self,actor):
+        return dict(role=self.role_lookup(actor),read_only=self.read_only,power_maintenance=self.power_transport is not None and self.power_transport.ready(),execution_ready=False,generation=self.power_transport.topology['generation'] if self.power_transport is not None else None)
+
     @property
     def downloads(self):
         if self.download_transport is None:raise NotImplementedError()
@@ -226,6 +233,7 @@ class RPCService:
             if principal.role not in ('admin', 'operator', 'viewer'):
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
             download_admin=principal.role=='admin' and self.role_lookup(principal.identity)=='admin'
+            if method in ('maintenance.preview','maintenance.preview.get') and not download_admin:return self.error(request_id,'forbidden','持久维护确认计划需要当前管理员权限')
             if (method.startswith('downloads.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS))) and not download_admin:return self.error(request_id,'forbidden','模型下载及控制申请需要管理员权限')
             if not download_admin and method in ('tasks.get','tasks.result','tasks.events','tasks.cancel','tasks.find'):
                 target=self.tasks.find(principal.identity,request['params'].get('key')) if method=='tasks.find' else self.tasks.get(request['params'].get('task_id'))
@@ -324,6 +332,7 @@ class RPCService:
                     'system_snapshots':True,'system_snapshot_versions':[2],
                     'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':[],
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
+                    'maintenance_previews':True,
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
@@ -351,6 +360,13 @@ class RPCService:
             return self.alerts.alert_events(**p)
         if method=='storage.summary':
             fields(p);return self.storage_jobs.summary()
+        if method=='maintenance.preview':
+            if self.power_transport is None:raise NotImplementedError()
+            report=self.dispatch('maintenance.power.preflight',p,principal)
+            return self.maintenance_store.create_preview(principal.identity,p,report,self.power_transport.topology['roles']['head'],self.maintenance_authority)
+        if method=='maintenance.preview.get':
+            fields(p,('preview_id',));plan=self.maintenance_store.get_preview(principal.identity,text(p['preview_id'],'维护预览ID',128))
+            return dict(plan=plan,expired=self.maintenance_store.clock()>plan['expires_at'],execution_available=False)
         if method=='maintenance.power.preflight':
             baseline=self.dispatch('maintenance.impact',p,principal);nodes={};transport=self.power_transport
             for node in baseline['power_order']:
