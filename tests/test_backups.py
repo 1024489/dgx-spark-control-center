@@ -10,6 +10,7 @@ import sys
 import unittest
 import zipfile
 from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from controller.backups import ManagementBackup
@@ -199,3 +200,15 @@ with patch('controller.backups.os.link',publish_link),patch('controller.backups.
         package=self.root/'backups'/('a'*32+'.sparkbackup');digest=hashlib.sha256(package.read_bytes()).hexdigest()
         replay=self.backups.create('a'*32)
         self.assertEqual(replay['sha256'],digest);self.assertEqual(package.stat().st_nlink,1)
+
+    def test_concurrent_publishers_return_one_original_archive(self):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            receipts=list(pool.map(lambda _:ManagementBackup(self.root).create('a'*32),range(8)))
+        self.assertTrue(all(r==receipts[0] for r in receipts))
+        self.assertEqual(len(list((self.root/'backups').glob('*.sparkbackup'))),1)
+
+    def test_publication_lock_symlink_never_touches_external_file(self):
+        directory=self.backups.directory();sentinel=Path(self.tmp.name)/'sentinel';sentinel.write_text('unchanged')
+        (directory/'.publication.lock').symlink_to(sentinel)
+        with self.assertRaises((OSError,ValueError)):self.backups.create('a'*32)
+        self.assertEqual(sentinel.read_text(),'unchanged');self.assertFalse((directory/('a'*32+'.sparkbackup')).exists())
