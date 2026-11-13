@@ -66,10 +66,15 @@ func alertChecks() throws {
     let changedIdentity = try capabilities("admin", identity: "uid:other")
     expect(!save.permitsSubmit(changedIdentity), "原身份变化不能提交告警")
     try save.validateCatalogRevision(1)
+    try save.validateAlertRules([rule], catalogRevision: 1)
+    rejects("告警编辑必须在重试时重新核对当前修订") { try save.validateAlertRules([AlertRule(raw: alertRuleRaw(revision: 2))], catalogRevision: 1) }
+    rejects("当前规则列表身份重复不能用于提交") { try save.validateAlertRules([rule,rule], catalogRevision: 1) }
     rejects("原规则请求不自动绑定新目录") { try save.validateCatalogRevision(2) }
     let incident = try AlertIncident(raw: alertIncidentRaw())
     let ackPayload = try incident.parameters(action: .alertAcknowledge)
     let ack = try OperationSubmission(action: .alertAcknowledge, payload: ackPayload, identity: "uid:501", controller: node())
+    try ack.validateAlertIncident(incident)
+    rejects("告警管理重试不能跟随已变化的事件版本") { try ack.validateAlertIncident(AlertIncident(raw: alertIncidentRaw(version: 2))) }
     expect(ack.permitsSubmit(op) && ack.permitsWithdrawal(op) && !ack.permitsSubmit(viewer), "operator可确认或静默，但viewer不能写")
     let silencePayload = try incident.parameters(action: .alertSilence, seconds: 60)
     rejects("静默上限为24小时") { _ = try incident.parameters(action: .alertSilence, seconds: 86401) }
