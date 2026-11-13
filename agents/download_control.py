@@ -213,7 +213,7 @@ def run(node,params,*,resume=False):
     manifest,policy_sha,pins,spec,encoded,sha=_prepare(node,params);config=node.policy['downloads'];action=params['action_id'];task=params['task_id']
     with operation_lock(node,download_action=action):
         authority(node,policy_sha,pins,params['expected_boot']);_root_members(node,spec);require_settled(node.state_dir/'runtime');store=_store(node)
-        with store.connect(write=True) as db:
+        with store.connect(write=True,exclusive=resume) as db:
             if db.execute("SELECT 1 FROM node_actions WHERE action_id<>? AND status IS NOT 'succeeded' LIMIT 1",(action,)).fetchone():raise ValueError('节点原动作尚未确认，不能开始下载')
             row=db.execute('SELECT * FROM download_requests WHERE action_id=?',(action,)).fetchone()
             original=db.execute('SELECT * FROM node_actions WHERE action_id=?',(action,)).fetchone()
@@ -286,7 +286,7 @@ def reference(node,params,*,signal=False):
         if value['state']!='cancelled':
             command='cancel' if latest['command']=='cancel' else params['command']
             db.execute('UPDATE download_requests SET command=? WHERE action_id=?',(command,params['action_id']))
-            if command=='pause' and latest['command']!=command:
+            if command=='pause':
                 value.update(report_revision=_next_revision(value),updated_at=time.time())
                 db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),params['action_id']))
                 db.execute('UPDATE node_actions SET result=? WHERE action_id=?',(canonical(dict(ok=True,result=value)),params['action_id']))
