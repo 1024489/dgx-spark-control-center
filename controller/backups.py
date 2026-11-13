@@ -1,5 +1,6 @@
 """私有管理状态备份；恢复只生成禁止执行的离线核验目录。"""
 import hashlib
+import fcntl
 import json
 import math
 import os
@@ -10,7 +11,7 @@ import stat
 import tempfile
 import time
 import zipfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 from core.database import canonical
 
@@ -62,6 +63,17 @@ def sync_file(path):
         info=os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid!=os.geteuid():raise ValueError('备份文件身份无效')
         os.fsync(fd)
+    finally:os.close(fd)
+
+
+@contextmanager
+def publication_lock(directory):
+    fd=os.open(directory/'.publication.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid!=os.geteuid() or info.st_mode&0o077:raise ValueError('备份发布锁身份无效')
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        yield
     finally:os.close(fd)
 
 
@@ -149,8 +161,11 @@ class ManagementBackup:
                 archive.writestr('manifest.json',canonical(manifest).encode())
                 for name,data in files.items():archive.writestr(name,data)
             with package.open('rb') as stream:os.fsync(stream.fileno())
-            # 发布不覆盖已有对象；失败后原临时对象由本次上下文回收。
-            os.link(package,destination,follow_symlinks=False);package.unlink();sync_directory(directory)
+            # 固定发布锁内重核已有对象，再单步改名；中断不留下双硬链接归档。
+            with publication_lock(directory):
+                if destination.exists() or destination.is_symlink():
+                    receipt=self.inspect(backup_id);sync_file(destination);sync_directory(directory);return receipt
+                os.rename(package,destination);sync_directory(directory)
         return self.inspect(backup_id)
 
     def inspect(self,backup_id,expected_sha256=None):
