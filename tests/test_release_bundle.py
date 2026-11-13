@@ -51,4 +51,4 @@ class ReleaseBundleTests(unittest.TestCase):
                 self.assertEqual(result.returncode,0,result.stderr)
 
     def test_development_fallback_version_matches_release(self):
-        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.22.0')
+        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.23.0')
