@@ -163,3 +163,7 @@ class MaintenancePowerTests(unittest.TestCase):
             self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel')])
         finally:blocker.rollback();blocker.close()
         self.assertTrue(self.locks());self.assertNotEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
+    def test_expired_timer_window_and_closed_switch_still_allow_original_cancel_fence(self):
+        self.perform();self.control['power_maintenance']=False;self.write('control.json',self.control);later=time.time()+120
+        with patch('time.time',return_value=later):self.perform('cancel','uid:501')
+        self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled');self.assertFalse(self.locks())
