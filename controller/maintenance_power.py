@@ -1,4 +1,5 @@
 """完整原计划的内部电源执行；受理不是重启成功，失败只取消原安排。"""
+import sqlite3
 import uuid
 
 from .errors import UnconfirmedNodeAction
@@ -30,9 +31,12 @@ class MaintenancePower(MaintenancePreparations):
         except Exception as error:
             # 取消每个已持久化意图，包括“发送前/回执前中断”的同一原动作。
             if self.store.get(task_id)['status'] not in ('queued','cancelled','failed','succeeded','rolled_back'):
-                self.store.abort_arrangements(task_id)
-                try:self.cancel(task_id,task['actor'],internal=True)
+                abort_error=None
+                try:self.store.abort_arrangements(task_id)
+                except sqlite3.Error as failure:abort_error=failure
+                try:self.cancel(task_id,task['actor'],internal=True,finish=abort_error is None)
                 except Exception as cancel_error:raise UnconfirmedNodeAction('原维护与原取消均未完成；原意图和完整锁仍保留') from cancel_error
+                if abort_error is not None:raise UnconfirmedNodeAction('原安排已尝试撤销，本机中止记录仍未确认，保留锁') from abort_error
             raise UnconfirmedNodeAction('原维护未完成；仅尝试取消原安排，未补发或恢复服务') from error
 
     def original_power(self,task_id,node,method):
@@ -49,9 +53,12 @@ class MaintenancePower(MaintenancePreparations):
             if 'maintenance-intent:'+node in saved:nodes[node]=self.original_power(task_id,node,'power.status')
         return dict(schema_version=1,scope='power_arrangements_only',plan_sha256=plan['plan_sha256'],nodes=nodes,services_restored=False,power_confirmed=False,business_verified=False)
 
-    def cancel(self,task_id,actor,*,internal=False):
-        task,plan=self.plan(task_id)
-        if not internal:self.store.request_cancel(task_id,actor,self.authority)
+    def cancel(self,task_id,actor,*,internal=False,finish=True):
+        task,plan=self.plan(task_id);local_error=None
+        if not internal:
+            self.store.permission(actor,self.authority)
+            try:self.store.request_cancel(task_id,actor,self.authority)
+            except sqlite3.Error as error:local_error=error
         if self.store.get(task_id)['status']=='cancelled':return
         saved=self.store.checkpoints(task_id);errors=[]
         for node in reversed(plan['impact']['power_order']):
@@ -63,6 +70,8 @@ class MaintenancePower(MaintenancePreparations):
             except Exception as error:errors.append(error)
         if errors:
             self.store.abort_arrangements(task_id);raise UnconfirmedNodeAction('部分原电源取消未确认，已继续核对其他节点；保留完整锁') from errors[0]
+        if local_error is not None:raise UnconfirmedNodeAction('原安排已尝试撤销，本机取消请求未确认，保留锁') from local_error
+        if not finish:return
         try:self.store.finish_cancel(task_id,actor,self.authority)
         except Exception:
             self.store.abort_arrangements(task_id);raise

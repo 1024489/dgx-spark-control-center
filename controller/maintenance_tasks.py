@@ -286,7 +286,7 @@ class MaintenanceStore(TaskStore):
             db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(task_id,));self._event(db,task_id,'needs_attention','内部维护中止；仅撤销原电源安排，保留服务状态与原锁待核对')
 
     def request_cancel(self,task_id,actor,authority):
-        with self.connect(write=True) as db:
+        with self.connect(write=True,exclusive=True) as db:
             task,plan=self.task_plan(db,task_id);self.permission(actor,authority)
             if task['status']=='cancelled':return
             if task['status'] in TERMINAL:raise ValueError('已结束的维护不能取消')
@@ -296,7 +296,7 @@ class MaintenanceStore(TaskStore):
                 db.execute('INSERT INTO cancel_requests VALUES (?,?)',(task_id,self.clock()));self._event(db,task_id,task['status'],'管理员 '+actor+' 请求原维护取消；等待原变更及逐节点关闭确认')
 
     def finish_cancel(self,task_id,actor,authority):
-        with self.connect(write=True) as db:
+        with self.connect(write=True,exclusive=True) as db:
             task,plan=self.task_plan(db,task_id);self.permission(actor,authority);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
             if task['status'] in TERMINAL or not self.cancelled_db(db,task_id):raise ValueError('原维护没有待完成取消')
             drained='maintenance-drain-intent' in saved
