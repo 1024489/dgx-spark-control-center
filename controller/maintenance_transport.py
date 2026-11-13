@@ -37,8 +37,10 @@ def validate_context(value):
     order=[n for n in power if n!=roles['head']]+([roles['head']] if roles['head'] in power else [])
     if value['operations']!=[dict(node_id=roles['head'],operation='vector_block')]+[dict(node_id=n,operation='auxiliary_stop') for n in order] or not isinstance(value['nodes'],dict) or set(value['nodes'])!=nodes:raise ValueError('维护准备步骤或角色集合变化')
     for role,node in roles.items():
-        spec=value['nodes'][node];fields(spec,('node_id','role','generation','component_version','component_digest','transport_pin','description'))
+        spec=value['nodes'][node];fields(spec,('node_id','role','generation','component_version','component_digest','transport_pin','enabled','writer','description'))
         if spec['node_id']!=node or spec['role']!=role or spec['generation']!=value['generation'] or spec['component_version']!='0.11.0' or not sha(spec['component_digest']) or not sha(spec['transport_pin']):raise ValueError('维护准备原组件来源无效')
+        fields(spec['writer'],('prepared','owner','generation'))
+        if type(spec['enabled']) is not bool or type(spec['writer']['prepared']) is not bool or spec['writer']['owner'] not in (None,'legacy','handoff','manager') or spec['writer']['generation'] is not None and not identifier(spec['writer']['generation']):raise ValueError('维护准备原开关或交接字段无效')
         if role=='business':
             if spec['description'] is not None:raise ValueError('业务保护节点没有电源准备动作')
         else:description(spec['description'],node,role,value['generation'])
@@ -86,7 +88,7 @@ class MaintenanceControlTransport(RuntimeControlTransport):
                 if response['ok'] is not True:raise ValueError('维护准备描述未确认')
                 value=response['result'];description(value,node,role,client.control['generation'])
                 if write and value['enabled'] is not True:raise ValueError('维护准备独立开关尚未开放')
-            nodes[node]=dict(node_id=node,role=role,generation=client.control['generation'],component_version=caps['component_version'],component_digest=caps['component_digest'],transport_pin=pin,description=value)
+            nodes[node]=dict(node_id=node,role=role,generation=client.control['generation'],component_version=caps['component_version'],component_digest=caps['component_digest'],transport_pin=pin,enabled=caps['enabled'],writer=caps.get('writer'),description=value)
         roles=client.control['roles'];power=sorted(power_nodes);order=[n for n in power if n!=roles['head']]+([roles['head']] if roles['head'] in power else [])
         result=dict(schema_version=1,generation=client.control['generation'],roles=dict(roles),control_sha256=control,boot_ids=dict(boot_ids),power_nodes=power,operations=[dict(node_id=roles['head'],operation='vector_block')]+[dict(node_id=n,operation='auxiliary_stop') for n in order],nodes=nodes,checked_at=time.time())
         validate_context(result);latest=self._source(result,write)

@@ -10,6 +10,7 @@ from core.modes import identifier
 from core.system_versions import finite
 from .errors import UnconfirmedNodeAction
 from .power_transport import boot, checked_receipt, fingerprint, SCHEDULE
+from .maintenance_transport import validate_context, checked_preparation, PARAMS as PREPARATION_PARAMS
 from .recipes import fields, text
 from .store import TaskStore, TERMINAL
 
@@ -46,8 +47,9 @@ class MaintenanceStore(TaskStore):
 
     @staticmethod
     def validate_plan(plan):
-        fields(plan,('schema_version','preview_id','actor','request','registry','impact','nodes','coordinator_node','control_generation','created_at','expires_at','plan_sha256'))
-        if type(plan['schema_version']) is not int or plan['schema_version']!=1 or plan['plan_sha256']!=fingerprint({k:v for k,v in plan.items() if k!='plan_sha256'}) or not finite(plan['created_at']) or not finite(plan['expires_at']) or not plan['created_at']<plan['expires_at'] or not identifier(plan['control_generation']):raise ValueError('维护计划摘要、时间或控制代次无效')
+        version=plan.get('schema_version') if isinstance(plan,dict) else None
+        fields(plan,('schema_version','preview_id','actor','request','registry','impact','nodes','coordinator_node','control_generation','created_at','expires_at','plan_sha256')+(('preparation',) if version==2 else ()))
+        if type(version) is not int or version not in (1,2) or plan['plan_sha256']!=fingerprint({k:v for k,v in plan.items() if k!='plan_sha256'}) or not finite(plan['created_at']) or not finite(plan['expires_at']) or not plan['created_at']<plan['expires_at'] or not identifier(plan['control_generation']):raise ValueError('维护计划摘要、时间或控制代次无效')
         check_request(plan['registry'],plan['request'])
         expected=maintenance_impact(plan['registry'],plan['request'],{},plan['coordinator_node'],plan['created_at']);impact=plan['impact']
         for key in ('action','registry_revision','registry_sha256','power_nodes','power_order','coordinator_targeted','affected_nodes','guard_nodes','dependency_stop_order','protected_services','required_locks'):
@@ -60,6 +62,13 @@ class MaintenanceStore(TaskStore):
             if spec['node_id']!=node or spec['generation']!=plan['control_generation'] or spec['component_version'] not in ('0.10.3','0.11.0') or spec['enabled'] is not True or spec['status']!='available' or spec['reason']!='ready' or not isinstance(spec['actions'],list) or plan['request']['action'] not in spec['actions'] or not all(isinstance(action,str) and action in ('reboot','poweroff') for action in spec['actions']) or len(set(spec['actions']))!=len(spec['actions']) or not boot(spec['expected_boot']) or type(spec['allowed_uid']) is not int or not 1<=spec['allowed_uid']<=2**31-1:raise ValueError('维护节点原授权或协议未确认')
             if any(not isinstance(spec[key],str) or re.fullmatch(r'[0-9a-f]{64}',spec[key]) is None for key in ('component_digest','transport_pin','control_sha256','helper_sha256')) or not finite(spec['expires_at']) or not finite(spec['sampled_at']) or not -5<=plan['created_at']-spec['sampled_at']<=30:raise ValueError('维护节点原来源或授权时间无效')
         if plan['expires_at']!=min(plan['created_at']+120,min(spec['expires_at']-90 for spec in plan['nodes'].values())):raise ValueError('维护确认窗口不符')
+        if version==2:
+            preparation=plan['preparation'];validate_context(preparation);roles=preparation['roles']
+            if preparation['generation']!=plan['control_generation'] or roles['head']!=plan['coordinator_node'] or preparation['power_nodes']!=impact['power_nodes'] or set(roles.values())!=set(impact['affected_nodes'])|set(impact['guard_nodes']) or impact.get('node_boot_ids')!=preparation['boot_ids'] or not -5<=plan['created_at']-preparation['checked_at']<=30:raise ValueError('维护准备完整范围、启动身份或时间不符')
+            for role,node in roles.items():
+                spec=preparation['nodes'][node]
+                if plan['registry']['nodes'][node]['role']!=('guard' if role=='business' else 'spark') or spec['enabled'] is not True or spec['writer']!=dict(prepared=True,owner='manager',generation=plan['control_generation']) or role!='business' and spec['description']['enabled'] is not True:raise ValueError('维护准备角色或原交接未就绪')
+                if node in plan['nodes'] and (any(spec[key]!=plan['nodes'][node][key] for key in ('component_version','component_digest','transport_pin')) or preparation['control_sha256']!=plan['nodes'][node]['control_sha256'] or preparation['boot_ids'][node]!=plan['nodes'][node]['expected_boot']):raise ValueError('维护准备与电源来源不一致')
 
     def create_preview(self,actor,request,report,coordinator_node,authority):
         text(actor,200)
@@ -71,6 +80,7 @@ class MaintenanceStore(TaskStore):
         with self.connect(write=True,exclusive=True) as db:
             registry=self.registry(db);self.permission(actor,authority);now=self.clock()
             plan=dict(schema_version=1,preview_id=uuid.uuid4().hex,actor=actor,request=json.loads(canonical(request)),registry=registry,impact=json.loads(canonical(report['impact'])),nodes=nodes,coordinator_node=coordinator_node,control_generation=next(iter(generations)),created_at=now,expires_at=min(now+120,min(value['expires_at']-90 for value in nodes.values())))
+            if 'preparation' in report:plan.update(schema_version=2,preparation=json.loads(canonical(report['preparation'])))
             plan['plan_sha256']=fingerprint(plan);self.validate_plan(plan)
             if not finite(self.clock()) or self.clock()>plan['expires_at']:raise ValueError('维护预检查在保存期间过期')
             db.execute('INSERT INTO maintenance_previews VALUES (?,?,?,?,?,NULL)',(plan['preview_id'],actor,canonical(plan),plan['plan_sha256'],plan['expires_at']))
@@ -145,7 +155,7 @@ class MaintenanceStore(TaskStore):
             task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan)
             if task['status']!='checking' or self.cancelled_db(db,task_id) or baseline['registry_revision']!=plan['registry']['revision'] or not isinstance(baseline['entries'],dict) or set(baseline['entries'])!=set(plan['impact']['affected_nodes'])|set(plan['impact']['guard_nodes']):raise ValueError('维护排空基线或阶段不符')
             for node,value in baseline['entries'].items():
-                if not isinstance(value,dict) or not boot(value.get('boot_id')) or (node in plan['nodes'] and value['boot_id']!=plan['nodes'][node]['expected_boot']):raise ValueError('维护排空原启动身份未确认')
+                if not isinstance(value,dict) or not boot(value.get('boot_id')) or (node in plan['nodes'] and value['boot_id']!=plan['nodes'][node]['expected_boot']) or plan['schema_version']==2 and value['boot_id']!=plan['preparation']['boot_ids'][node]:raise ValueError('维护排空原启动身份未确认')
             self.live(db,plan,task['actor'],authority)
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'maintenance-drain-intent',canonical(baseline)))
             db.execute("UPDATE tasks SET status='waiting_drain' WHERE id=?",(task_id,));self._event(db,task_id,'waiting_drain','排空原基线已保存；结果未知时保留全部锁')
@@ -157,6 +167,7 @@ class MaintenanceStore(TaskStore):
             if task['status']!='waiting_drain' or baseline is None or type(report['drain_verified']) is not bool or type(report['changes_confirmed']) is not bool:raise ValueError('维护排空回执阶段无效')
             expected={n:value['boot_id'] for n,value in baseline['entries'].items()}
             if report['changes_confirmed'] and (report['boot_ids']!=expected or report['reason']=='not_confirmed') or report['drain_verified'] and (not report['changes_confirmed'] or report['reason'] is not None) or not report['drain_verified'] and report['reason'] not in ('cancelled','failed','not_confirmed'):raise ValueError('排空或原变更回执不完整')
+            if plan['schema_version']==2 and report['drain_verified']:self.preparation_ready(saved,plan['coordinator_node'],'vector_block')
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,'maintenance-drain-result',canonical(report)))
             if report['drain_verified'] and not self.cancelled_db(db,task_id):
                 db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','排空回执已保存；电源仍需逐节点原意图')
@@ -185,12 +196,45 @@ class MaintenanceStore(TaskStore):
             self.live(db,plan,task['actor'],authority)
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'node-intent:'+action_id,canonical(request)))
 
+    @staticmethod
+    def preparation_ready(saved,node,operation,*,unconfirmed=False):
+        value=saved.get('maintenance-preparation-result:'+node+':'+operation)
+        if value is None or value.get('phase')!='prepared':
+            error=UnconfirmedNodeAction if unconfirmed else ValueError
+            raise error('原维护准备步骤尚未确认，保留完整锁')
+
+    def record_preparation_intent(self,task_id,node,operation,request,authority):
+        fields(request,('version','id','method','params'));params=request['params'];fields(params,tuple(PREPARATION_PARAMS))
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id);baseline=saved.get('maintenance-drain-intent')
+            if plan['schema_version']!=2 or self.cancelled_db(db,task_id) or baseline is None or dict(node_id=node,operation=operation) not in plan['preparation']['operations'] or task['status']!=('waiting_drain' if operation=='vector_block' else 'running'):raise ValueError('维护原准备阶段或范围不符')
+            expected=plan['preparation'];spec=expected['nodes'][node]
+            if type(request['version']) is not int or request['version']!=1 or not identifier(request['id']) or request['method']!='maintenance.prepare' or params['node_id']!=node or params['operation']!=operation or params['generation']!=plan['control_generation'] or params['task_id']!=task_id or params['expected_boot']!=baseline['entries'][node]['boot_id'] or params['expected_boot']!=expected['boot_ids'][node] or params['manifest_sha256']!=spec['description']['manifest_sha256'] or not isinstance(params['action_id'],str) or re.fullmatch(r'[0-9a-f]{32}',params['action_id']) is None:raise ValueError('维护准备原请求身份、清单或boot不符')
+            if operation=='auxiliary_stop':
+                if saved.get('maintenance-drain-result',{}).get('drain_verified') is not True:raise ValueError('逻辑服务尚未排空停止')
+                self.preparation_ready(saved,plan['coordinator_node'],'vector_block')
+            name='maintenance-preparation-intent:'+node+':'+operation
+            if name in saved:
+                if saved[name]['request']!=request:raise ValueError('原维护准备已绑定不同请求')
+                return False
+            self.live(db,plan,task['actor'],authority);db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,name,canonical(dict(request=request,recorded_at=self.clock()))));self._event(db,task_id,task['status'],'已保存 '+node+' 原准备步骤 '+operation+'；未知时不得重发')
+            return True
+
+    def record_preparation_result(self,task_id,node,operation,value):
+        with self.connect(write=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id);intent=saved.get('maintenance-preparation-intent:'+node+':'+operation)
+            if task['status'] in TERMINAL or plan['schema_version']!=2 or intent is None:raise ValueError('维护准备回执没有原活动意图')
+            checked_preparation(value,intent['request']['params'],plan['preparation']['nodes'][node]['role']);name='maintenance-preparation-result:'+node+':'+operation
+            if saved.get(name,{}).get('phase')=='prepared' and saved[name]!=value:raise ValueError('原维护准备完成回执不能被其他回执覆盖')
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,name,canonical(value)))
+
     def record_power_intent(self,task_id,node,request,authority):
         fields(request,('version','id','method','params'));params=request['params']
         # 先等既有读者退出，再取授权与时间，避免COMMIT等待后放出陈旧发送许可。
         with self.connect(write=True,exclusive=True) as db:
             task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
             if task['status']!='running' or self.cancelled_db(db,task_id) or saved.get('maintenance-drain-result',{}).get('drain_verified') is not True or node not in plan['nodes']:raise ValueError('维护尚未排空、已取消或电源节点未批准')
+            if plan['schema_version']==2:self.preparation_ready(saved,node,'auxiliary_stop')
             if type(request['version']) is not int or request['version']!=1 or not identifier(request['id']) or request['method']!='power.schedule' or not isinstance(params,dict) or set(params)!=SCHEDULE or params['node_id']!=node or params['generation']!=plan['control_generation'] or params['task_id']!=task_id or params['action']!=plan['request']['action'] or params['expected_boot']!=plan['nodes'][node]['expected_boot'] or not isinstance(params['action_id'],str) or re.fullmatch(r'[0-9a-f]{32}',params['action_id']) is None:raise ValueError('维护节点原意图与计划不符')
             name='maintenance-intent:'+node
             if name in saved:
@@ -227,6 +271,10 @@ class MaintenanceStore(TaskStore):
             if task['status'] in TERMINAL or not self.cancelled_db(db,task_id):raise ValueError('原维护没有待完成取消')
             drained='maintenance-drain-intent' in saved
             if drained and saved.get('maintenance-drain-result',{}).get('changes_confirmed') is not True:raise UnconfirmedNodeAction('原排空或停止变更尚未确认，保留锁')
+            if plan['schema_version']==2:
+                for name,intent in saved.items():
+                    if name.startswith('maintenance-preparation-intent:'):
+                        p=intent['request']['params'];self.preparation_ready(saved,p['node_id'],p['operation'],unconfirmed=True)
             nodes={}
             for node in plan['nodes']:
                 if 'maintenance-intent:'+node not in saved:continue
