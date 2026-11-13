@@ -82,22 +82,33 @@ func alertNotificationChecks() throws {
     let final = try store.load(scope: scope)
     expect(final?.enabled == false && final?.pending.isEmpty == true, "关闭状态持久化且不继续自动发送")
     let finalURL = store.fileURL(scope: scope), original = try Data(contentsOf: finalURL)
-    var future = try JSONSerialization.jsonObject(with: original) as! [String: Any]
-    future["schemaVersion"] = 2
-    let futureBytes = try JSONSerialization.data(withJSONObject: future)
-    try futureBytes.write(to: finalURL); try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: finalURL.path)
-    rejects("未来版本通知文件不能按当前可发送状态加载") { _ = try store.load(scope: scope) }
-    let futurePreserved = try Data(contentsOf: finalURL)
-    expect(futurePreserved == futureBytes, "拒绝未来通知状态时原文件保持")
-    future.removeValue(forKey: "schemaVersion")
-    try JSONSerialization.data(withJSONObject: future).write(to: finalURL)
-    rejects("缺失版本的通知文件不能静默补为v1") { _ = try store.load(scope: scope) }
+    var failures: [String] = []
+    for version: Any in [2, "future", NSNull()] {
+        var future = try JSONSerialization.jsonObject(with: original) as! [String: Any]
+        if version is NSNull { future.removeValue(forKey: "schemaVersion") } else { future["schemaVersion"] = version }
+        let futureBytes = try JSONSerialization.data(withJSONObject: future)
+        try futureBytes.write(to: finalURL); try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: finalURL.path)
+        do { _ = try store.load(scope: scope); failures.append("错误接受版本：" + String(describing: version)) } catch {}
+        let futurePreserved = try Data(contentsOf: finalURL)
+        expect(futurePreserved == futureBytes, "拒绝未来或缺失版本状态时原文件保持")
+    }
     try original.write(to: finalURL)
     var clock = AlertNotificationLedger(scope: scope); clock.setEnabled(true)
     try clock.observe(active: [], checked: [], now: 100)
     try clock.observe(active: [b], checked: [], now: 110)
     let clockID = clock.pending[0].id; try clock.beginDelivery(id: clockID); try clock.finishDelivery(id: clockID, accepted: true)
     var regressed = closedB.raw; regressed["resolved_at"] = .int(30)
-    try clock.observe(active: [], checked: [AlertIncident(raw: regressed)], now: 121)
-    expect(clock.pending.first?.kind == .recovered, "服务器时钟回退后，原版本和明确恢复仍可提示，不要求两个墙钟时间递增")
+    let regressedIncident = try AlertIncident(raw: regressed)
+    do {
+        try clock.observe(active: [], checked: [regressedIncident], now: 121)
+        if clock.pending.first?.kind != .recovered { failures.append("时钟回退后未提示原恢复") }
+    } catch { failures.append("错误拒绝服务器时钟回退后的合法恢复") }
+    var quietRecovery = AlertNotificationLedger(scope: scope); quietRecovery.setEnabled(true)
+    try quietRecovery.observe(active: [], checked: [], now: 100)
+    try quietRecovery.observe(active: [b], checked: [], now: 110)
+    let quietID = quietRecovery.pending[0].id; try quietRecovery.beginDelivery(id: quietID); try quietRecovery.finishDelivery(id: quietID, accepted: true)
+    let quietClosed = try noticeIncident("b", seq: 2, version: 2, closed: "recovered", silenced: true)
+    try quietRecovery.observe(active: [], checked: [quietClosed], now: 121)
+    if !quietRecovery.pending.isEmpty { failures.append("静默期间错误发送恢复通知") }
+    expect(failures.isEmpty, "通知回归矩阵：" + failures.joined(separator: "；"))
 }
