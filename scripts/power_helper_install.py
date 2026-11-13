@@ -58,7 +58,8 @@ def validate_bundle(bundle, expected_digest):
 
 
 def grant(account, sha256):
-    return MARKER + account + ' ALL=(root) NOPASSWD: NOSETENV: sha256:' + sha256 + ' ' + HELPER + ' ""\n'
+    # 固定文件及父目录不可由调用者写入，仅对此命令保留规范脚本路径。
+    return MARKER + 'Defaults!' + HELPER + ' fdexec=never\n' + account + ' ALL=(root) NOPASSWD: NOSETENV: sha256:' + sha256 + ' ' + HELPER + ' ""\n'
 
 
 class PowerInstallation:
