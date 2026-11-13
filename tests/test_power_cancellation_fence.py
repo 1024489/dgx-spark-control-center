@@ -121,6 +121,33 @@ class NodeCancellationFenceTests(unittest.TestCase):
 
 
 class CancellationFenceInstallationTests(unittest.TestCase):
+    def fixture(self):
+        fixture=installation.PowerHelperInstallTests();fixture.setUp();self.addCleanup(fixture.doCleanups)
+        fixture.install();fixture.seed();fixture.calls.clear();return fixture
+    def active_units(self,fixture,hook=lambda:None):
+        stopped=set();run=fixture.run_command
+        def runner(args,**kwargs):
+            if args[:2]==['/usr/bin/systemctl','show']:
+                fixture.calls.append(args);hook();inactive=args[-1] in stopped
+                text='Id='+args[-1]+'\nLoadState=loaded\nActiveState='+('inactive' if inactive else 'active')+'\nTransient=yes\n'
+                if args[-1].endswith('.service'):text+='MainPID='+('0' if inactive else '42')+'\n'
+                return __import__('subprocess').CompletedProcess(args,0,text,'')
+            if args[:2]==['/usr/bin/systemctl','stop']:stopped.add(args[-1])
+            return run(args,**kwargs)
+        return runner,stopped
+    def test_installer_never_claims_current_units_from_previous_boot_history(self):
+        fixture=self.fixture();installer=fixture.installer();installer.boot_id=lambda:worker.NEXT_BOOT
+        installer.runner,stopped=self.active_units(fixture)
+        installer.uninstall();self.assertEqual(stopped,set());self.assertFalse(any(args[0]=='/usr/bin/systemctl' for args in fixture.calls))
+    def test_installer_rechecks_boot_after_blocking_unit_read_before_stopping(self):
+        fixture=self.fixture();installer=fixture.installer();boot=[worker.BOOT];installer.boot_id=lambda:boot[0]
+        installer.runner,stopped=self.active_units(fixture,lambda:boot.__setitem__(0,worker.NEXT_BOOT));before=fixture.snapshot()
+        with self.assertRaises(ValueError):installer.uninstall()
+        self.assertEqual(stopped,set());self.assertEqual(fixture.snapshot(),before)
+    def test_installer_unknown_boot_fails_without_stopping_history_units(self):
+        fixture=self.fixture();installer=fixture.installer();installer.boot_id=lambda:'unknown';before=fixture.snapshot()
+        with self.assertRaises(ValueError):installer.uninstall()
+        self.assertEqual(fixture.snapshot(),before);self.assertFalse(any(args[1]=='stop' for args in fixture.calls))
     def test_unsubmitted_fence_does_not_give_installer_ownership_of_same_named_units(self):
         fixture=installation.PowerHelperInstallTests();fixture.setUp();self.addCleanup(fixture.doCleanups)
         fixture.install();database=fixture.seed();metadata=json.loads(fixture.paths()['manifest'].read_text())
