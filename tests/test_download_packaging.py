@@ -1,0 +1,51 @@
+"""下载组件必须完整打包、只读发现独立根，并以关闭状态真实安装启动。"""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from agents.download_control import CONTROL_FILES
+from core.database import canonical
+
+ROOT=Path(__file__).resolve().parent.parent
+def load(name,path):
+    spec=importlib.util.spec_from_file_location(name,path);value=importlib.util.module_from_spec(spec);spec.loader.exec_module(value);return value
+setup=load('download_setup',ROOT/'scripts/node_setup_remote.py')
+provision=load('download_provision',ROOT/'scripts/provision-nodes.py')
+
+
+class DownloadPackagingTests(unittest.TestCase):
+    def test_new_release_has_all_fixed_dependencies_without_changing_old_layout(self):
+        self.assertEqual(set(setup.control_files('0.9.0')),set(CONTROL_FILES));self.assertEqual(set(provision.CONTROL_FILES),set(CONTROL_FILES))
+        self.assertEqual(len(setup.control_files('0.8.0')),17)
+
+    def test_download_root_discovery_is_private_nofollow_and_readonly(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve();target=root/'downloads';target.mkdir(mode=0o700)
+            result=setup.discover_download_roots({'weights':{'path':str(target)}});info=target.stat()
+            self.assertEqual(result['roots'],{'weights':dict(path=str(target),identity=dict(device=info.st_dev,inode=info.st_ino))});self.assertEqual(list(target.iterdir()),[])
+            link=root/'link';link.symlink_to(target,target_is_directory=True)
+            with self.assertRaises(ValueError):setup.discover_download_roots({'weights':{'path':str(link)}})
+            target.chmod(0o755)
+            with self.assertRaises(ValueError):setup.discover_download_roots({'weights':{'path':str(target)}})
+
+    def test_complete_closed_release_installs_and_starts_with_download_denied(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home=Path(temporary).resolve();legacy=home/'legacy';legacy.mkdir(mode=0o700)
+            names=('remote_agent.py','resources.py','production_routes.py','power_control.py')
+            for name in (*names,'manifest.json'):(legacy/name).write_text('{}')
+            files={name:(ROOT/name).read_text() for name in CONTROL_FILES};digest=hashlib.sha256(canonical(files).encode()).hexdigest()
+            policy=dict(version=1,node_id='worker',role='worker',legacy_root=str(legacy),files={name:hashlib.sha256((legacy/name).read_bytes()).hexdigest() for name in names},manifest_sha256=hashlib.sha256((legacy/'manifest.json').read_bytes()).hexdigest(),generation='owner-one',enabled=False,downloads=dict(enabled=False,roots={},allowed_hosts=[],reserve_bytes=8*1024**3,component_digest=digest))
+            bundle=dict(version='0.9.0',files=files,digest=digest,policy=policy)
+            def run(command,**kwargs):return subprocess.run(command,env=dict(os.environ,HOME=str(home)),**kwargs)
+            receipt=setup.install_control(bundle,home,run);self.assertEqual(receipt['version'],'0.9.0');self.assertFalse(receipt['control_enabled'])
+            entry=home/'.local/share/sparkmanager-control/current/spark_control.py'
+            def request(method,params):
+                result=run([sys.executable,'-B',str(entry)],input=canonical(dict(version=1,id='closed',method=method,params=params)),capture_output=True,text=True,timeout=4);self.assertEqual(result.returncode,0,result.stderr);return json.loads(result.stdout)
+            caps=request('capabilities',{})['result'];self.assertEqual(caps['download_protocol'],1);self.assertFalse(caps['downloads']);self.assertEqual(caps['download_roots'],[])
+            self.assertFalse(request('download.run',{})['ok']);self.assertFalse((home/'.local/state/sparkmanager-control/actions.sqlite').exists())
