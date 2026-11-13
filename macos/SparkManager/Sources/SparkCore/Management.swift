@@ -155,6 +155,8 @@ public struct ManagedTask: Decodable, Identifiable {
     public var displayName: String {
         switch action {
         case "inspect": return "管理节点只读诊断"
+        case "schedule_save": return "保存预约配置"
+        case "schedule_archive": return "归档预约配置"
         case "apply_mode": return "应用运行模式"
         case "mode_save": return "保存模式配置"
         case "mode_clone": return "复制模式配置"

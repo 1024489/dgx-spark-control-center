@@ -399,6 +399,12 @@ try notificationRetryChecks()
 try FileManager.default.removeItem(at: journalDirectory)
 try FileManager.default.removeItem(at: unifiedDirectory)
 print("原生连接与状态合约通过：\(checks) 项")
+if CommandLine.arguments.contains("--schedule-prepare") || CommandLine.arguments.contains("--schedule-resume") {
+    let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
+    guard paths.count == 4 else { fatalError("请指定隔离目录、候选源码和Python路径") }
+    try scheduleFixtureChecks(directory: URL(fileURLWithPath: paths[1]), repository: URL(fileURLWithPath: paths[2]), python: URL(fileURLWithPath: paths[3]), preparing: CommandLine.arguments.contains("--schedule-prepare"))
+    exit(0)
+}
 
 if CommandLine.arguments.contains("--diagnostic-local-prepare") || CommandLine.arguments.contains("--diagnostic-local-resume") {
     let paths = Array(CommandLine.arguments.dropFirst())

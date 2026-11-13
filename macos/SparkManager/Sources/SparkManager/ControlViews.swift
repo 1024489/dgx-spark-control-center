@@ -195,6 +195,7 @@ struct TaskListView: View {
                 Text("任务由协调节点独立执行，关闭 Mac 窗口不会取消已受理任务。").foregroundStyle(.secondary)
                 Spacer(); Button("运行只读诊断") { Task { await store.inspectController() } }.disabled(store.capabilities?.inspect != true)
             }
+            ScheduleConsoleView().environmentObject(store)
             if let error = store.controlError { Text(error).foregroundStyle(.orange) }
             if store.tasks.isEmpty { ContentUnavailableView("暂无任务", systemImage: "checklist", description: Text("已受理的操作及执行结果将在这里保留。")) }
             ForEach(store.tasks.filter { store.matchesSearch(.task, objectId: $0.id) }) { task in
@@ -221,6 +222,7 @@ struct TaskDetails: View {
     @ControlState private var events: [TaskEvent] = []
     @ControlState private var result: String?
     @ControlState private var configurationResult: ModeConfigurationOutcome?
+    @ControlState private var scheduleResult: ScheduleConfigurationOutcome?
     @ControlState private var registryResult: RegistryConfigurationOutcome?
     @ControlState private var alertResult: AlertOperationOutcome?
     @ControlState private var weightResult: WeightCheckResult?
@@ -258,6 +260,15 @@ struct TaskDetails: View {
                     }
                     if let result { DisclosureGroup("只读诊断详情") { Text(result).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
                     if let configurationResult { ModeConfigurationResultView(outcome: configurationResult) }
+                    if let scheduleResult {
+                        GroupBox("预约配置结果") {
+                            VStack(alignment: .leading) {
+                                Text(scheduleResult.archived ? "预约已归档" : "预约修订\(scheduleResult.revision)已保存")
+                                Text(scheduleResult.scheduleId).font(.caption.monospaced()).textSelection(.enabled)
+                                Text("配置结果不代表预约操作已执行；请查看发生历史和原任务进度。").font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                     if let registryResult { RegistryResultView(outcome: registryResult) }
                     if let alertResult { AlertOperationResultView(outcome: alertResult) }
                     if let weightResult { WeightResultView(result: weightResult) }
@@ -298,6 +309,13 @@ struct TaskDetails: View {
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
             guard session == store.controlGeneration else { return }
             events = items; error = nil
+            if ManagedOperation(rawValue: task.action)?.isScheduleConfiguration == true, scheduleResult == nil, items.last?.status == "succeeded" {
+                let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
+                let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                guard session == store.controlGeneration else { return }
+                guard current.id == task.id, current.actor == task.actor, current.action == task.action, current.idemKey == task.idemKey, current.payload == task.payload else { throw ValidationError("预约配置原任务身份或参数已变化") }
+                scheduleResult = try ScheduleConfigurationOutcome(task: current, checkpoints: values)
+            }
             if ManagedOperation(rawValue: task.action)?.isAlertOperation == true, alertResult == nil, items.last?.status == "succeeded" {
                 let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
                 let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(task.id)])

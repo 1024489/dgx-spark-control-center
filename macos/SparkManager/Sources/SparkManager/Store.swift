@@ -273,6 +273,31 @@ final class AppStore: ObservableObject {
         return lastInspection
     }
 
+    func submitScheduleConfiguration(_ action: ManagedOperation, payload: [String: RPCValue], controller: NodeConnection, identity: String, generation: UUID) async -> Bool {
+        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+        do {
+            guard generation == controlGeneration, pendingSubmission == nil, submissionStorageError == nil,
+                  let capabilities, capabilities.identity == identity, try management().node == controller else { throw ValidationError("原预约连接、身份或待确认状态已变化") }
+            let operation = try OperationSubmission(action: action, payload: payload, identity: identity, controller: controller)
+            guard operation.permitsSubmit(capabilities) else { throw ValidationError("当前预约动作或权限不可用") }
+            try await validateCurrentSchedule(operation, client: ManagementClient(node: controller), generation: generation)
+            guard !submissionInFlight, generation == controlGeneration else { throw ValidationError("预约检查期间连接已变化") }
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送预约配置：" + error.localizedDescription; return false }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
+    private func validateCurrentSchedule(_ operation: OperationSubmission, client: ManagementClient, generation: UUID) async throws {
+        guard operation.action.isScheduleConfiguration else { throw ValidationError("预约配置动作无效") }
+        if case let .string(id)? = operation.payload["schedule_id"] {
+            let page: ScheduledPage = try await client.call("schedules.list", ["limit": .int(200)])
+            try page.validate(limit: 200, before: nil, includeArchived: false)
+            guard page.nextBefore == nil else { throw ValidationError("预约清单不完整，请重新读取") }
+            try operation.validateCurrentSchedule(page.items.first(where: { $0.id == id })?.definition)
+        }
+        guard generation == controlGeneration else { throw ValidationError("预约复核期间连接已变化") }
+    }
+
     func submitAlertOperation(_ action: ManagedOperation, payload: [String: RPCValue], controller: NodeConnection, identity: String, generation: UUID, reviewedAt: Date) async -> Bool {
         guard !submissionInFlight else { return false }; reloadPendingSubmission()
         do {
@@ -420,6 +445,11 @@ final class AppStore: ObservableObject {
     private func acceptedSubmission(_ submission: PendingSubmission, task: ManagedTask, identity: String, session: UUID) async throws {
         try submission.validateAccepted(task, identity: identity)
         var configurationNotice: String?
+        if case .operation(let operation) = submission, operation.action.isScheduleConfiguration {
+            let values: [String: RPCValue] = try await ManagementClient(node: submission.controller).call("tasks.result", ["task_id": .string(task.id)])
+            let outcome = try ScheduleConfigurationOutcome(task: task, checkpoints: values)
+            configurationNotice = outcome.archived ? "预约已归档，已受理任务保持原编号" : "预约修订\(outcome.revision)已保存，等待协调节点按计划触发"
+        }
         if case .operation(let operation) = submission, operation.action == .inspect {
             let reference = try InspectionReference(submission: operation, task: task)
             if session == controlGeneration { lastInspection = reference }
@@ -536,6 +566,10 @@ final class AppStore: ObservableObject {
             guard case .operation(let operation) = submission else { throw ValidationError("旧格式记录仅可查询原任务") }
             if operation.action.isAlertOperation {
                 try await validateCurrentAlert(operation, client: client, generation: session)
+                try operation.validateForRetry(identity: current.identity)
+            }
+            if operation.action.isScheduleConfiguration {
+                try await validateCurrentSchedule(operation, client: client, generation: session)
                 try operation.validateForRetry(identity: current.identity)
             }
             if operation.action == .registrySave {
