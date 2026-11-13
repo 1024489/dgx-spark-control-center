@@ -88,6 +88,8 @@ def validate_storage(value):
     if available:
         fields(total,COUNTS|{'overlap_detected','nonexclusive_files'});counts(total,False);integer(total['nonexclusive_files'],total['observed_files'])
         if type(total['overlap_detected']) is not bool or any(not max(r[k] for r in available)<=total[k]<=sum(r[k] for r in available) for k in COUNTS):raise ValueError('节点去重总量不符')
+        known=[c for c in categories.values() if c['status'] in ('available','partial')]
+        if any(not max(c[k] for c in known)<=total[k]<=sum(c[k] for c in known) for k in COUNTS):raise ValueError('节点去重总量与分类并集不符')
     elif total is not None:raise ValueError('未取得目录不能报告总容量')
     if value['complete']!=(all(r['complete'] for r in roots.values()) and images['complete']):raise ValueError('节点总体完整性与分项不一致')
     return value
