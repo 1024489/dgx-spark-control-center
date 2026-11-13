@@ -21,7 +21,8 @@ func modeTransferChecks() throws {
     let vector = template.targets.first(where: { $0.isProtected })!, pair = template.targets.first(where: { !$0.isProtected })!
     expect(vector.devices == [1] && pair.devices == [1,2],"保留受保护和多机服务的参与关系")
     let restored = try ModeTransferTemplate(data:data)
-    expect(try restored.encoded() == data,"匿名模板规范编码往返稳定")
+    let roundtrip = try restored.encoded()
+    expect(roundtrip == data,"匿名模板规范编码往返稳定")
     let devices=[1:"local-a",2:"local-b"], services=[vector.id:"local-vector",pair.id:"local-pair"]
     let draft = try restored.mappedDraft(name:"导入后新名称",description:"本地说明",devices:devices,services:services,catalog:local)
     let payload = try draft.parameters(editing:nil,catalog:local)
