@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 
 from controller.backups import ManagementBackup
@@ -81,3 +82,15 @@ class BackupTests(unittest.TestCase):
             with self.subTest(value=value),self.assertRaises(ValueError):self.backups.create(value)
         self.root.chmod(0o755)
         with self.assertRaises(ValueError):ManagementBackup(self.root)
+
+    def test_wal_logical_database_limit_is_checked_before_copy_and_full_scan(self):
+        connection=sqlite3.connect(self.root/'control.sqlite')
+        try:
+            connection.execute('PRAGMA journal_mode=WAL');connection.execute('PRAGMA wal_autocheckpoint=0')
+            main_size=(self.root/'control.sqlite').stat().st_size
+            connection.execute('CREATE TABLE bulk(value BLOB)');connection.execute('INSERT INTO bulk VALUES (?)',(b'x'*524288,));connection.commit()
+            self.assertEqual((self.root/'control.sqlite').stat().st_size,main_size)
+            with patch('controller.backups.MAX_DATABASE',main_size+65536),patch('controller.backups.table_summary',side_effect=AssertionError('越界副本进入全表扫描')):
+                with self.assertRaises(ValueError):self.backups.create('a'*32)
+            self.assertFalse((self.root/'backups'/('a'*32+'.sparkbackup')).exists())
+        finally:connection.close()
