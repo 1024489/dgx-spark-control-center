@@ -59,10 +59,11 @@ class MaintenancePower(MaintenancePreparations):
         if value['ok'] is not True:raise UnconfirmedNodeAction('原电源查询或取消尚未确认')
         return value['result']
 
-    def reconcile(self,task_id):
+    def reconcile(self,task_id,*,deadline=None,interrupt=None):
         _,plan=self.plan(task_id);saved=self.store.checkpoints(task_id);nodes={}
         for node in plan['impact']['power_order']:
-            if 'maintenance-intent:'+node in saved:nodes[node]=self.original_power(task_id,node,'power.status')
+            if interrupt is not None and interrupt():raise UnconfirmedNodeAction('原状态观察让位于取消或停止')
+            if 'maintenance-intent:'+node in saved:nodes[node]=self.original_power(task_id,node,'power.status',deadline=deadline)
         return dict(schema_version=1,scope='power_arrangements_only',plan_sha256=plan['plan_sha256'],nodes=nodes,services_restored=False,power_confirmed=False,business_verified=False)
 
     def cancel(self,task_id,actor,*,request_id=None):

@@ -229,9 +229,16 @@ class ControllerServer:
                             if not self.service.tasks.fail_if_queued(task['id'],'原维护执行前检查未通过，未发送节点动作；须重新预检查'):
                                 self.service.maintenance_store.note(task['id'],'原维护未完成，保留原步骤与资源锁，不重发设备动作')
                     if time.monotonic()-observed_at>=3:
+                        deadline=time.monotonic()+2
+                        def interrupted():return self.stopping.is_set() or any(seen.get(task_id)!=request['request_id'] for task_id,request in self.service.maintenance_store.pending_cancellations())
                         for task_id in self.service.maintenance_store.pending_observations():
-                            if self.stopping.is_set():break
-                            report=self.service.maintenance_jobs.reconcile(task_id);self.service.maintenance_store.record_observation(task_id,report)
+                            if interrupted():break
+                            try:report=self.service.maintenance_jobs.reconcile(task_id,deadline=deadline,interrupt=interrupted)
+                            except Exception:
+                                if interrupted():break
+                                raise
+                            if interrupted():break
+                            self.service.maintenance_store.record_observation(task_id,report)
                         observed_at=time.monotonic()
                     self.maintenance_worker_state=dict(status='ready',at=time.time())
             except Exception:
