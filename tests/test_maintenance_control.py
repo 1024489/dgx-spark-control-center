@@ -132,3 +132,6 @@ class MaintenanceControlTests(unittest.TestCase):
         def replace():
             original();changed=copy.deepcopy(self.manifest);changed['containers']['spark-production-router']['id']='f'*64;(self.legacy/'manifest.json').write_text(canonical(changed))
         with patch.object(self.node,'check_pins',side_effect=replace):self.assertFalse(self.call('maintenance.describe',{})['result']['supported'])
+    def test_actual_route_mode_change_during_reload_is_not_confirmed(self):
+        self.hook=lambda kind:self.raw['route'].update(mode='production') if kind=='reload' else None
+        value=self.call();self.assertFalse(value['ok']);self.assertFalse(value['result']['vector_ingress_closed'])
