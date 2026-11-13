@@ -289,3 +289,13 @@ class DownloadTaskTests(unittest.TestCase):
     def test_register_sql_wait_then_role_revocation_keeps_asset_private(self):self.reject_registration_wait('role')
     def test_register_sql_wait_then_readonly_keeps_asset_private(self):self.reject_registration_wait('read_only')
     def test_register_sql_wait_then_observation_expiry_keeps_asset_private(self):self.reject_registration_wait('expired')
+
+    def test_asset_summary_listing_never_reads_full_plan_or_receipt(self):
+        task_id=self.running();self.store.save_download_report(task_id,self.report(task_id));self.store.record_download_verify(task_id,self.authority);self.store.register_download(task_id,self.verification(task_id),self.now,self.authority);original=sqlite3.connect
+        def authorize(action,table,column,*unused):
+            if action==sqlite3.SQLITE_READ and (table,column) in {('download_assets','verification'),('download_tasks','plan')}:return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        def connect(*args,**kwargs):
+            db=original(*args,**kwargs);db.set_authorizer(authorize);return db
+        with patch('core.database.sqlite3.connect',side_effect=connect):summary=self.store.assets()[0]
+        self.assertEqual(summary['asset_id'],task_id);self.assertEqual(summary['total_bytes'],8);self.assertNotIn('manifest',summary);self.assertNotIn('receipt',summary)
