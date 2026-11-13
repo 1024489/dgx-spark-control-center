@@ -53,6 +53,8 @@ struct StorageConsoleView: View {
                             GridRow { Text("本次统计登记数量"); Text("\(summary.registeredBackups)份" + (summary.complete ? "" : " · 统计尚未完整")) }
                         }
                         if !summary.uncovered.isEmpty { Text("尚未覆盖：" + summary.uncovered.map(storageCategory).joined(separator: "、")).font(.caption).foregroundStyle(.secondary) }
+                    } else if caps == nil {
+                        Text("尚未取得管理节点的存储能力和容量数据，请核对连接后重试。").foregroundStyle(.secondary)
                     } else if caps?.allowsStorageRead != true {
                         Text(caps?.storage == true ? "请使用管理员身份读取私有归档信息。" : "当前组件未提供存储管理能力，尚未取得容量数据。").foregroundStyle(.secondary)
                     }

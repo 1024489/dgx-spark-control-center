@@ -29,7 +29,8 @@ struct BackupConsoleView: View {
                         .disabled(!current || caps?.allowsBackup(.createBackup) != true || store.submissionInFlight || store.pendingSubmission != nil || store.submissionStorageError != nil)
                     if loading { ProgressView().controlSize(.small) }
                 }
-                if caps?.backups != true { Text("当前管理组件尚未提供备份能力，未取得数据，不能判断为没有备份。").foregroundStyle(.secondary) }
+                if caps == nil { Text("尚未取得管理节点的备份能力，请核对连接后重试。").foregroundStyle(.secondary) }
+                else if caps?.backups != true { Text("当前管理组件尚未提供备份能力，未取得数据，不能判断为没有备份。").foregroundStyle(.secondary) }
                 else if caps?.role != "admin" { Text("请使用管理员身份查看或下载配置备份。").foregroundStyle(.secondary) }
                 else if loaded && items.isEmpty { Text("本次查询没有已完成备份。进行中的备份请到任务中心查看。") }
                 ForEach(items) { artifact in
