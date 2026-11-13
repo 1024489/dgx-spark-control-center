@@ -60,6 +60,11 @@ public struct ControllerCapabilities: Decodable {
     public let alertMonitor: AlertMonitorStatus?
     public let diagnosticAccessAudit: Bool?
     public let diagnosticAccessOperations: [String]?
+    public let schedules: Bool?
+    public let scheduleTaskActions: [String]?
+    public let scheduledActions: [String]?
+    public let scheduleTimezones: [String]?
+    public let scheduleMonitor: [String: RPCValue]?
 }
 
 public struct ModeRevision: Decodable, Identifiable {
