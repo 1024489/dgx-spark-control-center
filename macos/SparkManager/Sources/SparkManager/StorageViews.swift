@@ -41,6 +41,7 @@ struct StorageConsoleView: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            NodeStorageConsoleView()
             GroupBox("协调节点存储") {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("当前统计管理配置归档及其所在文件系统。节点上的其他资产仍需分别接入，未取得的数据不按零计算。").font(.callout)
