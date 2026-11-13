@@ -60,7 +60,7 @@ private struct NoticeObservation: Codable, Equatable {
 }
 
 public struct AlertNotificationLedger: Codable, Equatable {
-    private let schemaVersion = 1
+    private var schemaVersion = 1
     public let scope: AlertNotificationScope
     public private(set) var enabled = false
     public private(set) var baselineEstablished = false
@@ -73,7 +73,7 @@ public struct AlertNotificationLedger: Codable, Equatable {
         guard enabled, baselineEstablished else { return [] }
         return notices.filter { notice in
             guard notice.state == .ready, let record = known[notice.incidentId], record.observed else { return false }
-            if notice.kind == .recovered { return record.closeReason == "recovered" && record.firingSent }
+            if notice.kind == .recovered { return record.closeReason == "recovered" && record.firingSent && !record.silenced }
             return record.closeReason == nil && !record.baseline && !record.firingSent && !record.silenced && !record.acknowledged
         }
     }
@@ -100,8 +100,7 @@ public struct AlertNotificationLedger: Codable, Equatable {
             try incident.rule.validateEditable()
             guard Set(incident.raw.keys) == ["seq", "id", "rule_id", "rule_revision", "opened_at", "resolved_at", "close_reason", "version", "acknowledged_by", "acknowledged_at", "silenced_until", "rule"],
                   noticeTime(incident.openedAt), incident.resolvedAt.map(noticeTime) ?? true,
-                  (incident.resolvedAt == nil) == (incident.closeReason == nil),
-                  incident.resolvedAt.map({ $0 >= incident.openedAt }) ?? true else { throw ValidationError("告警包含不支持字段或时间状态无效，未生成通知") }
+                  (incident.resolvedAt == nil) == (incident.closeReason == nil) else { throw ValidationError("告警包含不支持字段或时间状态无效，未生成通知") }
         }
         if !baselineEstablished {
             known = try Dictionary(uniqueKeysWithValues: active.map { ($0.id, try NoticeObservation($0, baseline: true)) })
@@ -125,7 +124,7 @@ public struct AlertNotificationLedger: Codable, Equatable {
                 for index in notices.indices where notices[index].incidentId == incident.id && notices[index].kind == .firing && [.ready, .failed].contains(notices[index].state) { notices[index].state = .suppressed }
             }
             if eligible, let metric = current.metric { enqueue(incident.id, kind: .firing, metric: metric, now: now) }
-            if current.closeReason == "recovered", current.firingSent, let metric = current.metric { enqueue(incident.id, kind: .recovered, metric: metric, now: now) }
+            if current.closeReason == "recovered", current.firingSent, !current.silenced, let metric = current.metric { enqueue(incident.id, kind: .recovered, metric: metric, now: now) }
         }
         highWatermark = max(highWatermark, (active + checked).map(\.seq).max() ?? 0)
         // 已完成的旧记录有界保留，未确认发送和失败记录不静默丢弃。
