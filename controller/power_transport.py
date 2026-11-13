@@ -57,6 +57,9 @@ class PowerControlTransport(RuntimeControlTransport):
             identity.update(helper_sha256=root['helper_sha256'],allowed_uid=root['allowed_uid'],expected_boot=root['boot_id'],expires_at=root['expires_at'],sampled_at=root['sampled_at'])
         if write and (not value['enabled'] or not value['actions']):raise ValueError('root电源授权窗口尚未开放')
         latest=self.client()
+        current_caps=self.capabilities(latest,node,write)
+        if current_caps['component_digest']!=caps['component_digest'] or current_caps['component_version']!=caps['component_version']:raise ValueError('读取电源描述期间节点组件改变')
+        latest=self.client()
         if self.pin(latest,node)!=pin or fingerprint(latest.control)!=control:raise ValueError('读取电源授权期间控制连接或开关变化')
         return dict(node_id=node,generation=client.control['generation'],component_version=caps['component_version'],component_digest=caps['component_digest'],transport_pin=pin,control_sha256=control,enabled=value['enabled'],actions=list(value['actions']),reason=value['reason'],**identity)
 
@@ -74,7 +77,9 @@ class PowerControlTransport(RuntimeControlTransport):
             client=self.client()
             if self.pin(client,node)!=spec['transport_pin'] or fingerprint(client.control)!=spec['control_sha256'] or client.control.get('power_maintenance') is not True:raise ValueError('电源发送前控制配置已变化')
         response=client.exchange(node,request,45)
-        if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('电源回执返回期间控制连接变化')
+        latest=self.client()
+        if self.pin(latest,node)!=spec['transport_pin'] or self.capabilities(latest,node,False)['component_digest']!=spec['component_digest']:raise ValueError('电源回执返回期间控制连接或组件变化')
+        if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('核对电源回执期间控制连接变化')
         if response['ok'] is True:checked_receipt(response['result'],original)
         return response
 

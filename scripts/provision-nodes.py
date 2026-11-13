@@ -129,7 +129,7 @@ def validate_control(config, control):
 
 
 def check_controller(status, nodes, head):
-    if status.get('execute_modes') is not False or status.get('verify_recipe_runtime', False) is not False or status.get('verify_recipe_model',False) is not False or status.get('download_models',False) is not False or type(status.get('nonterminal_tasks')) is not int or status['nonterminal_tasks'] != 0 or status.get('worker_alive') is not True:
+    if status.get('execute_modes') is not False or status.get('verify_recipe_runtime', False) is not False or status.get('verify_recipe_model',False) is not False or status.get('download_models',False) is not False or status.get('power_maintenance',False) is not False or type(status.get('nonterminal_tasks')) is not int or status['nonterminal_tasks'] != 0 or status.get('worker_alive') is not True:
         raise ValueError('协调服务未保持关闭、存在未完成任务或工作线程未就绪')
     fleet = status.get('fleet', {})
     if fleet.get('local_node') != head['id'] or not isinstance(fleet.get('peers'), dict):
@@ -252,7 +252,7 @@ def transition_writers(config, control, legacy_root, expected_owner, owner, invo
         status = check_controller(invoke(head, {'action': 'ownership_preflight', 'control': control}), nodes, head)
         actual = status.get('control')
         validate_control(config, actual)
-        if dict(actual, runtime_probes=False, model_probes=False,downloads=False) != dict(control, runtime_probes=False, model_probes=False,downloads=False):
+        if dict(actual, runtime_probes=False, model_probes=False,downloads=False,power_maintenance=False) != dict(control, runtime_probes=False, model_probes=False,downloads=False,power_maintenance=False):
             raise ValueError('协调端实际控制配置未关闭或身份不匹配')
         return status
     with legacy_switch_lock(legacy_root) as legacy_sources:

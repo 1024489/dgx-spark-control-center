@@ -60,7 +60,7 @@ class PowerTransportTests(unittest.TestCase):
     def test_fixed_schedule_uses_dedicated_key_and_keeps_power_unconfirmed(self):
         spec=self.spec();result=self.transport.exchange('worker',self.request(),spec)
         self.assertTrue(result['ok']);self.assertFalse(result['result']['power_confirmed']);self.assertFalse(result['result']['business_verified'])
-        command,request,kwargs=self.calls[-1];self.assertIn(str(self.root/'ssh/control_ed25519'),command);self.assertIn('StrictHostKeyChecking=yes',command);self.assertNotIn('shell',kwargs);self.assertEqual(request,self.request())
+        command,request,kwargs=next(item for item in reversed(self.calls) if item[1]['method']=='power.schedule');self.assertIn(str(self.root/'ssh/control_ed25519'),command);self.assertIn('StrictHostKeyChecking=yes',command);self.assertNotIn('shell',kwargs);self.assertEqual(request,self.request())
     def test_closed_node_returns_closed_description_without_root_identity(self):
         self.enabled=False;self.description.update(enabled=False,actions=[],reason='closed',root=None)
         result=self.transport.catalog('worker');self.assertFalse(result['enabled']);self.assertIsNone(result['helper_sha256']);self.assertIsNone(result['expected_boot'])
