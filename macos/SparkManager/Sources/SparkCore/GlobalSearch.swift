@@ -69,7 +69,7 @@ public enum GlobalSearch {
 
 public enum TaskStatusText {
     public static func label(_ value: String) -> String {
-        ["queued":"等待执行","checking":"检查条件","waiting_drain":"等待排空","running":"正在执行","verifying":"验证结果","succeeded":"已完成","failed":"失败","cancelled":"已取消","rolling_back":"恢复中","rolled_back":"已恢复","needs_attention":"需要核查"][value] ?? value
+        ["paused":"已暂停","queued":"等待执行","checking":"检查条件","waiting_drain":"等待排空","running":"正在执行","verifying":"验证结果","succeeded":"已完成","failed":"失败","cancelled":"已取消","rolling_back":"恢复中","rolled_back":"已恢复","needs_attention":"需要核查"][value] ?? value
     }
 }
 

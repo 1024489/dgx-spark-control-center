@@ -1,6 +1,9 @@
 import Foundation
 
 public enum ManagedOperation: String, Codable {
+    case downloadModel = "download_model"
+    case pauseDownload = "pause_download"
+    case resumeDownload = "resume_download"
     case cleanupBackup = "cleanup_backup"
     case createBackup = "create_backup"
     case verifyBackup = "verify_backup"
@@ -29,6 +32,7 @@ public enum ManagedOperation: String, Codable {
         switch self { case .recoverRecipeRuntime: return "recipes.runtime"; case .recoverRecipeModel: return "recipes.model"; default: return nil }
     }
 
+    public var isDownloadOperation: Bool { [.downloadModel, .pauseDownload, .resumeDownload].contains(self) }
     public var isBackupOperation: Bool { [.createBackup, .verifyBackup].contains(self) }
     public var isModeConfiguration: Bool { [.modeSave, .modeClone, .modeArchive].contains(self) }
     public var isAlertOperation: Bool { [.alertRuleSave, .alertAcknowledge, .alertSilence].contains(self) }
@@ -36,6 +40,9 @@ public enum ManagedOperation: String, Codable {
 
     public var displayName: String {
         switch self {
+        case .downloadModel: return "下载模型文件"
+        case .pauseDownload: return "申请暂停原下载"
+        case .resumeDownload: return "申请续传原下载"
         case .cleanupBackup: return "清理管理备份归档"
         case .createBackup: return "创建管理备份"
         case .verifyBackup: return "核验备份离线恢复"
@@ -81,7 +88,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public let modelPlanVersion: Int?
 
     public init(action: ManagedOperation, payload: [String: RPCValue], identity: String, controller: NodeConnection, now: Date = Date()) throws {
-        guard ![.cleanupBackup, .applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime, .verifyRecipeModel, .recoverRecipeModel].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
+        guard ![.downloadModel, .resumeDownload, .cleanupBackup, .applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime, .verifyRecipeModel, .recoverRecipeModel].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
         self.key = UUID().uuidString; self.action = action
         // 固定与落盘、网络传输及服务端回执一致的数值表示。
         self.payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(payload))
@@ -118,6 +125,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
         if action == .inspect { return capabilities.inspect && ["admin", "operator"].contains(capabilities.role) }
+        if action.isDownloadOperation { return capabilities.allowsDownload(action) }
         if action == .cleanupBackup { return capabilities.allowsStorageCleanup }
         if action.isBackupOperation { return capabilities.allowsBackup(action) }
         if action.isScheduleConfiguration { return capabilities.allowsScheduleConfiguration(action, payload: payload) }
@@ -149,6 +157,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
         if action == .inspect { return false }
+        if action.isDownloadOperation { return capabilities.allowsDownload(action, withdrawal: true) }
         if action == .cleanupBackup { return capabilities.allowsStorageCleanup }
         if action.isBackupOperation { return capabilities.allowsBackup(action) }
         if action.isScheduleConfiguration { return capabilities.schedules == true && capabilities.role == "admin" && capabilities.scheduleTaskActions?.contains(action.rawValue) == true }
@@ -200,6 +209,9 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         guard action == .verifyRecipeRuntime ? runtimePlanVersion.map({ [1, 2].contains($0) }) == true : runtimePlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带运行时计划版本") }
         guard action == .verifyRecipeModel ? modelPlanVersion == 1 : modelPlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带GPU计划版本") }
         switch action {
+        case .downloadModel, .pauseDownload, .resumeDownload:
+            try checkDownloadPayload(action, payload)
+            guard catalogRevision == nil else { throw ValidationError("下载确认不能另外携带目录修订") }
         case .cleanupBackup:
             try checkStoragePayload(payload)
             guard catalogRevision == nil else { throw ValidationError("清理归档不能携带目录修订") }

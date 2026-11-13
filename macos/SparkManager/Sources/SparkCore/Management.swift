@@ -66,6 +66,10 @@ public struct ControllerCapabilities: Decodable {
     public let backupChunkBytes: Int?
     public let storage: Bool?
     public let storageTaskActions: [String]?
+    public let downloadTasks: Bool?
+    public let downloadModels: Bool?
+    public let downloadResume: Bool?
+    public let downloadTaskActions: [String]?
     public let nodeStorage: Bool?
     public let schedules: Bool?
     public let scheduleTaskActions: [String]?
@@ -161,6 +165,9 @@ public struct ManagedTask: Decodable, Identifiable {
 
     public var displayName: String {
         switch action {
+        case "download_model": return "下载模型文件"
+        case "pause_download": return "申请暂停原下载"
+        case "resume_download": return "申请续传原下载"
         case "inspect": return "管理节点只读诊断"
         case "create_backup": return "创建管理备份"
         case "verify_backup": return "核验备份离线恢复"
@@ -186,7 +193,7 @@ public struct ManagedTask: Decodable, Identifiable {
         }
     }
     public var canRequestCancel: Bool {
-        ["queued", "checking", "waiting_drain"].contains(status) || (["verify_model_files", "assess_recipe", "verify_recipe_runtime", "verify_recipe_model"].contains(action) && ["running", "verifying", "needs_attention"].contains(status))
+        (action == "download_model" && ["queued", "checking", "running", "verifying", "paused", "needs_attention"].contains(status)) || ["queued", "checking", "waiting_drain"].contains(status) || (["verify_model_files", "assess_recipe", "verify_recipe_runtime", "verify_recipe_model"].contains(action) && ["running", "verifying", "needs_attention"].contains(status))
     }
 }
 
