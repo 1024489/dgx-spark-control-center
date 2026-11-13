@@ -73,6 +73,12 @@ class DownloadNetworkTests(unittest.TestCase):
         for headers in cases:
             with self.subTest(headers=headers),self.assertRaises(ValueError):self.fetch(self.factory([self.response(headers=headers)]))
 
+    def test_range_unit_is_case_insensitive_while_bounds_remain_exact(self):
+        for unit in ['Bytes','bYtEs']:
+            with self.subTest(unit=unit):self.assertEqual(self.fetch(self.factory([self.response(headers={'Content-Range':unit+' 4-7/10'})]))['data'],b'4567')
+        for value in ['items 4-7/10','Bytes 3-7/10','Bytes 4-7/11']:
+            with self.subTest(value=value),self.assertRaises(ValueError):self.fetch(self.factory([self.response(headers={'Content-Range':value})]))
+
     def test_truncated_and_chunked_oversized_bodies_are_rejected(self):
         truncated=self.response(b'45',headers={'Content-Length':'4'})
         with self.assertRaises(ValueError):self.fetch(self.factory([truncated]))
