@@ -63,9 +63,10 @@ print(json.dumps(response,ensure_ascii=False))
         guard paused.status == "paused", try journal.loadPending() == .operation(operation) else { throw ValidationError("原下载或丢回执journal未保留") }
         record = ["download_task_id": .string(accepted.id), "download_key": .string(operation.key), "phase": .string("prepared")]
     } else {
+        guard record["phase"] == .string(phase == "resume" ? "prepared" : "resume-accepted") else { throw ValidationError("下载联调阶段不符，保留原主记录") }
         guard let pending = try journal.loadPending(), case let .operation(original) = pending else { throw ValidationError("跨进程原主提交记录缺失") }
         let found: TaskLookup = try call("tasks.find", ["key": .string(original.key)]); guard let task = found.task else { throw ValidationError("原键找不到任务") }
-        try original.validateAccepted(task, identity: caps.identity); try journal.clearPending(pending)
+        try original.validateAccepted(task, identity: caps.identity)
         guard case let .string(taskID)? = record["download_task_id"] else { throw ValidationError("原下载编号缺失") }
         if phase == "resume" {
             guard original.action == .downloadModel, .string(original.key) == record["download_key"], task.id == taskID else { throw ValidationError("重开替换了原下载") }
@@ -73,14 +74,15 @@ print(json.dumps(response,ensure_ascii=False))
             let progress = try ModelDownloadProgress(task: task, checkpoints: checkpoints); guard progress.committedBytes == 4, !progress.assetRegistered else { throw ValidationError("暂停进度不符") }
             let started = Date(), plan: ModelDownloadResumePlan = try call("downloads.resume.preview", ["task_id": .string(taskID)])
             let operation = try OperationSubmission(resume: plan, task: task, identity: caps.identity, controller: controller, receivedAt: started)
-            try journal.saveOperation(operation); let control: ManagedTask = try call("tasks.submit", operation.parameters); try operation.validateAccepted(control, identity: caps.identity)
+            try journal.clearPending(pending); try journal.saveOperation(operation); let control: ManagedTask = try call("tasks.submit", operation.parameters); try operation.validateAccepted(control, identity: caps.identity)
             record["resume_key"] = .string(operation.key); record["resume_control_id"] = .string(control.id); record["phase"] = .string("resume-accepted")
         } else {
             guard phase == "recover", original.action == .resumeDownload, record["resume_key"] == .string(original.key), record["resume_control_id"] == .string(task.id) else { throw ValidationError("原续传控制申请被替换") }
             let replay: ManagedTask = try call("tasks.submit", original.parameters); guard replay.id == task.id else { throw ValidationError("续传重试新建控制任务") }
             let completed: ManagedTask = try call("fixture.run", ["task_id": .string(taskID)]), values: [String: RPCValue] = try call("tasks.result", ["task_id": .string(taskID)])
             let progress = try ModelDownloadProgress(task: completed, checkpoints: values)
-            guard progress.assetRegistered, completed.id == taskID, try journal.loadPending() == nil else { throw ValidationError("原下载成功或journal收尾不符") }
+            guard progress.assetRegistered, completed.id == taskID, try journal.loadPending() == pending else { throw ValidationError("原下载成功或journal收尾不符") }
+            try journal.clearPending(pending)
             record["phase"] = .string("recovered"); record["asset_id"] = .string(taskID)
         }
     }
