@@ -58,6 +58,8 @@ public struct ControllerCapabilities: Decodable {
     public let alerts: Bool?
     public let alertTaskActions: [String]?
     public let alertMonitor: AlertMonitorStatus?
+    public let diagnosticAccessAudit: Bool?
+    public let diagnosticAccessOperations: [String]?
 }
 
 public struct ModeRevision: Decodable, Identifiable {
