@@ -215,3 +215,10 @@ class AlertMeasurementTests(unittest.TestCase):
         self.assertEqual(measure(rule('queue_waiting'), catalog, data, now=100)['value'], 12)
         data['other']['services']['worker']['state'] = 'unknown'
         self.assertIsNone(measure(rule('service_unready'), catalog, data, now=100)['value'])
+
+    def test_queue_count_without_trusted_ready_service_is_unknown(self):
+        for state, ready in (('unknown', False), ('running', False), ('stopped', False)):
+            for waiting in (0, 100):
+                data = samples(); data['n']['services']['engine'].update(state=state, ready=ready, num_requests_waiting=waiting)
+                with self.subTest(state=state, waiting=waiting):
+                    self.assertIsNone(measure(rule('queue_waiting'), registry(), data, now=100)['value'])
