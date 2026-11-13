@@ -71,6 +71,8 @@ public struct ControllerCapabilities: Decodable {
     public let downloadResume: Bool?
     public let downloadTaskActions: [String]?
     public let nodeStorage: Bool?
+    public let systemSnapshots: Bool?
+    public let systemSnapshotVersions: [Int]?
     public let schedules: Bool?
     public let scheduleTaskActions: [String]?
     public let scheduledActions: [String]?

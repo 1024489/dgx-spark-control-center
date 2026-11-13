@@ -42,7 +42,8 @@ func systemSnapshotChecks() async throws {
     rejects("身份变化不能套用本地基线") { try loaded.validateScope(controller:node,identity:"uid:502") }
     var other=node;other.host="192.0.2.2"
     rejects("连接变化不能套用本地基线") { try loaded.validateScope(controller:other,identity:"uid:501") }
-    let directory:ServiceCatalog = try JSONDecoder().decode(ServiceCatalog.self,from:Data(#"{"nodes":{"head":{"role":"spark"},"guard":{"role":"guard"}},"services":{},"registry_revision":1}"#.utf8))
+    let directoryDecoder=JSONDecoder();directoryDecoder.keyDecodingStrategy = .convertFromSnakeCase
+    let directory:ServiceCatalog = try directoryDecoder.decode(ServiceCatalog.self,from:Data(#"{"nodes":{"head":{"label":"Spark测试","role":"spark","online":true},"guard":{"label":"保护节点","role":"guard","online":true}},"services":{},"registry_revision":1}"#.utf8))
     func caps(_ extra:[String:RPCValue]) throws -> ControllerCapabilities {
         var raw:[String:RPCValue]=["protocol_version":.int(1),"server_version":.string("0.29.0"),"identity":.string("uid:501"),"role":.string("viewer"),"author_modes":.bool(false),"execute_modes":.bool(false),"inspect":.bool(false)]
         raw.merge(extra){_,new in new};let decoder=JSONDecoder();decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -61,8 +62,11 @@ func systemSnapshotChecks() async throws {
     try request.validate(report,now:Date(timeIntervalSince1970:102))
     var unknown=raw;unknown["status"] = .string("unavailable");unknown["snapshot"] = .null
     let unavailable=try SystemSnapshotReport(raw:unknown);expect(unavailable.snapshot == nil,"未取得不等同关机或零版本")
-    let value=try await request.read(now:Date(timeIntervalSince1970:102)) { params in expect(params==request.parameters,"实际读取使用固定参数");return report }
+    let value=try await request.read(now:{ Date(timeIntervalSince1970:102) }) { params in expect(params==request.parameters,"实际读取使用固定参数");return report }
     expect(value.snapshot?.sha256 == before.sha256,"请求回执范围通过后才显示")
+    var readClock=Date(timeIntervalSince1970:90)
+    let delayed=try await request.read(now:{ readClock }) { _ in readClock=Date(timeIntervalSince1970:102);return report }
+    expect(delayed.snapshot?.sha256 == before.sha256,"新鲜度按实际回执之后的时刻检查")
     for (key,value) in [("node_id",RPCValue.string("worker")),("registry_revision",.int(2)),("status",.string("partial")),("unknown",.bool(true))] {
         var bad=raw;bad[key]=value
         rejects("外层报告不冒用当前请求："+key) { let candidate=try SystemSnapshotReport(raw:bad);try request.validate(candidate,now:Date(timeIntervalSince1970:102)) }
