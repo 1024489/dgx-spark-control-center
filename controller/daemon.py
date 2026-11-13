@@ -61,6 +61,7 @@ class ControllerServer:
         self.stopping = threading.Event()
         self._closed = False
         self.pending_inspection_cleanup = set()
+        self.pending_backup_cleanup = set()
         self.pending_write_attention = set()
         self.pending_file_attention = set()
         self.lock = open(self.root / 'daemon.lock', 'a')
@@ -158,6 +159,9 @@ class ControllerServer:
         reconciled_at = 0
         while not self.stopping.is_set():
             try:
+                for task_id in list(self.pending_backup_cleanup):
+                    self.service.backup_store.fail(task_id)
+                    self.pending_backup_cleanup.discard(task_id)
                 # 仅补记已停止的写入执行，不重跑节点动作，也不释放其资源锁。
                 for task_id in list(self.pending_write_attention):
                     self.service.tasks.mark_unfinished_write(task_id)
@@ -222,12 +226,14 @@ class ControllerServer:
                     else:
                         self.service.tasks.fail_if_queued(task['id'], '该任务能力未接管，未执行')
                 except ValueError:
+                    if task['action'] in ('create_backup','verify_backup'):self.pending_backup_cleanup.add(task['id'])
                     if task['action'] in ('verify_recipe_runtime','verify_recipe_model'): self.pending_write_attention.add(task['id'])
                     if task['action'] == 'verify_model_files': self.pending_file_attention.add(task['id'])
                     if task['action'] == 'assess_recipe': self.pending_inspection_cleanup.add(task['id'])
                     # 排他冲突或取消竞态交给下一轮重新核对。
                     continue
                 except Exception:
+                    if task['action'] in ('create_backup','verify_backup'):self.pending_backup_cleanup.add(task['id'])
                     if task['action'] in ('apply_mode','verify_recipe_runtime','verify_recipe_model'): self.pending_write_attention.add(task['id'])
                     if task['action'] == 'verify_model_files': self.pending_file_attention.add(task['id'])
                     if task['action'] == 'assess_recipe': self.pending_inspection_cleanup.add(task['id'])

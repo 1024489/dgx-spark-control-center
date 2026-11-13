@@ -116,6 +116,8 @@ class BackupJobs:
         self.store.claim(task_id,['controller:backups'])
         try:
             if not self.store.start(task_id,authority):return
+            current=authority(task['actor'])
+            if current['role']!='admin' or current['read_only']:raise ValueError('备份开始前权限已变化')
             if task['action']=='create_backup':
                 receipt=self.engine.create(task_id)
                 data,identity=private_read(self.root/'backups'/(task_id+'.sparkbackup'),MAX_DATABASE+8*MAX_CONFIG)

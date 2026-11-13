@@ -210,10 +210,32 @@ class ManagementBackup:
                 destination=target/'control.sqlite' if name=='control.sqlite' else target/'original-configuration'/Path(name).name
                 if destination.parent!=target:destination.parent.mkdir(mode=0o700,exist_ok=True)
                 write_new(destination,archive.read(name))
+        return self.verify_restore(backup_id,expected_sha256,target)
+
+    def verify_restore(self,backup_id,expected_sha256,target):
+        target=Path(target)
+        if not target.is_absolute():raise ValueError('恢复目标必须为绝对路径')
+        private_directory(target);receipt=self.inspect(backup_id,expected_sha256)
+        marker,_=private_read(target/'RESTORE_OFFLINE.json',4096)
+        if json.loads(marker)!={'format_version':1,'backup_id':backup_id,'sha256':expected_sha256,'execution_allowed':False}:raise ValueError('原离线恢复标记不符')
+        configuration={Path(name).name for name in receipt['manifest']['files'] if name!='control.sqlite'}
+        allowed={'control.sqlite','RESTORE_OFFLINE.json','restore-report.json'}|({'original-configuration'} if configuration else set())
+        if not {p.name for p in target.iterdir()}<=allowed:raise ValueError('离线恢复目录包含未知文件')
+        if configuration:
+            folder=target/'original-configuration';private_directory(folder)
+            if {p.name for p in folder.iterdir()}!=configuration:raise ValueError('离线配置成员不完整')
+        for name,expected in receipt['manifest']['files'].items():
+            path=target/'control.sqlite' if name=='control.sqlite' else target/'original-configuration'/Path(name).name
+            data,_=private_read(path,MAX_DATABASE if name=='control.sqlite' else MAX_CONFIG)
+            if {'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}!=expected:raise ValueError('离线恢复成员摘要不符')
         with closing(sqlite3.connect((target/'control.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
-            db.execute('PRAGMA query_only=ON');summary=table_summary(db)
+            db.execute('PRAGMA query_only=ON');db.execute('BEGIN');summary=table_summary(db)
         if summary!=receipt['manifest']['tables']:raise ValueError('恢复数据库行摘要与原备份不符')
-        write_new(target/'restore-report.json',canonical({'verified':True,'tables':summary,'services_restored':False}).encode())
+        report={'verified':True,'tables':summary,'services_restored':False};path=target/'restore-report.json'
+        if path.exists() or path.is_symlink():
+            data,_=private_read(path,MAX_CONFIG)
+            if json.loads(data)!=report:raise ValueError('原离线恢复报告不一致')
+        else:write_new(path,canonical(report).encode())
         if (target/'original-configuration').exists():sync_directory(target/'original-configuration')
         sync_directory(target);sync_directory(target.parent)
         return {'verified':True,'backup_id':backup_id,'sha256':expected_sha256,'tables':summary,'services_restored':False}
