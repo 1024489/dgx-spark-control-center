@@ -37,7 +37,7 @@ def file_stat(**changes):
 
 class Response:
     def __init__(self, body=b'', status=200, info=None):
-        self.status = status; self.body = io.BytesIO(body); self.info = info or file_stat(); self.reads = 0
+        self.status = status; self.body = io.BytesIO(body); self.info = info or file_stat(); self.reads = 0;self.length=None
     def getheader(self, name):
         if name == 'X-Docker-Container-Path-Stat': return base64.b64encode(json.dumps(self.info).encode()).decode()
         return None

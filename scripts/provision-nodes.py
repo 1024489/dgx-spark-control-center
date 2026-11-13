@@ -86,7 +86,7 @@ def provision(config, invoke=remote, discover_only=False):
     files = {name: (ROOT / name).read_text() for name in ('agents/node_rpc.py', 'agents/readonly_probe.py', 'agents/model_inventory.py', 'agents/weight_files.py', 'agents/model_runtime.py')}
     digest = hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
     for node in nodes:
-        bundle = {'version': '0.8.0', 'digest': digest, 'files': files, 'policy': discovered[node['id']]['policy']}
+        bundle = {'version': '0.9.0', 'digest': digest, 'files': files, 'policy': discovered[node['id']]['policy']}
         receipt = invoke(node, {'action': 'install', 'bundle': bundle})
         if receipt.get('node_id') != node['id'] or receipt.get('readonly') is not True or receipt.get('digest') != digest:
             raise ValueError('节点安装身份与只读能力未通过')

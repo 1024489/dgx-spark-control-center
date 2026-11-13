@@ -62,13 +62,16 @@ def docker_response(method, target, deadline, clock, connection_factory):
 
 
 def bounded_body(response, transport, limit, deadline, clock):
+    remaining(deadline, clock)
     raw = bytearray()
     while not response.isclosed():
         transport.settimeout(remaining(deadline, clock))
         data = response.read1(min(32768, limit+1-len(raw)))
-        if not data: return bytes(raw)
+        if not data: break
         raw.extend(data)
         if len(raw) > limit: raise ValueError('运行时元数据超过读取上限')
+    remaining(deadline, clock)
+    if response.length not in (None,0):raise ValueError('运行时响应正文未完整收到')
     return bytes(raw)
 
 

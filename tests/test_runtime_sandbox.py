@@ -329,7 +329,7 @@ class RuntimeProbeOutputTests(unittest.TestCase):
 
 class DockerAPITests(unittest.TestCase):
     def make_api(self, status, raw):
-        response = io.BytesIO(raw); response.status = status;response.isclosed=lambda:response.closed
+        response = io.BytesIO(raw); response.status = status;response.isclosed=lambda:response.closed;response.length=None
         socket = SimpleNamespace(settimeout=lambda _: None)
         self.calls = []; self.closed = []
         connection = SimpleNamespace(sock=socket, getresponse=lambda: response, close=lambda: self.closed.append(True),

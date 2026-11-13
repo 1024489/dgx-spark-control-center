@@ -74,7 +74,7 @@ class GPUDriverCompatibilityTests(unittest.TestCase):
 
     def test_complete_create_error_is_private_diagnostic_and_does_not_prove_cleanup(self):
         raw=b'{"message":"private-token-never-persist"}'
-        response=io.BytesIO(raw);response.status=400;response.isclosed=lambda:response.closed
+        response=io.BytesIO(raw);response.status=400;response.isclosed=lambda:response.closed;response.length=None
         connection=SimpleNamespace(sock=SimpleNamespace(settimeout=lambda _:None),getresponse=lambda:response,close=lambda:None,request=lambda *args,**kwargs:None)
         api=_DockerAPI(connection_factory=lambda **kwargs:connection)
         original=self.api.request
