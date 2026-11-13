@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import UniformTypeIdentifiers
 import SparkCore
 
 private typealias ControlState<Value> = SwiftUI.State<Value>
@@ -16,13 +17,24 @@ struct ModeListView: View {
     @ControlState private var previewError: String?
     @ControlState private var checking = false
     @ControlState private var history: ModeHistoryReview?
+    @ControlState private var importingTemplate = false
+    @ControlState private var importContext: ModeTransferImportContext?
+    @ControlState private var importReview: ModeTransferImportReview?
+    @ControlState private var exportReview: ModeTransferExportReview?
+    @ControlState private var transferError: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
                 Text("模式是可调整的运行配置；保存模板后，需单独检查和应用。").foregroundStyle(.secondary)
                 Spacer()
+                Button("导入模板…") {
+                    do { importContext = try ModeTransferImportContext(store: store); transferError = nil; importingTemplate = true }
+                    catch { transferError = error.localizedDescription }
+                }.disabled(store.capabilities?.allowsModeConfiguration(.modeSave) != true)
+                    .accessibilityLabel("导入匿名模式模板").accessibilityIdentifier("mode.import")
                 Button("新建模式") { newMode = true }.disabled(store.capabilities?.allowsModeConfiguration(.modeSave) != true)
             }
+            if let transferError { Text(transferError).foregroundStyle(.orange).textSelection(.enabled) }
             if let error = store.controlError { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
             if store.modes.isEmpty { ContentUnavailableView("尚无模式模板", systemImage: "rectangle.3.group", description: Text("连接管理服务后，可以创建或复制配置模板。已有运行服务不会自动导入或变更。")) }
             ForEach(store.modes.filter { store.matchesSearch(.mode, objectId: $0.id) }) { mode in
@@ -43,6 +55,10 @@ struct ModeListView: View {
                             .accessibilityLabel("复制模式：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".copy")
                         Button("历史与差异") { history = ModeHistoryReview(mode: mode, connectionGeneration: store.controlGeneration) }
                             .accessibilityLabel("模式历史与差异：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".history")
+                        Button("导出模板…") {
+                            do { exportReview = try ModeTransferExportReview(mode: mode, store: store); transferError = nil }
+                            catch { transferError = error.localizedDescription }
+                        }.accessibilityLabel("导出匿名模式模板：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".export")
                         Button("检查变更") {
                             guard !checking else { return }
                             checking = true
@@ -77,6 +93,19 @@ struct ModeListView: View {
         .sheet(item: $editing) { mode in ModeEditor(editing: mode).environmentObject(store) }
         .sheet(item: $preview) { review in ModeReviewView(review: review).environmentObject(store) }
         .sheet(item: $history) { review in ModeHistoryView(review: review).environmentObject(store) }
+        .sheet(item: $importReview) { review in ModeTransferImportView(review: review).environmentObject(store) }
+        .sheet(item: $exportReview) { review in ModeTransferExportView(review: review).environmentObject(store) }
+        .fileImporter(isPresented: $importingTemplate, allowedContentTypes: [.json]) { result in
+            defer { importContext = nil }
+            switch result {
+            case .success(let url):
+                do {
+                    guard let importContext, importContext.matches(store) else { throw ValidationError("原导入连接、身份或目录已变化，请重新选择文件") }
+                    importReview = try ModeTransferImportReview(url: url, context: importContext); transferError = nil
+                } catch { transferError = error.localizedDescription }
+            case .failure(let error): transferError = error.localizedDescription
+            }
+        }
     }
 }
 
