@@ -62,6 +62,7 @@ class ControllerServer:
         self._closed = False
         self.pending_inspection_cleanup = set()
         self.pending_backup_cleanup = set()
+        self.pending_storage_cleanup = set()
         self.pending_write_attention = set()
         self.pending_file_attention = set()
         self.lock = open(self.root / 'daemon.lock', 'a')
@@ -106,6 +107,7 @@ class ControllerServer:
             os.chmod(self.path, 0o600)
             self.service.tasks.reconcile_interrupted()
             self.service.backup_store.reconcile()
+            self.service.storage_jobs.reconcile()
             self.worker = threading.Thread(target=self.work, name='spark-worker', daemon=True)
             self.worker_state = {'status': 'starting'}
             self.service.worker_health = lambda: dict(self.worker_state, alive=self.worker.is_alive())
@@ -159,6 +161,9 @@ class ControllerServer:
         reconciled_at = 0
         while not self.stopping.is_set():
             try:
+                for task_id in list(self.pending_storage_cleanup):
+                    if self.service.tasks.get(task_id)['status']!='queued':self.service.storage_jobs.settle(task_id)
+                    self.pending_storage_cleanup.discard(task_id)
                 for task_id in list(self.pending_backup_cleanup):
                     self.service.backup_store.fail(task_id)
                     self.pending_backup_cleanup.discard(task_id)
@@ -211,6 +216,8 @@ class ControllerServer:
                     admission=(lambda original=task['id'],completion=published is not None:self.require_schedule_admission(original,completion_only=completion)) if scheduled else None
                     if task['action'] in ('create_backup','verify_backup'):
                         self.service.backup_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only},before_effect=admission,published=published)
+                    elif task['action']=='cleanup_backup':
+                        self.service.storage_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only})
                     elif task['action'] == 'inspect':
                         if admission is None: self.inspect(task['id'])
                         else: self.inspect(task['id'],before_collection=admission)
@@ -233,6 +240,7 @@ class ControllerServer:
                     else:
                         self.service.tasks.fail_if_queued(task['id'], '该任务能力未接管，未执行')
                 except ValueError:
+                    if task['action']=='cleanup_backup':self.pending_storage_cleanup.add(task['id'])
                     if task['action'] in ('create_backup','verify_backup'):self.pending_backup_cleanup.add(task['id'])
                     if task['action'] in ('verify_recipe_runtime','verify_recipe_model'): self.pending_write_attention.add(task['id'])
                     if task['action'] == 'verify_model_files': self.pending_file_attention.add(task['id'])
@@ -240,6 +248,7 @@ class ControllerServer:
                     # 排他冲突或取消竞态交给下一轮重新核对。
                     continue
                 except Exception:
+                    if task['action']=='cleanup_backup':self.pending_storage_cleanup.add(task['id'])
                     if task['action'] in ('create_backup','verify_backup'):self.pending_backup_cleanup.add(task['id'])
                     if task['action'] in ('apply_mode','verify_recipe_runtime','verify_recipe_model'): self.pending_write_attention.add(task['id'])
                     if task['action'] == 'verify_model_files': self.pending_file_attention.add(task['id'])

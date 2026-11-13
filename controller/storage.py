@@ -6,7 +6,6 @@ import os
 import re
 import stat
 import time
-from contextlib import contextmanager
 
 from core.database import canonical
 from .backup_tasks import BackupStore, bounds
@@ -66,6 +65,13 @@ class ArchiveDirectory:
 
 
 class StorageStore(BackupStore):
+    @staticmethod
+    def require_locks(db,task_id):
+        locks={r['resource'] for r in db.execute('SELECT resource FROM resource_locks WHERE task_id=?',(task_id,))}
+        owner=db.execute("SELECT task_id FROM resource_locks WHERE resource='controller:backups'").fetchone()
+        if locks!={'controller:backups'} or owner is None or owner['task_id']!=task_id:raise ValueError('清理资源锁与原任务范围不符')
+    def check_locks(self,task_id):
+        with self.connect() as db:self.require_locks(db,task_id)
     def record(self,backup_id):
         with self.connect() as db:
             row=db.execute("SELECT b.*,t.actor FROM backup_artifacts b JOIN tasks t ON t.id=b.backup_id WHERE b.backup_id=? AND t.status='succeeded'",(backup_id,)).fetchone()
@@ -98,6 +104,7 @@ class StorageStore(BackupStore):
             if db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone():
                 db.execute("UPDATE tasks SET status='cancelled' WHERE id=?",(task_id,));self._event(db,task_id,'cancelled','清理开始前取消，原文件保持');db.execute("DELETE FROM resource_locks WHERE resource='controller:backups' AND task_id=?",(task_id,));return False
             if self.references(db,plan['backup_id'],time.time(),task_id) or self.latest(db)!=plan['retained_backup_id']:raise ValueError('清理引用或保留备份已变化')
+            self.require_locks(db,task_id)
             current=authority(task['actor'])
             if current['role']!='admin' or current['read_only'] or not 0<=time.time()-plan['checked_at']<=120:raise ValueError('清理权限或确认期限已变化')
             db.execute('INSERT INTO storage_removals VALUES (?,?,?,?,?)',(task_id,plan['backup_id'],'prepared',canonical(plan),time.time()))
@@ -108,6 +115,7 @@ class StorageStore(BackupStore):
         with self.connect(write=True) as db:
             row=db.execute('SELECT * FROM storage_removals WHERE task_id=?',(task_id,)).fetchone()
             if row is None or row['phase']!='prepared':return
+            self.require_locks(db,task_id)
             plan=json.loads(row['payload']);report=dict(backup_id=plan['backup_id'],sha256=plan['sha256'],removed_bytes=plan['bytes'],device_operations=False,reconciled=recovered,state='removed')
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'storage_cleanup',canonical(report)))
             db.execute("UPDATE storage_removals SET phase='removed',updated_at=? WHERE task_id=?",(time.time(),task_id))
@@ -118,6 +126,7 @@ class StorageStore(BackupStore):
         with self.connect(write=True) as db:
             intent=db.execute('SELECT * FROM storage_removals WHERE task_id=?',(task_id,)).fetchone()
             if intent and intent['phase']!='prepared':return
+            self.require_locks(db,task_id)
             if intent:
                 db.execute("UPDATE storage_removals SET phase='aborted',updated_at=? WHERE task_id=?",(time.time(),task_id))
                 if new_identity is not None:db.execute('UPDATE backup_artifacts SET identity=? WHERE backup_id=?',(canonical(new_identity),intent['backup_id']))
@@ -158,21 +167,27 @@ class StorageJobs:
         return dict(schema_version=1,scope='controller_managed_backups',filesystem=dict(total_bytes=v.f_blocks*v.f_frsize,free_bytes=v.f_bavail*v.f_frsize),registered_backups=count,available_backup_bytes=total,complete=cursor is None,uncovered=['model_weights','docker_images','node_logs','node_caches','offline_restore_copies'])
     def preview(self,backup_id,sha256,excluding=None):
         check_payload(dict(backup_id=backup_id,sha256=sha256,plan_sha256='0'*64,checked_at=0))
-        a,expected=self.store.record(backup_id);now=time.time();reasons=[];file_identity=None;directory_identity=None
+        a,expected=self.store.record(backup_id);now=time.time();reasons=[];file_identity=None;directory_identity=None;retained=None
         with self.store.connect() as db:
             refs=self.store.references(db,backup_id,now,excluding);latest=self.store.latest(db)
         state=self.state(a,expected)
         if a['sha256']!=sha256:reasons.append('digest_mismatch')
         if state!='available':reasons.append(state)
         if latest==backup_id or latest is None:reasons.append('latest_backup')
-        elif self.state(*self.store.record(latest))!='available':reasons.append('retained_backup_unconfirmed')
+        else:
+            try:
+                other,other_identity=self.store.record(latest)
+                if self.state(other,other_identity)!='available':raise ValueError('保留备份不可用')
+                with ArchiveDirectory(self.root) as directory:
+                    retained=dict(backup_id=latest,sha256=other['sha256'],file_identity=directory.inspect(latest+'.sparkbackup',other['sha256'],other_identity))
+            except (OSError,ValueError):reasons.append('retained_backup_unconfirmed')
         if refs:reasons.append('referenced')
         if state=='available':
             try:
                 with ArchiveDirectory(self.root) as directory:
                     file_identity=directory.inspect(backup_id+'.sparkbackup',sha256,expected);directory_identity=[directory.anchor.st_dev,directory.anchor.st_ino]
             except (OSError,ValueError):reasons.append('file_unconfirmed')
-        fixed=dict(schema_version=1,backup_id=backup_id,sha256=sha256,bytes=a['bytes'],file_identity=file_identity,directory_identity=directory_identity,retained_backup_id=latest,references=refs,reasons=sorted(set(reasons)))
+        fixed=dict(schema_version=1,backup_id=backup_id,sha256=sha256,bytes=a['bytes'],file_identity=file_identity,directory_identity=directory_identity,retained_backup_id=latest,retained_backup=retained,references=refs,reasons=sorted(set(reasons)))
         return dict(fixed,eligible=not reasons,plan_sha256=hashlib.sha256(canonical(fixed).encode()).hexdigest(),checked_at=now)
     def check_submit(self,payload):
         check_payload(payload);plan=self.preview(payload['backup_id'],payload['sha256'])
@@ -183,6 +198,7 @@ class StorageJobs:
         if intent['phase']!='prepared':return
         plan=intent['payload'];name=plan['backup_id']+'.sparkbackup';stage='.retiring-'+task_id+'.sparkbackup'
         try:
+            self.store.check_locks(task_id)
             with ArchiveDirectory(self.root) as directory,publication_lock(directory.path):
                 if [directory.anchor.st_dev,directory.anchor.st_ino]!=plan['directory_identity']:raise ValueError('原备份目录已变化')
                 original=directory.exists(name);staged=directory.exists(stage)
@@ -219,10 +235,14 @@ class StorageJobs:
                 if directory.exists(stage):raise ValueError('清理暂存已存在，不能覆盖')
                 current=authority(task['actor'])
                 if current['role']!='admin' or current['read_only'] or not 0<=time.time()-payload['checked_at']<=120:raise ValueError('最后清理确认已过期或权限变化')
+                self.store.check_locks(task_id)
+                directory.verify_named(plan['retained_backup_id']+'.sparkbackup',plan['retained_backup']['file_identity'])
                 directory.verify_named(name,plan['file_identity']);os.rename(name,stage,src_dir_fd=directory.fd,dst_dir_fd=directory.fd);directory.sync()
                 actual=directory.inspect(stage,plan['sha256'])
                 if actual[:4]!=plan['file_identity'][:4]:raise ValueError('清理暂存不属于原文件')
                 current=authority(task['actor'])
                 if current['role']!='admin' or current['read_only'] or not 0<=time.time()-payload['checked_at']<=120:raise ValueError('删除前清理权限或确认过期')
+                self.store.check_locks(task_id)
+                directory.verify_named(plan['retained_backup_id']+'.sparkbackup',plan['retained_backup']['file_identity'])
                 directory.verify_named(stage,actual);os.unlink(stage,dir_fd=directory.fd);directory.sync();self.store.finish(task_id)
         except (OSError,ValueError):self.settle(task_id)

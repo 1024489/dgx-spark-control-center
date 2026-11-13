@@ -121,7 +121,7 @@ class StorageTests(unittest.TestCase):
         try:
             self.assertEqual(self.service.tasks.get(task['id'])['status'],'succeeded')
             self.assertTrue(self.service.tasks.checkpoints(task['id'])['storage_cleanup']['reconciled'])
-            self.assertEqual(self.service.tasks.locks(),[])
+            with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT * FROM resource_locks').fetchall(),[])
         finally:server.server.server_close();server.path.unlink();server.lock.close()
 
     def test_restart_after_quarantine_restores_original_without_deleting(self):
@@ -157,4 +157,4 @@ class StorageTests(unittest.TestCase):
         with patch.object(store,'prepare',side_effect=extra_lock):self.execute(task)
         self.assertEqual(self.service.tasks.get(task['id'])['status'],'needs_attention')
         self.assertTrue((self.root/'backups'/(old['backup_id']+'.sparkbackup')).exists())
-        self.assertEqual(len(self.service.tasks.locks()),2)
+        with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM resource_locks').fetchone()[0],2)
