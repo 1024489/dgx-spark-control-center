@@ -89,7 +89,7 @@ class DownloadStore(TaskStore):
     @staticmethod
     def validate_plan(db,actor,payload,plan,*,fresh=True):
         check_payload(payload);fields(plan,PLAN);fields(plan['spec'],SPEC);spec=plan['spec']
-        if type(plan['version']) is not int or plan['version']!=1 or plan['actor']!=actor or plan['plan_sha256']!=sha({k:v for k,v in plan.items() if k!='plan_sha256'}) or canonical({k:plan[k] for k in PAYLOAD})!=canonical(payload):raise ValueError('下载原计划、身份或确认摘要不符')
+        if type(plan['version']) is not int or plan['version']!=1 or plan['actor']!=actor or plan['plan_sha256']!=sha({k:v for k,v in plan.items() if k!='plan_sha256'}) or plan['checked_at']!=payload['checked_at'] or canonical({k:plan[k] for k in PAYLOAD if k!='checked_at'})!=canonical({k:v for k,v in payload.items() if k!='checked_at'}):raise ValueError('下载原计划、身份或确认摘要不符')
         if spec['node_id']!=plan['node_id'] or spec['root_id']!=plan['root_id'] or any(not digest(spec[k]) for k in ('policy_sha256','component_digest','transport_pin')) or not isinstance(spec['generation'],str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}',spec['generation']) or not isinstance(spec['expected_boot'],str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',spec['expected_boot']):raise ValueError('下载计划的节点、根或控制身份无效')
         validate_download_policy(dict(enabled=True,roots={spec['root_id']:spec['root']},**{k:spec[k] for k in ('allowed_hosts','reserve_bytes','component_digest')}))
         manifest=validate_download_manifest(plan['manifest'],allowed_hosts=spec['allowed_hosts'])
@@ -131,7 +131,7 @@ class DownloadStore(TaskStore):
     @staticmethod
     def validate_resume_plan(db,actor,payload,plan,record,authority,*,admission=False):
         check_resume_payload(payload);fields(plan,RESUME_PLAN)
-        if type(plan['version']) is not int or plan['version']!=1 or plan['actor']!=actor or plan['plan_sha256']!=sha({k:v for k,v in plan.items() if k!='plan_sha256'}) or canonical({k:plan[k] for k in RESUME_PAYLOAD})!=canonical(payload):raise ValueError('续传计划、申请身份或确认摘要不符')
+        if type(plan['version']) is not int or plan['version']!=1 or plan['actor']!=actor or plan['plan_sha256']!=sha({k:v for k,v in plan.items() if k!='plan_sha256'}) or plan['checked_at']!=payload['checked_at'] or canonical({k:plan[k] for k in RESUME_PAYLOAD if k!='checked_at'})!=canonical({k:v for k,v in payload.items() if k!='checked_at'}):raise ValueError('续传计划、申请身份或确认摘要不符')
         authorized(authority,actor,record['spec']['generation'])
         if any(plan[k]!=v for k,v in dict(task_id=record['task_id'],original_plan_sha256=record['plan']['plan_sha256'],request_sha256=record['spec']['request_sha256'],node_id=record['spec']['node_id'],root_id=record['spec']['root_id'],generation=record['spec']['generation'],total_bytes=record['plan']['total_bytes']).items()):raise ValueError('续传不能替换原下载身份、清单或控制代际')
         if not isinstance(plan['expected_boot'],str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',plan['expected_boot']) or type(plan['dispatched']) is not bool or plan['method']!=('download.resume' if plan['dispatched'] else 'download.run'):raise ValueError('续传启动身份或节点方法无效')
