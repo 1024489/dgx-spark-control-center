@@ -139,4 +139,16 @@ func alertNotificationChecks() throws {
     try quietRecovery.observe(active: [], checked: [quietClosed], now: 121)
     if !quietRecovery.pending.isEmpty { failures.append("静默期间错误发送恢复通知") }
     expect(failures.isEmpty, "通知回归矩阵：" + failures.joined(separator: "；"))
+    var backlog = AlertNotificationLedger(scope: scope); backlog.setEnabled(true)
+    try backlog.observe(active: [], checked: [], now: 100)
+    let six = try (1...6).map { try noticeIncident("batch_\($0)", seq: $0) }
+    try backlog.observe(active: six, checked: [], now: 110)
+    for notice in backlog.pending { try backlog.beginDelivery(id: notice.id); try backlog.finishDelivery(id: notice.id, accepted: true) }
+    let closedSix = try (1...6).map { try noticeIncident("batch_\($0)", seq: $0, version: 2, closed: "recovered") }
+    try backlog.observe(active: [], checked: closedSix, now: 121)
+    expect(backlog.pending.count == 6, "同轮六条恢复先全部进入待发队列")
+    for notice in backlog.pending.prefix(5) { try backlog.beginDelivery(id: notice.id); try backlog.finishDelivery(id: notice.id, accepted: true) }
+    let nextIDs = Set(backlog.trackedIDs)
+    try backlog.observe(active: [], checked: closedSix.filter { nextIDs.contains($0.id) }, now: 122)
+    expect(backlog.pending.count == 1 && backlog.pending[0].kind == .recovered, "限流未发出的恢复通知下一轮仍按原编号复核并继续发送")
 }
