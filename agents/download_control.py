@@ -145,7 +145,7 @@ def _persist(store,action,sha,result,*,success_guard=None):
     with store.connect(write=True) as db:
         row=db.execute('SELECT * FROM download_requests WHERE action_id=?',(action,)).fetchone()
         if row is None or row['request_sha256']!=sha:raise ValueError('原下载记录身份变化')
-        if json.loads(row['result'])['state'] in TERMINAL:return _response(row)
+        if json.loads(row['result'])['state']=='cancelled':return _response(row)
         if success_guard is not None:
             if row['command'] is not None:raise _Stopped(row['command'])
             success_guard()
