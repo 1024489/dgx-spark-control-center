@@ -1,5 +1,15 @@
 import Foundation
 
+public extension OperationSubmission {
+    func validateCurrentSchedule(_ current: ScheduledDefinition?) throws {
+        try checkScheduleConfigurationPayload(action, payload)
+        if let id = payload["schedule_id"] {
+            guard let current, id == .string(current.id), payload["expected_revision"] == .int(current.revision) else { throw ValidationError("预约已更新或归档，请重新读取") }
+            if action == .scheduleSave { _ = try current.saveParameters() }
+        } else if current != nil { throw ValidationError("新建预约不能替代已有配置") }
+    }
+}
+
 public extension ControllerCapabilities {
     func allowsScheduleConfiguration(_ action: ManagedOperation, payload: [String: RPCValue]) -> Bool {
         guard action.isScheduleConfiguration, schedules == true, role == "admin", scheduleTaskActions?.contains(action.rawValue) == true else { return false }
