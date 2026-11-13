@@ -1,0 +1,121 @@
+"""维护准备的固定通道和完整来源；查询原状态不依赖新写开关。"""
+import re
+import time
+
+from core.database import canonical
+from core.modes import identifier
+from core.system_versions import finite
+from .power_transport import boot, fingerprint, REFERENCES
+from .recipes import fields
+from .runtime_transport import RuntimeControlTransport
+
+AUX={'head':('spark-production-router','spark-vllm-dify-proxy','spark-deepseek-dify-proxy'),'worker':('spark-production-relay',)}
+PARAMS=REFERENCES|{'expected_boot','manifest_sha256','operation'}
+
+
+def sha(value):return isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',value) is not None
+
+
+def description(value,node,role,generation):
+    fields(value,('protocol_version','node_id','generation','manifest_sha256','supported','enabled','operations','auxiliary','reason'))
+    expected=['vector_block','auxiliary_stop'] if role=='head' else ['auxiliary_stop']
+    if type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['node_id']!=node or value['generation']!=generation or not sha(value['manifest_sha256']) or value['supported'] is not True or type(value['enabled']) is not bool or value['operations']!=expected or value['reason']!='ready' or not isinstance(value['auxiliary'],dict) or set(value['auxiliary'])!=set(AUX[role]):raise ValueError('维护准备清单、协议或节点范围未确认')
+    ids=[]
+    for spec in value['auxiliary'].values():
+        fields(spec,('id','image','config_sha256'))
+        if not sha(spec['id']) or not isinstance(spec['image'],str) or re.fullmatch(r'sha256:[0-9a-f]{64}',spec['image']) is None or not sha(spec['config_sha256']):raise ValueError('原辅助容器身份无效')
+        ids.append(spec['id'])
+    if len(set(ids))!=len(ids):raise ValueError('原辅助容器身份重复')
+
+
+def validate_context(value):
+    fields(value,('schema_version','generation','roles','control_sha256','boot_ids','power_nodes','operations','nodes','checked_at'))
+    roles=value['roles']
+    if type(value['schema_version']) is not int or value['schema_version']!=1 or not identifier(value['generation']) or not sha(value['control_sha256']) or not finite(value['checked_at']) or not isinstance(roles,dict) or set(roles)!={'head','worker','business'} or not all(identifier(n) for n in roles.values()) or len(set(roles.values()))!=3:raise ValueError('维护准备完整控制范围无效')
+    nodes=set(roles.values());power=value['power_nodes']
+    if not isinstance(value['boot_ids'],dict) or set(value['boot_ids'])!=nodes or not all(boot(v) for v in value['boot_ids'].values()) or not isinstance(power,list) or not power or not all(isinstance(n,str) and n in (roles['head'],roles['worker']) for n in power) or len(set(power))!=len(power) or power!=sorted(power):raise ValueError('维护准备原boot或电源节点无效')
+    order=[n for n in power if n!=roles['head']]+([roles['head']] if roles['head'] in power else [])
+    if value['operations']!=[dict(node_id=roles['head'],operation='vector_block')]+[dict(node_id=n,operation='auxiliary_stop') for n in order] or not isinstance(value['nodes'],dict) or set(value['nodes'])!=nodes:raise ValueError('维护准备步骤或角色集合变化')
+    for role,node in roles.items():
+        spec=value['nodes'][node];fields(spec,('node_id','role','generation','component_version','component_digest','transport_pin','description'))
+        if spec['node_id']!=node or spec['role']!=role or spec['generation']!=value['generation'] or spec['component_version']!='0.11.0' or not sha(spec['component_digest']) or not sha(spec['transport_pin']):raise ValueError('维护准备原组件来源无效')
+        if role=='business':
+            if spec['description'] is not None:raise ValueError('业务保护节点没有电源准备动作')
+        else:description(spec['description'],node,role,value['generation'])
+
+
+def checked_preparation(value,original,role):
+    fields(value,('protocol_version',*PARAMS,'phase','steps','vector_ingress_closed','auxiliary_stopped','services_restored','power_confirmed','business_verified'))
+    operation=original['operation'];steps=['vector-marker','vector-route-drain'] if operation=='vector_block' else ['stop:'+name for name in AUX[role]]
+    if type(value['protocol_version']) is not int or value['protocol_version']!=1 or any(value[k]!=original[k] for k in PARAMS) or value['phase'] not in ('prepared','unconfirmed') or not isinstance(value['steps'],list) or not all(isinstance(step,str) and step in steps for step in value['steps']) or len(set(value['steps']))!=len(value['steps']) or any(value[k] is not False for k in ('services_restored','power_confirmed','business_verified')) or type(value['vector_ingress_closed']) is not bool or type(value['auxiliary_stopped']) is not bool:raise ValueError('维护准备原回执字段或成功边界无效')
+    if value['phase']=='prepared':
+        if value['vector_ingress_closed']!=(role=='head') or value['auxiliary_stopped']!=(operation=='auxiliary_stop') or operation=='vector_block' and value['steps']!=steps:raise ValueError('维护准备完成步骤未确认')
+    elif value['vector_ingress_closed'] or value['auxiliary_stopped']:raise ValueError('未知维护准备不能宣称已完成')
+    return value
+
+
+class MaintenanceControlTransport(RuntimeControlTransport):
+    def ready(self):
+        try:return self.client().control.get('power_maintenance') is True
+        except (OSError,ValueError):return False
+
+    def capabilities(self,client,node,write):
+        role=next((r for r,n in client.control['roles'].items() if n==node),None)
+        if role is None or write and client.control.get('power_maintenance') is not True:raise ValueError('维护角色或独立开关未就绪')
+        caps=client.capabilities(node)
+        if caps.get('component_version')!='0.11.0' or not sha(caps.get('component_digest')) or type(caps.get('enabled')) is not bool or role!='business' and (type(caps.get('maintenance_protocol')) is not int or caps['maintenance_protocol']!=1 or type(caps.get('maintenance_preparation')) is not bool):raise ValueError('维护准备组件或协议未支持')
+        if write and (caps['enabled'] is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=client.control['generation']) or role!='business' and caps['maintenance_preparation'] is not True):raise ValueError('维护准备节点尚未交接或未启用')
+        return caps
+
+    def _source(self,context,write=False):
+        client=self.client()
+        if write and fingerprint(client.control)!=context['control_sha256']:raise ValueError('原维护控制配置已变化')
+        for node,spec in context['nodes'].items():
+            caps=self.capabilities(client,node,write)
+            if caps['component_version']!=spec['component_version'] or caps['component_digest']!=spec['component_digest'] or self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('原维护节点或控制身份来源改变')
+        return self.client()
+
+    def context(self,boot_ids,power_nodes,write=False):
+        client=self.client();control=fingerprint(client.control);nodes={}
+        for role,node in client.control['roles'].items():
+            pin=self.pin(client,node);caps=self.capabilities(client,node,write);value=None
+            if role!='business':
+                response=client.exchange(node,client.request('maintenance.describe',{}),30)
+                if response['ok'] is not True:raise ValueError('维护准备描述未确认')
+                value=response['result'];description(value,node,role,client.control['generation'])
+                if write and value['enabled'] is not True:raise ValueError('维护准备独立开关尚未开放')
+            nodes[node]=dict(node_id=node,role=role,generation=client.control['generation'],component_version=caps['component_version'],component_digest=caps['component_digest'],transport_pin=pin,description=value)
+        roles=client.control['roles'];power=sorted(power_nodes);order=[n for n in power if n!=roles['head']]+([roles['head']] if roles['head'] in power else [])
+        result=dict(schema_version=1,generation=client.control['generation'],roles=dict(roles),control_sha256=control,boot_ids=dict(boot_ids),power_nodes=power,operations=[dict(node_id=roles['head'],operation='vector_block')]+[dict(node_id=n,operation='auxiliary_stop') for n in order],nodes=nodes,checked_at=time.time())
+        validate_context(result);latest=self._source(result,write)
+        for node,spec in nodes.items():
+            if spec['description'] is None:continue
+            response=latest.exchange(node,latest.request('maintenance.describe',{}),30)
+            if response['ok'] is not True or response['result']!=spec['description']:raise ValueError('维护准备描述在采样期间改变')
+        self._source(result,write)
+        if fingerprint(self.client().control)!=control:raise ValueError('维护准备控制来源在采样期间变化')
+        result['checked_at']=time.time();return result
+
+    def exchange(self,node,request,context,*,original=None):
+        validate_context(context);fields(request,('version','id','method','params'));method=request['method'];params=request['params'];original=params if method=='maintenance.prepare' else original
+        if node not in context['nodes'] or context['nodes'][node]['role']=='business' or type(request['version']) is not int or request['version']!=1 or not identifier(request['id']) or method not in ('maintenance.prepare','maintenance.status') or not isinstance(original,dict) or set(original)!=PARAMS or original['node_id']!=node or original['generation']!=context['generation'] or original['expected_boot']!=context['boot_ids'][node] or original['manifest_sha256']!=context['nodes'][node]['description']['manifest_sha256'] or dict(node_id=node,operation=original['operation']) not in context['operations'] or any(not isinstance(original[k],str) or re.fullmatch(r'[0-9a-f]{32}',original[k]) is None for k in ('task_id','action_id')):raise ValueError('维护准备只接受冻结的原节点、步骤和请求')
+        if not isinstance(params,dict) or set(params)!=(PARAMS if method=='maintenance.prepare' else REFERENCES) or any(params[k]!=original[k] for k in params):raise ValueError('维护原请求不匹配')
+        client=self._source(context,method=='maintenance.prepare')
+        if method=='maintenance.prepare':
+            current=self.context(context['boot_ids'],context['power_nodes'],write=True)
+            if canonical({k:v for k,v in current.items() if k!='checked_at'})!=canonical({k:v for k,v in context.items() if k!='checked_at'}):raise ValueError('维护准备原来源或清单发生变化')
+            client=self._source(context,True)
+        response=client.exchange(node,request,600 if method=='maintenance.prepare' else 45);self._source(context,False);role=context['nodes'][node]['role']
+        if method=='maintenance.prepare':
+            if 'result' in response:checked_preparation(response['result'],original,role)
+            if response['ok'] is True and response.get('result',{}).get('phase')!='prepared':raise ValueError('维护准备正回执未完成')
+        elif response['ok'] is True:
+            value=response['result'];fields(value,('action_id','status','response'))
+            if value['action_id']!=original['action_id'] or value['status'] not in ('running','succeeded','unconfirmed') or value['response'] is not None and not isinstance(value['response'],dict):raise ValueError('维护原状态身份或阶段无效')
+            if value['response'] is not None:
+                saved=value['response']
+                if type(saved.get('ok')) is not bool:raise ValueError('维护原状态回执无效')
+                if 'result' in saved:checked_preparation(saved['result'],original,role)
+                if value['status']=='succeeded' and (saved['ok'] is not True or saved.get('result',{}).get('phase')!='prepared'):raise ValueError('维护原状态不能冒认为已完成')
+            elif value['status']=='succeeded':raise ValueError('维护成功状态没有原回执')
+        return response
