@@ -31,6 +31,10 @@ func storageChecks() throws {
         rejects("归档状态和身份不可推测："+key) { _ = try StorageArtifact(raw: bad) }
     }
     let raw = storagePlan(), plan = try StorageCleanupPlan(raw: raw)
+    var substituted = raw
+    substituted["retained_backup_id"] = .string(String(repeating: "f", count: 32))
+    if case var .object(retained)? = substituted["retained_backup"] { retained["backup_id"] = substituted["retained_backup_id"]; substituted["retained_backup"] = .object(retained) }
+    rejects("保留证据变更不能继续使用原预览指纹") { _ = try StorageCleanupPlan(raw: substituted) }
     try plan.validate(artifact: item)
     expect(plan.eligible && plan.bytes == 100 && plan.retainedBackupId != plan.backupId, "可清理预览绑定原文件且保留另一份备份")
     for (key, value) in [("retained_backup_id", RPCValue.string(item.id)), ("file_identity", .array([.int(1)])), ("directory_identity", .null), ("references", .array([.object(["kind": .string("backup_operation"), "task_id": .string(String(repeating: "f", count: 32))])])), ("reasons", .array([.string("latest_backup")])), ("plan_sha256", .string("bad")), ("checked_at", .bool(true))] {
