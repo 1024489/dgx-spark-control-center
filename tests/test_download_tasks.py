@@ -45,6 +45,17 @@ class DownloadTaskTests(unittest.TestCase):
     def submit(self,plan=None,key='download'):
         plan=plan or self.preview();return self.store.submit_download(self.actor,key,self.payload(plan),plan,self.authority)
 
+    def running(self):
+        task=self.submit();self.store.claim_download(task['id'],self.authority);self.store.begin_download(task['id'],self.authority);return task['id']
+
+    def report(self,task_id,state='succeeded'):
+        spec=self.store.download(task_id)['spec'];params=spec['request']
+        receipt=dict(schema_version=1,task_id=task_id,manifest_sha256=params['manifest_sha256'],source_revision='a'*40,payload_path=spec['root']['path']+'/download-'+task_id+'/payload',total_bytes=8,files=[dict(path='model.bin',size=8,sha256=self.manifest['files'][0]['sha256'],identity=[1,4,8,5,6])],directories={'':[1,3,4096,5,6]},download_verified=True,deployable=False)
+        return dict(schema_version=1,node_id='worker',generation='owner-one',task_id=task_id,action_id=params['action_id'],request_sha256=spec['request_sha256'],manifest_sha256=params['manifest_sha256'],root_id='weights',state=state,committed_bytes=8 if state=='succeeded' else 4,total_bytes=8,initialized=True,reason=None if state in ('succeeded','running') else 'cancel_requested' if state=='cancelled' else 'pause_requested',receipt=receipt if state=='succeeded' else None,updated_at=self.now)
+
+    def verification(self,task_id):
+        report=self.report(task_id);return {**{k:report[k] for k in ('schema_version','node_id','generation','task_id','action_id','request_sha256','manifest_sha256','receipt')},'boot_id':BOOT,'verified_at':self.now}
+
     def count(self,table):
         with self.store.connect() as db:return db.execute('SELECT count(*) FROM '+table).fetchone()[0]
 
@@ -163,3 +174,73 @@ class DownloadTaskTests(unittest.TestCase):
         self.assertEqual(self.count('tasks'),0);self.now=1000.;task=self.submit(plan);self.store.claim_download(task['id'],self.authority)
         with self.assertRaises(ValueError):self.store.begin_download(task['id'],delayed)
         self.assertFalse(self.store.download(task['id'])['dispatched']);self.assertNotIn('download-intent',self.store.checkpoints(task['id']))
+
+    def test_paused_report_is_nonterminal_retains_both_locks_and_survives_restart(self):
+        task_id=self.running();report=self.report(task_id,'paused');self.store.save_download_report(task_id,report)
+        self.assertEqual(self.store.get(task_id)['status'],'paused');self.assertEqual(self.count('resource_locks'),2)
+        self.assertEqual(TaskStore(self.path).reconcile_interrupted(),[]);self.assertEqual(DownloadStore(self.path).download(task_id)['report'],report)
+        with self.assertRaises(ValueError):self.registry.save(self.document,1)
+
+    def test_progress_is_bound_to_original_and_does_not_duplicate_identical_events(self):
+        task_id=self.running();report=self.report(task_id,'running');self.store.save_download_report(task_id,report);events=self.store.events(task_id)
+        self.store.save_download_report(task_id,report);self.assertEqual(self.store.events(task_id),events)
+        for change in [dict(task_id='f'*32),dict(request_sha256='f'*64),dict(committed_bytes=True),dict(root_id='other')]:
+            with self.subTest(change=change),self.assertRaises(ValueError):self.store.save_download_report(task_id,dict(report,**change))
+        self.assertEqual(self.store.download(task_id)['report'],report)
+
+    def test_cancel_before_dispatch_finishes_without_node_close_or_new_request(self):
+        task=self.submit();self.store.claim_download(task['id'],self.authority);self.store.signal_download(task['id'],'cancel',self.authority)
+        self.assertEqual(self.store.get(task['id'])['status'],'cancelled');self.assertEqual(self.count('resource_locks'),0);self.assertFalse(self.store.download(task['id'])['dispatched'])
+        with self.assertRaises(ValueError):self.store.begin_download(task['id'],self.authority)
+
+    def test_cancel_after_dispatch_retains_locks_until_fixed_close_acknowledges(self):
+        task_id=self.running();self.store.signal_download(task_id,'cancel',self.authority);self.store.save_download_report(task_id,self.report(task_id,'cancelled'))
+        self.assertEqual(self.store.get(task_id)['status'],'needs_attention');self.assertEqual(self.count('resource_locks'),2)
+        with self.assertRaises(ValueError):self.store.confirm_download_close(task_id,self.report(task_id,'cancelled'))
+        request=self.store.record_download_close(task_id);self.assertEqual(request['method'],'download.close');self.assertIn('manifest',request['params'])
+        self.store.confirm_download_close(task_id,self.report(task_id,'cancelled'));self.assertEqual(self.store.get(task_id)['status'],'cancelled');self.assertEqual(self.count('resource_locks'),0)
+
+    def test_close_failure_or_wrong_binding_never_releases_locks(self):
+        task_id=self.running();self.store.signal_download(task_id,'cancel',self.authority);self.store.record_download_close(task_id)
+        for report in [self.report(task_id,'running'),dict(self.report(task_id,'cancelled'),request_sha256='f'*64)]:
+            with self.assertRaises(ValueError):self.store.confirm_download_close(task_id,report)
+        self.assertEqual(self.count('resource_locks'),2);self.assertEqual(self.store.get(task_id)['status'],'running')
+
+    def test_cancel_is_monotonic_and_protective_when_new_download_switch_is_closed(self):
+        task_id=self.running();self.state['downloads']=False;self.store.signal_download(task_id,'cancel',self.authority);self.store.signal_download(task_id,'pause',self.authority)
+        self.assertEqual(self.store.download(task_id)['command'],'cancel');self.assertEqual(self.count('resource_locks'),2)
+
+    def test_already_downloaded_close_does_not_register_asset_or_claim_files_absent(self):
+        task_id=self.running();self.store.signal_download(task_id,'cancel',self.authority);self.store.record_download_close(task_id);self.store.confirm_download_close(task_id,self.report(task_id))
+        self.assertEqual(self.store.get(task_id)['status'],'cancelled');self.assertEqual(self.store.download(task_id)['report']['state'],'succeeded');self.assertEqual(self.count('download_assets'),0)
+        result=self.store.checkpoints(task_id)['download-result'];self.assertEqual(result['node_state'],'succeeded');self.assertIsNone(result['asset_id']);self.assertEqual(self.count('resource_locks'),0)
+
+    def test_cached_success_does_not_register_without_fresh_verify_intent(self):
+        task_id=self.running();self.store.save_download_report(task_id,self.report(task_id));self.assertEqual(self.store.get(task_id)['status'],'verifying')
+        with self.assertRaises(ValueError):self.store.register_download(task_id,self.verification(task_id),self.now,self.authority)
+        self.assertEqual(self.count('download_assets'),0);self.assertEqual(self.count('resource_locks'),2)
+
+    def test_fresh_verification_registers_one_asset_and_bounded_task_result(self):
+        task_id=self.running();self.store.save_download_report(task_id,self.report(task_id));request=self.store.record_download_verify(task_id,self.authority)
+        self.assertEqual(request['method'],'download.verify');self.assertEqual(request['params']['expected_boot'],BOOT)
+        verified=self.verification(task_id);self.store.register_download(task_id,verified,self.now,self.authority)
+        self.assertEqual(self.store.get(task_id)['status'],'succeeded');self.assertEqual(self.count('resource_locks'),0);self.assertEqual(self.count('download_assets'),1)
+        asset=self.store.asset(task_id);self.assertEqual(asset['manifest'],self.manifest);self.assertEqual(asset['receipt'],verified['receipt']);self.assertFalse(asset['deployable'])
+        listing=self.store.assets();self.assertEqual(listing[0]['asset_id'],task_id);self.assertNotIn('receipt',listing[0]);self.assertNotIn('manifest',listing[0])
+        self.assertLess(len(canonical(self.store.checkpoints(task_id)).encode()),4096)
+
+    def reject_registration(self,change):
+        task_id=self.running();self.store.save_download_report(task_id,self.report(task_id));self.store.record_download_verify(task_id,self.authority);verified=self.verification(task_id);received=self.now
+        if change=='cancel':self.store.signal_download(task_id,'cancel',self.authority)
+        elif change=='role':self.state['role']='operator'
+        elif change=='expired':self.now=1121.
+        elif change=='boot':verified['boot_id']='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        else:verified['receipt']['files'][0]['identity'][3]+=1
+        with self.assertRaises(ValueError):self.store.register_download(task_id,verified,received,self.authority)
+        self.assertEqual(self.count('download_assets'),0);self.assertEqual(self.count('resource_locks'),2)
+
+    def test_cancel_between_verify_and_register_prevents_asset(self):self.reject_registration('cancel')
+    def test_revocation_between_verify_and_register_prevents_asset(self):self.reject_registration('role')
+    def test_expired_observation_between_verify_and_register_prevents_asset(self):self.reject_registration('expired')
+    def test_wrong_verify_boot_prevents_asset(self):self.reject_registration('boot')
+    def test_verification_receipt_differs_from_original_prevents_asset(self):self.reject_registration('receipt')
