@@ -175,13 +175,22 @@ def schedule(node,params):
 
 
 def reference(node,params,cancel=False):
-    validate(node,params)
+    full=cancel and isinstance(params,dict) and set(params)==SCHEDULE
+    validate(node,params,full)
     with operation_lock(node,closing_power=True):
-        read_policy(node);store,row,request=original(node,params)
+        current=read_policy(node);store=node.journal()
+        with store.connect() as db:exists=db.execute('SELECT 1 FROM node_actions WHERE action_id=?',(params['action_id'],)).fetchone()
+        if exists is None and full:
+            power=current.get('power');validate_policy(power);pin=node.power_identity(power['helper_sha256'])
+            if pin.get('sha256')!=power['helper_sha256']:raise ValueError('未受理撤销的root程序来源不符')
+            request=dict(kind='power.schedule',params=params,helper_pin=pin,policy_sha256=hashlib.sha256(canonical(node.policy).encode()).hexdigest())
+            # 与schedule共用原编号；迟到请求只能查询这个待关闭意图，不能再发安排。
+            with store.connect(write=True) as db:db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',(params['action_id'],canonical(request),'running'))
+        store,row,request=original(node,params)
         if node.power_identity(request['helper_pin']['sha256'])!=request['helper_pin']:raise ValueError('原root程序身份已变化')
         if cancel:
             with store.connect() as db:db.execute('CREATE TABLE IF NOT EXISTS power_cancellations(action_id TEXT PRIMARY KEY REFERENCES node_actions(action_id),request TEXT NOT NULL)')
-            with store.connect(write=True) as db:db.execute('INSERT OR IGNORE INTO power_cancellations VALUES (?,?)',(params['action_id'],canonical(params)))
+            with store.connect(write=True) as db:db.execute('INSERT OR IGNORE INTO power_cancellations VALUES (?,?)',(params['action_id'],canonical({key:params[key] for key in REFERENCES})))
             read_policy(node)
             if node.power_identity(request['helper_pin']['sha256'])!=request['helper_pin']:raise ValueError('原root程序身份已变化')
             value=checked_receipt(root_call(node,'cancel',request['params']),request['params'])
