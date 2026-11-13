@@ -17,7 +17,7 @@ ACTION='download_model'
 CONFIRM_SECONDS=120
 SCHEMA='''CREATE TABLE IF NOT EXISTS download_tasks(
 task_id TEXT PRIMARY KEY REFERENCES tasks(id),plan TEXT NOT NULL,spec TEXT NOT NULL,
-command TEXT,dispatched INTEGER NOT NULL DEFAULT 0,report TEXT);
+command TEXT,dispatched INTEGER NOT NULL DEFAULT 0,report TEXT,command_id TEXT,command_ack INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS download_assets(seq INTEGER PRIMARY KEY AUTOINCREMENT,
 task_id TEXT NOT NULL UNIQUE REFERENCES download_tasks(task_id),verification TEXT NOT NULL,registered_at REAL NOT NULL,summary TEXT NOT NULL);'''
 PAYLOAD=('node_id','root_id','manifest','checked_at','plan_sha256')
@@ -49,6 +49,10 @@ class DownloadStore(TaskStore):
         super().__init__(path);RegistryStore(path)
         with self.connect() as db:db.executescript(SCHEMA)
         with self.connect(write=True) as db:
+            columns={row['name'] for row in db.execute('PRAGMA table_info(download_tasks)')}
+            for name,definition in (('command_id','TEXT'),('command_ack','INTEGER NOT NULL DEFAULT 0')):
+                if name not in columns:db.execute('ALTER TABLE download_tasks ADD COLUMN '+name+' '+definition)
+            for row in db.execute('SELECT task_id FROM download_tasks WHERE command IS NOT NULL AND command_id IS NULL').fetchall():db.execute('UPDATE download_tasks SET command_id=? WHERE task_id=?',(uuid.uuid4().hex,row['task_id']))
             if 'summary' not in {row['name'] for row in db.execute('PRAGMA table_info(download_assets)')}:db.execute('ALTER TABLE download_assets ADD COLUMN summary TEXT')
             while True:
                 row=db.execute('SELECT a.*,d.plan FROM download_assets a JOIN download_tasks d ON d.task_id=a.task_id WHERE a.summary IS NULL ORDER BY a.seq LIMIT 1').fetchone()
@@ -165,7 +169,7 @@ class DownloadStore(TaskStore):
         with self.connect(write=True) as db:
             record=self._record(db,task_id);task=db.execute('SELECT status FROM tasks WHERE id=?',(task_id,)).fetchone()
             if task['status'] in TERMINAL:return
-            if pause and record['command'] is None:db.execute("UPDATE download_tasks SET command='pause' WHERE task_id=?",(task_id,))
+            if pause and record['command'] is None:db.execute("UPDATE download_tasks SET command='pause',command_id=?,command_ack=0 WHERE task_id=?",(uuid.uuid4().hex,task_id))
             if task['status']!='needs_attention':
                 db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(task_id,));self._event(db,task_id,'needs_attention','下载控制或节点执行尚未确认，保留原请求和资源锁；未重发下载')
 
@@ -175,13 +179,16 @@ class DownloadStore(TaskStore):
             record=self._record(db,task_id);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();authorized(authority,task['actor'],record['spec']['generation'],write=False)
             if task['status'] in TERMINAL:return
             command='cancel' if record['command']=='cancel' else command
-            if record['command']==command:return
-            db.execute('UPDATE download_tasks SET command=? WHERE task_id=?',(command,task_id))
+            if record['command']=='cancel':return
+            db.execute('UPDATE download_tasks SET command=?,command_id=?,command_ack=0 WHERE task_id=?',(command,uuid.uuid4().hex,task_id))
             if not record['dispatched']:
                 status='cancelled' if command=='cancel' else 'paused';db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id))
                 if status=='cancelled':db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
                 self._event(db,task_id,status,'节点请求尚未发送，已取消' if command=='cancel' else '节点请求尚未发送，已暂停')
             else:self._event(db,task_id,task['status'],'已持久请求取消，等待节点关闭证据' if command=='cancel' else '已持久请求暂停，等待节点确认')
+
+    def ack_download_signal(self,task_id,command_id):
+        with self.connect(write=True) as db:db.execute('UPDATE download_tasks SET command_ack=1 WHERE task_id=? AND command_id=?',(task_id,command_id))
 
     def record_download_close(self,task_id):
         with self.connect(write=True) as db:
@@ -316,12 +323,17 @@ class Downloads:
     def _signal(self,task_id):
         record=self.store.download(task_id)
         if record['command'] is None:return False
+        if record['command']=='pause' and record['command_ack']:
+            response=self._reference(record,'download.status')
+            if response['ok'] is True:self.store.save_download_report(task_id,response['result'],observed_only=True)
+            return False
         if record['command']=='cancel':
             try:
                 if self._close(task_id):return True
             except Exception:pass
         response=self._reference(record,'download.signal',command=record['command'])
-        if response['ok'] is True:self.store.save_download_report(task_id,response['result'],observed_only=True)
+        if response['ok'] is True:
+            self.store.save_download_report(task_id,response['result'],observed_only=True);self.store.ack_download_signal(task_id,record['command_id'])
         return False
 
     def reconcile(self,task_id,*,stopping=None,poll_interval=1.):
