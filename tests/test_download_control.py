@@ -201,3 +201,22 @@ class DownloadControlTests(unittest.TestCase):
         result=subprocess.run([sys.executable,'-I','-c',program,str(path)],capture_output=True,text=True,timeout=3);self.assertEqual(result.returncode,17,result.stderr)
         journal=Path(str(path)+'-journal');self.assertTrue(journal.exists());self.assertNotEqual(journal.read_bytes()[:8],b'\x00'*8)
         self.fetch_hook=None;resumed=self.call('download.resume');self.assertTrue(resumed['ok'],resumed);self.assertEqual(resumed['result']['state'],'succeeded')
+
+    def test_describe_exposes_only_fixed_catalog_and_fresh_boot_without_creating_actions(self):
+        result=self.call('download.describe',{});self.assertTrue(result['ok'],result);value=result['result']
+        self.assertEqual(value['roots'],self.config['roots']);self.assertEqual(value['boot_id'],BOOT);self.assertFalse(value['enabled'])
+        self.assertEqual(value['policy_sha256'],hashlib.sha256(canonical(self.policy).encode()).hexdigest());self.assertFalse((self.state/'actions.sqlite').exists())
+
+    def test_fresh_verify_rehashes_original_asset_and_rejects_changed_content(self):
+        self.enable();first=self.call();self.assertEqual(first['result']['state'],'succeeded')
+        params=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=first['result']['request_sha256'],expected_boot=BOOT)
+        verified=self.call('download.verify',params);self.assertTrue(verified['ok'],verified);self.assertEqual(verified['result']['receipt'],first['result']['receipt']);self.assertEqual(self.calls,[0,4*1024*1024])
+        path=self.downloads/('download-'+'1'*32)/'payload/weights.bin'
+        with path.open('r+b') as stream:stream.write(b'X')
+        self.assertFalse(self.call('download.verify',params)['ok']);self.assertEqual(self.call()['result'],first['result'])
+
+    def test_cancelled_asset_cannot_be_verified_or_registered(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'));first=self.call()
+        params=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=first['result']['request_sha256'])
+        self.assertEqual(self.call('download.signal',dict(params,command='cancel'))['result']['state'],'cancelled')
+        self.assertFalse(self.call('download.verify',dict(params,expected_boot=BOOT))['ok'])
