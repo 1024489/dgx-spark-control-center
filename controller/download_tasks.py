@@ -282,10 +282,29 @@ class Downloads:
         if response['ok'] is not True:return False
         self.store.confirm_download_close(task_id,response['result']);return True
 
-    def _verify(self,task_id):
-        record=self.store.download(task_id);request=self.store.record_download_verify(task_id,self.authority);response=self._exchange(request,record['spec']);received=time.time()
-        if response['ok'] is not True:raise ValueError('原节点新鲜核验尚未确认')
-        self.store.register_download(task_id,response['result'],received,self.authority)
+    def _verify(self,task_id,*,stopping=None,poll_interval=1.):
+        record=self.store.download(task_id);request=self.store.record_download_verify(task_id,self.authority);task=self.store.get(task_id);done=threading.Event();stop=threading.Event();outcome=[]
+        def invoke():
+            try:outcome.append(self._exchange(request,record['spec'],cancel_event=stop))
+            except Exception:outcome.append(None)
+            finally:done.set()
+        thread=threading.Thread(target=invoke,name='download-verify');thread.start()
+        try:
+            while not done.wait(poll_interval):
+                if self.store.get(task_id)['status'] in TERMINAL:stop.set();continue
+                interrupted=stopping is not None and stopping.is_set()
+                try:authorized(self.authority,task['actor'],record['spec']['generation'])
+                except Exception:interrupted=True
+                if interrupted:self.store.attention_download(task_id,pause=True)
+                if self.store.download(task_id)['command'] is not None:
+                    try:self._signal(task_id)
+                    except Exception:self.store.attention_download(task_id)
+                    stop.set()
+            if self.store.get(task_id)['status'] in TERMINAL:return
+            if (stopping is not None and stopping.is_set()) or self.store.download(task_id)['command'] is not None or outcome[0] is None or outcome[0]['ok'] is not True:raise ValueError('原节点新鲜核验尚未确认')
+            self.store.register_download(task_id,outcome[0]['result'],time.time(),self.authority)
+        finally:
+            stop.set();thread.join()
 
     def _attention_or_close(self,task_id):
         self.store.attention_download(task_id)
@@ -304,7 +323,7 @@ class Downloads:
         if response['ok'] is True:self.store.save_download_report(task_id,response['result'],observed_only=True)
         return False
 
-    def reconcile(self,task_id):
+    def reconcile(self,task_id,*,stopping=None,poll_interval=1.):
         if self.store.get(task_id)['status'] in TERMINAL:return
         record=self.store.download(task_id)
         if not record['dispatched']:return
@@ -319,7 +338,7 @@ class Downloads:
             response=self._reference(record,'download.status')
             if response['ok'] is not True:raise ValueError('原节点下载状态未知')
             self.store.save_download_report(task_id,response['result'],observed_only=True)
-            if response['result']['state']=='succeeded':self._verify(task_id)
+            if response['result']['state']=='succeeded':self._verify(task_id,stopping=stopping,poll_interval=poll_interval)
         except Exception:self._attention_or_close(task_id)
 
     def run(self,task_id,*,poll_interval=1.,stopping=None):
@@ -361,11 +380,11 @@ class Downloads:
                 if shutting_down or revoked:stop.set()
             if stopping is not None and stopping.is_set():self.store.attention_download(task_id);return
             if self.store.get(task_id)['status'] in TERMINAL:return
-            if outcome[0] is None or outcome[0]['ok'] is not True:self.reconcile(task_id);return
+            if outcome[0] is None or outcome[0]['ok'] is not True:self.reconcile(task_id,stopping=stopping,poll_interval=poll_interval);return
             self.store.save_download_report(task_id,outcome[0]['result'])
             command=self.store.download(task_id)['command']
-            if command=='cancel' or (command=='pause' and outcome[0]['result']['state']!='paused'):self.reconcile(task_id)
-            elif outcome[0]['result']['state']=='succeeded':self._verify(task_id)
+            if command=='cancel' or (command=='pause' and outcome[0]['result']['state']!='paused'):self.reconcile(task_id,stopping=stopping,poll_interval=poll_interval)
+            elif outcome[0]['result']['state']=='succeeded':self._verify(task_id,stopping=stopping,poll_interval=poll_interval)
         except Exception:self._attention_or_close(task_id)
         finally:
             stop.set();thread.join()
