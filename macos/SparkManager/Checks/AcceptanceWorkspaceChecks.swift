@@ -9,6 +9,7 @@ func acceptanceWorkspaceChecks() throws {
     let unchanged = try AcceptanceWorkspace.resolve(arguments: ["SparkManager"], defaultDirectory: normal)
     expect(unchanged == normal, "正常启动保持正式数据目录")
     rejects("验收参数缺路径") { _ = try AcceptanceWorkspace.resolve(arguments: ["app", "--acceptance-directory"], defaultDirectory: normal) }
+    rejects("等号形式不能被当作正常启动") { _ = try AcceptanceWorkspace.resolve(arguments: ["app", "--acceptance-directory="+base.path], defaultDirectory: normal) }
     rejects("相对路径不能启动验收") { _ = try AcceptanceWorkspace.resolve(arguments: ["app", "--acceptance-directory", "relative"], defaultDirectory: normal) }
     rejects("未标记目录不能接管为验收") { _ = try AcceptanceWorkspace.resolve(arguments: ["app", "--acceptance-directory", base.path], defaultDirectory: normal) }
     try Data("sparkmanager.acceptance.v1\n".utf8).write(to: base.appendingPathComponent(".sparkmanager-acceptance"))
