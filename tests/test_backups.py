@@ -212,3 +212,10 @@ with patch('controller.backups.os.link',publish_link),patch('controller.backups.
         (directory/'.publication.lock').symlink_to(sentinel)
         with self.assertRaises((OSError,ValueError)):self.backups.create('a'*32)
         self.assertEqual(sentinel.read_text(),'unchanged');self.assertFalse((directory/('a'*32+'.sparkbackup')).exists())
+
+    def test_reverify_existing_files_cannot_succeed_without_file_sync(self):
+        receipt=self.backups.create('a'*32);target=Path(self.tmp.name)/'resumed'
+        self.backups.restore('a'*32,receipt['sha256'],target)
+        with patch('controller.backups.sync_file',side_effect=OSError('恢复文件未同步')):
+            with self.assertRaises(OSError):self.backups.verify_restore('a'*32,receipt['sha256'],target)
+        self.assertTrue(self.backups.verify_restore('a'*32,receipt['sha256'],target)['verified'])
