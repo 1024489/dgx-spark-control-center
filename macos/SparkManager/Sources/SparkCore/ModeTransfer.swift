@@ -75,6 +75,9 @@ public struct ModeTransferTemplate {
     }
 
     public func mappedDraft(name: String, description: String, devices: [Int:String], services: [Int:String], catalog: ServiceCatalog) throws -> ModeDraft {
+        guard let revision = catalog.registryRevision, (1...2_147_483_647).contains(revision) else {
+            throw ValidationError("导入需要当前有效的登记目录修订")
+        }
         guard Set(devices.keys) == Set(1...deviceCount), Set(devices.values).count == deviceCount,
               devices.values.allSatisfy({ catalog.nodes[$0]?.role == "spark" }),
               Set(services.keys) == Set(targets.map(\.id)), Set(services.values).count == targets.count else {
