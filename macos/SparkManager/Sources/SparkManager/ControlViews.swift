@@ -222,6 +222,7 @@ struct TaskDetails: View {
     @ControlState private var events: [TaskEvent] = []
     @ControlState private var result: String?
     @ControlState private var configurationResult: ModeConfigurationOutcome?
+    @ControlState private var backupResult: BackupTaskOutcome?
     @ControlState private var scheduleResult: ScheduleConfigurationOutcome?
     @ControlState private var registryResult: RegistryConfigurationOutcome?
     @ControlState private var alertResult: AlertOperationOutcome?
@@ -259,6 +260,17 @@ struct TaskDetails: View {
                         }
                     }
                     if let result { DisclosureGroup("只读诊断详情") { Text(result).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
+                    if let backupResult {
+                        GroupBox(backupResult.artifact != nil ? "管理备份已归档" : "离线恢复核验完成") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(backupResult.backupId).font(.caption.monospaced()).textSelection(.enabled)
+                                Text("SHA-256：" + backupResult.sha256).font(.caption.monospaced()).textSelection(.enabled)
+                                if let artifact = backupResult.artifact { Text("归档大小：\(artifact.bytes)字节；可在告警与诊断页下载。") }
+                                if let id = backupResult.restoreId { Text("隔离恢复编号：" + id).font(.caption.monospaced()).textSelection(.enabled) }
+                                Text("备份含私有管理配置。离线核验不会恢复模型或业务服务，也不会重跑旧任务。").font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                     if let configurationResult { ModeConfigurationResultView(outcome: configurationResult) }
                     if let scheduleResult {
                         GroupBox("预约配置结果") {
@@ -309,6 +321,13 @@ struct TaskDetails: View {
             let items: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(task.id), "after": .int(0)])
             guard session == store.controlGeneration else { return }
             events = items; error = nil
+            if ManagedOperation(rawValue: task.action)?.isBackupOperation == true, backupResult == nil, items.last?.status == "succeeded" {
+                let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
+                let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(task.id)])
+                guard session == store.controlGeneration else { return }
+                guard current.id == task.id, current.actor == task.actor, current.action == task.action, current.idemKey == task.idemKey, current.payload == task.payload else { throw ValidationError("备份原任务身份或参数已变化") }
+                backupResult = try BackupTaskOutcome(task: current, checkpoints: values)
+            }
             if ManagedOperation(rawValue: task.action)?.isScheduleConfiguration == true, scheduleResult == nil, items.last?.status == "succeeded" {
                 let current: ManagedTask = try await client.call("tasks.get", ["task_id": .string(task.id)])
                 let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(task.id)])

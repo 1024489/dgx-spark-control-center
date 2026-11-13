@@ -130,3 +130,15 @@ public struct BackupTaskOutcome {
         }
     }
 }
+
+public struct BackupTransferScope: Equatable {
+    public let controller: NodeConnection
+    public let identity: String
+    public let generation: UUID
+    public init(controller: NodeConnection, identity: String, generation: UUID) {
+        self.controller = controller; self.identity = identity; self.generation = generation
+    }
+    public func matches(controller: NodeConnection?, identity: String?, generation: UUID) -> Bool {
+        self.controller == controller && self.identity == identity && self.generation == generation
+    }
+}

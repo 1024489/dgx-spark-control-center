@@ -55,6 +55,13 @@ final class AppStore: ObservableObject {
     private(set) var diagnosticAudit: DiagnosticLocalAuditStore?
     @Published private(set) var diagnosticAuditError: String?
     private let diagnosticWork = AlertNotificationWork()
+    private let backupWork = AlertNotificationWork()
+    @Published private(set) var backupScope: BackupTransferScope?
+    var backupTransferIsCurrent: Bool { backupScope?.matches(controller: try? management().node, identity: capabilities?.identity, generation: controlGeneration) == true }
+    @Published private(set) var backupDownloading = false
+    @Published private(set) var backupProgress = 0.0
+    @Published private(set) var backupNotice: String?
+    @Published private(set) var backupSavedURL: URL?
     private var resourceCache: ResourceHistoryStore?
     private var resourceWrites = ResourceWriteBuffer()
     private var resourceWriter: Task<Void, Never>?
@@ -108,6 +115,7 @@ final class AppStore: ObservableObject {
             searchSelection = nil
             controlGeneration = UUID(); capabilities = nil; modes = []; tasks = []; serviceCatalog = nil; controlError = nil
             lastInspection = nil
+            backupSavedURL = nil; backupNotice = nil; backupProgress = 0
             alertNotifications.invalidate()
             modelInventory = nil; inventoryRefreshing = false; inventoryError = nil
             recipes = []; recipesRefreshing = false; recipesError = nil; recipesReceivedAt = nil
@@ -273,6 +281,62 @@ final class AppStore: ObservableObject {
         } catch { submissionNotice = "尚未发送诊断请求：" + error.localizedDescription; return nil }
         guard await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission), generation == controlGeneration else { return nil }
         return lastInspection
+    }
+
+    func submitBackup(_ action: ManagedOperation, artifact: BackupArtifact?, controller: NodeConnection, identity: String, generation: UUID) async -> Bool {
+        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+        do {
+            guard action.isBackupOperation, generation == controlGeneration, pendingSubmission == nil, submissionStorageError == nil,
+                  let capabilities, capabilities.identity == identity, try management().node == controller,
+                  action == .createBackup ? artifact == nil : artifact != nil else { throw ValidationError("原备份连接、身份或选择已变化") }
+            let operation = try OperationSubmission(action: action, payload: artifact?.verificationPayload ?? [:], identity: identity, controller: controller)
+            guard operation.permitsSubmit(capabilities) else { throw ValidationError("当前管理员备份能力尚未开放") }
+            if let artifact {
+                let current: BackupArtifact = try await ManagementClient(node: controller).call("backups.get", ["backup_id": .string(artifact.id)])
+                try operation.validateCurrentBackup(current)
+            }
+            guard !submissionInFlight, generation == controlGeneration else { throw ValidationError("备份检查期间连接已变化") }
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送备份请求：" + error.localizedDescription; return false }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
+    func downloadBackup(_ artifact: BackupArtifact, to destination: URL, controller: NodeConnection, identity: String, generation: UUID) async {
+        guard !backupDownloading else { return }
+        let scope = BackupTransferScope(controller: controller, identity: identity, generation: generation)
+        backupScope = scope
+        backupDownloading = true; backupProgress = 0; backupNotice = nil; backupSavedURL = nil
+        defer { backupDownloading = false }
+        let started = await backupWork.perform {
+            do {
+                let client = ManagementClient(node: controller)
+                let caps: ControllerCapabilities = try await client.call("system.capabilities")
+                guard caps.identity == identity, caps.allowsBackupDownload else { throw ValidationError("原身份或下载能力已变化") }
+                let current: BackupArtifact = try await client.call("backups.get", ["backup_id": .string(artifact.id)])
+                guard current.raw == artifact.raw else { throw ValidationError("原备份元数据已变化，请重新读取") }
+                try await BackupDownload.download(artifact: artifact, to: destination, fetch: { offset, length in
+                    try await client.call("backups.chunk", artifact.verificationPayload.merging(["offset": .int(offset), "length": .int(length)]) { _, new in new })
+                }, check: {
+                    try await MainActor.run {
+                        try Task.checkCancellation()
+                        guard self.monitoringStarted, generation == self.controlGeneration, try self.management().node == controller,
+                              self.capabilities?.identity == identity, self.capabilities?.allowsBackupDownload == true else { throw ValidationError("原下载连接或身份已变化") }
+                    }
+                }, progress: { done, total in await MainActor.run { if self.backupTransferIsCurrent { self.backupProgress = Double(done)/Double(total) } } })
+                guard self.backupScope == scope, self.backupTransferIsCurrent else {
+                    self.message = "原协调节点“" + controller.label + "”的完整备份已写入所选位置；当前连接已变化。"
+                    return
+                }
+                self.backupSavedURL = destination; self.backupNotice = "完整备份已保存，分片和整包摘要已核对。"
+            } catch is CancellationError { if self.backupScope == scope, self.backupTransferIsCurrent { self.backupNotice = "下载已取消；未发布未完成文件。" } }
+            catch { if self.backupScope == scope, self.backupTransferIsCurrent { self.backupNotice = "下载未确认：" + error.localizedDescription + "。请检查所选位置；重新下载需使用新的文件名。" } }
+        }
+        if !started { backupNotice = "下载尚未受理：另一下载正在收尾，或应用正在退出。" }
+    }
+
+    func cancelBackupDownload() async {
+        let original = backupWork.stop(); await original?.value
+        if monitoringStarted { backupWork.start() }
     }
 
     func submitScheduleConfiguration(_ action: ManagedOperation, payload: [String: RPCValue], controller: NodeConnection, identity: String, generation: UUID) async -> Bool {
@@ -570,6 +634,13 @@ final class AppStore: ObservableObject {
                 try await validateCurrentAlert(operation, client: client, generation: session)
                 try operation.validateForRetry(identity: current.identity)
             }
+            if operation.action == .verifyBackup {
+                guard case let .string(id)? = operation.payload["backup_id"] else { throw ValidationError("原备份编号缺失") }
+                let artifact: BackupArtifact = try await client.call("backups.get", ["backup_id": .string(id)])
+                try operation.validateCurrentBackup(artifact)
+                guard session == controlGeneration else { throw ValidationError("备份复核期间连接已变化") }
+                try operation.validateForRetry(identity: current.identity)
+            }
             if operation.action.isScheduleConfiguration {
                 try await validateCurrentSchedule(operation, client: client, generation: session)
                 try operation.validateForRetry(identity: current.identity)
@@ -682,6 +753,7 @@ final class AppStore: ObservableObject {
         guard !monitoringStarted else { return }
         monitoringStarted = true
         diagnosticWork.start()
+        backupWork.start()
         alertNotifications.start()
         resourceMonitor = Task { [weak self] in
             while !Task.isCancelled, self != nil {
@@ -701,6 +773,7 @@ final class AppStore: ObservableObject {
     func stopMonitoring() {
         monitoringStarted = false
         diagnosticWork.stop()
+        backupWork.stop()
         alertNotifications.stop()
         resourceMonitor?.cancel(); resourceMonitor = nil
         controlMonitor?.cancel(); controlMonitor = nil
@@ -711,12 +784,14 @@ final class AppStore: ObservableObject {
         let monitors = [resourceMonitor,controlMonitor].compactMap { $0 }
         let notifications = alertNotifications.stop()
         let diagnostics = diagnosticWork.stop()
+        let backup = backupWork.stop()
         let samples = Array(samplingTasks.values)
         stopMonitoring()
         await SSHConnectionLifecycle.shutdown()
         for task in monitors+samples { await task.value }
         for task in notifications { await task.value }
         await diagnostics?.value
+        await backup?.value
     }
 
     func performDiagnosticWork(_ operation: @escaping @MainActor () async -> Void) async -> Bool {

@@ -124,6 +124,7 @@ private struct ScheduleEditor: View {
                 TextField("名称", text: $name); TextField("说明", text: $description)
                 Picker("操作", selection: $action) {
                     Text("只读巡检").tag("inspect")
+                    if caps.scheduledActions?.contains("create_backup") == true || original?.document["action"] == .string("create_backup") { Text("管理配置备份").tag("create_backup") }
                     if caps.scheduledActions?.contains("apply_mode") == true || original?.document["action"] == .string("apply_mode") { Text("应用模式修订").tag("apply_mode") }
                 }
                 if action == "apply_mode" {
