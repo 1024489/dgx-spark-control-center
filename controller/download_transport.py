@@ -67,3 +67,11 @@ class DownloadControlTransport(RuntimeControlTransport):
         if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('下载回执读取期间控制连接变化')
         if response['ok'] is True:validate_download_report(response['result'],spec,verification=method=='download.verify')
         return response
+
+
+def configure_download_transport(service,root,*,home=None,runner=None):
+    from pathlib import Path
+    service.download_transport=None
+    if service.read_only or not (Path(root)/'control.json').exists():return
+    try:service.download_transport=DownloadControlTransport(root,home=home,**({} if runner is None else {'runner':runner}))
+    except (OSError,ValueError):return

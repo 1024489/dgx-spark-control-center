@@ -26,6 +26,7 @@ from .diagnostic_access import DiagnosticAccessStore
 from .schedules import ACTIONS as SCHEDULE_ACTIONS, ScheduleStore, check_payload as schedule_payload
 from .storage import ACTION as STORAGE_ACTION, StorageStore, StorageJobs, check_payload as storage_payload
 from .backup_tasks import ACTIONS as BACKUP_ACTIONS, BackupStore, BackupJobs, CHUNK_BYTES, check_payload as backup_payload
+from .download_tasks import ACTION as DOWNLOAD_ACTION, CONTROL_ACTIONS as DOWNLOAD_CONTROLS,DownloadStore,Downloads,check_payload as download_payload,check_control_payload
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class RPCService:
              'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
+    READS=READS|{'downloads.preview','downloads.assets','downloads.asset','downloads.manifest'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -71,6 +73,8 @@ class RPCService:
             raise ValueError('模式执行器必须使用按任务创建适配器的工厂')
         root = Path(root)
         self.tasks = TaskStore(root / 'control.sqlite')
+        self.download_store=DownloadStore(root/'control.sqlite');self.download_transport=None;self.role_lookup=lambda actor:None
+        self.download_wakeup=threading.Event();self.download_health=lambda:{'status':'not_started','alive':False}
         self.backup_store=BackupStore(root/'control.sqlite')
         self.storage_store=StorageStore(root/'control.sqlite');self.storage_jobs=StorageJobs(self.storage_store)
         self.diagnostic_access = DiagnosticAccessStore(root / 'control.sqlite')
@@ -100,7 +104,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.25.0')
+        self.server_version = metadata.get('version', '0.26.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -185,6 +189,17 @@ class RPCService:
     def backup_jobs(self):return BackupJobs(self.backup_store,{'version':self.server_version,'digest':self.component_digest})
 
     @property
+    def download_enabled(self):return not self.read_only and self.download_transport is not None and self.download_transport.ready()
+
+    def download_authority(self,actor):
+        return dict(role=self.role_lookup(actor),read_only=self.read_only,downloads=self.download_enabled,generation=self.download_transport.topology['generation'] if self.download_transport is not None else None)
+
+    @property
+    def downloads(self):
+        if self.download_transport is None:raise NotImplementedError()
+        return Downloads(self.download_store,self.download_transport,self.download_authority)
+
+    @property
     def execute_modes(self):
         factory = self.mode_adapter_factory
         return callable(factory) and not self.read_only and (not hasattr(factory, 'ready') or factory.ready())
@@ -205,6 +220,10 @@ class RPCService:
                 raise ValueError('不支持的固定操作')
             if principal.role not in ('admin', 'operator', 'viewer'):
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
+            if (method.startswith('downloads.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS))) and principal.role!='admin':return self.error(request_id,'forbidden','模型下载及控制申请需要管理员权限')
+            if principal.role!='admin' and method in ('tasks.get','tasks.result','tasks.events','tasks.cancel','tasks.find'):
+                target=self.tasks.find(principal.identity,request['params'].get('key')) if method=='tasks.find' else self.tasks.get(request['params'].get('task_id'))
+                if target is not None and target['action'] in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS):return self.error(request_id,'forbidden','下载任务详情需要管理员权限')
             if (method.startswith(('backups.','storage.')) or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (*BACKUP_ACTIONS,STORAGE_ACTION))) and principal.role!='admin':
                 return self.error(request_id,'forbidden','备份配置和下载需要管理员权限')
             if method=='tasks.result' and principal.role!='admin':
@@ -239,6 +258,16 @@ class RPCService:
         return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': code, 'message': message}}
 
     def dispatch(self, method, p, principal):
+        if method=='downloads.preview':
+            fields(p,('node_id','root_id','manifest'))
+            if not self.download_enabled:raise NotImplementedError()
+            return self.downloads.preview(principal.identity,p['node_id'],p['root_id'],p['manifest'])
+        if method=='downloads.assets':
+            fields(p,(),('limit','before'));return self.download_store.assets(p.get('limit',100),p.get('before'))
+        if method=='downloads.asset':
+            fields(p,('asset_id',));return self.download_store.asset(text(p['asset_id'],'下载资产ID',128))
+        if method=='downloads.manifest':
+            fields(p,('task_id',));return self.download_store.download(text(p['task_id'],'原下载任务ID',128))['plan']['manifest']
         if method == 'schedules.list':
             fields(p, (), ('limit','before','include_archived'))
             return self.schedules.listing(p.get('limit',100),p.get('before'),p.get('include_archived',False))
@@ -266,6 +295,8 @@ class RPCService:
                     'control_generation': self.control_generation if self.execute_modes else None, 'control_message': self.control_message,
                     'inspect': principal.role != 'viewer' and not self.read_only,
                     'registered_catalog': True, 'model_inventory': True, 'model_source_preview': True,
+                    'download_tasks':True,'download_models':principal.role=='admin' and self.download_enabled,'download_resume':False,'download_monitor':self.download_health(),
+                    'download_task_actions':([DOWNLOAD_ACTION,*sorted(DOWNLOAD_CONTROLS)] if principal.role=='admin' and not self.read_only else []),
                     'model_recipes': True, 'author_recipes': principal.role == 'admin' and not self.read_only, 'deploy_models': False,
                     'verify_model_files': principal.role == 'admin' and not self.read_only,
                     'model_assessments': True, 'assess_recipes': principal.role == 'admin' and not self.read_only,
@@ -427,6 +458,8 @@ class RPCService:
             action = p['action']
             if action == 'inspect':
                 fields(p['payload'])
+            elif action==DOWNLOAD_ACTION:download_payload(p['payload'])
+            elif action in DOWNLOAD_CONTROLS:check_control_payload(p['payload'])
             elif action==STORAGE_ACTION:storage_payload(p['payload'])
             elif action in BACKUP_ACTIONS:
                 backup_payload(action,p['payload'])
@@ -456,6 +489,12 @@ class RPCService:
             if prior is not None:
                 if prior['action'] != action or canonical(prior['payload']) != canonical(p['payload']): raise ValueError('幂等键已被不同请求使用')
                 return prior
+            if action==DOWNLOAD_ACTION:
+                if not self.download_enabled:raise NotImplementedError()
+                payload=p['payload'];plan=self.downloads.preview(principal.identity,payload['node_id'],payload['root_id'],payload['manifest'],checked_at=payload['checked_at'])
+                task=self.download_store.submit_download(principal.identity,key,payload,plan,self.download_authority);self.download_wakeup.set();return task
+            if action=='pause_download':
+                task=self.download_store.perform_pause(principal.identity,key,p['payload'],self.download_authority);self.download_wakeup.set();return task
             if action==STORAGE_ACTION:
                 self.storage_jobs.check_submit(p['payload']);return self.tasks.submit(principal.identity,key,action,p['payload'])
             if action in BACKUP_ACTIONS:
@@ -500,6 +539,8 @@ class RPCService:
                     plan_mode(document, self.snapshot())
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
+            if p.get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS):
+                fields(p,('key','action','payload'));(download_payload if p['action']==DOWNLOAD_ACTION else check_control_payload)(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p.get('action')==STORAGE_ACTION:
                 fields(p,('key','action','payload'));storage_payload(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p.get('action') in BACKUP_ACTIONS:
@@ -538,7 +579,8 @@ class RPCService:
             return {'task': self.tasks.find(principal.identity, text(p['key'], '幂等键'))}
         if method == 'tasks.list':
             fields(p, (), ('limit',))
-            return self.tasks.list(p.get('limit', 100))
+            tasks=self.tasks.list(p.get('limit',100),summary=True)
+            return tasks if principal.role=='admin' else [task for task in tasks if task['action'] not in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS)]
         if method in ('tasks.get', 'tasks.result', 'tasks.cancel', 'tasks.events'):
             fields(p, ('task_id',), ('after',) if method == 'tasks.events' else ())
             task_id = text(p['task_id'], '任务 ID')
@@ -552,6 +594,8 @@ class RPCService:
             if method == 'tasks.cancel':
                 if task['actor'] != principal.identity and principal.role != 'admin':
                     return self._forbidden_cancel()
+                if task['action']==DOWNLOAD_ACTION:
+                    self.download_store.signal_download(task_id,'cancel',lambda unused:self.download_authority(principal.identity));self.download_wakeup.set();return self.tasks.get(task_id)
                 (self.runtime_store if task['action']=='verify_recipe_runtime' else self.model_validation_store if task['action']=='verify_recipe_model' else self.tasks).request_cancel(task_id)
                 return self.tasks.get(task_id)
             after = p.get('after', 0)

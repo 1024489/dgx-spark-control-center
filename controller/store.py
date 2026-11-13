@@ -110,7 +110,7 @@ class TaskStore(Database):
                 db.execute('INSERT INTO submission_withdrawals VALUES (?,?,?,?,?)', (actor, key, action, encoded, time.time()))
             return {'withdrawn': True, 'task': None}
 
-    def list(self, limit=100, status=None, after=None):
+    def list(self, limit=100, status=None, after=None, *, summary=False):
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError('任务条数超出范围')
         with self.connect() as db:
@@ -121,7 +121,14 @@ class TaskStore(Database):
             else:
                 rows = db.execute('SELECT id FROM tasks WHERE status=? AND (created_at,id)>(?,?) ORDER BY created_at,id LIMIT ?',
                                   (status, after[0], after[1], limit)).fetchall()
-        return [self.get(row['id']) for row in rows]
+        result=[]
+        for row in rows:
+            task=self.get(row['id'])
+            if summary and task['action']=='download_model' and isinstance(task['payload'],dict):
+                manifest=task['payload'].pop('manifest',None)
+                if isinstance(manifest,dict):task['payload']['manifest_summary']={'source_revision':manifest.get('source_revision'),'file_count':len(manifest['files']) if isinstance(manifest.get('files'),list) else None}
+            result.append(task)
+        return result
 
     def events(self, task_id, after=0):
         with self.connect() as db:

@@ -20,6 +20,7 @@ from .rpc import Principal, RPCService
 from .runtime import configure_execution
 from .runtime_transport import configure_runtime_transport
 from .model_transport import configure_model_transport
+from .download_transport import configure_download_transport
 
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -58,6 +59,7 @@ class ControllerServer:
         if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
             raise ValueError('管理数据目录须归当前账号所有且权限为 0700')
         self.roles = roles if roles is not None else {os.geteuid(): 'admin'}
+        self.service.role_lookup=lambda actor:self.schedule_roles().get(actor)
         self.stopping = threading.Event()
         self._closed = False
         self.pending_inspection_cleanup = set()
@@ -108,6 +110,8 @@ class ControllerServer:
             self.service.tasks.reconcile_interrupted()
             self.service.backup_store.reconcile()
             self.service.storage_jobs.reconcile()
+            self.download_worker=threading.Thread(target=self.work_downloads,name='spark-downloads',daemon=True);self.download_worker_state={'status':'starting'}
+            self.service.download_health=lambda:dict(self.download_worker_state,alive=self.download_worker.is_alive())
             self.worker = threading.Thread(target=self.work, name='spark-worker', daemon=True)
             self.worker_state = {'status': 'starting'}
             self.service.worker_health = lambda: dict(self.worker_state, alive=self.worker.is_alive())
@@ -125,10 +129,32 @@ class ControllerServer:
         self.worker.start()
         self.alert_worker.start()
         self.schedule_worker.start()
+        self.download_worker.start()
         self.server.serve_forever(poll_interval=.1)
 
     def schedule_roles(self):
         return {'uid:'+str(uid):role for uid,role in self.roles.items() if type(uid) is int and uid>=0}
+
+    def work_downloads(self):
+        cursor=None;reconciled_at=0
+        while not self.stopping.is_set():
+            try:
+                if self.service.download_transport is not None:
+                    if time.monotonic()-reconciled_at>=3:
+                        for task_id in self.service.download_store.pending_downloads():
+                            if self.stopping.is_set():break
+                            self.service.downloads.reconcile(task_id,stopping=self.stopping)
+                        reconciled_at=time.monotonic()
+                    batch=self.service.download_store.queued_downloads(after=cursor)
+                    if not batch:cursor=None
+                    for task in batch:
+                        if self.stopping.is_set():break
+                        cursor=(task['created_at'],task['id']);self.service.downloads.run(task['id'],stopping=self.stopping)
+                self.download_worker_state={'status':'ready','at':time.time()}
+            except Exception:
+                self.download_worker_state={'status':'degraded','at':time.time(),'message':'下载后台核对未完成，保留原请求和资源锁'}
+                print('下载后台发生异常，请核对原任务记录',file=sys.stderr,flush=True)
+            self.service.download_wakeup.wait(.2);self.service.download_wakeup.clear()
 
     def require_schedule_admission(self, task_id, *, completion_only=False):
         reason=self.service.scheduled_task_rejection(task_id,self.schedule_roles,completion_only=True) if completion_only else self.service.scheduled_task_rejection(task_id,self.schedule_roles)
@@ -216,6 +242,7 @@ class ControllerServer:
                     admission=(lambda original=task['id'],completion=published is not None:self.require_schedule_admission(original,completion_only=completion)) if scheduled else None
                     if task['action'] in ('create_backup','verify_backup'):
                         self.service.backup_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only},before_effect=admission,published=published)
+                    elif task['action']=='download_model':continue
                     elif task['action']=='cleanup_backup':
                         self.service.storage_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only})
                     elif task['action'] == 'inspect':
@@ -281,11 +308,13 @@ class ControllerServer:
         self.stopping.set()
         self.service.alert_wakeup.set()
         self.service.schedule_wakeup.set()
+        self.service.download_wakeup.set()
         self.server.shutdown()
         self.worker.join(timeout=10)
         self.alert_worker.join(timeout=15)
         self.schedule_worker.join(timeout=10)
-        if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive():
+        self.download_worker.join(timeout=15)
+        if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive() or self.download_worker.is_alive():
             raise RuntimeError('后台任务尚未结束，保留服务锁等待进程退出')
         self.server.server_close()
         self.path.unlink(missing_ok=True)
@@ -303,6 +332,7 @@ def main():
     configure_execution(service, args.data_dir)
     configure_runtime_transport(service, args.data_dir)
     configure_model_transport(service, args.data_dir)
+    configure_download_transport(service,args.data_dir)
     server = ControllerServer(args.data_dir, service)
     stopped = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):

@@ -14,6 +14,7 @@ from .recipes import fields, text
 from .store import TaskStore, TERMINAL
 
 ACTION='download_model'
+CONTROL_ACTIONS={'pause_download'}
 CONFIRM_SECONDS=120
 SCHEMA='''CREATE TABLE IF NOT EXISTS download_tasks(
 task_id TEXT PRIMARY KEY REFERENCES tasks(id),plan TEXT NOT NULL,spec TEXT NOT NULL,
@@ -36,6 +37,9 @@ def check_payload(payload):
     fields(payload,PAYLOAD);text(payload['node_id'],128);text(payload['root_id'],128)
     if type(payload['checked_at']) not in (int,float) or not math.isfinite(payload['checked_at']) or not digest(payload['plan_sha256']):raise ValueError('下载确认时间或计划摘要无效')
     if len(canonical(payload).encode())>MAX_MANIFEST_BYTES+4096:raise ValueError('下载提交超过完整清单预算')
+
+
+def check_control_payload(payload):fields(payload,('task_id',));text(payload['task_id'],128)
 
 
 def authorized(authority,actor,generation=None,*,write=True):
@@ -175,17 +179,42 @@ class DownloadStore(TaskStore):
 
     def signal_download(self,task_id,command,authority):
         if command not in ('pause','cancel'):raise ValueError('下载只接受暂停或取消')
+        with self.connect(write=True) as db:self._signal_download(db,task_id,command,authority)
+
+    def _signal_download(self,db,task_id,command,authority):
+        record=self._record(db,task_id);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();authorized(authority,task['actor'],record['spec']['generation'],write=False)
+        if task['status'] in TERMINAL or record['command']=='cancel':return
+        db.execute('UPDATE download_tasks SET command=?,command_id=?,command_ack=0 WHERE task_id=?',(command,uuid.uuid4().hex,task_id))
+        if not record['dispatched']:
+            status='cancelled' if command=='cancel' else 'paused';db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id))
+            if status=='cancelled':db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
+            self._event(db,task_id,status,'节点请求尚未发送，已取消' if command=='cancel' else '节点请求尚未发送，已暂停')
+        else:self._event(db,task_id,task['status'],'已持久请求取消，等待节点关闭证据' if command=='cancel' else '已持久请求暂停，等待节点确认')
+
+    def perform_pause(self,actor,key,payload,authority):
+        text(actor,200);text(key,200);check_control_payload(payload);encoded=canonical(payload)
         with self.connect(write=True) as db:
-            record=self._record(db,task_id);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();authorized(authority,task['actor'],record['spec']['generation'],write=False)
-            if task['status'] in TERMINAL:return
-            command='cancel' if record['command']=='cancel' else command
-            if record['command']=='cancel':return
-            db.execute('UPDATE download_tasks SET command=?,command_id=?,command_ack=0 WHERE task_id=?',(command,uuid.uuid4().hex,task_id))
-            if not record['dispatched']:
-                status='cancelled' if command=='cancel' else 'paused';db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id))
-                if status=='cancelled':db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
-                self._event(db,task_id,status,'节点请求尚未发送，已取消' if command=='cancel' else '节点请求尚未发送，已暂停')
-            else:self._event(db,task_id,task['status'],'已持久请求取消，等待节点关闭证据' if command=='cancel' else '已持久请求暂停，等待节点确认')
+            self.reject_recovery_key(db,actor,key);prior=db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone()
+            if prior is not None:
+                if prior['action']!='pause_download' or prior['payload']!=encoded:raise ValueError('幂等键已被不同请求使用')
+                control_id=prior['id']
+            else:
+                if db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('本次暂停申请已撤销')
+                record=self._record(db,payload['task_id']);authorized(authority,actor,record['spec']['generation'],write=False)
+                if db.execute('SELECT status FROM tasks WHERE id=?',(payload['task_id'],)).fetchone()['status'] in TERMINAL or record['command']=='cancel':raise ValueError('原下载已经结束或正在取消')
+                self._signal_download(db,payload['task_id'],'pause',lambda unused:authority(actor));control_id=uuid.uuid4().hex
+                db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(control_id,actor,key,'pause_download',encoded,'succeeded',time.time()))
+                db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(control_id,'download-control',canonical(dict(operation='pause_download',download_task_id=payload['task_id'],accepted=True,download_complete=False))))
+                for status in ('queued','checking','running','verifying','succeeded'):self._event(db,control_id,status,'暂停申请已持久记录；节点暂停结果请查询原下载任务')
+        return self.get(control_id)
+
+    def queued_downloads(self,limit=100,after=None):
+        with self.connect() as db:
+            rows=db.execute("SELECT id,created_at FROM tasks WHERE action=? AND status='queued' AND (? IS NULL OR (created_at,id)>(?,?)) ORDER BY created_at,id LIMIT ?",(ACTION,None if after is None else after[0],None if after is None else after[0],None if after is None else after[1],limit)).fetchall()
+            return [dict(row) for row in rows]
+
+    def pending_downloads(self,limit=100):
+        with self.connect() as db:return [row['id'] for row in db.execute("SELECT t.id FROM tasks t JOIN download_tasks d ON d.task_id=t.id WHERE t.status='needs_attention' AND d.dispatched=1 ORDER BY t.created_at,t.id LIMIT ?",(limit,))]
 
     def ack_download_signal(self,task_id,command_id):
         with self.connect(write=True) as db:db.execute('UPDATE download_tasks SET command_ack=1 WHERE task_id=? AND command_id=?',(task_id,command_id))
