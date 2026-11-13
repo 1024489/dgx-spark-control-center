@@ -138,13 +138,26 @@ def run(node,params):
             effect()
             if not verify():raise ValueError('维护原步骤完成状态未确认')
             current()
-            with store.connect(write=True) as db:db.execute("UPDATE maintenance_steps SET status='confirmed',result=? WHERE action_id=? AND name=?",(canonical(dict(confirmed=True)),params['action_id'],name))
+            with store.connect(write=True,exclusive=True) as db:
+                current();db.execute("UPDATE maintenance_steps SET status='confirmed',result=? WHERE action_id=? AND name=?",(canonical(dict(confirmed=True)),params['action_id'],name))
             completed.append(name)
         def command(args,timeout):
             result=node.runner(['/usr/bin/docker','--host=unix:///var/run/docker.sock',*args],capture_output=True,text=True,timeout=timeout,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'})
             if result.returncode:raise ValueError('固定维护命令回执未确认')
             if not isinstance(result.stdout,str) or len(result.stdout.encode())>65536:raise ValueError('固定维护命令输出无效')
             return result.stdout
+        def publish(response,state):
+            with store.connect(write=True,exclusive=state=='succeeded') as db:
+                if state=='succeeded':
+                    if params['operation']=='auxiliary_stop':
+                        for name in AUX[role]:
+                            if inspect(node,params,containers,name):raise ValueError('原辅助容器重新运行，不能确认整组停止')
+                        latest=current()
+                        if any(latest['containers'][name]['running'] for name in AUX[role]):raise ValueError('末次整组辅助停止回读未确认')
+                    else:
+                        if not probe_blocked():raise ValueError('最终向量入口关闭未确认')
+                        current()
+                db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?',(state,canonical(response),params['action_id']))
         try:
             if params['operation']=='vector_block':
                 identity=containers['spark-production-router']['id']
@@ -178,8 +191,9 @@ def run(node,params):
                     if not inspect(node,params,containers,name):continue
                     identity=containers[name]['id'];signal='SIGQUIT' if name in ('spark-production-router','spark-production-relay') else 'SIGTERM'
                     step('stop:'+name,dict(container_id=identity,signal=signal,timeout=-1),lambda:command(['stop','--signal',signal,'--timeout','-1',identity],120),lambda:not inspect(node,params,containers,name),lambda:inspect(node,params,containers,name))
-            result=dict(protocol_version=1,**params,phase='prepared',steps=completed,vector_ingress_closed=role=='head',auxiliary_stopped=params['operation']=='auxiliary_stop',services_restored=False,power_confirmed=False,business_verified=False);response=dict(ok=True,result=result);state='succeeded'
+            result=dict(protocol_version=1,**params,phase='prepared',steps=completed,vector_ingress_closed=role=='head',auxiliary_stopped=params['operation']=='auxiliary_stop',services_restored=False,power_confirmed=False,business_verified=False);response=dict(ok=True,result=result)
+            publish(response,'succeeded');return response
         except Exception:
-            response=dict(ok=False,error=dict(code='needs_attention',message='原维护步骤或回执未确认，保留原意图；未重发或恢复'),result=dict(protocol_version=1,**params,phase='unconfirmed',steps=completed,vector_ingress_closed=False,auxiliary_stopped=False,services_restored=False,power_confirmed=False,business_verified=False));state='unconfirmed'
-        with store.connect(write=True) as db:db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?',(state,canonical(response),params['action_id']))
+            response=dict(ok=False,error=dict(code='needs_attention',message='原维护步骤或回执未确认，保留原意图；未重发或恢复'),result=dict(protocol_version=1,**params,phase='unconfirmed',steps=completed,vector_ingress_closed=False,auxiliary_stopped=False,services_restored=False,power_confirmed=False,business_verified=False))
+        publish(response,'unconfirmed')
         return response
