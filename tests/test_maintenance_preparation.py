@@ -18,12 +18,12 @@ class PreparedServicesTests(unittest.TestCase):
     call=rpc.PreparedRPCTests.call
     receipt=wire.MaintenanceTransportTests.receipt
     def setUp(self):
-        rpc.PreparedRPCTests.setUp(self);self.effects=[];self.cache={};self.lost=None;self.after_effect=lambda kind:None;self.root_actions=['reboot']
+        rpc.PreparedRPCTests.setUp(self);self.effects=[];self.cache={};self.lost=None;self.after_effect=lambda kind:None;self.root_actions=['reboot'];self.actor_role='admin'
         result=self.call();self.assertTrue(result['ok'],result);self.plan=result['result'];self.task=self.service.maintenance_store.submit_maintenance('uid:501','services',{k:self.plan[k] for k in ('preview_id','plan_sha256','control_generation')},self.authority)
         from controller.maintenance_preparation import MaintenancePreparations
         self.executor=MaintenancePreparations(self.service,self.authority)
     def authority(self,actor):
-        c=load_control(self.root);return dict(role='admin',read_only=False,power_maintenance=c['power_maintenance'],execution_ready=True,generation=c['generation'])
+        c=load_control(self.root);return dict(role=self.actor_role,read_only=False,power_maintenance=c['power_maintenance'],execution_ready=True,generation=c['generation'])
     def runner(self,command,**kwargs):
         request=json.loads(kwargs['input']);method=request['method'];node='head' if command[0]!='ssh' else 'worker' if command[-2]=='192.0.2.12' else 'business'
         if method in ('action','maintenance.prepare','receipt','maintenance.status'):
@@ -84,3 +84,16 @@ class PreparedServicesTests(unittest.TestCase):
         self.after=revoke
         with self.assertRaises(UnconfirmedNodeAction):self.execute()
         self.assertFalse(any(operation in ('vector_block','auxiliary_stop') for _,operation,_ in self.effects))
+    def test_actor_revoked_during_last_preparation_handshake_cannot_send_prepare(self):
+        def revoke(node,method):
+            if method=='maintenance.describe' and 'maintenance-preparation-intent:head:vector_block' in self.service.tasks.checkpoints(self.task['id']):self.actor_role='viewer'
+        self.after=revoke
+        with self.assertRaises(UnconfirmedNodeAction):self.execute()
+        self.assertFalse(any(operation in ('vector_block','auxiliary_stop') for _,operation,_ in self.effects))
+    def test_cancel_during_last_action_capabilities_prevents_first_node_action(self):
+        def cancel(node,method):
+            saved=self.service.tasks.checkpoints(self.task['id'])
+            if node=='business' and method=='capabilities' and any(k.startswith('node-intent:') for k in saved) and not self.service.tasks.cancel_requested(self.task['id']):self.service.maintenance_store.request_cancel(self.task['id'],'uid:501',self.authority)
+        self.after=cancel
+        with self.assertRaises(UnconfirmedNodeAction):self.execute()
+        self.assertEqual(self.effects,[])
