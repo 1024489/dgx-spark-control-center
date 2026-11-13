@@ -1,0 +1,88 @@
+import Foundation
+import SparkCore
+
+func diagnosticTask(_ operation: OperationSubmission, id: String = String(repeating: "a", count: 32), status: String = "succeeded", at: Double = 100) throws -> ManagedTask {
+    let raw: [String: RPCValue] = ["id": .string(id), "actor": .string(operation.identity), "idem_key": .string(operation.key), "action": .string(operation.action.rawValue), "payload": .object(operation.payload), "status": .string(status), "created_at": .number(at)]
+    return try RPCCodec.decode(JSONEncoder().encode(RPCValue.object(["version": .int(1), "id": .string("d"), "ok": .bool(true), "result": .object(raw)])), requestID: "d")
+}
+
+func diagnosticCapabilities(role: String = "admin", inspect: Bool = true, identity: String = "uid:secret") throws -> ControllerCapabilities {
+    let raw: [String: RPCValue] = ["protocol_version": .int(1), "server_version": .string("0.17.0"), "identity": .string(identity), "role": .string(role), "inspect": .bool(inspect), "author_modes": .bool(false), "execute_modes": .bool(false)]
+    return try RPCCodec.decode(JSONEncoder().encode(RPCValue.object(["version": .int(1), "id": .string("d"), "ok": .bool(true), "result": .object(raw)])), requestID: "d")
+}
+
+func diagnosticChecks() throws {
+    let now = Date(timeIntervalSince1970: 110)
+    let operation = try OperationSubmission(action: .inspect, payload: [:], identity: "uid:secret", controller: node(), now: Date(timeIntervalSince1970: 100))
+    let admin = try diagnosticCapabilities(), op = try diagnosticCapabilities(role: "operator"), viewer = try diagnosticCapabilities(role: "viewer")
+    expect(operation.permitsSubmit(admin) && operation.permitsSubmit(op) && operation.permitsWithdrawal(op), "诊断接入统一主记录，admin与operator按明确能力提交")
+    let unsupported = try diagnosticCapabilities(inspect: false), changedIdentity = try diagnosticCapabilities(identity: "other")
+    expect(!operation.permitsSubmit(viewer) && !operation.permitsSubmit(unsupported), "诊断不能由viewer或缺能力身份提交")
+    expect(!operation.permitsSubmit(changedIdentity), "诊断不能沿用已变化身份")
+    rejects("诊断不接受命令、路径或其他参数") { _ = try OperationSubmission(action: .inspect, payload: ["command": .string("secret")], identity: "uid:secret", controller: node()) }
+    let task = try diagnosticTask(operation)
+    let reference = try InspectionReference(submission: operation, task: task)
+    let source: [String: Any] = [
+        "online": true,
+        "resources": ["sampled_at": 105, "boot_id": "SECRET_BOOT", "uptime_seconds": 30,
+                      "cpu": ["total": 100, "idle": 50],
+                      "gpu": ["utilization_percent": 25, "temperature_c": 45, "power_w": 50],
+                      "disk": ["total": 2000, "free": 1500, "used": 500],
+                      "network": ["SECRET_IFACE": ["rx_bytes": 100, "tx_bytes": 200, "up": true]],
+                      "errors": ["SECRET_PATH": "SECRET_ERROR"], "raw": "SECRET_RESPONSE"],
+        "memory": ["total": 1000, "available": 400, "used": 600, "swap_used": 0],
+        "services": [["name": "SECRET_PROBE", "healthy": false, "num_requests_waiting": 4, "error": "SECRET_PROMPT"]],
+        "api_key": "SECRET_KEY", "answer": "SECRET_ANSWER"
+    ]
+    let sample = try DeviceSample.decode(JSONSerialization.data(withJSONObject: source))
+    let rawSample = try JSONDecoder().decode(RPCValue.self, from: JSONSerialization.data(withJSONObject: source))
+    let checkpoints: [String: RPCValue] = ["inspection": .object(["system": .string("Linux"), "architecture": .string("aarch64"), "sample": rawSample, "credentials": .string("SECRET_CREDENTIAL")]), "extra": .string("SECRET_EXTRA")]
+    let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let events = try decoder.decode([TaskEvent].self, from: Data(#"[{"seq":1,"status":"queued","message":"SECRET_LOG","at":100},{"seq":2,"status":"succeeded","message":"SECRET_LOG","at":109}]"#.utf8))
+    let inspection = try DiagnosticInspection(reference: reference, task: task, checkpoints: checkpoints, events: events)
+    rejects("诊断结果必须来自原任务编号") { _ = try DiagnosticInspection(reference: reference, task: diagnosticTask(operation, id: String(repeating: "b", count: 32)), checkpoints: checkpoints, events: events) }
+    rejects("未完成诊断不能标为成功采集") { _ = try DiagnosticInspection(reference: reference, task: diagnosticTask(operation, status: "running"), checkpoints: checkpoints, events: events) }
+    rejects("缺少原诊断结果不能创建包") { _ = try DiagnosticInspection(reference: reference, task: task, checkpoints: [:], events: events) }
+    rejects("逆序诊断事件不能伪装成完整日志") { _ = try DiagnosticInspection(reference: reference, task: task, checkpoints: checkpoints, events: events.reversed()) }
+    let readings = [DiagnosticNodeReading(id: "SECRET_NODE", sample: sample, receivedAt: 106, cpuPercent: nil, collectionFailed: false),
+                    DiagnosticNodeReading(id: "SECRET_MISSING", sample: nil, receivedAt: nil, cpuPercent: nil, collectionFailed: true)]
+    let package = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: admin, catalog: nil, modes: [], tasks: [task], readings: readings, inspection: inspection, now: now)
+    let data = try package.encoded(), text = String(decoding: data, as: UTF8.self)
+    expect(!text.contains("SECRET") && !text.contains("uid:secret") && !text.contains(node().host) && !text.contains(operation.key), "白名单投影排除任意字段、主机、身份、原请求键、提示词及原文日志")
+    expect(text.contains("aarch64") && text.contains("Linux") && text.contains("0.17.0"), "诊断保留受支持的组件版本及平台")
+    expect(package.nodeCount == 2 && package.taskCount == 1 && package.payloadSHA256.count == 64, "预览计数和完整性摘要来自实际编码内容")
+    let verified = try DiagnosticPackage.verify(data: data), encodedAgain = try package.encoded()
+    expect(verified == package.payloadSHA256, "导出信封摘要可独立重算核对")
+    expect(data == encodedAgain, "冻结诊断快照重复编码一致")
+    let envelope = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+    let payload = envelope["payload"] as! [String: Any], nodes = payload["nodes"] as! [[String: Any]]
+    let absent = nodes.first { $0["health"] as? String == "unreachable" }!
+    expect(absent["sample"] is NSNull, "失联无样本不补造零值")
+    let measured = nodes.first { $0["health"] as? String == "fresh" }!
+    let measuredSample = measured["sample"] as! [String: Any]
+    expect(measuredSample["cpu_percent"] is NSNull, "单点CPU未形成差分时保持未知")
+    expect((measuredSample["collector_error_count"] as? Int) == 1, "仅保留采集错误数量，不导出路径与错误原文")
+    var tampered = envelope; var changed = payload; changed["created_at"] = 999; tampered["payload"] = changed
+    rejects("修改诊断内容必须导致摘要核对失败") { _ = try DiagnosticPackage.verify(data: JSONSerialization.data(withJSONObject: tampered)) }
+    rejects("未知信封字段不能通过校验") { var value = envelope; value["secret"] = "unexpected"; _ = try DiagnosticPackage.verify(data: JSONSerialization.data(withJSONObject: value)) }
+    rejects("无效生成时间不能输出诊断") { _ = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: admin, catalog: nil, modes: [], tasks: [], readings: readings, inspection: inspection, now: Date(timeIntervalSince1970: .infinity)) }
+    rejects("重复节点不能混合别名和指标") { _ = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: admin, catalog: nil, modes: [], tasks: [], readings: [readings[0], readings[0]], inspection: inspection, now: now) }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("spark-diagnostic-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let target = directory.appendingPathComponent("diagnostic.json")
+    try package.write(to: target)
+    let readback = try Data(contentsOf: target)
+    expect(readback == data, "诊断文件完整写入且独立读回一致")
+    let permissions = try FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int
+    expect(permissions == 0o600, "诊断文件创建即为私有权限")
+    rejects("导出不能覆盖已有文件") { try package.write(to: target) }
+    let link = directory.appendingPathComponent("link.json")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+    rejects("导出不能跟随符号链接覆盖文件") { try package.write(to: link) }
+    let journal = SubmissionJournal(directory: directory.appendingPathComponent("journal"))
+    try FileManager.default.createDirectory(at: journal.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try journal.saveOperation(operation)
+    let pending = try journal.loadPending()
+    expect(pending == .operation(operation), "诊断原请求可跨主记录重读")
+}
