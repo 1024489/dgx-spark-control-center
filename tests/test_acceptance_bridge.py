@@ -35,3 +35,8 @@ class AcceptanceBridgeTests(unittest.TestCase):
     def test_schedule_reads_pass_original_cursor_and_revision(self):
         payload = dict(schedule_id='schedule-1', revision=2)
         self.assertEqual(checked_request(control_command, self.encoded('schedules.get', payload))['params'], payload)
+
+    def test_malformed_action_type_is_a_clean_protocol_rejection(self):
+        for action in [[], {}, True, None]:
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                checked_request(control_command, self.encoded('tasks.submit', dict(action=action)))
