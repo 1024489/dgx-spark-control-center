@@ -285,15 +285,17 @@ class MaintenanceStore(TaskStore):
             if not self.cancelled_db(db,task_id):db.execute('INSERT INTO cancel_requests VALUES (?,?)',(task_id,self.clock()))
             db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(task_id,));self._event(db,task_id,'needs_attention','内部维护中止；仅撤销原电源安排，保留服务状态与原锁待核对')
 
-    def request_cancel(self,task_id,actor,authority):
+    def request_cancel(self,task_id,actor,authority,*,request_id=None):
         with self.connect(write=True,exclusive=True) as db:
             task,plan=self.task_plan(db,task_id);self.permission(actor,authority)
             if task['status']=='cancelled':return dict(status='cancelled',checkpoints=self.checkpoints_db(db,task_id))
             if task['status'] in TERMINAL:raise ValueError('已结束的维护不能取消')
+            if request_id is not None and self.checkpoints_db(db,task_id).get('maintenance-cancel-request')!=dict(actor=actor,request_id=request_id):raise ValueError('原维护取消请求已变化')
             if task['status']=='queued':
                 db.execute("UPDATE tasks SET status='cancelled' WHERE id=?",(task_id,));self._event(db,task_id,'cancelled','管理员 '+actor+' 在执行前取消维护；未发节点意图')
             elif not self.cancelled_db(db,task_id):
                 db.execute('INSERT INTO cancel_requests VALUES (?,?)',(task_id,self.clock()));self._event(db,task_id,task['status'],'管理员 '+actor+' 请求原维护取消；等待原变更及逐节点关闭确认')
+            if task['status']!='queued' and request_id is None:db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,'maintenance-cancel-request',canonical(dict(actor=actor,request_id=uuid.uuid4().hex))))
             return dict(status='cancelled' if task['status']=='queued' else task['status'],checkpoints=self.checkpoints_db(db,task_id))
 
     def finish_cancel(self,task_id,actor,authority):

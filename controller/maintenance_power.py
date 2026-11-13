@@ -65,13 +65,13 @@ class MaintenancePower(MaintenancePreparations):
             if 'maintenance-intent:'+node in saved:nodes[node]=self.original_power(task_id,node,'power.status')
         return dict(schema_version=1,scope='power_arrangements_only',plan_sha256=plan['plan_sha256'],nodes=nodes,services_restored=False,power_confirmed=False,business_verified=False)
 
-    def cancel(self,task_id,actor):
+    def cancel(self,task_id,actor,*,request_id=None):
         task,plan=self.plan(task_id);local_error=None
         self.store.permission(actor,self.authority)
         if task['status']=='cancelled':return
         saved=self.store.checkpoints(task_id)
         try:
-            current=self.store.request_cancel(task_id,actor,self.authority)
+            current=self.store.request_cancel(task_id,actor,self.authority,**({} if request_id is None else dict(request_id=request_id)))
             if current['status']=='cancelled':return
             saved=current['checkpoints']
         except sqlite3.Error as error:local_error=error

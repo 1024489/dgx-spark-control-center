@@ -31,7 +31,7 @@ from .schedules import ACTIONS as SCHEDULE_ACTIONS, ScheduleStore, check_payload
 from .storage import ACTION as STORAGE_ACTION, StorageStore, StorageJobs, check_payload as storage_payload
 from .backup_tasks import ACTIONS as BACKUP_ACTIONS, BackupStore, BackupJobs, CHUNK_BYTES, check_payload as backup_payload
 from .download_tasks import ACTION as DOWNLOAD_ACTION, CONTROL_ACTIONS as DOWNLOAD_CONTROLS,DownloadStore,Downloads,check_payload as download_payload,check_control_payload,check_resume_payload
-from .maintenance_tasks import MaintenanceStore
+from .maintenance_tasks import MaintenanceStore, ACTION as MAINTENANCE_ACTION, check_payload as maintenance_payload
 
 
 @dataclass(frozen=True)
@@ -101,6 +101,7 @@ class RPCService:
         self.runtime_store = RuntimeStore(root / 'control.sqlite')
         self.runtime_transport = None
         self.power_transport=None;self.preparation_transport=None
+        self.maintenance_wakeup=threading.Event();self.maintenance_health=lambda:dict(status='not_started',alive=False)
         self.model_validation_store=ModelValidationStore(root/'control.sqlite');self.model_transport=None
         self.usage_queries = UsageQueries(root=root)
         self.fleet = FleetReader(root)
@@ -204,10 +205,17 @@ class RPCService:
         return dict(role=self.role_lookup(actor),read_only=self.read_only,downloads=self.download_enabled,generation=self.download_transport.topology['generation'] if self.download_transport is not None else None)
 
     def maintenance_authority(self,actor):
-        enabled=self.power_transport is not None and self.power_transport.ready()
-        value=dict(read_only=self.read_only,power_maintenance=enabled,execution_ready=False,generation=self.power_transport.topology['generation'] if self.power_transport is not None else None)
+        enabled=self.power_transport is not None and self.power_transport.ready() and self.preparation_transport is not None and self.preparation_transport.ready()
+        health=self.maintenance_health();ready=not self.read_only and self.power_transport is not None and self.preparation_transport is not None and health.get('alive') is True and health.get('status')=='ready'
+        value=dict(read_only=self.read_only,power_maintenance=enabled,execution_ready=ready,generation=self.power_transport.topology['generation'] if self.power_transport is not None else None)
         value['role']=self.role_lookup(actor)
         return value
+
+    @property
+    def maintenance_jobs(self):
+        from .maintenance_power import MaintenancePower
+        if self.power_transport is None or self.preparation_transport is None:raise NotImplementedError()
+        return MaintenancePower(self,self.maintenance_authority)
 
     @property
     def downloads(self):
@@ -237,10 +245,11 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
             download_admin=principal.role=='admin' and self.role_lookup(principal.identity)=='admin'
             if method in ('maintenance.preview','maintenance.preview.get') and not download_admin:return self.error(request_id,'forbidden','持久维护确认计划需要当前管理员权限')
+            if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action')==MAINTENANCE_ACTION and not download_admin:return self.error(request_id,'forbidden','维护任务需要当前管理员权限')
             if (method.startswith('downloads.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS))) and not download_admin:return self.error(request_id,'forbidden','模型下载及控制申请需要管理员权限')
             if not download_admin and method in ('tasks.get','tasks.result','tasks.events','tasks.cancel','tasks.find'):
                 target=self.tasks.find(principal.identity,request['params'].get('key')) if method=='tasks.find' else self.tasks.get(request['params'].get('task_id'))
-                if target is not None and target['action'] in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS):return self.error(request_id,'forbidden','下载任务详情需要管理员权限')
+                if target is not None and target['action'] in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION):return self.error(request_id,'forbidden','下载及维护任务详情需要当前管理员权限')
             if (method.startswith(('backups.','storage.')) or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (*BACKUP_ACTIONS,STORAGE_ACTION))) and principal.role!='admin':
                 return self.error(request_id,'forbidden','备份配置和下载需要管理员权限')
             if method=='tasks.result' and principal.role!='admin':
@@ -333,7 +342,8 @@ class RPCService:
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
                     'system_snapshots':True,'system_snapshot_versions':[2],
-                    'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':[],
+                    'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':([MAINTENANCE_ACTION] if principal.role=='admin' and all(self.maintenance_authority(principal.identity).get(key) is True for key in ('execution_ready','power_maintenance')) and self.role_lookup(principal.identity)=='admin' else []),
+                    'maintenance_tasks':True,'maintenance_monitor':self.maintenance_health(),
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
                     'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
@@ -556,6 +566,7 @@ class RPCService:
             action = p['action']
             if action == 'inspect':
                 fields(p['payload'])
+            elif action==MAINTENANCE_ACTION:maintenance_payload(p['payload'])
             elif action==DOWNLOAD_ACTION:download_payload(p['payload'])
             elif action=='resume_download':check_resume_payload(p['payload'])
             elif action in DOWNLOAD_CONTROLS:check_control_payload(p['payload'])
@@ -588,6 +599,10 @@ class RPCService:
             if prior is not None:
                 if prior['action'] != action or canonical(prior['payload']) != canonical(p['payload']): raise ValueError('幂等键已被不同请求使用')
                 return prior
+            if action==MAINTENANCE_ACTION:
+                plan=self.maintenance_store.get_preview(principal.identity,p['payload']['preview_id'])
+                if plan['schema_version']!=2:raise ValueError('公开维护需要完整v2原计划，请重新预检查')
+                task=self.maintenance_store.submit_maintenance(principal.identity,key,p['payload'],self.maintenance_authority);self.maintenance_wakeup.set();return task
             if action==DOWNLOAD_ACTION:
                 if not self.download_enabled:raise NotImplementedError()
                 payload=p['payload'];plan=self.downloads.preview(principal.identity,payload['node_id'],payload['root_id'],payload['manifest'],checked_at=payload['checked_at'])
@@ -642,6 +657,8 @@ class RPCService:
                     plan_mode(document, self.snapshot())
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
+            if p.get('action')==MAINTENANCE_ACTION:
+                fields(p,('key','action','payload'));maintenance_payload(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p.get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS):
                 fields(p,('key','action','payload'));(download_payload if p['action']==DOWNLOAD_ACTION else check_resume_payload if p['action']=='resume_download' else check_control_payload)(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p.get('action')==STORAGE_ACTION:
@@ -682,7 +699,7 @@ class RPCService:
             return {'task': self.tasks.find(principal.identity, text(p['key'], '幂等键'))}
         if method == 'tasks.list':
             fields(p, (), ('limit',))
-            excluded=() if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' else (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS)
+            excluded=() if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' else (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION)
             return self.tasks.list(p.get('limit',100),summary=True,exclude_actions=excluded)
         if method in ('tasks.get', 'tasks.result', 'tasks.cancel', 'tasks.events'):
             fields(p, ('task_id',), ('after',) if method == 'tasks.events' else ())
@@ -697,6 +714,8 @@ class RPCService:
             if method == 'tasks.cancel':
                 if task['actor'] != principal.identity and principal.role != 'admin':
                     return self._forbidden_cancel()
+                if task['action']==MAINTENANCE_ACTION:
+                    self.maintenance_store.request_cancel(task_id,principal.identity,self.maintenance_authority);self.maintenance_wakeup.set();return self.tasks.get(task_id)
                 if task['action']==DOWNLOAD_ACTION:
                     self.download_store.signal_download(task_id,'cancel',lambda unused:self.download_authority(principal.identity));self.download_wakeup.set();return self.tasks.get(task_id)
                 (self.runtime_store if task['action']=='verify_recipe_runtime' else self.model_validation_store if task['action']=='verify_recipe_model' else self.tasks).request_cancel(task_id)
