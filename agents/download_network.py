@@ -92,7 +92,7 @@ def fetch_block(url,*,total_size,offset,length,allowed_hosts,etag=None,deadline=
             if 'content-length' in headers and (not re.fullmatch(r'[0-9]+',headers['content-length']) or int(headers['content-length'])!=wanted):raise ValueError('下载分段正文长度与请求不符')
             ranged=response.status==206
             if ranged:
-                if headers.get('content-range')!='bytes '+str(offset)+'-'+str(offset+wanted-1)+'/'+str(total_size):raise ValueError('下载分段范围或总大小与清单不符')
+                if headers.get('content-range','').lower()!='bytes '+str(offset)+'-'+str(offset+wanted-1)+'/'+str(total_size):raise ValueError('下载分段范围或总大小与清单不符')
             elif response.status!=200 or offset!=0 or wanted!=total_size:raise ValueError('来源未提供所需分段，不能追加整文件响应')
             observed=headers.get('etag');observed=observed if strong_etag(observed) else None
             if etag is not None and etag!=observed:raise ValueError('下载来源验证器变化，停止续传')
