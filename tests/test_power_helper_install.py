@@ -37,7 +37,7 @@ class PowerHelperInstallTests(unittest.TestCase):
         raise AssertionError('安装测试禁止未声明命令：' + str(args))
     def installer(self):
         module = self.module()
-        return module.PowerInstallation(self.root, runner=self.run_command, lookup=lambda name: types.SimpleNamespace(pw_name=name, pw_uid=501))
+        return module.PowerInstallation(self.root, runner=self.run_command, lookup=lambda name: types.SimpleNamespace(pw_name=name, pw_uid=501),boot_id=lambda:'11111111-1111-4111-8111-111111111111')
     def bundle(self, version='0.1.0'):
         source = (PROJECT/'agents/power_worker.py').read_text() + ('\n# 安装夹具的下一修订\n' if version != '0.1.0' else '')
         return self.module().make_bundle(source, version)

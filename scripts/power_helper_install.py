@@ -63,12 +63,19 @@ def grant(account, sha256):
 
 
 class PowerInstallation:
-    def __init__(self, root=Path('/'), *, runner=subprocess.run, lookup=pwd.getpwnam):
+    def __init__(self, root=Path('/'), *, runner=subprocess.run, lookup=pwd.getpwnam,
+                 boot_id=lambda:Path('/proc/sys/kernel/random/boot_id').read_text().strip()):
         self.root = Path(root).absolute(); self.runner, self.lookup, self.owner = runner, lookup, os.geteuid()
+        self.boot_id=boot_id
         self.state = self.root/'var/lib/sparkmanager-power'
         self.paths = dict(helper=self.root/HELPER.lstrip('/'), policy=self.root/'etc/sparkmanager-power.json',
                           sudoers=self.root/'etc/sudoers.d/sparkmanager-power', manifest=self.state/'installation.json')
         self.modes = dict(helper=0o755, policy=0o600, sudoers=0o440, manifest=0o600)
+
+    def current_boot(self):
+        value=self.boot_id()
+        if not isinstance(value,str) or re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',value) is None:raise ValueError('安装器启动身份未知')
+        return value
 
     def directory(self, path, *, create=False, private=False):
         if create:
@@ -186,6 +193,7 @@ class PowerInstallation:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600: raise ValueError('电源历史库身份无效')
         try:
+            boot=self.current_boot()
             with sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2) as db:
                 db.row_factory = sqlite3.Row
                 if [row[0] for row in db.execute('PRAGMA integrity_check')] != ['ok'] or db.execute('PRAGMA foreign_key_check').fetchall(): raise ValueError('电源历史库校验失败')
@@ -201,7 +209,9 @@ class PowerInstallation:
                 params = json.loads(row['request'])
                 if not isinstance(params, dict) or params.get('node_id') != metadata['node_id'] or row['actor_uid'] != metadata['allowed_uid'] or not identifier(row['action_id']) or params.get('action_id') != row['action_id'] or row['unit'] != 'spark-maint-'+hashlib.sha256((params['node_id']+':'+row['action_id']).encode()).hexdigest(): raise ValueError('原电源记录身份不符')
                 if row['phase'] not in ('cancelled','rejected') or row['phase'] == 'cancelled' and row['timer_stop_confirmed'] != 1: raise ValueError('原电源意图或计时安排仍未收尾')
-                if row['action_id'] not in fenced:units.append(row['unit'])
+                if not isinstance(row['boot_id'],str) or re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',row['boot_id']) is None:raise ValueError('原电源记录启动身份未知')
+                if row['action_id'] not in fenced and row['boot_id']==boot:units.append((row['unit'],boot))
+            if self.current_boot()!=boot:raise ValueError('核对电源历史期间启动身份变化')
             return sorted(set(units))
         except (sqlite3.Error, ValueError, TypeError) as error: raise ValueError('原电源意图或历史库不能确认为空闲') from error
 
@@ -215,13 +225,17 @@ class PowerInstallation:
         return data
 
     def cleanup(self, units):
-        for base in units:
+        for base,boot in units:
             for suffix in ('.timer', '.service'):
                 name = base+suffix
-                if self.unit_state(name) is not None:
+                if self.current_boot()!=boot:raise ValueError('清理原单元前启动身份变化')
+                original=self.unit_state(name)
+                if self.current_boot()!=boot:raise ValueError('单元回读后启动身份变化')
+                if original is not None:
                     result = self.runner(['/usr/bin/systemctl', 'stop', name], capture_output=True, text=True, timeout=10)
                     if result.returncode: raise ValueError('旧计时单元未确认停止')
                 state = self.unit_state(name)
+                if self.current_boot()!=boot:raise ValueError('单元停止回读期间启动身份变化')
                 if state is not None and (state.get('ActiveState') != 'inactive' or suffix == '.service' and state.get('MainPID') != '0'): raise ValueError('旧计时单元仍活动，未更换组件')
 
     def check_sudoers(self, text):
