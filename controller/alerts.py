@@ -240,6 +240,9 @@ class AlertStore(TaskStore):
     def evaluate(self, registry, observed, *, now=None, rule_revisions=None):
         now = timestamp(time.time() if now is None else now)
         with self.connect(write=True) as db:
+            row = db.execute('SELECT payload FROM registry_revisions ORDER BY revision DESC LIMIT 1').fetchone()
+            current = json.loads(row[0]) if row else None
+            catalog_matches = registry is not None and registry == current
             for row in db.execute('SELECT id FROM alert_rules ORDER BY id').fetchall():
                 rule = self._rule(db, row['id']); document = rule['document']
                 if not document['enabled']: continue
@@ -248,7 +251,7 @@ class AlertStore(TaskStore):
                 if incident and incident['silenced_until'] is not None and now >= incident['silenced_until']:
                     db.execute('UPDATE alert_incidents SET silenced_until=NULL,version=version+1 WHERE id=?', (incident['id'],))
                     self._alert_event(db, rule['id'], incident['id'], 'silence_expired', now)
-                evidence = measure(document, registry, observed, now=now) if registry is not None and registry.get('revision') == rule['catalog_revision'] else {'value': None, 'sample_at': None, 'reason': 'catalog_changed'}
+                evidence = measure(document, registry, observed, now=now) if catalog_matches and registry.get('revision') == rule['catalog_revision'] else {'value': None, 'sample_at': None, 'reason': 'catalog_changed'}
                 if rule_revisions is not None and rule_revisions.get(rule['id']) != rule['revision']:
                     evidence = {'value': None, 'sample_at': None, 'reason': 'rule_changed_during_collection'}
                 value, sample_at, reason = evidence['value'], evidence['sample_at'], evidence['reason']
