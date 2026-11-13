@@ -2,6 +2,7 @@
 import platform
 import json
 import time
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ from core.database import canonical
 from core.model_sources import digest, resolve_model_source
 from .store import TaskStore
 from .configuration_tasks import ACTIONS as CONFIGURATION_ACTIONS, ConfigurationStore, check_payload as configuration_payload
+from .alerts import ACTIONS as ALERT_ACTIONS, NODE_METRICS, AlertStore, check_payload as alert_payload
 from .fleet import FleetReader
 from .recipes import RecipeStore
 from .file_checks import FileCheckStore, ModelFileChecks, check_payload
@@ -52,7 +54,8 @@ def inspect_local():
 
 class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'recipes.assessment.preview', 'recipes.assessment.get', 'recipes.assessments', 'modes.list', 'modes.get', 'modes.preflight',
-             'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'recipes.model.preview','recipes.model.get','recipes.model.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv'}
+             'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'recipes.model.preview','recipes.model.get','recipes.model.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv',
+             'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -64,6 +67,9 @@ class RPCService:
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
         self.configurations = ConfigurationStore(root / 'control.sqlite')
+        self.alerts = AlertStore(root / 'control.sqlite')
+        self.alert_wakeup = threading.Event()
+        self.alert_health = lambda: {'status': 'not_started', 'alive': False}
         self.recipes = RecipeStore(root / 'control.sqlite')
         self.file_check_store = FileCheckStore(root / 'control.sqlite')
         self.assessment_store = AssessmentStore(root / 'control.sqlite')
@@ -87,6 +93,22 @@ class RPCService:
     def registered_snapshot(self):
         registry = self.registry.get()
         return build_catalog(registry, self.fleet.collect(registry['nodes'])) if registry else {'nodes': {}, 'services': {}}
+
+    def poll_alerts(self, *, now=None):
+        rules = [rule for rule in self.alerts.rules() if rule['document']['enabled']]
+        catalog = self.registry.get(); nodes = set()
+        if catalog is not None:
+            for rule in rules:
+                if rule['catalog_revision'] != catalog['revision']: continue
+                document = rule['document']; target = document['target']
+                if document['metric'] in NODE_METRICS:
+                    if target in catalog['nodes']: nodes.add(target)
+                elif target in catalog['services']:
+                    service = catalog['services'][target]
+                    nodes.update([service['node']] if document['metric'] == 'queue_waiting' else service['members'])
+        observed = self.fleet.collect(sorted(nodes)) if nodes else {}
+        self.alerts.evaluate(self.registry.get(), observed, now=now)
+        return {'rules': len(rules), 'sampled_nodes': len(nodes)}
 
     def model_source(self, service_id, revision):
         service_id = text(service_id, '服务 ID', 128); revision = positive(revision, '登记目录修订')
@@ -163,6 +185,8 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '模式或登记配置变更需要管理员权限')
             if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in (*self.RECIPE_ACTIONS, *CONFIGURATION_ACTIONS, 'verify_model_files', 'assess_recipe', 'verify_recipe_runtime','verify_recipe_model') and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '配方配置及完整文件读取需要管理员权限')
+            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') == 'alert_rule_save' and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '告警规则配置需要管理员权限')
             if method in ('recipes.runtime.recover','recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw') and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
@@ -203,11 +227,25 @@ class RPCService:
                     'model_recovery_requests':True,'recover_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
+                    'alerts': True, 'alert_task_actions': sorted(action for action in ALERT_ACTIONS if not self.read_only and (principal.role == 'admin' or principal.role == 'operator' and action != 'alert_rule_save')),
+                    'alert_monitor': self.alert_health(),
                     'usage_query': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
             fields(p)
             return self.snapshot()
+        if method in ('alerts.rules', 'alerts.states'):
+            fields(p)
+            return self.alerts.rules() if method == 'alerts.rules' else self.alerts.states()
+        if method == 'alerts.list':
+            fields(p, (), ('limit', 'before', 'active_only'))
+            return self.alerts.incidents(**p)
+        if method == 'alerts.get':
+            fields(p, ('incident_id',))
+            return self.alerts.incident(text(p['incident_id'], '告警事件ID', 128))
+        if method == 'alerts.events':
+            fields(p, (), ('after', 'limit', 'incident_id'))
+            return self.alerts.alert_events(**p)
         if method == 'registry.get':
             fields(p)
             return {'document': self.registry.get()}
@@ -311,6 +349,8 @@ class RPCService:
                 fields(p['payload'])
             elif action in CONFIGURATION_ACTIONS:
                 configuration_payload(action, p['payload'])
+            elif action in ALERT_ACTIONS:
+                alert_payload(action, p['payload'])
             elif action in self.RECIPE_ACTIONS:
                 self.recipe_payload(action, p['payload'])
             elif action == 'verify_model_files':
@@ -333,6 +373,10 @@ class RPCService:
                 return prior
             if action in CONFIGURATION_ACTIONS:
                 return self.configurations.perform(principal.identity, key, action, p['payload'])
+            if action in ALERT_ACTIONS:
+                task = self.alerts.perform(principal.identity, key, action, p['payload'])
+                self.alert_wakeup.set()
+                return task
             if action in self.RECIPE_ACTIONS:
                 args = (principal.identity, key, p['payload'])
                 if action == 'recipe_save':
@@ -363,6 +407,9 @@ class RPCService:
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
             fields(p, ('key', 'action', 'payload'))
+            if p['action'] in ALERT_ACTIONS:
+                alert_payload(p['action'], p['payload'])
+                return self.tasks.withdraw(principal.identity, text(p['key'], '幂等键'), p['action'], p['payload'])
             if p['action'] in CONFIGURATION_ACTIONS:
                 configuration_payload(p['action'], p['payload'])
                 return self.tasks.withdraw(principal.identity, text(p['key'], '幂等键'), p['action'], p['payload'])

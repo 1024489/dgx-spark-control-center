@@ -107,13 +107,28 @@ class ControllerServer:
             self.worker = threading.Thread(target=self.work, name='spark-worker', daemon=True)
             self.worker_state = {'status': 'starting'}
             self.service.worker_health = lambda: dict(self.worker_state, alive=self.worker.is_alive())
+            self.alert_worker = threading.Thread(target=self.work_alerts, name='spark-alerts', daemon=True)
+            self.alert_worker_state = {'status': 'starting'}
+            self.service.alert_health = lambda: dict(self.alert_worker_state, alive=self.alert_worker.is_alive())
         except BaseException:
             self.lock.close()
             raise
 
     def serve_forever(self):
         self.worker.start()
+        self.alert_worker.start()
         self.server.serve_forever(poll_interval=.1)
+
+    def work_alerts(self):
+        while not self.stopping.is_set():
+            try:
+                summary = self.service.poll_alerts()
+                self.alert_worker_state = dict(summary, status='ready', at=time.time())
+            except Exception:
+                self.alert_worker_state = {'status': 'degraded', 'at': time.time(), 'message': '告警采集或持久判定未完成，稍后重试'}
+                print('告警后台发生异常，请核对告警监控状态', file=sys.stderr, flush=True)
+            self.service.alert_wakeup.wait(10)
+            self.service.alert_wakeup.clear()
 
     def work(self):
         cursor = None
@@ -204,9 +219,11 @@ class ControllerServer:
         if self._closed:
             return
         self.stopping.set()
+        self.service.alert_wakeup.set()
         self.server.shutdown()
         self.worker.join(timeout=10)
-        if self.worker.is_alive():
+        self.alert_worker.join(timeout=15)
+        if self.worker.is_alive() or self.alert_worker.is_alive():
             raise RuntimeError('后台任务尚未结束，保留服务锁等待进程退出')
         self.server.server_close()
         self.path.unlink(missing_ok=True)
