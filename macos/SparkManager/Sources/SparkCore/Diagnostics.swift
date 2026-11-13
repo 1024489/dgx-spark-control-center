@@ -107,6 +107,7 @@ public struct DiagnosticPackage {
     private let payload: [String: RPCValue]
     public let payloadSHA256: String
     public let nodeCount: Int
+    public let catalogNodeCount: Int
     public let taskCount: Int
     public let createdAt: Date
     public let inspectionTaskId: String
@@ -119,9 +120,11 @@ public struct DiagnosticPackage {
         guard diagnosticTime(time) != .null, readings.count <= 32, Set(readings.map(\.id)).count == readings.count,
               readings.allSatisfy({ !$0.id.isEmpty }), tasks.count <= 200 else { throw ValidationError("诊断生成时间、节点范围或任务数量无效") }
         guard capabilities.protocolVersion == 1, capabilities.identity == inspection.identity else { throw ValidationError("诊断协议版本或认证身份不匹配") }
-        let ids = Set(readings.map(\.id)).union(catalog?.nodes.keys.map { $0 } ?? []).sorted()
-        guard ids.count <= 32, (catalog?.services.count ?? 0) <= 128 else { throw ValidationError("诊断登记目录超出支持范围") }
-        let aliases = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, "N\($0.offset + 1)") })
+        let ids = readings.map(\.id).sorted()
+        let catalogIDs = catalog?.nodes.keys.sorted() ?? []
+        guard catalogIDs.count <= 32, (catalog?.services.count ?? 0) <= 128 else { throw ValidationError("诊断登记目录超出支持范围") }
+        let localAliases = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, "N\($0.offset + 1)") })
+        let aliases = Dictionary(uniqueKeysWithValues: catalogIDs.enumerated().map { ($0.element, "C\($0.offset + 1)") })
         let services = (catalog?.services.keys.sorted() ?? []).enumerated().map { index, id -> (String, String) in (id, "S\(index + 1)") }
         let serviceAliases = Dictionary(uniqueKeysWithValues: services)
         let nodes: [RPCValue] = ids.map { id in
@@ -137,12 +140,17 @@ public struct DiagnosticPackage {
                 case .stale: health = "stale"
                 }
             }
-            return .object(["node": .string(aliases[id]!), "health": .string(health),
+            return .object(["node": .string(localAliases[id]!), "health": .string(health),
                             "received_at": diagnosticTime(reading?.receivedAt),
                             "sample": sample.map { diagnosticSample($0, cpuPercent: reading?.cpuPercent) } ?? .null])
         }
         let configuration: RPCValue = .object([
             "catalog_revision": diagnosticRevision(catalog?.registryRevision),
+            "nodes": catalog.map { catalog in .array(catalogIDs.map { id in
+                let node = catalog.nodes[id]!
+                return .object(["node": .string(aliases[id]!), "role": diagnosticCode(node.role, allowed: ["spark", "integration"]),
+                                "online": .bool(node.online), "sampled_at": diagnosticTime(node.sampledAt), "memory_gib": diagnosticNumber(node.memoryGib)])
+            }) } ?? .null,
             "services": catalog.map { catalog in .array(services.map { id, alias in
                 let service = catalog.services[id]!
                 return .object(["service": .string(alias), "node": aliases[service.node].map(RPCValue.string) ?? .null,
@@ -172,11 +180,12 @@ public struct DiagnosticPackage {
                                   "tasks_exported": .int(taskRows.count), "tasks_truncated": .bool(tasks.count > 100),
                                   "all_task_history_included": .bool(false), "resource_history_included": .bool(false),
                                   "raw_logs_included": .bool(false), "inspection_age_seconds": diagnosticNumber(time - inspection.collectedAt),
-                                  "node_aliases": .string("package_local"), "log_scope": .string("inspection_stage_events_only"),
+                                  "node_aliases": .string("N_local_connections_C_controller_catalog"), "node_identity_mapping_verified": .bool(false),
+                                  "atomic_snapshot": .bool(false), "source_clocks_normalized": .bool(false), "log_scope": .string("inspection_stage_events_only"),
                                   "excluded": .array(["credentials", "host_addresses", "user_names", "paths", "object_names", "request_keys", "prompts", "answers", "images", "raw_responses", "environment", "docker_inspect"].map(RPCValue.string))])
         ]
         payloadSHA256 = try Self.digest(payload)
-        nodeCount = nodes.count; taskCount = taskRows.count; createdAt = now; inspectionTaskId = inspection.taskId
+        nodeCount = nodes.count; catalogNodeCount = catalogIDs.count; taskCount = taskRows.count; createdAt = now; inspectionTaskId = inspection.taskId
         modesIncluded = modes != nil; catalogIncluded = catalog != nil
         _ = try encoded()
     }
