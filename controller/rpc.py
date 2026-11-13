@@ -113,7 +113,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.34.0')
+        self.server_version = metadata.get('version', '0.35.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -335,7 +335,7 @@ class RPCService:
                     'system_snapshots':True,'system_snapshot_versions':[2],
                     'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':[],
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
-                    'maintenance_previews':True,
+                    'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
