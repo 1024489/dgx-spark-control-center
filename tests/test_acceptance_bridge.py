@@ -9,6 +9,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 from acceptance_bridge import checked_request, control_command
 
 
@@ -153,3 +154,15 @@ class AcceptanceBridgeTests(unittest.TestCase):
             chunk=dict(method='backups.chunk');self.assertEqual(response_delay(root,chunk,dict(ok=True)),3)
             self.assertEqual(response_delay(root,chunk,dict(ok=False)),0)
             self.assertEqual(response_delay(root,dict(method='system.capabilities'),dict(ok=True)),0)
+
+    def test_completed_backup_stage_disappearing_during_scan_is_not_protocol_failure(self):
+        from acceptance_bridge import validate_fixture_root
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+            root=Path(temporary);(root/'.sparkmanager-fixture').write_text('sparkmanager.gui-fixture.v1\n')
+            backend=root/'backend';backend.mkdir(mode=0o700);archives=backend/'backups';archives.mkdir(mode=0o700)
+            stage=archives/'.backup-completed';stage.mkdir(mode=0o700);original=Path.lstat
+            def remove_after_read(path,*args,**kwargs):
+                result=original(path,*args,**kwargs)
+                if path==stage:stage.rmdir()
+                return result
+            with patch.object(Path,'lstat',remove_after_read):self.assertEqual(validate_fixture_root(root),root)
