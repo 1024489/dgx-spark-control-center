@@ -25,6 +25,11 @@ func scheduleSubmissionChecks() throws {
     let checkpoint: [String: RPCValue] = ["schedule": .object(["operation": .string("schedule_save"), "before": .null, "after": definition(1)])]
     let created = try ScheduleConfigurationOutcome(task: createdTask, checkpoints: checkpoint)
     expect(created.definition?.revision == 1 && !created.archived, "新预约成功结果核对原配置及首版")
+    for operation in [create, try OperationSubmission(action: .scheduleSave, payload: ["schedule_id": .string("schedule-1"), "expected_revision": .int(1), "document": .object(document)], identity: create.identity, controller: node())] {
+        guard case var .object(wrongTime) = definition(operation.payload["schedule_id"] == nil ? 1 : 2) else { throw ValidationError("测试定义格式无效") }
+        wrongTime["created_at"] = .number(101)
+        rejects("保存结果必须与原任务同一服务端时间") { _ = try ScheduleConfigurationOutcome(task: task(operation), checkpoints: ["schedule": .object(["operation": .string("schedule_save"), "before": operation.payload["schedule_id"] == nil ? .null : definition(1), "after": .object(wrongTime)])]) }
+    }
     rejects("配置结果缺失不能清除原记录") { _ = try ScheduleConfigurationOutcome(task: createdTask, checkpoints: [:]) }
     rejects("未完成配置不能声称已保存") { _ = try ScheduleConfigurationOutcome(task: task(create, status: "queued"), checkpoints: checkpoint) }
     rejects("其他操作者的配置结果不能作为原回执") { _ = try ScheduleConfigurationOutcome(task: createdTask, checkpoints: ["schedule": .object(["operation": .string("schedule_save"), "before": .null, "after": definition(1, owner: "other")])]) }
