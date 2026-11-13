@@ -261,11 +261,19 @@ public struct ModelDownloadControlOutcome {
     }
 }
 public extension ManagedTask {
-    /// 允许原任务状态推进，但不接受身份或完整参数被替换。
+    /// 允许状态推进和正式列表投影，但不接受原身份或参数被替换。
     func validateDownloadReference(_ reference: ManagedTask) throws {
         guard ManagedOperation(rawValue: reference.action)?.isDownloadOperation == true,
               id == reference.id, actor == reference.actor, idemKey == reference.idemKey,
-              action == reference.action, payload == reference.payload else { throw ValidationError("原下载或控制申请的身份、参数已变化") }
+              action == reference.action else { throw ValidationError("原下载或控制申请的身份、参数已变化") }
+        if action == "download_model", reference.payload["manifest"] == nil {
+            try downloadFields(reference.payload, ["node_id", "root_id", "checked_at", "plan_sha256", "manifest_summary"])
+            let summary = try downloadObject(reference.payload["manifest_summary"])
+            try downloadFields(summary, ["source_revision", "file_count"])
+            let manifest = try ModelDownloadManifest(task: self)
+            try downloadRequire(["node_id", "root_id", "checked_at", "plan_sha256"].allSatisfy { payload[$0] == reference.payload[$0] } &&
+                                summary["source_revision"] == .string(manifest.sourceRevision) && summary["file_count"] == .int(manifest.files.count))
+        } else { try downloadRequire(payload == reference.payload) }
     }
 }
 private func readDownloadPreview<Value>(fetch: () async throws -> Value, validate: (Value) throws -> Void, now: () -> Date) async throws -> (plan: Value, requestStartedAt: Date) {
