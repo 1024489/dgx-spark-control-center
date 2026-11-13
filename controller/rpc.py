@@ -330,6 +330,7 @@ class RPCService:
             return operation(principal.identity,p['query_id'],p['offset'],p['limit'])
         if method == 'system.capabilities':
             fields(p)
+            maintenance=self.maintenance_authority(principal.identity)
             return {'protocol_version': 1, 'server_version': self.server_version, 'identity': principal.identity,
                     'role': principal.role, 'author_modes': principal.role == 'admin' and not self.read_only,
                     'execute_modes': self.execute_modes and principal.role in ('admin', 'operator'),
@@ -349,7 +350,7 @@ class RPCService:
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
                     'system_snapshots':True,'system_snapshot_versions':[2],
-                    'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':([MAINTENANCE_ACTION] if principal.role=='admin' and all(self.maintenance_authority(principal.identity).get(key) is True for key in ('execution_ready','power_maintenance')) and self.role_lookup(principal.identity)=='admin' else []),
+                    'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':([MAINTENANCE_ACTION] if principal.role=='admin' and all(maintenance.get(key) is True for key in ('execution_ready','power_maintenance')) and self.role_lookup(principal.identity)=='admin' else []),
                     'maintenance_tasks':True,'maintenance_monitor':self.maintenance_health(),
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
                     'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,
@@ -385,8 +386,13 @@ class RPCService:
             report=self.dispatch('maintenance.preparation.preflight' if self.preparation_transport is not None else 'maintenance.power.preflight',p,principal)
             return self.maintenance_store.create_preview(principal.identity,p,report,self.power_transport.topology['roles']['head'],self.maintenance_authority)
         if method=='maintenance.preview.get':
-            fields(p,('preview_id',));plan=self.maintenance_store.get_preview(principal.identity,text(p['preview_id'],'维护预览ID',128))
-            result=dict(plan=plan,expired=self.maintenance_store.clock()>plan['expires_at'],execution_available=False)
+            fields(p,('preview_id',))
+            with self.maintenance_store.connect() as db:
+                row,plan=self.maintenance_store.preview(db,principal.identity,text(p['preview_id'],'维护预览ID',128));available=False
+                try:
+                    self.maintenance_store.live(db,plan,principal.identity,self.maintenance_authority,fresh=True);available=plan['schema_version']==2 and row['task_id'] is None
+                except ValueError:pass  # 原计划保留可读，当前准入不通过只关闭确认入口。
+            result=dict(plan=plan,expired=self.maintenance_store.clock()>plan['expires_at'],execution_available=available,task_id=row['task_id'])
             if self.role_lookup(principal.identity)!='admin':raise ValueError('持久维护确认计划需要当前管理员权限')
             return result
         if method=='maintenance.preparation.preflight':
