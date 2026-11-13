@@ -114,11 +114,8 @@ struct SparkMenuBarView: View {
 struct SparkMenuBarLabel: View {
     @EnvironmentObject var store: AppStore
     var body: some View {
-        TimelineView(.periodic(from: Date(), by: 10)) { context in
-            let fresh = store.config.nodes.filter { store.readings[$0.id]?.health(at: context.date) == .fresh }.count
-            Label("Spark \(fresh)/\(store.config.nodes.count)", systemImage: "server.rack")
-                .accessibilityLabel("Spark资源采样新鲜\(fresh)台，共登记\(store.config.nodes.count)台")
-        }
+        Label("Spark \(store.menuBarFreshCount)/\(store.config.nodes.count)", systemImage: "server.rack")
+            .accessibilityLabel("Spark资源采样新鲜\(store.menuBarFreshCount)台，共登记\(store.config.nodes.count)台")
     }
 }
 

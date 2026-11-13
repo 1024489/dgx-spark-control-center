@@ -24,6 +24,7 @@ final class AppStore: ObservableObject {
     @Published private(set) var searchSelection: SearchDocument?
     @Published private(set) var samplingStates: [String: SamplingState] = [:]
     @Published var readings: [String: NodeReading] = [:]
+    @Published private(set) var menuBarFreshCount = 0
     @Published var refreshing = false
     @Published private(set) var resourceHistoryRevision = 0
     @Published private(set) var resourceHistoryError: String?
@@ -102,6 +103,7 @@ final class AppStore: ObservableObject {
         config = proposed
         samplingSchedule = updatedSchedule
         readings = readings.filter { id, _ in unchanged.contains(id) }
+        updateMenuBarSummary()
         publishSamplingState()
         message = nil
     }
@@ -587,6 +589,7 @@ final class AppStore: ObservableObject {
         monitoringStarted = true
         resourceMonitor = Task { [weak self] in
             while !Task.isCancelled, self != nil {
+                self?.updateMenuBarSummary()
                 self?.pumpSampling()
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
             }
@@ -615,6 +618,12 @@ final class AppStore: ObservableObject {
     }
 
     func refresh(force: Bool = false) async { pumpSampling(force: force) }
+
+    private func updateMenuBarSummary() {
+        let now = Date()
+        let fresh = config.nodes.filter { readings[$0.id]?.health(at: now) == .fresh }.count
+        if fresh != menuBarFreshCount { menuBarFreshCount = fresh }
+    }
 
     private func publishSamplingState() {
         let states = samplingSchedule.states
@@ -646,7 +655,7 @@ final class AppStore: ObservableObject {
     }
 
     private func finishSampling(_ lease: SamplingLease, sample: DeviceSample?, failure: String?, cancelled: Bool, received: Date) {
-        defer { if monitoringStarted { pumpSampling() } }
+        defer { if monitoringStarted { updateMenuBarSummary(); pumpSampling() } }
         samplingTasks.removeValue(forKey: lease.id)
         do {
             let now = ProcessInfo.processInfo.systemUptime
