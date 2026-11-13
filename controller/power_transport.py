@@ -28,6 +28,19 @@ def checked_receipt(value,original):
 
 
 class PowerControlTransport(RuntimeControlTransport):
+    def deadline_client(self,deadline):
+        client=self.client()
+        if deadline is None:return client
+        if not finite(deadline):raise ValueError('原电源调用截止时间无效')
+        runner=client.runner
+        def bounded(*args,**kwargs):
+            remaining=deadline-time.monotonic()
+            if remaining<=0:raise TimeoutError('原电源共同调用预算已耗尽')
+            kwargs['timeout']=min(kwargs['timeout'],remaining);value=runner(*args,**kwargs)
+            if time.monotonic()>=deadline:raise TimeoutError('原电源调用返回时共同预算已耗尽')
+            return value
+        client.runner=bounded;return client
+
     def ready(self):
         try:return self.client().control.get('power_maintenance') is True
         except (OSError,ValueError):return False
@@ -41,8 +54,8 @@ class PowerControlTransport(RuntimeControlTransport):
         if write and (caps['enabled'] is not True or caps['power_maintenance'] is not True or caps.get('writer')!={'prepared':True,'owner':'manager','generation':client.control['generation']}):raise ValueError('电源节点未独立启用或交接')
         return caps
 
-    def catalog(self,node,write=False):
-        client=self.client();pin=self.pin(client,node);control=fingerprint(client.control);caps=self.capabilities(client,node,write)
+    def catalog(self,node,write=False,*,deadline=None):
+        client=self.deadline_client(deadline);pin=self.pin(client,node);control=fingerprint(client.control);caps=self.capabilities(client,node,write)
         response=client.exchange(node,client.request('power.describe',{}),30)
         if response['ok'] is not True:raise ValueError('电源授权描述未确认')
         value=response['result'];required={'protocol_version','node_id','generation','enabled','actions','reason','root'}
@@ -57,15 +70,15 @@ class PowerControlTransport(RuntimeControlTransport):
             if value['enabled'] and (root['generation']!=client.control['generation'] or value['reason']!='ready' or now+90>root['expires_at']) or not value['enabled'] and value['actions']:raise ValueError('电源窗口或允许动作不完整')
             identity.update(helper_sha256=root['helper_sha256'],allowed_uid=root['allowed_uid'],expected_boot=root['boot_id'],expires_at=root['expires_at'],sampled_at=root['sampled_at'])
         if write and (not value['enabled'] or not value['actions']):raise ValueError('root电源授权窗口尚未开放')
-        latest=self.client()
+        latest=self.deadline_client(deadline)
         current_caps=self.capabilities(latest,node,write)
         if current_caps['component_digest']!=caps['component_digest'] or current_caps['component_version']!=caps['component_version']:raise ValueError('读取电源描述期间节点组件改变')
         latest=self.client()
         if self.pin(latest,node)!=pin or fingerprint(latest.control)!=control:raise ValueError('读取电源授权期间控制连接或开关变化')
         return dict(node_id=node,generation=client.control['generation'],component_version=caps['component_version'],component_digest=caps['component_digest'],transport_pin=pin,control_sha256=control,enabled=value['enabled'],actions=list(value['actions']),reason=value['reason'],**identity)
 
-    def exchange(self,node,request,spec,*,admit=None):
-        fields(request,('version','id','method','params'));method=request['method'];params=request['params'];original=spec['request'];client=self.client()
+    def exchange(self,node,request,spec,*,admit=None,deadline=None):
+        fields(request,('version','id','method','params'));method=request['method'];params=request['params'];original=spec['request'];client=self.deadline_client(deadline)
         if type(request['version']) is not int or request['version']!=1 or not identifier(request['id']) or method not in ('power.schedule','power.status','power.cancel'):raise ValueError('只支持固定电源安排、原状态及原取消')
         if not isinstance(original,dict) or set(original)!=SCHEDULE or any(not identifier(original[key]) for key in REFERENCES) or any(re.fullmatch(r'[0-9a-f]{32}',original[key]) is None for key in ('task_id','action_id')) or original['node_id']!=node or original['generation']!=client.control['generation'] or original['action'] not in ('reboot','poweroff') or not boot(original['expected_boot']):raise ValueError('持久原电源意图无效')
         if not isinstance(params,dict) or set(params)!=(SCHEDULE if method=='power.schedule' else REFERENCES) or any(params[key]!=original[key] for key in params) or spec['node_id']!=node or spec['generation']!=original['generation'] or spec['expected_boot']!=original['expected_boot']:raise ValueError('电源请求与冻结的原节点、任务或动作不符')
@@ -73,14 +86,14 @@ class PowerControlTransport(RuntimeControlTransport):
         caps=self.capabilities(client,node,method=='power.schedule')
         if caps['component_digest']!=spec['component_digest']:raise ValueError('原电源组件来源改变')
         if method=='power.schedule':
-            current=self.catalog(node,write=True)
+            current=self.catalog(node,write=True,deadline=deadline)
             if any(current[key]!=spec[key] for key in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','helper_sha256','allowed_uid','expected_boot','expires_at')) or original['action'] not in current['actions']:raise ValueError('电源原来源、授权窗口或启动身份改变')
             if admit is not None:admit()
-            client=self.client()
+            client=self.deadline_client(deadline)
             if self.pin(client,node)!=spec['transport_pin'] or fingerprint(client.control)!=spec['control_sha256'] or client.control.get('power_maintenance') is not True:raise ValueError('电源发送前控制配置已变化')
         wire=dict(request,params=dict(original)) if method=='power.cancel' and caps['component_version'] in ('0.10.3','0.11.0') else request
         response=client.exchange(node,wire,45)
-        latest=self.client()
+        latest=self.deadline_client(deadline)
         if self.pin(latest,node)!=spec['transport_pin'] or self.capabilities(latest,node,False)['component_digest']!=spec['component_digest']:raise ValueError('电源回执返回期间控制连接或组件变化')
         if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('核对电源回执期间控制连接变化')
         if response['ok'] is True:checked_receipt(response['result'],original)

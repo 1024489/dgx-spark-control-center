@@ -30,9 +30,9 @@ class MaintenancePreparations:
             if plan['schema_version']!=2 or task['status'] not in ('checking','waiting_drain','running') or self.store.cancelled_db(db,task_id):raise ValueError('原维护准备已取消或不在可执行阶段')
             self.store.live(db,plan,task['actor'],self.authority)
 
-    def power_sources(self,plan):
+    def power_sources(self,plan,*,deadline=None):
         for node,spec in plan['nodes'].items():
-            current=self.power.catalog(node,write=True)
+            current=self.power.catalog(node,write=True,**({} if deadline is None else dict(deadline=deadline)))
             if plan['request']['action'] not in current['actions'] or any(current[key]!=spec[key] for key in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','helper_sha256','allowed_uid','expected_boot','expires_at')):raise ValueError('原维护电源动作、授权来源或窗口发生变化')
 
     def run(self,task_id,node,operation):
