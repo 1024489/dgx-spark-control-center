@@ -40,8 +40,10 @@ class MaintenancePreparations:
         context=plan['preparation'];params=dict(node_id=node,generation=plan['control_generation'],task_id=task_id,action_id=uuid.uuid4().hex,expected_boot=context['boot_ids'][node],manifest_sha256=context['nodes'][node]['description']['manifest_sha256'],operation=operation)
         request=dict(version=1,id=uuid.uuid4().hex,method='maintenance.prepare',params=params)
         if not self.store.record_preparation_intent(task_id,node,operation,request,self.authority):raise UnconfirmedNodeAction('原准备意图已经存在，未重发')
+        def admission():
+            self.power_sources(plan);self.admit(task_id)
         try:
-            value=self.transport.exchange(node,request,context,admit=lambda:self.admit(task_id))
+            value=self.transport.exchange(node,request,context,admit=admission)
             if 'result' in value:self.store.record_preparation_result(task_id,node,operation,value['result'])
             if value['ok'] is not True or value.get('result',{}).get('phase')!='prepared':raise UnconfirmedNodeAction('原维护准备或回执尚未确认')
             return value['result']
