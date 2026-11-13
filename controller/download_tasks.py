@@ -92,7 +92,7 @@ class DownloadStore(TaskStore):
                 task_id=prior['id'];self._record(db,task_id)
             else:
                 if db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('本次下载提交已撤销')
-                self.validate_plan(db,actor,payload,plan);authorized(authority,actor,plan['spec']['generation'])
+                authorized(authority,actor,plan['spec']['generation']);self.validate_plan(db,actor,payload,plan)
                 task_id=uuid.uuid4().hex;action_id=uuid.uuid4().hex;spec=json.loads(canonical(plan['spec']))
                 params=dict(node_id=plan['node_id'],generation=spec['generation'],task_id=task_id,action_id=action_id,expected_boot=spec['expected_boot'],root_id=plan['root_id'],manifest=plan['manifest'],manifest_sha256=plan['manifest_sha256'],registry_sha256=plan['registry_sha256'],actor_key_sha256=hashlib.sha256(actor.encode()).hexdigest())
                 frozen={k:v for k,v in params.items() if k!='expected_boot'};frozen.update(kind='download',policy_sha256=spec['policy_sha256'],root=spec['root']);spec.update(request=params,request_sha256=sha(frozen))
@@ -106,7 +106,7 @@ class DownloadStore(TaskStore):
         with self.connect(write=True) as db:
             task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();record=self._record(db,task_id)
             if task is None or task['action']!=ACTION or task['status']!='queued' or record['command'] is not None or record['dispatched']:raise ValueError('下载任务不在原排队阶段')
-            self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan']);authorized(authority,task['actor'],record['spec']['generation'])
+            authorized(authority,task['actor'],record['spec']['generation']);self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'])
             resources=self.resources(record['spec'])
             if db.execute('SELECT 1 FROM resource_locks WHERE task_id=?',(task_id,)).fetchone():raise ValueError('排队下载存在未知原锁')
             for resource in sorted(resources):
@@ -118,7 +118,7 @@ class DownloadStore(TaskStore):
         with self.connect(write=True) as db:
             task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();record=self._record(db,task_id)
             if task is None or task['action']!=ACTION or task['status']!='checking' or record['command'] is not None or record['dispatched']:raise ValueError('下载不在首次发送前检查阶段')
-            self.require_locks(db,task_id,record['spec']);self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan']);authorized(authority,task['actor'],record['spec']['generation'])
+            self.require_locks(db,task_id,record['spec']);authorized(authority,task['actor'],record['spec']['generation']);self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'])
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-intent',canonical(dict(action_id=record['spec']['request']['action_id'],request_sha256=record['spec']['request_sha256'],method='download.run',started_at=time.time()))))
             db.execute('UPDATE download_tasks SET dispatched=1 WHERE task_id=?',(task_id,));db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','原节点下载意图已持久，等待节点受理和进度')
         authorized(authority,task['actor'],record['spec']['generation'])
