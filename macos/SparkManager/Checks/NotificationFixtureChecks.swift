@@ -54,7 +54,8 @@ func notificationFixtureChecks(directory: URL, preparing: Bool, probePersistence
                                                            publish: { _ in publishCalls += 1 }, send: { _ in wouldSend = true })
         }
     } catch { rejected = true }
-    guard rejected, !wouldSend, try Data(contentsOf: stateURL) == original else { throw ValidationError("未确认通知被自动重发或原状态变化") }
+    guard rejected, persistCalls == 0, publishCalls == 0, !wouldSend,
+          try Data(contentsOf: stateURL) == original else { throw ValidationError("未确认通知进入重发、发布或原状态变化") }
     try write(["scope": scope.key, "notice_id": id, "pid": ProcessInfo.processInfo.processIdentifier, "sha256": digest(original),
                "original_preserved": true, "automatic_send_calls": 0, "persist_calls": persistCalls, "publish_calls": publishCalls,
                "system_calls": 0], to: directory.appendingPathComponent("result.local.json"))
