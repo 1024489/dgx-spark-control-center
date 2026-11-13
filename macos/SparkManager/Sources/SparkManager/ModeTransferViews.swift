@@ -203,7 +203,7 @@ struct ModeTransferImportView: View {
             Text("登记目录修订\(context.catalogRevision)；仅适配已支持的服务类型，依赖与保护约束仍须通过本地检查。").font(.caption).foregroundStyle(.secondary)
             if !isCurrent { Text("原连接、身份、权限或目录已变化，当前映射已禁用；请保留所需输入后重新打开导入。").foregroundStyle(.orange) }
             if let mappingIssue { Text(mappingIssue).font(.caption).foregroundStyle(.secondary) }
-            if store.pendingSubmission != nil || store.submissionInFlight || store.submissionStorageError != nil { Text("请先在主窗口处理原待确认请求或本机存储错误。").foregroundStyle(.orange) }
+            if !saving && (store.pendingSubmission != nil || store.submissionInFlight || store.submissionStorageError != nil) { Text("请先在主窗口处理原待确认请求或本机存储错误。").foregroundStyle(.orange) }
             if let error { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
             HStack {
                 Button("取消") { dismiss() }.disabled(saving).keyboardShortcut(.cancelAction)
