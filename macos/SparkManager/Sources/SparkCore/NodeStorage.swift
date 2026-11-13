@@ -164,3 +164,27 @@ public struct NodeStorageReport: Decodable {
 public extension ControllerCapabilities {
     var allowsNodeStorageRead: Bool { nodeStorage == true && role == "admin" }
 }
+
+public struct NodeStorageRequest {
+    public let nodeID: String, registryRevision: Int, identity: String
+    public var parameters: [String: RPCValue] { ["node_id": .string(nodeID), "registry_revision": .int(registryRevision)] }
+    public init(nodeID: String, catalog: ServiceCatalog, capabilities: ControllerCapabilities) throws {
+        guard capabilities.allowsNodeStorageRead, !capabilities.identity.isEmpty else { throw ValidationError("节点私有容量需要管理员及明确读取能力") }
+        guard let revision = catalog.registryRevision, revision > 0, catalog.nodes[nodeID]?.role == "spark" else { throw ValidationError("请选择有效登记修订中的Spark节点") }
+        self.nodeID = try nsText(.string(nodeID), pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"); registryRevision = revision; identity = capabilities.identity
+    }
+    public func read(fetch: ([String: RPCValue]) async throws -> NodeStorageReport) async throws -> NodeStorageReport {
+        try Task.checkCancellation()
+        let value = try await fetch(parameters)
+        try Task.checkCancellation(); try value.validate(nodeID: nodeID, registryRevision: registryRevision)
+        return value
+    }
+}
+
+public extension NodeStorageReport {
+    func isFresh(at now: Date) -> Bool {
+        guard let inventory, inventory.supported else { return false }
+        let date = now.timeIntervalSince1970
+        return date.isFinite && (-5...60).contains(date - inventory.sampledAt) && (-5...60).contains(date - receivedAt)
+    }
+}
