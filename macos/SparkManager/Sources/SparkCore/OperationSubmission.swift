@@ -1,6 +1,7 @@
 import Foundation
 
 public enum ManagedOperation: String, Codable {
+    case cleanupBackup = "cleanup_backup"
     case createBackup = "create_backup"
     case verifyBackup = "verify_backup"
     case inspect = "inspect"
@@ -35,6 +36,7 @@ public enum ManagedOperation: String, Codable {
 
     public var displayName: String {
         switch self {
+        case .cleanupBackup: return "清理管理备份归档"
         case .createBackup: return "创建管理备份"
         case .verifyBackup: return "核验备份离线恢复"
         case .inspect: return "管理节点只读诊断"
@@ -79,7 +81,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public let modelPlanVersion: Int?
 
     public init(action: ManagedOperation, payload: [String: RPCValue], identity: String, controller: NodeConnection, now: Date = Date()) throws {
-        guard ![.applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime, .verifyRecipeModel, .recoverRecipeModel].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
+        guard ![.cleanupBackup, .applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime, .verifyRecipeModel, .recoverRecipeModel].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
         self.key = UUID().uuidString; self.action = action
         // 固定与落盘、网络传输及服务端回执一致的数值表示。
         self.payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(payload))
@@ -116,6 +118,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
         if action == .inspect { return capabilities.inspect && ["admin", "operator"].contains(capabilities.role) }
+        if action == .cleanupBackup { return capabilities.allowsStorageCleanup }
         if action.isBackupOperation { return capabilities.allowsBackup(action) }
         if action.isScheduleConfiguration { return capabilities.allowsScheduleConfiguration(action, payload: payload) }
         if action.isAlertOperation { return capabilities.allowsAlertOperation(action) }
@@ -146,6 +149,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
         if action == .inspect { return false }
+        if action == .cleanupBackup { return capabilities.allowsStorageCleanup }
         if action.isBackupOperation { return capabilities.allowsBackup(action) }
         if action.isScheduleConfiguration { return capabilities.schedules == true && capabilities.role == "admin" && capabilities.scheduleTaskActions?.contains(action.rawValue) == true }
         if action.isAlertOperation { return capabilities.allowsAlertOperation(action) }
@@ -196,6 +200,9 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         guard action == .verifyRecipeRuntime ? runtimePlanVersion.map({ [1, 2].contains($0) }) == true : runtimePlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带运行时计划版本") }
         guard action == .verifyRecipeModel ? modelPlanVersion == 1 : modelPlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带GPU计划版本") }
         switch action {
+        case .cleanupBackup:
+            try checkStoragePayload(payload)
+            guard catalogRevision == nil else { throw ValidationError("清理归档不能携带目录修订") }
         case .createBackup:
             try fields(payload, required: [])
             guard catalogRevision == nil else { throw ValidationError("备份不能携带目录修订") }

@@ -64,6 +64,8 @@ public struct ControllerCapabilities: Decodable {
     public let backupTaskActions: [String]?
     public let backupDownload: Bool?
     public let backupChunkBytes: Int?
+    public let storage: Bool?
+    public let storageTaskActions: [String]?
     public let schedules: Bool?
     public let scheduleTaskActions: [String]?
     public let scheduledActions: [String]?

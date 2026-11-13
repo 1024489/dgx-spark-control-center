@@ -38,14 +38,16 @@ func storageChecks() throws {
         rejects("可清理计划拒绝不一致证据："+key) { _ = try StorageCleanupPlan(raw: bad) }
     }
     var blocked = raw; blocked["eligible"] = .bool(false); blocked["reasons"] = .array([.string("referenced")]); blocked["references"] = .array([.object(["kind": .string("recent_download"), "protected_until": .number(220)])])
-    expect(try StorageCleanupPlan(raw: blocked).eligible == false, "近期下载作为明确阻止原因展示")
+    let blockedPlan = try StorageCleanupPlan(raw: blocked)
+    expect(blockedPlan.eligible == false, "近期下载作为明确阻止原因展示")
     let received = Date(timeIntervalSince1970: 1000)
     let operation = try OperationSubmission(cleanup: plan, artifact: item, identity: "uid:501", controller: node(), receivedAt: received, now: received)
     expect(operation.action == .cleanupBackup && operation.payload["checked_at"] == .int(100), "清理提交保留服务端原确认时间并统一数值表示")
     rejects("任意参数构造不能绕过清理预览") { _ = try OperationSubmission(action: .cleanupBackup, payload: operation.payload, identity: operation.identity, controller: node()) }
     rejects("过期预览不得新建清理请求") { _ = try OperationSubmission(cleanup: plan, artifact: item, identity: operation.identity, controller: node(), receivedAt: received, now: received.addingTimeInterval(121)) }
     rejects("阻止清理的计划不能提交") { _ = try OperationSubmission(cleanup: StorageCleanupPlan(raw: blocked), artifact: item, identity: operation.identity, controller: node(), receivedAt: received, now: received) }
-    expect(operation.permitsSubmit(try storageCaps()) && operation.permitsWithdrawal(try storageCaps()), "清理明确管理员能力支持统一提交和撤回未受理意图")
+    let adminCaps = try storageCaps()
+    expect(operation.permitsSubmit(adminCaps) && operation.permitsWithdrawal(adminCaps), "清理明确管理员能力支持统一提交和撤回未受理意图")
     for caps in [try storageCaps("viewer"), try storageCaps("operator"), try storageCaps(actions: []), try storageCaps(enabled: false), try backupCaps()] {
         expect(!operation.permitsSubmit(caps) && !operation.permitsWithdrawal(caps), "旧服务或缺清理能力不可写")
     }
