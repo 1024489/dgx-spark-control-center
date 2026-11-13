@@ -148,6 +148,7 @@ class ControllerServer:
         cursor=None;reconciled_at=0
         while not self.stopping.is_set():
             try:
+                self.service.download_store.retry_finished_calls()
                 if self.service.download_transport is not None:
                     if time.monotonic()-reconciled_at>=3:
                         for task_id in self.service.download_store.pending_downloads(node=node):
@@ -161,7 +162,8 @@ class ControllerServer:
                         if self.stopping.is_set():break
                         self.download_worker_states[node]={'status':'ready','at':time.time(),'active_task_id':task['id']}
                         cursor=(task['created_at'],task['id']);self.service.downloads.run(task['id'],stopping=self.stopping)
-                self.download_worker_states[node]={'status':'ready','at':time.time()}
+                pending=self.service.download_store.pending_finished_count()
+                self.download_worker_states[node]={'status':'degraded' if pending else 'ready','at':time.time(),'pending_call_finishes':pending}
             except Exception:
                 self.download_worker_states[node]={'status':'degraded','at':time.time(),'message':'下载后台核对未完成，保留原请求和资源锁'}
                 print('下载后台发生异常，请核对原任务记录',file=sys.stderr,flush=True)

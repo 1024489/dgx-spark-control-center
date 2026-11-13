@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import time
 import threading
 import uuid
@@ -50,6 +51,7 @@ def authorized(authority,actor,generation=None,*,write=True):
 
 class DownloadStore(TaskStore):
     def __init__(self,path):
+        self.pending_call_finishes=set();self.call_finish_lock=threading.Lock()
         super().__init__(path);RegistryStore(path)
         with self.connect() as db:db.executescript(SCHEMA)
         with self.connect(write=True) as db:
@@ -149,7 +151,22 @@ class DownloadStore(TaskStore):
         return record
 
     def finish_download_call(self,task_id,call_id):
-        with self.connect(write=True) as db:db.execute('UPDATE download_tasks SET call_active=0 WHERE task_id=? AND call_id=?',(task_id,call_id))
+        # 退出事实先留在本进程；SQL故障只延迟补记，不重发节点动作或释放资源锁。
+        pending=(task_id,call_id)
+        with self.call_finish_lock:self.pending_call_finishes.add(pending)
+        try:
+            with self.connect(write=True) as db:db.execute('UPDATE download_tasks SET call_active=0 WHERE task_id=? AND call_id=?',pending)
+        except (sqlite3.Error,OSError):return False
+        with self.call_finish_lock:self.pending_call_finishes.discard(pending)
+        return True
+
+    def retry_finished_calls(self):
+        with self.call_finish_lock:pending=tuple(self.pending_call_finishes)
+        for task_id,call_id in pending:self.finish_download_call(task_id,call_id)
+        return self.pending_finished_count()
+
+    def pending_finished_count(self):
+        with self.call_finish_lock:return len(self.pending_call_finishes)
 
     def claim_reconcile_call(self,task_id):
         with self.connect(write=True) as db:
@@ -388,6 +405,7 @@ class Downloads:
         return False
 
     def reconcile(self,task_id,*,stopping=None,poll_interval=1.,owned_call=None):
+        self.store.retry_finished_calls()
         record=self.store.download(task_id)
         if self.store.get(task_id)['status'] in TERMINAL:return
         if record['call_active'] and owned_call!=record['call_id']:
