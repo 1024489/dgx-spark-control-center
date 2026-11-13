@@ -49,6 +49,7 @@ struct ContentView: View {
                         }
                     }
                     SubmissionRecoveryView().environmentObject(store)
+                    if store.isAcceptanceWorkspace { Text("隔离验收 · 当前使用独立数据目录").font(.headline).foregroundStyle(.orange) }
                     if page == "连接设置" { connections }
                     else if page == "运行模式" { ModeListView().environmentObject(store).id(store.controlGeneration) }
                     else if page == "任务中心" { TaskListView().environmentObject(store).id(store.controlGeneration) }

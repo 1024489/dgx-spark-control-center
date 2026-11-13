@@ -67,8 +67,10 @@ final class AppStore: ObservableObject {
     var connectionURL: URL { directory.appendingPathComponent("connections.local.json") }
     private var submissionJournal: SubmissionJournal { SubmissionJournal(directory: directory) }
 
-    init() {
-        directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SparkManager", isDirectory: true)
+    nonisolated static var defaultDirectory: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SparkManager", isDirectory: true) }
+    var isAcceptanceWorkspace: Bool { directory != Self.defaultDirectory }
+    init(directory: URL = AppStore.defaultDirectory) {
+        self.directory = directory
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             config = try submissionJournal.loadConnections() ?? ConnectionConfig()
