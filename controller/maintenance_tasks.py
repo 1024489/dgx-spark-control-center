@@ -1,0 +1,210 @@
+"""维护的持久预览和原意图；接线执行器前不开放电源任务入口。"""
+import json
+import re
+import time
+import uuid
+
+from core.database import canonical
+from core.maintenance import check_request, maintenance_impact
+from core.modes import identifier
+from core.system_versions import finite
+from .errors import UnconfirmedNodeAction
+from .power_transport import boot, checked_receipt, fingerprint, SCHEDULE
+from .recipes import fields, text
+from .store import TaskStore, TERMINAL
+
+ACTION='maintain_power'
+SCHEMA='''CREATE TABLE IF NOT EXISTS maintenance_previews(
+id TEXT PRIMARY KEY,actor TEXT NOT NULL,plan TEXT NOT NULL,sha256 TEXT NOT NULL,
+expires_at REAL NOT NULL,task_id TEXT UNIQUE REFERENCES tasks(id));'''
+
+
+def check_payload(payload):
+    fields(payload,('preview_id','plan_sha256','control_generation'))
+    if not isinstance(payload['preview_id'],str) or re.fullmatch(r'[0-9a-f]{32}',payload['preview_id']) is None or not isinstance(payload['plan_sha256'],str) or re.fullmatch(r'[0-9a-f]{64}',payload['plan_sha256']) is None or not identifier(payload['control_generation']):raise ValueError('维护原计划编号、摘要或控制代次无效')
+
+
+def closed(value):return value['phase']=='rejected' or value['phase']=='cancelled' and value['timer_stop_confirmed'] is True
+
+
+class MaintenanceStore(TaskStore):
+    def __init__(self,path,*,clock=time.time):
+        super().__init__(path);self.clock=clock
+        with self.connect() as db:db.execute(SCHEMA)
+
+    @staticmethod
+    def permission(actor,authority,*,generation=None,write=False):
+        value=authority(actor)
+        if not isinstance(value,dict) or value.get('role')!='admin' or value.get('read_only') is not False:raise ValueError('维护需要当前管理员及非只读服务')
+        if write and (value.get('power_maintenance') is not True or value.get('execution_ready') is not True or value.get('generation')!=generation):raise ValueError('维护执行器、独立开关或控制代次未就绪')
+
+    @staticmethod
+    def registry(db):
+        row=db.execute('SELECT payload FROM registry_revisions ORDER BY revision DESC LIMIT 1').fetchone()
+        if row is None:raise ValueError('维护缺少登记目录')
+        return json.loads(row[0])
+
+    @staticmethod
+    def validate_plan(plan):
+        fields(plan,('schema_version','preview_id','actor','request','registry','impact','nodes','coordinator_node','control_generation','created_at','expires_at','plan_sha256'))
+        if type(plan['schema_version']) is not int or plan['schema_version']!=1 or plan['plan_sha256']!=fingerprint({k:v for k,v in plan.items() if k!='plan_sha256'}) or not finite(plan['created_at']) or not finite(plan['expires_at']) or not plan['created_at']<plan['expires_at'] or not identifier(plan['control_generation']):raise ValueError('维护计划摘要、时间或控制代次无效')
+        check_request(plan['registry'],plan['request'])
+        expected=maintenance_impact(plan['registry'],plan['request'],{},plan['coordinator_node'],plan['created_at']);impact=plan['impact']
+        for key in ('action','registry_revision','registry_sha256','power_nodes','power_order','coordinator_targeted','affected_nodes','guard_nodes','dependency_stop_order','protected_services','required_locks'):
+            if canonical(impact.get(key))!=canonical(expected[key]):raise ValueError('维护影响与登记范围或资源锁不符')
+        if {key:fingerprint([{k:v for k,v in row.items() if k!='state'} for row in impact.get('services',[])]) for key in ('services',)}!={'services':fingerprint([{k:v for k,v in row.items() if k!='state'} for row in expected['services']])}:raise ValueError('维护服务影响来源不符')
+        if not isinstance(plan['nodes'],dict) or set(plan['nodes'])!=set(expected['power_nodes']):raise ValueError('维护电源节点范围不符')
+        for node,spec in plan['nodes'].items():
+            fields(spec,('node_id','generation','component_version','component_digest','transport_pin','control_sha256','helper_sha256','allowed_uid','expected_boot','expires_at','sampled_at','enabled','actions','reason','status'))
+            if spec['node_id']!=node or spec['generation']!=plan['control_generation'] or spec['component_version']!='0.10.3' or spec['enabled'] is not True or spec['status']!='available' or spec['reason']!='ready' or not isinstance(spec['actions'],list) or plan['request']['action'] not in spec['actions'] or not all(isinstance(action,str) and action in ('reboot','poweroff') for action in spec['actions']) or len(set(spec['actions']))!=len(spec['actions']) or not boot(spec['expected_boot']) or type(spec['allowed_uid']) is not int or not 1<=spec['allowed_uid']<=2**31-1:raise ValueError('维护节点原授权或协议未确认')
+            if any(not isinstance(spec[key],str) or re.fullmatch(r'[0-9a-f]{64}',spec[key]) is None for key in ('component_digest','transport_pin','control_sha256','helper_sha256')) or not finite(spec['expires_at']) or not finite(spec['sampled_at']) or not -5<=plan['created_at']-spec['sampled_at']<=30:raise ValueError('维护节点原来源或授权时间无效')
+        if plan['expires_at']!=min(plan['created_at']+120,min(spec['expires_at']-90 for spec in plan['nodes'].values())):raise ValueError('维护确认窗口不符')
+
+    def create_preview(self,actor,request,report,coordinator_node):
+        text(actor,200)
+        if any(report.get(key) is not False for key in ('execution_available','drain_verified','power_confirmed','business_verified')):raise ValueError('只接受尚未执行的维护预检查')
+        now=self.clock();nodes=json.loads(canonical(report['nodes']));generations={value.get('generation') for value in nodes.values()}
+        if len(generations)!=1:raise ValueError('维护节点控制代次不一致')
+        with self.connect(write=True) as db:
+            registry=self.registry(db)
+            plan=dict(schema_version=1,preview_id=uuid.uuid4().hex,actor=actor,request=json.loads(canonical(request)),registry=registry,impact=json.loads(canonical(report['impact'])),nodes=nodes,coordinator_node=coordinator_node,control_generation=next(iter(generations)),created_at=now,expires_at=min(now+120,min(value['expires_at']-90 for value in nodes.values())))
+            plan['plan_sha256']=fingerprint(plan);self.validate_plan(plan)
+            if not finite(self.clock()) or self.clock()>plan['expires_at']:raise ValueError('维护预检查在保存期间过期')
+            db.execute('INSERT INTO maintenance_previews VALUES (?,?,?,?,?,NULL)',(plan['preview_id'],actor,canonical(plan),plan['plan_sha256'],plan['expires_at']))
+        return plan
+
+    def get_preview(self,actor,preview_id):
+        with self.connect() as db:return self.preview(db,actor,preview_id)[1]
+
+    @staticmethod
+    def preview(db,actor,preview_id):
+        row=db.execute('SELECT * FROM maintenance_previews WHERE id=?',(preview_id,)).fetchone()
+        if row is None or row['actor']!=actor:raise ValueError('维护预览不存在或不属于原身份')
+        plan=json.loads(row['plan']);MaintenanceStore.validate_plan(plan)
+        if plan['actor']!=actor or plan['preview_id']!=preview_id or plan['plan_sha256']!=row['sha256'] or plan['expires_at']!=row['expires_at']:raise ValueError('维护持久预览关联不符')
+        return row,plan
+
+    def live(self,db,plan,actor,authority,*,fresh=False):
+        if self.registry(db)!=plan['registry']:raise ValueError('维护登记目录已变化')
+        now=self.clock()
+        if not finite(now) or now<plan['created_at']-5 or fresh and now>plan['expires_at'] or any(now+90>spec['expires_at'] for spec in plan['nodes'].values()):raise ValueError('维护确认或原电源授权窗口已过期')
+        self.permission(actor,authority,generation=plan['control_generation'],write=True)
+
+    def submit_maintenance(self,actor,key,payload,authority):
+        text(actor,200);text(key,200);check_payload(payload);encoded=canonical(payload)
+        with self.connect(write=True) as db:
+            self.permission(actor,authority);self.reject_recovery_key(db,actor,key)
+            prior=db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone()
+            if prior is not None:
+                if prior['action']!=ACTION or prior['payload']!=encoded:raise ValueError('维护幂等键已被其他请求占用')
+                task_id=prior['id']
+            else:
+                if db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('原维护提交已撤销')
+                preview,plan=self.preview(db,actor,payload['preview_id'])
+                if preview['task_id'] is not None or any(plan[k]!=v for k,v in payload.items()):raise ValueError('原维护计划已被使用或提交参数不同')
+                self.live(db,plan,actor,authority,fresh=True);task_id=uuid.uuid4().hex
+                db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(task_id,actor,key,ACTION,encoded,'queued',self.clock()))
+                db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'maintenance-plan',canonical(plan)))
+                db.execute('UPDATE maintenance_previews SET task_id=? WHERE id=?',(task_id,preview['id']));self._event(db,task_id,'queued','维护原计划已受理；尚未排空或安排电源')
+        return self.get(task_id)
+
+    def task_plan(self,db,task_id):
+        task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();row=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='maintenance-plan'",(task_id,)).fetchone()
+        if task is None or task['action']!=ACTION or row is None:raise ValueError('原维护任务或计划不存在')
+        plan=json.loads(row[0]);self.validate_plan(plan)
+        if task['actor']!=plan['actor'] or json.loads(task['payload'])!={key:plan[key] for key in ('preview_id','plan_sha256','control_generation')}:raise ValueError('维护原任务与计划不符')
+        return task,plan
+
+    @staticmethod
+    def holds(db,task_id,plan):
+        actual={row[0] for row in db.execute('SELECT resource FROM resource_locks WHERE task_id=?',(task_id,))}
+        if not set(plan['impact']['required_locks'])<=actual:raise ValueError('维护原影响资源锁未持有')
+
+    @staticmethod
+    def checkpoints_db(db,task_id):return {row[0]:json.loads(row[1]) for row in db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?',(task_id,))}
+
+    @staticmethod
+    def cancelled_db(db,task_id):return db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone() is not None
+
+    def claim_maintenance(self,task_id,authority):
+        with self.connect(write=True) as db:
+            task,plan=self.task_plan(db,task_id)
+            if task['status']!='queued':raise ValueError('维护任务不在待执行阶段')
+            for resource in plan['impact']['required_locks']:
+                if db.execute('SELECT 1 FROM resource_locks WHERE resource=?',(resource,)).fetchone():raise ValueError('维护影响资源已有操作')
+            self.live(db,plan,task['actor'],authority,fresh=True)
+            db.executemany('INSERT INTO resource_locks VALUES (?,?)',[(r,task_id) for r in plan['impact']['required_locks']])
+            db.execute("UPDATE tasks SET status='checking' WHERE id=?",(task_id,));self._event(db,task_id,'checking','维护完整影响范围已锁定；尚未发送电源')
+
+    def begin_drain(self,task_id,baseline,authority):
+        fields(baseline,('registry_revision','entries'))
+        with self.connect(write=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan)
+            if task['status']!='checking' or self.cancelled_db(db,task_id) or baseline['registry_revision']!=plan['registry']['revision'] or not isinstance(baseline['entries'],dict) or set(baseline['entries'])!=set(plan['impact']['affected_nodes'])|set(plan['impact']['guard_nodes']):raise ValueError('维护排空基线或阶段不符')
+            for node,value in baseline['entries'].items():
+                if not isinstance(value,dict) or not boot(value.get('boot_id')) or (node in plan['nodes'] and value['boot_id']!=plan['nodes'][node]['expected_boot']):raise ValueError('维护排空原启动身份未确认')
+            self.live(db,plan,task['actor'],authority)
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'maintenance-drain-intent',canonical(baseline)))
+            db.execute("UPDATE tasks SET status='waiting_drain' WHERE id=?",(task_id,));self._event(db,task_id,'waiting_drain','排空原基线已保存；结果未知时保留全部锁')
+
+    def record_drain_result(self,task_id,report):
+        fields(report,('drain_verified','changes_confirmed','boot_ids','reason'))
+        with self.connect(write=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id);baseline=saved.get('maintenance-drain-intent')
+            if task['status']!='waiting_drain' or baseline is None or type(report['drain_verified']) is not bool or type(report['changes_confirmed']) is not bool:raise ValueError('维护排空回执阶段无效')
+            expected={n:value['boot_id'] for n,value in baseline['entries'].items()}
+            if report['drain_verified'] and (not report['changes_confirmed'] or report['boot_ids']!=expected or report['reason'] is not None) or not report['drain_verified'] and report['reason'] not in ('cancelled','failed','not_confirmed'):raise ValueError('排空或原变更回执不完整')
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,'maintenance-drain-result',canonical(report)))
+            if report['drain_verified'] and not self.cancelled_db(db,task_id):
+                db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','排空回执已保存；电源仍需逐节点原意图')
+
+    def record_power_intent(self,task_id,node,request,authority):
+        fields(request,('version','id','method','params'));params=request['params']
+        with self.connect(write=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
+            if task['status']!='running' or self.cancelled_db(db,task_id) or saved.get('maintenance-drain-result',{}).get('drain_verified') is not True or node not in plan['nodes']:raise ValueError('维护尚未排空、已取消或电源节点未批准')
+            if type(request['version']) is not int or request['version']!=1 or not identifier(request['id']) or request['method']!='power.schedule' or not isinstance(params,dict) or set(params)!=SCHEDULE or params['node_id']!=node or params['generation']!=plan['control_generation'] or params['task_id']!=task_id or params['action']!=plan['request']['action'] or params['expected_boot']!=plan['nodes'][node]['expected_boot'] or not isinstance(params['action_id'],str) or re.fullmatch(r'[0-9a-f]{32}',params['action_id']) is None:raise ValueError('维护节点原意图与计划不符')
+            name='maintenance-intent:'+node
+            if name in saved:
+                if saved[name]['request']!=request:raise ValueError('维护节点已绑定不同原意图')
+                return False
+            for previous in plan['impact']['power_order'][:plan['impact']['power_order'].index(node)]:
+                if saved.get('maintenance-node:'+previous,{}).get('phase') not in ('arranged','sent'):raise ValueError('先前节点原安排未确认，不能安排后续节点')
+            self.live(db,plan,task['actor'],authority)
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,name,canonical(dict(request=request,recorded_at=self.clock()))))
+            self._event(db,task_id,'running','已保存节点 '+node+' 原电源意图；回执未知时不得重发')
+            return True
+
+    def record_power_result(self,task_id,node,value):
+        with self.connect(write=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id);intent=saved.get('maintenance-intent:'+node)
+            if task['status'] in TERMINAL or intent is None:raise ValueError('维护回执没有活动原意图')
+            checked_receipt(value,intent['request']['params']);name='maintenance-node:'+node;prior=saved.get(name)
+            if prior is not None and closed(prior) and (not closed(value) or prior['phase']!=value['phase']):raise ValueError('维护已关闭回执不能被旧状态覆盖')
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,name,canonical(value)))
+
+    def request_cancel(self,task_id,actor,authority):
+        with self.connect(write=True) as db:
+            task,plan=self.task_plan(db,task_id);self.permission(actor,authority)
+            if task['status']=='cancelled':return
+            if task['status'] in TERMINAL:raise ValueError('已结束的维护不能取消')
+            if task['status']=='queued':
+                db.execute("UPDATE tasks SET status='cancelled' WHERE id=?",(task_id,));self._event(db,task_id,'cancelled','管理员 '+actor+' 在执行前取消维护；未发节点意图')
+            elif not self.cancelled_db(db,task_id):
+                db.execute('INSERT INTO cancel_requests VALUES (?,?)',(task_id,self.clock()));self._event(db,task_id,task['status'],'管理员 '+actor+' 请求原维护取消；等待原变更及逐节点关闭确认')
+
+    def finish_cancel(self,task_id,actor,authority):
+        with self.connect(write=True) as db:
+            task,plan=self.task_plan(db,task_id);self.permission(actor,authority);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
+            if task['status'] in TERMINAL or not self.cancelled_db(db,task_id):raise ValueError('原维护没有待完成取消')
+            drained='maintenance-drain-intent' in saved
+            if drained and saved.get('maintenance-drain-result',{}).get('changes_confirmed') is not True:raise UnconfirmedNodeAction('原排空或停止变更尚未确认，保留锁')
+            nodes={}
+            for node in plan['nodes']:
+                if 'maintenance-intent:'+node not in saved:continue
+                value=saved.get('maintenance-node:'+node)
+                if value is None or not closed(value):raise UnconfirmedNodeAction('原电源安排尚未安全关闭，保留锁')
+                checked_receipt(value,saved['maintenance-intent:'+node]['request']['params']);nodes[node]=value
+            report=dict(schema_version=1,scope='power_arrangements_only',plan_sha256=plan['plan_sha256'],nodes=nodes,service_recovery_required=drained,services_restored=False,power_confirmed=False,business_verified=False)
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'maintenance-result',canonical(report)))
+            db.execute("UPDATE tasks SET status='cancelled' WHERE id=?",(task_id,));db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,));self._event(db,task_id,'cancelled','原电源安排已安全关闭；服务未自动恢复')
