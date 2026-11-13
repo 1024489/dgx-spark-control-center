@@ -18,7 +18,7 @@ struct SparkManagerApp: App {
         MenuBarExtra(isInserted: $menuBarEnabled) {
             SparkMenuBarView().environmentObject(store).preferredColorScheme(AppAppearance(rawValue: appearance)?.scheme)
         } label: { SparkMenuBarLabel().environmentObject(store) }.menuBarExtraStyle(.window)
-        Settings { SparkSettingsView() }
+        Settings { SparkSettingsView().environmentObject(store) }
     }
 }
 

@@ -15,6 +15,7 @@ private func gib(_ value: Double?) -> String { number(value.map { $0 / 1_073_741
 
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
+    @Environment(\.openWindow) private var openWindow
     private var page: String { store.page }
     @ViewState private var showEditor = false
     @ViewState private var editingNode: NodeConnection?
@@ -66,6 +67,7 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 650)
+        .onAppear { store.openManagementWindow = { openWindow(id: "management") } }
         .sheet(isPresented: $showEditor) { ConnectionEditor().environmentObject(store) }
         .sheet(isPresented: $store.searchPresented) { GlobalSearchView().environmentObject(store) }
         .sheet(item: $editingNode) { node in ConnectionEditor(editing: node).environmentObject(store) }

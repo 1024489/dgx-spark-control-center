@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UserNotifications
 import SparkCore
 
 enum AppPage: String, CaseIterable, Identifiable {
@@ -32,6 +33,7 @@ enum AppAppearance: String, CaseIterable {
 final class SparkApplicationDelegate: NSObject, NSApplicationDelegate {
     weak var store: AppStore?
     private var terminating = false
+    func applicationDidFinishLaunching(_ notification: Notification) { UNUserNotificationCenter.current().delegate = self }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let store else { return .terminateNow }
@@ -44,6 +46,21 @@ final class SparkApplicationDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) { store?.stopMonitoring() }
+}
+
+extension SparkApplicationDelegate: UNUserNotificationCenterDelegate {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let scope = notification.request.content.userInfo["scope"] as? String ?? ""
+        let id = notification.request.content.userInfo["notice_id"] as? String ?? ""
+        Task { @MainActor [weak self] in
+            completionHandler(self?.store?.alertNotifications.canPresent(scopeKey: scope, noticeID: id) == true ? [.banner, .list] : [])
+        }
+    }
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        let scope = response.notification.request.content.userInfo["scope"] as? String ?? ""
+        let id = response.notification.request.content.userInfo["notice_id"] as? String ?? ""
+        Task { @MainActor [weak self] in self?.store?.alertNotifications.openNotification(scopeKey: scope, noticeID: id); completionHandler() }
+    }
 }
 
 struct SparkCommands: Commands {
@@ -121,6 +138,7 @@ struct SparkMenuBarLabel: View {
 }
 
 struct SparkSettingsView: View {
+    @EnvironmentObject var store: AppStore
     @AppStorage("appearance") private var appearance = AppAppearance.system.rawValue
     @AppStorage("menuBarEnabled") private var menuBarEnabled = true
     var body: some View {
@@ -133,10 +151,11 @@ struct SparkSettingsView: View {
                 Text("关闭管理窗口后，应用继续运行并采样，可从菜单栏重新打开。退出应用停止本机监控，已受理的远端任务继续由协调服务处理。")
                 Text("快捷键：⌘K全局搜索，⌘R刷新，⌘1至⌘9切换页面，⌘,打开设置，⌘Q退出。").font(.caption).foregroundStyle(.secondary)
             }
+            Section("Mac告警通知") { AlertNotificationSettingsView(controller: store.alertNotifications) }
             Section("应用信息") {
                 Text("版本 " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知") + " · 构建 " + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "未知"))
             }
-        }.formStyle(.grouped).padding(16).frame(width: 520, height: 360)
+        }.formStyle(.grouped).padding(16).frame(width: 600, height: 650)
             .preferredColorScheme(AppAppearance(rawValue: appearance)?.scheme)
     }
 }

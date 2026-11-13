@@ -49,7 +49,9 @@ final class AppStore: ObservableObject {
     @Published private(set) var lastInspection: InspectionReference?
     @Published var submissionNotice: String?
     @Published private(set) var controlGeneration = UUID()
+    var openManagementWindow: (() -> Void)?
     private let directory: URL
+    lazy var alertNotifications = AlertNotificationController(store: self, directory: directory.appendingPathComponent("alert-notifications"))
     private var resourceCache: ResourceHistoryStore?
     private var resourceWrites = ResourceWriteBuffer()
     private var resourceWriter: Task<Void, Never>?
@@ -99,6 +101,7 @@ final class AppStore: ObservableObject {
             searchSelection = nil
             controlGeneration = UUID(); capabilities = nil; modes = []; tasks = []; serviceCatalog = nil; controlError = nil
             lastInspection = nil
+            alertNotifications.invalidate()
             modelInventory = nil; inventoryRefreshing = false; inventoryError = nil
             recipes = []; recipesRefreshing = false; recipesError = nil; recipesReceivedAt = nil
         }
@@ -637,6 +640,7 @@ final class AppStore: ObservableObject {
     func startMonitoring() {
         guard !monitoringStarted else { return }
         monitoringStarted = true
+        alertNotifications.start()
         resourceMonitor = Task { [weak self] in
             while !Task.isCancelled, self != nil {
                 self?.updateMenuBarSummary()
@@ -654,6 +658,7 @@ final class AppStore: ObservableObject {
 
     func stopMonitoring() {
         monitoringStarted = false
+        alertNotifications.stop()
         resourceMonitor?.cancel(); resourceMonitor = nil
         controlMonitor?.cancel(); controlMonitor = nil
         for task in samplingTasks.values { task.cancel() }
@@ -661,10 +666,12 @@ final class AppStore: ObservableObject {
 
     func shutdownMonitoring() async {
         let monitors = [resourceMonitor,controlMonitor].compactMap { $0 }
+        let notifications = alertNotifications.stop()
         let samples = Array(samplingTasks.values)
         stopMonitoring()
         await SSHConnectionLifecycle.shutdown()
         for task in monitors+samples { await task.value }
+        for task in notifications { await task.value }
     }
 
     func refresh(force: Bool = false) async { pumpSampling(force: force) }
