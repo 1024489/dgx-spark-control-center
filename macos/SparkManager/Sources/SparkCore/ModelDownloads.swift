@@ -175,6 +175,8 @@ public struct ModelDownloadProgress {
         let initialized = try downloadBool(value["initialized"]); try downloadRequire(initialized || committedBytes == 0)
         reason = value["reason"] == .null ? nil : try downloadText(value["reason"])
         if let reason { try downloadRequire(["network_or_source_unconfirmed", "authority_or_integrity_unconfirmed", "insufficient_space", "pause_requested", "cancel_requested"].contains(reason)) }
+        if nodeState == "succeeded" { try downloadRequire(initialized && committedBytes == totalBytes && reason == nil) }
+        if ["creating", "running"].contains(nodeState) { try downloadRequire(reason == nil) }
         assetRegistered = value["asset_id"] == .string(task.id)
         try downloadRequire(value["asset_id"] == .null || assetRegistered)
         if task.status == "succeeded" { try downloadRequire(assetRegistered && nodeState == "succeeded" && initialized && committedBytes == totalBytes && reason == nil) }
