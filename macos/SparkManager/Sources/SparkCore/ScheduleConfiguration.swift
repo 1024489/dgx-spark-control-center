@@ -49,7 +49,7 @@ public struct ScheduleConfigurationOutcome {
             scheduleId = prior.id; revision = prior.revision; definition = nil; archived = true
         } else {
             let d = try decode(after)
-            guard d.owner == task.actor, .object(d.document) == task.payload["document"] else { throw ValidationError("预约保存结果与原身份或正文不一致") }
+            guard d.owner == task.actor, d.createdAt == task.createdAt, .object(d.document) == task.payload["document"] else { throw ValidationError("预约保存结果与原身份或正文不一致") }
             if let prior {
                 guard task.payload["schedule_id"] == .string(prior.id), task.payload["expected_revision"] == .int(prior.revision), d.id == prior.id, d.revision == prior.revision+1 else { throw ValidationError("预约保存结果与原CAS不一致") }
             } else {
