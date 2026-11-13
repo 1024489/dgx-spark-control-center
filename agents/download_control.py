@@ -231,8 +231,9 @@ def reference(node,params,*,signal=False):
     with store.connect(write=True) as db:
         authority(node,policy_sha,pins);latest=db.execute('SELECT * FROM download_requests WHERE action_id=?',(params['action_id'],)).fetchone();value=json.loads(latest['result'])
         if value['state'] not in TERMINAL:
-            db.execute('UPDATE download_requests SET command=? WHERE action_id=?',(params['command'],params['action_id']))
-            if params['command']=='cancel' and value['state'] in ('paused','needs_attention'):
+            command='cancel' if latest['command']=='cancel' else params['command']
+            db.execute('UPDATE download_requests SET command=? WHERE action_id=?',(command,params['action_id']))
+            if command=='cancel' and value['state'] in ('paused','needs_attention'):
                 value.update(state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
                 db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),params['action_id']))
                 db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),params['action_id']))
