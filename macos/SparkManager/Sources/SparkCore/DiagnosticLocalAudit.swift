@@ -21,14 +21,17 @@ public struct DiagnosticLocalReference: Equatable {
     public let taskId: String
     public let packageSha256: String
     public init(controller: NodeConnection, identity: String, taskId: String, packageSha256: String) throws {
+        guard diagnosticAuditHash(taskId, count: 32), diagnosticAuditHash(packageSha256) else { throw ValidationError("本机诊断原任务或包摘要无效") }
+        scopeKey = try Self.scope(controller: controller, identity: identity)
+        self.taskId = taskId; self.packageSha256 = packageSha256
+    }
+    public static func scope(controller: NodeConnection, identity: String) throws -> String {
         try controller.validate()
-        guard !identity.isEmpty, identity.unicodeScalars.count <= 200, !identity.unicodeScalars.contains(where: { $0.value < 32 }),
-              diagnosticAuditHash(taskId, count: 32), diagnosticAuditHash(packageSha256) else { throw ValidationError("本机诊断原连接、身份、任务或包摘要无效") }
+        guard !identity.isEmpty, identity.unicodeScalars.count <= 200, !identity.unicodeScalars.contains(where: { $0.value < 32 }) else { throw ValidationError("本机诊断原连接或身份无效") }
         let values = ["id": controller.id, "host": controller.host.lowercased(), "user": controller.user, "alias": controller.sshAlias,
                       "port": String(controller.sshPort), "identity_file": controller.identityFile, "python": controller.python,
                       "ssh_config": controller.sshConfigFile ?? "", "identity": identity]
-        scopeKey = SHA256.hash(data: try diagnosticAuditEncoder().encode(values)).map { String(format: "%02x", $0) }.joined()
-        self.taskId = taskId; self.packageSha256 = packageSha256
+        return SHA256.hash(data: try diagnosticAuditEncoder().encode(values)).map { String(format: "%02x", $0) }.joined()
     }
 }
 
