@@ -216,7 +216,8 @@ class ManagementBackup:
         target=Path(target)
         if not target.is_absolute():raise ValueError('恢复目标必须为绝对路径')
         private_directory(target);receipt=self.inspect(backup_id,expected_sha256)
-        marker,_=private_read(target/'RESTORE_OFFLINE.json',4096)
+        marker,marker_identity=private_read(target/'RESTORE_OFFLINE.json',4096)
+        identities={target/'RESTORE_OFFLINE.json':marker_identity}
         if json.loads(marker)!={'format_version':1,'backup_id':backup_id,'sha256':expected_sha256,'execution_allowed':False}:raise ValueError('原离线恢复标记不符')
         configuration={Path(name).name for name in receipt['manifest']['files'] if name!='control.sqlite'}
         allowed={'control.sqlite','RESTORE_OFFLINE.json','restore-report.json'}|({'original-configuration'} if configuration else set())
@@ -226,20 +227,26 @@ class ManagementBackup:
             if {p.name for p in folder.iterdir()}!=configuration:raise ValueError('离线配置成员不完整')
         for name,expected in receipt['manifest']['files'].items():
             path=target/'control.sqlite' if name=='control.sqlite' else target/'original-configuration'/Path(name).name
-            data,_=private_read(path,MAX_DATABASE if name=='control.sqlite' else MAX_CONFIG)
+            data,identity=private_read(path,MAX_DATABASE if name=='control.sqlite' else MAX_CONFIG)
+            identities[path]=identity
             if {'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}!=expected:raise ValueError('离线恢复成员摘要不符')
         with closing(sqlite3.connect((target/'control.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
             db.execute('PRAGMA query_only=ON');db.execute('BEGIN');summary=table_summary(db)
         if summary!=receipt['manifest']['tables']:raise ValueError('恢复数据库行摘要与原备份不符')
         report={'verified':True,'tables':summary,'services_restored':False};path=target/'restore-report.json'
         if path.exists() or path.is_symlink():
-            data,_=private_read(path,MAX_CONFIG)
+            data,identity=private_read(path,MAX_CONFIG)
             if json.loads(data)!=report:raise ValueError('原离线恢复报告不一致')
-        else:write_new(path,canonical(report).encode())
+            identities[path]=identity
+        else:
+            write_new(path,canonical(report).encode());identities[path]=private_read(path,MAX_CONFIG)[1]
         sync_file(target/'RESTORE_OFFLINE.json')
         for name in receipt['manifest']['files']:
             sync_file(target/'control.sqlite' if name=='control.sqlite' else target/'original-configuration'/Path(name).name)
         sync_file(path)
         if (target/'original-configuration').exists():sync_directory(target/'original-configuration')
         sync_directory(target);sync_directory(target.parent)
+        for path,identity in identities.items():
+            info=path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1 or info.st_mode&0o077 or (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)!=identity:raise ValueError('离线恢复文件在核验期间发生变化')
         return {'verified':True,'backup_id':backup_id,'sha256':expected_sha256,'tables':summary,'services_restored':False}
