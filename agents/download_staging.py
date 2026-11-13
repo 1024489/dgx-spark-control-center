@@ -241,15 +241,18 @@ class DownloadStaging:
         self.check();rows=[self._row(index) for index in range(len(self.files))]
         published=self.db.execute("SELECT value FROM metadata WHERE name='published'").fetchone()[0] is not None
         if published:
+            receipt=json.loads(self.db.execute("SELECT value FROM metadata WHERE name='published'").fetchone()[0])
             for index,row in enumerate(rows):
                 fd,info=self._open_file(index,row)
                 try:self._same_file(index,fd,row['identity'])
                 finally:os.close(fd)
+            self._check_directories(receipt['directories'])
         return dict(task_id=self.task_id,manifest_sha256=self.manifest['manifest_sha256'],total_bytes=self.manifest['total_bytes'],committed_bytes=sum(row['committed'] for row in rows),published=published)
 
     def _payload_members(self):
-        expected={file['path'] for file in self.files}|(set(self.directories)-{''});seen=set()
+        expected={file['path'] for file in self.files}|(set(self.directories)-{''});seen=set();snapshots={}
         def walk(fd,prefix):
+            before=identity(private(fd,directory=True,device=self.spec['identity']['device']))
             with os.scandir(fd) as entries:
                 for entry in entries:
                     name=prefix+entry.name
@@ -262,8 +265,27 @@ class DownloadStaging:
                             walk(child,name+'/')
                         finally:os.close(child)
                     elif not stat.S_ISREG(info.st_mode):raise ValueError('下载内容含链接或特殊文件')
+            if identity(private(fd,directory=True,device=self.spec['identity']['device']))!=before:raise ValueError('下载目录在成员扫描期间变化')
+            snapshots[prefix[:-1] if prefix else '']=before
         walk(self.payloadfd,'')
         if seen!=expected:raise ValueError('下载内容缺少清单成员')
+        return snapshots
+
+    def _check_directories(self,snapshots):
+        if not isinstance(snapshots,dict) or set(snapshots)!=set(self.directories):raise ValueError('下载目录快照不完整')
+        for name,expected in snapshots.items():
+            fd=self._parent(name+'/member' if name else 'member')
+            try:
+                if identity(private(fd,directory=True,device=self.spec['identity']['device']))!=expected:raise ValueError('下载目录成员或身份在发布期间变化')
+            finally:os.close(fd)
+
+    def _publication_guard(self,members,snapshots):
+        self.check()
+        for index,member in enumerate(members):
+            fd,_=self._open_file(index,self._row(index))
+            try:self._same_file(index,fd,member['identity'])
+            finally:os.close(fd)
+        self.check();self._check_directories(snapshots)
 
     def publish(self):
         self.check();self._payload_members();members=[]
@@ -281,13 +303,19 @@ class DownloadStaging:
                 if digest.hexdigest()!=file['sha256']:raise ValueError('下载最终SHA-256与完整清单不符')
                 members.append(dict(path=file['path'],size=file['size'],sha256=file['sha256'],identity=row['identity']))
             finally:os.close(fd)
-        receipt=dict(schema_version=1,task_id=self.task_id,manifest_sha256=self.manifest['manifest_sha256'],source_revision=self.manifest['document']['source_revision'],payload_path=str(self.path/'payload'),total_bytes=self.manifest['total_bytes'],files=members,download_verified=True,deployable=False)
-        self._payload_members();self.check()
-        for index,member in enumerate(members):
-            fd,_=self._open_file(index,self._row(index))
-            try:self._same_file(index,fd,member['identity'])
-            finally:os.close(fd)
-        prior=self.db.execute("SELECT value FROM metadata WHERE name='published'").fetchone()[0]
-        if prior is not None and prior!=canonical(receipt):raise ValueError('下载原发布回执已变化')
-        with self.db:self.db.execute("UPDATE metadata SET value=? WHERE name='published'",(canonical(receipt),))
-        self._point('published');return receipt
+        snapshots=self._payload_members()
+        receipt=dict(schema_version=1,task_id=self.task_id,manifest_sha256=self.manifest['manifest_sha256'],source_revision=self.manifest['document']['source_revision'],payload_path=str(self.path/'payload'),total_bytes=self.manifest['total_bytes'],files=members,directories=snapshots,download_verified=True,deployable=False)
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self._publication_guard(members,snapshots)
+            prior=self.db.execute("SELECT value FROM metadata WHERE name='published'").fetchone()[0]
+            if prior is not None and prior!=canonical(receipt):raise ValueError('下载原发布回执已变化')
+            self.db.execute("UPDATE metadata SET value=? WHERE name='published'",(canonical(receipt),))
+        try:
+            self._point('published');self._publication_guard(members,snapshots)
+        except BaseException:
+            # 提交可能等待外部读锁；确认失败时撤回本次候选，文件保持原样。
+            if prior is None:
+                with self.db:self.db.execute("UPDATE metadata SET value=NULL WHERE name='published'")
+            raise
+        return receipt
