@@ -343,6 +343,8 @@ class Downloads:
         thread=threading.Thread(target=invoke,name='download-call');thread.start()
         try:
             while not done.wait(poll_interval):
+                if self.store.get(task_id)['status'] in TERMINAL:
+                    stop.set();continue
                 shutting_down=stopping is not None and stopping.is_set()
                 revoked=False
                 try:authorized(self.authority,task['actor'],record['spec']['generation'])
