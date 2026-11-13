@@ -1,8 +1,15 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 /// 验收目录必须预先建立并显式标记；校验失败时不能回落到正式目录。
 public enum AcceptanceWorkspace {
+    public static func preferences(directory: URL, defaultDirectory: URL) throws -> UserDefaults {
+        if directory.standardizedFileURL.path == defaultDirectory.standardizedFileURL.path { return .standard }
+        let digest = SHA256.hash(data: Data(directory.standardizedFileURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
+        guard let preferences = UserDefaults(suiteName: "local.sparkmanager.acceptance."+digest) else { throw ValidationError("无法建立独立验收偏好") }
+        return preferences
+    }
     public static func isRequested(arguments: [String]) -> Bool { arguments.contains { $0 == "--acceptance-directory" || $0.hasPrefix("--acceptance-directory=") } }
     public static func resolve(arguments: [String], defaultDirectory: URL) throws -> URL {
         let indexes = arguments.indices.filter { arguments[$0] == "--acceptance-directory" }
