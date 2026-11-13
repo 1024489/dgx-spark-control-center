@@ -64,9 +64,10 @@ def validate_download_receipt(value,spec):
 def validate_download_report(value,spec,*,verification=False):
     request=spec['request'];manifest=validate_download_manifest(request['manifest'],allowed_hosts=spec['allowed_hosts'])
     common={'schema_version','node_id','generation','task_id','action_id','request_sha256','manifest_sha256','receipt'}
-    required=common|({'boot_id','verified_at'} if verification else {'root_id','state','committed_bytes','total_bytes','initialized','reason','updated_at'})
+    required=common|{'report_revision'}|({'boot_id','verified_at'} if verification else {'root_id','state','committed_bytes','total_bytes','initialized','reason','updated_at'})
     if not isinstance(value,dict) or set(value)!=required or type(value['schema_version']) is not int or value['schema_version']!=1 or any(value[key]!=request[key] for key in ('node_id','generation','task_id','action_id','manifest_sha256')) or value['request_sha256']!=spec['request_sha256']:raise ValueError('下载节点回执与原请求身份不符')
     stamp=value['verified_at'] if verification else value['updated_at']
+    if type(value['report_revision']) is not int or not 1<=value['report_revision']<=MAX_INTEGER:raise ValueError('下载报告持久修订无效')
     if type(stamp) not in (int,float) or not math.isfinite(stamp) or not 0<=stamp<=MAX_INTEGER:raise ValueError('下载回执时间无效')
     if verification:
         if value['boot_id']!=spec['expected_boot']:raise ValueError('下载核验节点启动身份变化')

@@ -137,7 +137,7 @@ class DownloadStore(TaskStore):
 
     @staticmethod
     def summary(report,asset_id=None):
-        return {**{k:report[k] for k in ('node_id','task_id','action_id','request_sha256','manifest_sha256','committed_bytes','total_bytes','initialized','reason','updated_at')},'node_state':report['state'],'asset_id':asset_id,'deployable':False}
+        return {**{k:report[k] for k in ('node_id','task_id','action_id','request_sha256','manifest_sha256','report_revision','committed_bytes','total_bytes','initialized','reason','updated_at')},'node_state':report['state'],'asset_id':asset_id,'deployable':False}
 
     @staticmethod
     def result(db,task_id,report,asset_id=None):
@@ -151,8 +151,9 @@ class DownloadStore(TaskStore):
             self.require_locks(db,task_id,record['spec'])
             if record['report']==value:return
             if record['report'] is not None:
-                previous=record['report'];rank={'creating':0,'running':1,'paused':2,'succeeded':3,'needs_attention':4,'cancelled':5}
-                if value['updated_at']<previous['updated_at'] or (value['updated_at']==previous['updated_at'] and rank[value['state']]<rank[previous['state']]):return
+                previous=record['report']
+                if value['report_revision']<previous['report_revision']:return
+                if value['report_revision']==previous['report_revision']:raise ValueError('相同节点报告修订出现不同内容')
                 if value['committed_bytes']<previous['committed_bytes']:raise ValueError('节点下载已提交字节数不能回退')
             status={'creating':'running','running':'running','paused':'paused','needs_attention':'needs_attention','succeeded':'verifying','cancelled':'needs_attention'}[value['state']]
             if value['state']=='succeeded' and record['command'] is not None:status='needs_attention'
@@ -221,7 +222,7 @@ class DownloadStore(TaskStore):
             else:
                 authorized(authority,task['actor'],record['spec']['generation']);self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'],fresh=False);self.require_locks(db,task_id,record['spec'])
                 intent=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='download-verify-intent'",(task_id,)).fetchone()
-                if task['status']!='verifying' or record['command'] is not None or record['report'] is None or record['report']['state']!='succeeded' or canonical(record['report']['receipt'])!=canonical(value['receipt']) or intent is None or type(received_at) not in (int,float) or not math.isfinite(received_at) or not 0<=time.time()-received_at<=CONFIRM_SECONDS:raise ValueError('新鲜完整核验、取消意图或原下载状态已变化')
+                if task['status']!='verifying' or record['command'] is not None or record['report'] is None or record['report']['state']!='succeeded' or record['report']['report_revision']!=value['report_revision'] or canonical(record['report']['receipt'])!=canonical(value['receipt']) or intent is None or type(received_at) not in (int,float) or not math.isfinite(received_at) or not 0<=time.time()-received_at<=CONFIRM_SECONDS:raise ValueError('新鲜完整核验、取消意图或原下载状态已变化')
                 request=json.loads(intent['payload'])['request']
                 if request['method']!='download.verify' or request['params']['request_sha256']!=record['spec']['request_sha256'] or request['params']['expected_boot']!=value['boot_id']:raise ValueError('资产核验不是原固定请求')
                 registered=time.time();summary=self._asset_summary(task_id,record['plan'],value,registered)

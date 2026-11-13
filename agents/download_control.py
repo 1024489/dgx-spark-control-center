@@ -136,15 +136,23 @@ def _row(store,action):
 def _response(row):return {'ok':True,'result':json.loads(row['result'])}
 
 
+def _next_revision(value):
+    revision=value.get('report_revision')
+    if type(revision) is not int or not 1<=revision<MAX_INTEGER:raise ValueError('原节点下载报告修订无效或用尽')
+    return revision+1
+
+
 def _persist(store,action,sha,result,*,success_guard=None):
     with store.connect(write=True) as db:
         row=db.execute('SELECT * FROM download_requests WHERE action_id=?',(action,)).fetchone()
         if row is None or row['request_sha256']!=sha:raise ValueError('原下载记录身份变化')
-        if json.loads(row['result'])['state']=='cancelled':return _response(row)
+        previous=json.loads(row['result'])
+        if previous['state']=='cancelled':return _response(row)
         if success_guard is not None:
             if row['command'] is not None:raise _Stopped(row['command'])
             success_guard()
         elif row['command']=='cancel' and result['state']!='succeeded':result.update(state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
+        result['report_revision']=_next_revision(previous)
         db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(result),action))
         db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?',('succeeded' if result['state'] in TERMINAL else 'unconfirmed',canonical(dict(ok=True,result=result)),action))
     if success_guard is not None:success_guard()
@@ -182,13 +190,13 @@ def close(node,params):
                 if row['request']!=encoded or row['request_sha256']!=sha or original is None or original['request']!=encoded:raise ValueError('关闭下载的原任务已绑定不同请求')
                 value=json.loads(row['result'])
                 if value['state'] not in TERMINAL:
-                    value.update(state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
+                    value.update(report_revision=_next_revision(value),state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
                     db.execute("UPDATE download_requests SET command='cancel',result=? WHERE action_id=?",(canonical(value),action))
                     db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),action))
             else:
                 folder=Path(spec['path'])/('download-'+task)
                 if original is not None or folder.exists() or folder.is_symlink():raise ValueError('关闭下载遇到其他原动作或未知目录')
-                value=dict(schema_version=1,node_id=params['node_id'],generation=params['generation'],task_id=task,action_id=action,request_sha256=sha,manifest_sha256=params['manifest_sha256'],root_id=params['root_id'],state='cancelled',committed_bytes=0,total_bytes=manifest['total_bytes'],initialized=False,reason='cancel_requested',receipt=None,updated_at=time.time())
+                value=dict(schema_version=1,report_revision=1,node_id=params['node_id'],generation=params['generation'],task_id=task,action_id=action,request_sha256=sha,manifest_sha256=params['manifest_sha256'],root_id=params['root_id'],state='cancelled',committed_bytes=0,total_bytes=manifest['total_bytes'],initialized=False,reason='cancel_requested',receipt=None,updated_at=time.time())
                 db.execute('INSERT INTO node_actions VALUES (?,?,?,?)',(action,encoded,'succeeded',canonical(dict(ok=True,result=value))))
                 db.execute("INSERT INTO download_requests VALUES (?,?,?,'cancel',?)",(action,encoded,sha,canonical(value)))
             authority(node,policy_sha,pins,params['expected_boot'])
@@ -208,7 +216,7 @@ def run(node,params,*,resume=False):
                 if row['request']!=encoded or original is None or original['request']!=encoded:raise ValueError('下载原任务已绑定不同请求')
                 if not resume or json.loads(row['result'])['state'] in TERMINAL:return _response(row)
                 if row['command']=='cancel':
-                    value=json.loads(row['result']);value.update(state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
+                    value=json.loads(row['result']);value.update(report_revision=_next_revision(value),state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
                     db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),action))
                     db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),action))
                     return dict(ok=True,result=value)
@@ -217,7 +225,7 @@ def run(node,params,*,resume=False):
                 folder=Path(spec['path'])/('download-'+task)
                 if resume or original is not None or folder.exists() or folder.is_symlink():raise ValueError('没有可恢复的原下载意图或存在孤立目录')
                 space(node,spec,manifest['total_bytes']);authority(node,policy_sha,pins,params['expected_boot'])
-                result=dict(schema_version=1,node_id=params['node_id'],generation=params['generation'],task_id=task,action_id=action,request_sha256=sha,manifest_sha256=params['manifest_sha256'],root_id=params['root_id'],state='creating',committed_bytes=0,total_bytes=manifest['total_bytes'],initialized=False,reason=None,receipt=None,updated_at=time.time())
+                result=dict(schema_version=1,report_revision=1,node_id=params['node_id'],generation=params['generation'],task_id=task,action_id=action,request_sha256=sha,manifest_sha256=params['manifest_sha256'],root_id=params['root_id'],state='creating',committed_bytes=0,total_bytes=manifest['total_bytes'],initialized=False,reason=None,receipt=None,updated_at=time.time())
                 db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',(action,encoded,'running'))
                 db.execute('INSERT INTO download_requests VALUES (?,?,?,NULL,?)',(action,encoded,sha,canonical(result)))
         current=json.loads(_row(store,action)['result']);budget=[0];phase='recovering'
@@ -266,7 +274,7 @@ def reference(node,params,*,signal=False):
             command='cancel' if latest['command']=='cancel' else params['command']
             db.execute('UPDATE download_requests SET command=? WHERE action_id=?',(command,params['action_id']))
             if command=='cancel' and value['state'] in ('paused','needs_attention'):
-                value.update(state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
+                value.update(report_revision=_next_revision(value),state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
                 db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),params['action_id']))
                 db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),params['action_id']))
     return _response(_row(store,params['action_id']))
@@ -297,4 +305,4 @@ def verify(node,params):
             receipt=stage.publish()
             if canonical(receipt)!=canonical(result['receipt']):raise ValueError('原完整下载候选发生变化')
             guard();stage.progress()
-        guard();return dict(ok=True,result=dict(schema_version=1,node_id=params['node_id'],generation=params['generation'],task_id=params['task_id'],action_id=params['action_id'],request_sha256=params['request_sha256'],manifest_sha256=result['manifest_sha256'],boot_id=params['expected_boot'],receipt=receipt,verified_at=time.time()))
+        guard();return dict(ok=True,result=dict(schema_version=1,report_revision=result['report_revision'],node_id=params['node_id'],generation=params['generation'],task_id=params['task_id'],action_id=params['action_id'],request_sha256=params['request_sha256'],manifest_sha256=result['manifest_sha256'],boot_id=params['expected_boot'],receipt=receipt,verified_at=time.time()))
