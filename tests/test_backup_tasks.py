@@ -5,10 +5,12 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sqlite3
 import threading
 import time
 import unittest
 from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
 
 from controller.rpc import RPCService, Principal
 from controller.daemon import ControllerServer, rpc_exchange
@@ -103,3 +105,69 @@ class BackupTaskTests(unittest.TestCase):
             self.assertEqual(self.service.tasks.get(task_id)['status'],'succeeded')
             result=rpc_exchange(server.path,dict(version=1,id='read',method='backups.get',params=dict(backup_id=task_id)));self.assertTrue(result['ok'],result)
         finally:server.shutdown();thread.join(timeout=5)
+
+    def test_completed_archive_before_ledger_commit_replays_original_archive(self):
+        task=self.submit();store=self.service.backup_store;store.claim(task['id'],['controller:backups']);store.start(task['id'],lambda _:dict(role='admin',read_only=False))
+        original=self.service.backup_jobs.engine.create(task['id'])
+        self.service=RPCService(self.root);self.service.tasks.reconcile_interrupted();self.service.backup_store.reconcile()
+        self.assertEqual(self.execute(task)['status'],'succeeded')
+        self.assertEqual(self.call('backups.get',dict(backup_id=task['id']))['result']['sha256'],original['sha256'])
+
+    def test_completed_restore_before_result_commit_can_be_reverified(self):
+        task,artifact=self.create();verify=self.submit('verify_backup',dict(backup_id=task['id'],sha256=artifact['sha256']),'verify')
+        store=self.service.backup_store;store.claim(verify['id'],['controller:backups']);store.start(verify['id'],lambda _:dict(role='admin',read_only=False))
+        parent=self.root/'restore-checks';parent.mkdir(mode=0o700)
+        self.service.backup_jobs.engine.restore(task['id'],artifact['sha256'],parent/verify['id'])
+        self.service=RPCService(self.root);self.service.tasks.reconcile_interrupted();self.service.backup_store.reconcile()
+        self.assertEqual(self.execute(verify)['status'],'succeeded')
+        self.assertEqual(len(list(parent.iterdir())),1)
+
+    def test_cancel_accepted_during_checking_finishes_without_copy(self):
+        task=self.submit();claim=self.service.backup_store.claim
+        def cancel(task_id,resources):claim(task_id,resources);self.service.tasks.request_cancel(task_id)
+        with patch.object(self.service.backup_store,'claim',side_effect=cancel):self.assertEqual(self.execute(task)['status'],'cancelled')
+        self.assertFalse((self.root/'backups').exists())
+
+    def test_revoked_role_while_start_commit_is_blocked_prevents_copy(self):
+        task=self.submit();store=self.service.backup_store;start=store.start
+        reader=sqlite3.connect(self.root/'control.sqlite',isolation_level=None,check_same_thread=False)
+        admitted=threading.Event();roles={'role':'admin'}
+        def blocked_start(task_id,authority):
+            reader.execute('BEGIN');reader.execute('SELECT count(*) FROM sqlite_master').fetchone()
+            return start(task_id,authority)
+        def authority(_):admitted.set();return dict(role=roles['role'],read_only=False)
+        try:
+            with patch.object(store,'start',side_effect=blocked_start),ThreadPoolExecutor(max_workers=1) as pool:
+                future=pool.submit(self.service.backup_jobs.run,task['id'],authority)
+                self.assertTrue(admitted.wait(3));roles['role']='viewer';reader.execute('ROLLBACK')
+                try:future.result(timeout=5)
+                except ValueError:pass
+            self.assertEqual(self.service.tasks.get(task['id'])['status'],'failed')
+            self.assertFalse((self.root/'backups').exists())
+        finally:reader.close()
+
+    def test_transient_failure_to_record_terminal_state_is_retried_by_worker(self):
+        from controller.backups import ManagementBackup
+        store=self.service.backup_store;finish=store.fail;create=ManagementBackup.create;failures=[];creations=[]
+        def fail_once(task_id):
+            if not failures:failures.append(task_id);raise sqlite3.OperationalError('locked')
+            return finish(task_id)
+        def create_once(engine,backup_id):
+            if not creations:creations.append(backup_id);raise OSError('归档写入失败')
+            return create(engine,backup_id)
+        server=ControllerServer(self.root,self.service,roles={os.geteuid():'admin'});thread=threading.Thread(target=server.serve_forever)
+        try:
+            with patch.object(store,'fail',side_effect=fail_once),patch.object(ManagementBackup,'create',new=create_once):
+                thread.start();first=self.submit();deadline=time.monotonic()+3
+                while self.service.tasks.get(first['id'])['status']!='failed' and time.monotonic()<deadline:time.sleep(.02)
+                self.assertEqual(self.service.tasks.get(first['id'])['status'],'failed')
+                second=self.submit(key='second');deadline=time.monotonic()+3
+                while self.service.tasks.get(second['id'])['status']!='succeeded' and time.monotonic()<deadline:time.sleep(.02)
+                self.assertEqual(self.service.tasks.get(second['id'])['status'],'succeeded')
+        finally:server.shutdown();thread.join(timeout=5)
+
+    def test_pagination_and_task_result_admin_gate(self):
+        first,_=self.create();second,_=self.create('second')
+        page=self.call('backups.list',dict(limit=1))['result'];self.assertEqual(page['items'][0]['backup_id'],second['id'])
+        older=self.call('backups.list',dict(limit=1,before=page['next_before']))['result'];self.assertEqual(older['items'][0]['backup_id'],first['id']);self.assertIsNone(older['next_before'])
+        self.assertEqual(self.call('tasks.result',dict(task_id=first['id']),Principal('viewer','viewer'))['error']['code'],'forbidden')
