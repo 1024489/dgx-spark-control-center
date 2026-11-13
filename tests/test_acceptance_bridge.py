@@ -1,6 +1,13 @@
 """隔离GUI通道只能传固定管理协议，不能执行采样脚本或设备动作。"""
 import json
 import unittest
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
 from acceptance_bridge import checked_request, control_command
 
 
@@ -40,3 +47,21 @@ class AcceptanceBridgeTests(unittest.TestCase):
         for action in [[], {}, True, None]:
             with self.subTest(action=action), self.assertRaises(ValueError):
                 checked_request(control_command, self.encoded('tasks.submit', dict(action=action)))
+
+    @unittest.skipUnless(os.environ.get('SPARK_ACCEPTANCE_REPOSITORY'), '须显式指定隔离候选源码')
+    def test_real_daemon_exits_after_signal_and_releases_socket(self):
+        with tempfile.TemporaryDirectory(prefix='bridge-exit-', dir='/private/tmp') as temporary:
+            root = Path(temporary)
+            process = subprocess.Popen([sys.executable, str(Path(__file__).with_name('acceptance_bridge.py')), 'serve', os.environ['SPARK_ACCEPTANCE_REPOSITORY'], str(root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic()+5
+                while not (root/'backend/control.sock').exists() and process.poll() is None and time.monotonic()<deadline: time.sleep(.02)
+                self.assertTrue((root/'backend/control.sock').exists())
+                process.send_signal(signal.SIGTERM)
+                try: _, errors = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired: self.fail('终止信号后候选守护进程未退出')
+                self.assertEqual(process.returncode, 0, errors.decode())
+                self.assertFalse((root/'backend/control.sock').exists())
+            finally:
+                if process.poll() is None: process.kill()
+                process.communicate(timeout=5)
