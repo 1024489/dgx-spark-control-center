@@ -77,7 +77,7 @@ class MaintenanceDrainTests(unittest.TestCase):
         self.assertEqual(self.client.calls,[])
     def test_cancel_during_drain_retains_original_locks_and_does_not_stop_services(self):
         self.prepare();self.client.before=lambda:self.store.request_cancel(self.task['id'],'admin',self.authority)
-        with self.assertRaises(ValueError):self.adapter.run()
+        with self.assertRaises(RuntimeError):self.adapter.run()
         self.assertFalse(any(operation=='stop' for _,operation,_ in self.client.calls));self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention')
         with self.store.connect() as db:self.assertGreater(db.execute('SELECT COUNT(*) FROM resource_locks').fetchone()[0],0)
     def test_unknown_workflow_queue_does_not_stop_models(self):
