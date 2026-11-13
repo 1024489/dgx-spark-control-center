@@ -86,14 +86,19 @@ class PowerQueue:
         return now
 
     @contextmanager
-    def journal(self):
+    def journal(self, *, wait=False):
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True); private_object(self.root, os.geteuid(), directory=True)
         try: descriptor = os.open(self.root / 'power.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         except OSError as error: raise ValueError('电源锁路径未通过校验') from error
         try:
             private_object(self.root / 'power.lock', os.geteuid())
-            try: fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error: raise ValueError('本机电源安排、取消或发送正在进行') from error
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+                except BlockingIOError as error:
+                    if not wait or time.monotonic() >= deadline: raise ValueError('本机电源安排、取消或发送正在进行') from error
+                    time.sleep(.02)
             path = self.root / 'power.sqlite'
             try: fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             except FileExistsError: pass
@@ -202,7 +207,7 @@ class PowerQueue:
 
     def fire(self, action_id):
         if not identifier(action_id): raise ValueError('电源意图编号无效')
-        with self.journal() as db:
+        with self.journal(wait=True) as db:
             row = self.row(db, action_id)
             if row['phase'] != 'arranged': return self.receipt(row)
             params = json.loads(row['request'])
