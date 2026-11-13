@@ -162,7 +162,7 @@ func alertNotificationChecks() throws {
     expect(final?.enabled == false && final?.pending.isEmpty == true, "关闭状态持久化且不继续自动发送")
     let finalURL = store.fileURL(scope: scope), original = try Data(contentsOf: finalURL)
     var failures: [String] = []
-    for version: Any in [2, "future", NSNull()] {
+    for version: Any in [3, "future", NSNull()] {
         var future = try JSONSerialization.jsonObject(with: original) as! [String: Any]
         if version is NSNull { future.removeValue(forKey: "schemaVersion") } else { future["schemaVersion"] = version }
         let futureBytes = try JSONSerialization.data(withJSONObject: future)
