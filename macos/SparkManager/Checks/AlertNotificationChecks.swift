@@ -13,6 +13,34 @@ func noticeIncident(_ id: String, seq: Int, version: Int = 1, closed: String? = 
     return try AlertIncident(raw: raw)
 }
 
+private actor NoticeReadCounter {
+    var active = 0
+    var peak = 0
+    func read(_ id: String) async throws -> AlertIncident {
+        active += 1; peak = max(peak, active); defer { active -= 1 }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        return try noticeIncident(id, seq: 10 + (Int(id.split(separator: "_").last!) ?? 0), version: 2, closed: "recovered")
+    }
+}
+
+func alertNotificationReaderChecks() async throws {
+    let a = try noticeIncident("a", seq: 1), b = try noticeIncident("b", seq: 2), c = try noticeIncident("c", seq: 3)
+    let counter = NoticeReadCounter()
+    let batch = try await AlertNotificationReader.collect(trackedIDs: ["old_0", "old_1", "old_2", "old_3", "old_4", "old_5", "old_6", "old_7", "old_8", "old_9"], list: { before in
+        if before == nil { return AlertIncidentPage(items: [c, b], nextBefore: 2) }
+        guard before == 2 else { throw ValidationError("测试游标异常") }
+        return AlertIncidentPage(items: [a], nextBefore: nil)
+    }, get: { try await counter.read($0) })
+    let peak = await counter.peak
+    expect(batch.active.count == 3 && batch.checked.count == 10 && peak <= 4 && peak > 1, "通知读完active分页，再以最多四并发核对原编号，不制造无界SSH")
+    var wrongIDRejected = false
+    do {
+        _ = try await AlertNotificationReader.collect(trackedIDs: ["old"], list: { _ in AlertIncidentPage(items: [], nextBefore: nil) },
+                                                       get: { _ in try noticeIncident("other", seq: 4, version: 2, closed: "recovered") })
+    } catch { wrongIDRejected = true }
+    expect(wrongIDRejected, "原编号恢复读取不能接受其他告警")
+}
+
 func alertNotificationChecks() throws {
     let scope = try AlertNotificationScope(controller: node(), identity: "SECRET_IDENTITY")
     var renamed = node(); renamed.label = "另一名称"; renamed.probes = []
