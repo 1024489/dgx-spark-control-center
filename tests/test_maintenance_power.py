@@ -1,0 +1,84 @@
+"""原维护电源执行、部分失败取消及恢复；设备和电源全部为夹具。"""
+import copy
+import hashlib
+import json
+import subprocess
+import time
+import unittest
+from unittest.mock import patch
+from controller.errors import UnconfirmedNodeAction
+from controller.maintenance_drain import MaintenanceDrainAdapter
+import test_maintenance_preparation as preparation
+
+
+class MaintenancePowerTests(unittest.TestCase):
+    write=preparation.PreparedServicesTests.write
+    description=preparation.PreparedServicesTests.description
+    call=preparation.PreparedServicesTests.call
+    receipt=preparation.PreparedServicesTests.receipt
+    authority=preparation.PreparedServicesTests.authority
+    def setUp(self):
+        self.power_effects=[];self.power_values={};self.reject_node=None;self.lose_node=None;self.cancel_fail=set()
+        preparation.PreparedServicesTests.setUp(self)
+        from controller.maintenance_power import MaintenancePower
+        self.executor=MaintenancePower(self.service,self.authority)
+    def runner(self,command,**kwargs):
+        request=json.loads(kwargs['input']);method=request['method'];p=request['params']
+        if method not in ('power.schedule','power.status','power.cancel'):return preparation.PreparedServicesTests.runner(self,command,**kwargs)
+        self.calls.append((p['node_id'],request,kwargs));node=p['node_id'];action=p['action_id']
+        if method=='power.schedule':
+            self.power_effects.append((node,method));now=time.time();phase='rejected' if self.reject_node==node else 'arranged'
+            self.power_values[action]=dict(p,protocol_version=1,phase=phase,unit='spark-maint-'+hashlib.sha256((node+':'+action).encode()).hexdigest(),created_at=now,not_before=now+60,cancel_before=now+55,current_boot=p['expected_boot'],execution_revoked=False,timer_stop_confirmed=False,power_confirmed=False,business_verified=False)
+            if self.lose_node==node:raise subprocess.TimeoutExpired(command,45)
+        elif method=='power.cancel':
+            self.power_effects.append((node,method))
+            if node in self.cancel_fail:raise subprocess.TimeoutExpired(command,45)
+            if action not in self.power_values:
+                now=time.time();self.power_values[action]=dict(p,protocol_version=1,phase='cancelled',unit='spark-maint-'+hashlib.sha256((node+':'+action).encode()).hexdigest(),created_at=now,not_before=now+60,cancel_before=now+55,current_boot=p['expected_boot'],execution_revoked=True,timer_stop_confirmed=True,power_confirmed=False,business_verified=False)
+            else:self.power_values[action].update(phase='cancelled',execution_revoked=True,timer_stop_confirmed=True)
+        result=copy.deepcopy(self.power_values[action]);self.after(node,method)
+        return subprocess.CompletedProcess(command,0,json.dumps(dict(version=1,id=request['id'],ok=True,result=result)),'')
+    def perform(self,method='execute',*args):
+        def adapter(*a,**kw):return MaintenanceDrainAdapter(*a,sleep=lambda _:None,poll_interval=0,drain_timeout=.05,load_timeout=.05,**kw)
+        with patch.object(self.service.fleet,'collect',side_effect=lambda nodes,**kw:self.reader.collect(nodes)),patch('controller.maintenance_preparation.MaintenanceDrainAdapter',side_effect=adapter):return getattr(self.executor,method)(self.task['id'],*args)
+    def both(self):
+        result=self.call(params=dict(action='reboot',nodes=['head','worker'],registry_revision=1));self.assertTrue(result['ok'],result);self.plan=result['result'];self.task=self.service.maintenance_store.submit_maintenance('uid:501','both',{k:self.plan[k] for k in ('preview_id','plan_sha256','control_generation')},self.authority)
+    def locks(self):
+        with self.service.tasks.connect() as db:return db.execute('SELECT resource FROM resource_locks WHERE task_id=?',(self.task['id'],)).fetchall()
+    def test_successful_arrangement_is_verifying_with_locks_and_no_power_or_business_success(self):
+        result=self.perform();self.assertEqual(self.power_effects,[('worker','power.schedule')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'verifying');self.assertTrue(self.locks())
+        self.assertEqual(result['scope'],'power_arrangements_only');self.assertFalse(result['power_confirmed']);self.assertFalse(result['business_verified']);self.assertFalse(result['services_restored'])
+        self.assertLess(self.effects.index(('worker','auxiliary_stop','')),len(self.effects));self.assertFalse(any(op in ('start','open') for _,op,_ in self.effects))
+    def test_two_nodes_are_arranged_worker_then_coordinator(self):
+        self.both();self.perform();self.assertEqual(self.power_effects,[('worker','power.schedule'),('head','power.schedule')])
+    def test_second_node_rejection_cancels_both_originals_without_repeating_schedule(self):
+        self.both();self.reject_node='head'
+        with self.assertRaises(UnconfirmedNodeAction):self.perform()
+        self.assertEqual(self.power_effects,[('worker','power.schedule'),('head','power.schedule'),('head','power.cancel'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled');self.assertFalse(self.locks())
+        self.assertTrue(self.service.tasks.checkpoints(self.task['id'])['maintenance-result']['service_recovery_required'])
+    def test_lost_first_arrangement_reply_cancels_original_and_never_arranges_head(self):
+        self.both();self.lose_node='worker'
+        with self.assertRaises(UnconfirmedNodeAction):self.perform()
+        self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'cancelled')
+    def test_one_failed_cancel_does_not_skip_other_node_and_keeps_all_locks(self):
+        self.both();self.reject_node='head';self.cancel_fail={'head'}
+        with self.assertRaises(UnconfirmedNodeAction):self.perform()
+        self.assertEqual(self.power_effects[-2:],[('head','power.cancel'),('worker','power.cancel')]);self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'needs_attention');self.assertTrue(self.locks())
+    def test_reopen_reconciles_original_status_without_preparation_or_schedule_replay(self):
+        self.perform();before=list(self.effects);self.service.tasks.reconcile_interrupted();self.control['power_maintenance']=False;self.write('control.json',self.control)
+        value=self.perform('reconcile');self.assertEqual(value['nodes']['worker']['phase'],'arranged');self.assertEqual(self.effects,before);self.assertEqual(self.power_effects,[('worker','power.schedule')]);self.assertTrue(self.locks());self.assertFalse(value['power_confirmed'])
+        with self.assertRaises(ValueError):self.perform()
+        self.assertEqual(self.effects,before)
+    def test_cancel_after_closure_uses_original_and_does_not_restore_services(self):
+        self.perform();self.control['power_maintenance']=False;self.write('control.json',self.control);self.perform('cancel','uid:501')
+        self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel')]);self.assertFalse(self.locks());self.assertFalse(self.service.tasks.checkpoints(self.task['id'])['maintenance-result']['services_restored'])
+    def test_revoke_actor_during_last_power_handshake_prevents_schedule_but_safety_cancel_still_runs(self):
+        def revoke(node,method):
+            if method=='power.describe' and 'maintenance-intent:worker' in self.service.tasks.checkpoints(self.task['id']):self.actor_role='viewer'
+        self.after=revoke
+        with self.assertRaises(UnconfirmedNodeAction):self.perform()
+        self.assertEqual(self.power_effects,[('worker','power.cancel')]);self.assertTrue(self.locks());self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'needs_attention')
+    def test_unknown_service_preparation_never_arranges_power_or_releases_locks(self):
+        self.lost='vector_block'
+        with self.assertRaises(UnconfirmedNodeAction):self.perform()
+        self.assertEqual(self.power_effects,[]);self.assertTrue(self.locks());self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'needs_attention')
