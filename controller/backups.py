@@ -79,10 +79,19 @@ def table_summary(db):
 
 
 class ManagementBackup:
-    def __init__(self,root):
+    def __init__(self,root,source_component=None):
         original=Path(root)
         if original.is_symlink():raise ValueError('备份根目录不能为链接')
         self.root=original.resolve(strict=True);private_directory(self.root)
+        self.source_component=self.component(source_component)
+
+    @staticmethod
+    def component(value):
+        if value is None:return None
+        if (not isinstance(value,dict) or set(value)!={'version','digest'} or not isinstance(value['version'],str)
+                or re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',value['version']) is None
+                or (value['digest'] is not None and (not isinstance(value['digest'],str) or re.fullmatch(r'[0-9a-f]{64}',value['digest']) is None))):raise ValueError('源组件版本或摘要无效')
+        return dict(value)
 
     @staticmethod
     def identifier(value):
@@ -133,7 +142,7 @@ class ManagementBackup:
             if self.configuration()!=configuration:raise ValueError('备份期间外部配置发生变化')
             files={'control.sqlite':snapshot.read_bytes(),**{name:item[0] for name,item in configuration.items()}}
             if len(files['control.sqlite'])>MAX_DATABASE:raise ValueError('备份数据库超过大小限制')
-            manifest={'format_version':1,'backup_id':backup_id,'created_at':time.time(),'component_version':'0.23.0','credentials_included':False,
+            manifest={'format_version':1,'backup_id':backup_id,'created_at':time.time(),'backup_component_version':'0.23.0','source_component':self.source_component,'credentials_included':False,
                       'files':{name:{'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()} for name,data in files.items()},'tables':summary}
             package=stage/'archive';write_new(package,b'')
             with zipfile.ZipFile(package,'w',compression=zipfile.ZIP_STORED) as archive:
@@ -158,8 +167,9 @@ class ManagementBackup:
                 raise ValueError('备份成员不完整、重复或包含未知路径')
             if any(i.compress_type!=zipfile.ZIP_STORED or i.flag_bits&1 or i.file_size>(MAX_DATABASE if i.filename=='control.sqlite' else MAX_CONFIG) for i in infos):raise ValueError('备份成员大小或编码不支持')
             manifest=json.loads(archive.read('manifest.json'))
-            if not isinstance(manifest,dict) or set(manifest)!={'format_version','backup_id','created_at','component_version','credentials_included','files','tables'} or manifest['format_version']!=1 or manifest['backup_id']!=backup_id or manifest['credentials_included'] is not False:
+            if not isinstance(manifest,dict) or set(manifest)!={'format_version','backup_id','created_at','backup_component_version','source_component','credentials_included','files','tables'} or manifest['format_version']!=1 or manifest['backup_id']!=backup_id or manifest['credentials_included'] is not False:
                 raise ValueError('备份清单版本或身份不符')
+            self.component(manifest['source_component'])
             if type(manifest['created_at']) not in (int,float) or not math.isfinite(manifest['created_at']) or manifest['created_at']<0 or not isinstance(manifest['files'],dict) or set(manifest['files'])!=set(names)-{'manifest.json'}:raise ValueError('备份清单字段无效')
             for name in manifest['files']:
                 content=archive.read(name)
