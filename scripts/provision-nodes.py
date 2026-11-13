@@ -156,7 +156,18 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
         discovered[node['id']] = value
     files, digest = control_source()
     for node in nodes:
-        discovered[node['id']]['policy']['downloads']=dict(enabled=False,roots={},allowed_hosts=[],reserve_bytes=8*1024**3,component_digest=digest)
+        from agents.download_control import validate_policy
+        options=node.get('downloads',{})
+        if not isinstance(options,dict) or set(options)-{'roots','allowed_hosts','reserve_bytes'}:raise ValueError('下载引导只接受根、来源和空间保留配置')
+        requested=options.get('roots',{})
+        if not isinstance(requested,dict) or any(not isinstance(spec,dict) or set(spec)!={'path'} for spec in requested.values()) or (requested and node['kind']!='spark'):raise ValueError('下载根只支持明确的Spark独立私有目录')
+        proposed=dict(enabled=False,roots={key:dict(spec,identity=dict(device=0,inode=0)) for key,spec in requested.items()},allowed_hosts=options.get('allowed_hosts',[]),reserve_bytes=options.get('reserve_bytes',8*1024**3),component_digest=digest)
+        validate_policy(proposed)
+        if requested:
+            reply=invoke(node,dict(action='discover_download_roots',roots=requested));roots=reply.get('roots') if isinstance(reply,dict) else None
+            if not isinstance(roots,dict) or set(roots)!=set(requested) or any(not isinstance(spec,dict) or set(spec)!={'path','identity'} or spec['path']!=requested[key]['path'] for key,spec in roots.items()):raise ValueError('下载目录发现范围或路径不符')
+            proposed['roots']=roots;validate_policy(proposed)
+        discovered[node['id']]['policy']['downloads']=proposed
     if discover_only: return {'stage': 'discovered', 'control_enabled': False, 'discoveries': discovered, 'preflight': before}
     installed = {}
     for node in nodes:
