@@ -16,7 +16,8 @@ class SystemSnapshotRPCTests(unittest.TestCase):
         return self.service.handle(dict(version=1,id='system-snapshot',method=method,params=dict(node_id='head',registry_revision=1) if params is None else params),Principal('uid:501',role))
     def reading(self):return dict(transport_pin='a'*64,inventory=inventory(time.time()-2))
     def test_capability_and_viewer_read_only_snapshot_never_create_task_or_lock(self):
-        self.assertIs(self.call({},method='system.capabilities')['result'].get('system_snapshots'),True);self.service.read_only=True
+        capabilities=self.call({},method='system.capabilities')['result']
+        self.assertIs(capabilities.get('system_snapshots'),True);self.assertEqual(capabilities.get('system_snapshot_versions'),[2]);self.service.read_only=True
         with patch.object(self.service.fleet,'system_inventory',return_value=self.reading(),create=True) as read:
             result=self.call();self.assertTrue(result['ok'],result);v=result['result'];self.assertEqual(v['status'],'available');self.assertEqual(v['snapshot']['node_id'],'head');read.assert_called_once_with('head')
         with self.service.tasks.connect() as db:self.assertEqual(db.execute('select count(*) from tasks').fetchone()[0],0);self.assertEqual(db.execute('select count(*) from resource_locks').fetchone()[0],0)

@@ -33,7 +33,7 @@ class ProvisionTests(unittest.TestCase):
         installs = [c for c in self.calls if c[1]['action'] == 'install']
         self.assertEqual(len(installs), 3)
         self.assertTrue(all(set(c[1]['bundle']['files']) == {'agents/node_rpc.py', 'agents/readonly_probe.py', 'agents/model_inventory.py', 'agents/weight_files.py', 'agents/model_runtime.py', 'agents/storage_inventory.py', 'agents/system_inventory.py', 'core/__init__.py', 'core/system_versions.py'} for c in installs))
-        self.assertTrue(all(c[1]['bundle']['version'] == '0.11.0' for c in installs))
+        self.assertTrue(all(c[1]['bundle']['version'] == '0.11.1' for c in installs))
         authorizations = [c for c in self.calls if c[1]['action'] == 'authorize']
         self.assertEqual([c[0] for c in authorizations], ['worker', 'business'])
         self.assertTrue(all(c[1]['public_key'] == 'ssh-ed25519 public-material-only' for c in authorizations))

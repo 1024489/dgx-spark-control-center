@@ -68,7 +68,7 @@ class NodeSetupTests(unittest.TestCase):
         models=self.home.resolve()/'models';models.mkdir();(models/'weight').write_bytes(b'local-weights')
         policy['storage_roots']=setup.discover_storage_roots({'models':dict(category='model_weights',path=str(models))})['roots']
         files={name:(root/name).read_text() for name in ('agents/node_rpc.py','agents/readonly_probe.py','agents/model_inventory.py','agents/weight_files.py','agents/model_runtime.py','agents/storage_inventory.py','agents/system_inventory.py','core/__init__.py','core/system_versions.py')}
-        bundle={'version':'0.11.0','files':files,'policy':policy,'digest':hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()}
+        bundle={'version':'0.11.1','files':files,'policy':policy,'digest':hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()}
         def run(command,**kwargs): return subprocess.run(command,env=dict(os.environ,HOME=str(self.home)),**kwargs)
         self.assertTrue(setup.install_node(bundle,self.home,run=run)['readonly'])
         entry=self.home/'.local/share/sparkmanager-node/current/spark_node.py'
