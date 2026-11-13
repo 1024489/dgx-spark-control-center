@@ -1,0 +1,62 @@
+import Foundation
+import CryptoKit
+import SparkCore
+
+@MainActor
+func notificationFixtureChecks(directory: URL, preparing: Bool, probePersistence: Bool = false) async throws {
+    let scope = try AlertNotificationScope(controller: node(), identity: "notification-fixture")
+    let preparedURL = directory.appendingPathComponent("prepared.local.json")
+    let stateURL = directory.appendingPathComponent("notification-" + scope.key + ".local.json")
+    if preparing {
+        guard !FileManager.default.fileExists(atPath: directory.path) else { throw ValidationError("通知验收目录已存在，不覆盖") }
+    } else {
+        guard FileManager.default.fileExists(atPath: preparedURL.path), FileManager.default.fileExists(atPath: stateURL.path) else { throw ValidationError("原验收或通知状态缺失，不创建替代状态") }
+    }
+    let store = try AlertNotificationStore(directory: directory)
+    func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    func write(_ value: [String: Any], to url: URL) throws {
+        guard !FileManager.default.fileExists(atPath: url.path) else { throw ValidationError("验收回执已存在，不覆盖") }
+        try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let file = try FileHandle(forWritingTo: url); try file.synchronize(); try file.close()
+    }
+    if preparing {
+        var ledger = AlertNotificationLedger(scope: scope); ledger.setEnabled(true)
+        try ledger.observe(active: [], checked: [], now: 100)
+        try ledger.observe(active: [noticeIncident("original", seq: 1)], checked: [], now: 110)
+        try store.save(ledger, replacing: nil)
+        let before = ledger, id = ledger.pending[0].id
+        try ledger.beginDelivery(id: id); try store.save(ledger, replacing: before)
+        guard try store.load(scope: scope) == ledger, ledger.pending.isEmpty else { throw ValidationError("原发送意图未确认持久") }
+        try write(["scope": scope.key, "notice_id": id, "pid": ProcessInfo.processInfo.processIdentifier,
+                   "sha256": digest(Data(contentsOf: stateURL)), "system_calls": 0], to: preparedURL)
+        print("首原生进程已保存原通知意图后退出；没有调用系统通知。")
+        return
+    }
+    let prepared = try JSONSerialization.jsonObject(with: Data(contentsOf: preparedURL)) as! [String: Any]
+    guard prepared["scope"] as? String == scope.key, let firstPID = prepared["pid"] as? Int,
+          firstPID > 0, firstPID != Int(ProcessInfo.processInfo.processIdentifier),
+          let id = prepared["notice_id"] as? String, let ledger = try store.load(scope: scope), ledger.notices.count == 1,
+          ledger.notices[0].id == id, ledger.notices[0].state == .attempting, ledger.pending.isEmpty else { throw ValidationError("原进程、原范围或原通知意图不匹配") }
+    let original = try Data(contentsOf: stateURL)
+    guard prepared["sha256"] as? String == digest(original) else { throw ValidationError("原通知状态字节已变化") }
+    var wouldSend = false, rejected = false, persistCalls = 0, publishCalls = 0
+    let persistProbe: (AlertNotificationLedger, AlertNotificationLedger) async throws -> Void = { _, _ in
+        persistCalls += 1
+        throw ValidationError("不应再次持久发送")
+    }
+    do {
+        if probePersistence {
+            // 刻意模拟派发器误入重发持久步骤，验证验收器不能误报成功。
+            try await persistProbe(ledger, ledger)
+        } else {
+            try await AlertNotificationDispatcher.deliver(id: id, current: ledger, persist: persistProbe,
+                                                           publish: { _ in publishCalls += 1 }, send: { _ in wouldSend = true })
+        }
+    } catch { rejected = true }
+    guard rejected, !wouldSend, try Data(contentsOf: stateURL) == original else { throw ValidationError("未确认通知被自动重发或原状态变化") }
+    try write(["scope": scope.key, "notice_id": id, "pid": ProcessInfo.processInfo.processIdentifier, "sha256": digest(original),
+               "original_preserved": true, "automatic_send_calls": 0, "persist_calls": persistCalls, "publish_calls": publishCalls,
+               "system_calls": 0], to: directory.appendingPathComponent("result.local.json"))
+    print("第二原生进程核对原通知意图不变，自动发送被拒绝；没有请求系统权限或发送通知。")
+}

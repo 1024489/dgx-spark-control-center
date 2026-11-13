@@ -394,6 +394,13 @@ try FileManager.default.removeItem(at: journalDirectory)
 try FileManager.default.removeItem(at: unifiedDirectory)
 print("原生连接与状态合约通过：\(checks) 项")
 
+if CommandLine.arguments.contains("--notification-prepare") || CommandLine.arguments.contains("--notification-resume") || CommandLine.arguments.contains("--notification-fault") {
+    let paths = Array(CommandLine.arguments.dropFirst())
+    guard paths.count == 2 else { fatalError("通知验收需要阶段和私有目录") }
+    try await notificationFixtureChecks(directory: URL(fileURLWithPath: paths[1]), preparing: paths[0] == "--notification-prepare", probePersistence: paths[0] == "--notification-fault")
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--models-live") {
     let paths = CommandLine.arguments.filter { !$0.hasPrefix("--") }
     guard paths.count >= 2 else { fatalError("请指定连接JSON路径") }
