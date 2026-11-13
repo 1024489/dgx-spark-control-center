@@ -18,7 +18,7 @@ class DownloadControlTransport(RuntimeControlTransport):
         if node not in (client.control['roles']['head'],client.control['roles']['worker']):raise ValueError('下载只支持登记Spark节点')
         if write and client.control.get('downloads') is not True:raise ValueError('协调下载能力尚未独立启用')
         caps=client.capabilities(node);features=caps.get('download_features')
-        if caps.get('component_version')!='0.9.0' or type(caps.get('download_protocol')) is not int or caps['download_protocol']!=1 or type(caps.get('downloads')) is not bool or not isinstance(caps.get('component_digest'),str) or not re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']) or not isinstance(features,list) or not all(isinstance(v,str) for v in features) or len(set(features))!=len(features) or not {'catalog','verify'}<=set(features):raise ValueError('下载节点组件、能力或核验协议不支持')
+        if caps.get('component_version')!='0.9.0' or type(caps.get('download_protocol')) is not int or caps['download_protocol']!=1 or type(caps.get('downloads')) is not bool or not isinstance(caps.get('component_digest'),str) or not re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']) or not isinstance(features,list) or not all(isinstance(v,str) for v in features) or len(set(features))!=len(features) or not {'catalog','verify','close'}<=set(features):raise ValueError('下载节点组件、能力或核验协议不支持')
         if write and (caps['downloads'] is not True or caps.get('enabled') is not True or caps.get('writer')!={'prepared':True,'owner':'manager','generation':client.control['generation']}):raise ValueError('下载节点尚未启用或交接')
         return caps
 
@@ -35,19 +35,19 @@ class DownloadControlTransport(RuntimeControlTransport):
 
     def exchange(self,node,request,spec):
         fields(request,('version','id','method','params'));method=request['method'];params=request['params'];original=spec['request']
-        methods={'download.run','download.resume','download.status','download.signal','download.verify'}
+        methods={'download.run','download.resume','download.status','download.signal','download.verify','download.close'}
         if not isinstance(spec['root_id'],str) or spec['root_id']!=original['root_id']:raise ValueError('下载计划根编号与原请求根不符，未发送')
         if type(request['version']) is not int or request['version']!=1 or method not in methods or not isinstance(request['id'],str) or not request['id'] or not isinstance(params,dict):raise ValueError('只允许固定下载协议')
         full={'node_id','generation','task_id','action_id','expected_boot','root_id','manifest','manifest_sha256','registry_sha256','actor_key_sha256'}
         frozen={key:value for key,value in original.items() if key!='expected_boot'};frozen.update(kind='download',policy_sha256=spec['policy_sha256'],root=spec['root'])
         if hashlib.sha256(canonical(frozen).encode()).hexdigest()!=spec['request_sha256']:raise ValueError('内部下载意图指纹与完整请求不符，未发送')
-        required=full if method in ('download.run','download.resume') else {'node_id','generation','task_id','action_id','request_sha256'}|({'command'} if method=='download.signal' else {'expected_boot'} if method=='download.verify' else set())
+        required=full|{'request_sha256'} if method=='download.close' else full if method in ('download.run','download.resume') else {'node_id','generation','task_id','action_id','request_sha256'}|({'command'} if method=='download.signal' else {'expected_boot'} if method=='download.verify' else set())
         if set(params)!=required or any(params.get(key)!=original[key] for key in ('node_id','generation','task_id','action_id')) or params['node_id']!=node or any(not isinstance(params[k],str) or not re.fullmatch(r'[0-9a-f]{32}',params[k]) for k in ('task_id','action_id')):raise ValueError('下载请求与原任务、节点或动作不符')
-        if method in ('download.run','download.resume'):
-            if canonical({k:v for k,v in params.items() if k!='expected_boot'})!=canonical({k:v for k,v in original.items() if k!='expected_boot'}):raise ValueError('下载来源、目录或认证身份不能换绑')
+        if method in ('download.run','download.resume','download.close'):
+            if canonical({k:v for k,v in params.items() if k not in ('expected_boot','request_sha256')})!=canonical({k:v for k,v in original.items() if k!='expected_boot'}):raise ValueError('下载来源、目录或认证身份不能换绑')
             manifest=validate_download_manifest(params['manifest'],allowed_hosts=spec['allowed_hosts'])
             if manifest['manifest_sha256']!=params['manifest_sha256']:raise ValueError('下载完整清单指纹不符')
-        elif params['request_sha256']!=spec['request_sha256']:raise ValueError('原下载请求指纹不符')
+        if method not in ('download.run','download.resume') and params['request_sha256']!=spec['request_sha256']:raise ValueError('原下载请求指纹不符')
         if method=='download.signal' and params['command'] not in ('pause','cancel'):raise ValueError('只支持原下载暂停或取消')
         if method=='download.status':
             client=self.client()
