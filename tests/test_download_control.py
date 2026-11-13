@@ -164,3 +164,19 @@ class DownloadControlTests(unittest.TestCase):
                 cancelled=self.call('download.signal',ref);self.assertEqual(cancelled['result']['state'],'cancelled')
             finally:release.set();thread.join(timeout=4);self.assertFalse(thread.is_alive())
         self.assertEqual(results[0]['result'],cancelled['result'])
+
+    def test_revocation_after_node_result_commit_never_returns_cached_success(self):
+        self.enable();original=download_control._persist
+        def persist(*args,**kwargs):
+            guard=kwargs.get('success_guard')
+            if guard is not None:
+                calls=[0]
+                def revoke():
+                    calls[0]+=1
+                    if calls[0]==2:(self.state/'policy.json').write_text(canonical(dict(self.policy,enabled=False)))
+                    return guard()
+                kwargs['success_guard']=revoke
+            return original(*args,**kwargs)
+        with patch.object(download_control,'_persist',side_effect=persist):result=self.call()
+        self.assertEqual(result['result']['state'],'needs_attention');self.assertIsNone(result['result']['receipt'])
+        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions').fetchone()[0],'unconfirmed')
