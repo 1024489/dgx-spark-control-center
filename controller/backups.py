@@ -154,7 +154,7 @@ class ManagementBackup:
             if self.configuration()!=configuration:raise ValueError('备份期间外部配置发生变化')
             files={'control.sqlite':snapshot.read_bytes(),**{name:item[0] for name,item in configuration.items()}}
             if len(files['control.sqlite'])>MAX_DATABASE:raise ValueError('备份数据库超过大小限制')
-            manifest={'format_version':1,'backup_id':backup_id,'created_at':time.time(),'backup_component_version':'0.23.0','source_component':self.source_component,'credentials_included':False,
+            manifest={'format_version':1,'backup_id':backup_id,'created_at':time.time(),'backup_component_version':'0.24.0','source_component':self.source_component,'credentials_included':False,
                       'files':{name:{'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()} for name,data in files.items()},'tables':summary}
             package=stage/'archive';write_new(package,b'')
             with zipfile.ZipFile(package,'w',compression=zipfile.ZIP_STORED) as archive:
