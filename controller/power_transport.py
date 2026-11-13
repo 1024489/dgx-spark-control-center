@@ -93,7 +93,7 @@ class PowerControlTransport(RuntimeControlTransport):
         if method=='power.complete' and (not isinstance(params['recovery_id'],str) or re.fullmatch(r'[0-9a-f]{32}',params['recovery_id']) is None or not boot(params['recovery_boot']) or params['recovery_boot']==original['expected_boot']):raise ValueError('原电源保护收尾的恢复请求或新启动无效')
         if self.pin(client,node)!=spec['transport_pin']:raise ValueError('原电源控制连接或密钥变化')
         caps=self.capabilities(client,node,method=='power.schedule')
-        if caps['component_digest']!=spec['component_digest']:raise ValueError('原电源组件来源改变')
+        if caps['component_digest']!=spec['component_digest'] or caps['component_version']!=spec['component_version']:raise ValueError('原电源组件来源或版本改变')
         if method in ('power.complete','power.completion'):
             if caps['component_version']!='0.12.0' or type(caps.get('power_completion_protocol')) is not int or caps['power_completion_protocol']!=1 or type(caps.get('power_completion')) is not bool:raise ValueError('原电源保护收尾需要Node0.12固定协议')
             if method=='power.complete':
