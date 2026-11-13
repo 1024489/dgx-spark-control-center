@@ -85,3 +85,21 @@ func nodeStorageChecks() throws {
     expect(adminCaps.allowsNodeStorageRead, "节点存储仅在明确能力与管理员身份下开放")
     for cap in [try caps("admin", nil), try caps("admin", false), try caps("viewer", true), try caps("operator", true)] { expect(!cap.allowsNodeStorageRead, "旧协议和非管理员不读取节点私有路径") }
 }
+
+func nodeStorageCandidateChecksIfRequested() throws {
+    guard let path = ProcessInfo.processInfo.environment["SPARK_NODE_STORAGE_CANDIDATE"] else { return }
+    let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+    guard let replies = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { throw ValidationError("候选进程回执缺失") }
+    let before = checks
+    for (key, state) in [("available", "available"), ("partial", "partial"), ("unavailable", "partial")] {
+        guard let raw = replies[key] else { throw ValidationError("候选回执缺少实际执行场景") }
+        let report: NodeStorageReport = try RPCCodec.decode(JSONSerialization.data(withJSONObject: raw), requestID: "isolated-storage")
+        try report.validate(nodeID: "head", registryRevision: 1)
+        expect(report.status == state, "实际候选回执保留完整、部分与Docker故障状态："+key)
+        expect(report.inventory?.categories["model_weights"]?.counts.logicalBytes == 1_048_576 + "isolated-weights".utf8.count, "实际稀疏文件与权重逻辑量解码一致："+key)
+        expect(report.inventory?.categories["node_logs"]?.counts.logicalBytes == 12, "实际日志字节数解码一致："+key)
+        expect(report.inventory?.categories["node_caches"]?.counts.logicalBytes == nil, "实际未配置缓存保持未知："+key)
+        expect(report.inventory?.nonexclusiveFiles == 1 && report.inventory?.filesystems.count == 1, "实际硬链接与文件系统去重证据一致："+key)
+    }
+    print("节点完整包独立进程回执原生解码通过：\(checks-before)项；Docker为合成注入，未查询正式节点。")
+}
