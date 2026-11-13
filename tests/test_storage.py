@@ -6,10 +6,17 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import time
+import threading
 import unittest
 from unittest.mock import patch
 
 from controller.rpc import RPCService, Principal
+from controller.daemon import ControllerServer
+from controller.storage import ArchiveDirectory
+
+
+class SimulatedCrash(BaseException):
+    """模拟进程在文件副作用后退出，跳过当前进程收尾。"""
 
 
 class StorageTests(unittest.TestCase):
@@ -81,3 +88,73 @@ class StorageTests(unittest.TestCase):
         original=self.root/'backups'/(old['backup_id']+'.sparkbackup');original.unlink();sentinel=self.root/'sentinel';sentinel.write_text('external');original.symlink_to(sentinel)
         self.assertFalse(self.preview(old)['eligible']);self.assertEqual(sentinel.read_text(),'external');self.assertEqual(unknown.read_text(),'keep')
         self.assertEqual(self.service.tasks.get(old['backup_id'])['status'],'succeeded')
+
+    def wait_status(self,task_id,status):
+        deadline=time.monotonic()+4
+        while self.service.tasks.get(task_id)['status']!=status and time.monotonic()<deadline:time.sleep(.02)
+        self.assertEqual(self.service.tasks.get(task_id)['status'],status)
+
+    def test_worker_executes_cleanup_and_retries_only_unrecorded_result(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old))
+        store=self.service.storage_store;finish=store.finish;failures=[];unlinks=[];unlink=os.unlink
+        def finish_once(task_id,recovered=False):
+            if not failures:failures.append(task_id);raise sqlite3.OperationalError('终态暂未落库')
+            return finish(task_id,recovered)
+        def observe_unlink(path,*args,**kwargs):
+            if str(path).startswith('.retiring-'):unlinks.append(str(path))
+            return unlink(path,*args,**kwargs)
+        server=ControllerServer(self.root,self.service);thread=threading.Thread(target=server.serve_forever)
+        try:
+            with patch.object(store,'finish',side_effect=finish_once),patch('controller.storage.os.unlink',side_effect=observe_unlink):
+                thread.start();self.wait_status(task['id'],'succeeded')
+            self.assertEqual(len(unlinks),1);self.assertEqual(failures,[task['id']])
+            self.assertTrue(store.checkpoints(task['id'])['storage_cleanup']['reconciled'])
+        finally:server.shutdown();thread.join(timeout=5)
+
+    def test_restart_after_unlink_records_result_without_another_delete(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old))
+        with patch.object(self.service.storage_store,'finish',side_effect=SimulatedCrash):
+            with self.assertRaises(SimulatedCrash):self.execute(task)
+        self.assertEqual(self.service.tasks.get(task['id'])['status'],'running')
+        self.service=RPCService(self.root)
+        server=ControllerServer(self.root,self.service)
+        try:
+            self.assertEqual(self.service.tasks.get(task['id'])['status'],'succeeded')
+            self.assertTrue(self.service.tasks.checkpoints(task['id'])['storage_cleanup']['reconciled'])
+            self.assertEqual(self.service.tasks.locks(),[])
+        finally:server.server.server_close();server.path.unlink();server.lock.close()
+
+    def test_restart_after_quarantine_restores_original_without_deleting(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old))
+        with patch.object(ArchiveDirectory,'sync',side_effect=SimulatedCrash):
+            with self.assertRaises(SimulatedCrash):self.execute(task)
+        self.assertFalse((self.root/'backups'/(old['backup_id']+'.sparkbackup')).exists())
+        self.service=RPCService(self.root);server=ControllerServer(self.root,self.service)
+        try:
+            self.assertEqual(self.service.tasks.get(task['id'])['status'],'failed')
+            self.assertEqual(self.good('backups.get',dict(backup_id=old['backup_id'])),old)
+            self.assertTrue(self.preview(old)['eligible'])
+            self.assertFalse((self.root/'backups'/('.retiring-'+task['id']+'.sparkbackup')).exists())
+        finally:server.server.server_close();server.path.unlink();server.lock.close()
+
+    def test_retained_backup_changed_at_last_authorization_prevents_delete(self):
+        old=self.backup('old');retained=self.backup('latest');task=self.submit(self.preview(old));calls=[]
+        def authority(_):
+            calls.append(1)
+            if len(calls)==4:
+                path=self.root/'backups'/(retained['backup_id']+'.sparkbackup');data=path.read_bytes();path.write_bytes(b'X'+data[1:])
+            return dict(role='admin',read_only=False)
+        self.service.storage_jobs.run(task['id'],authority)
+        self.assertEqual(self.service.tasks.get(task['id'])['status'],'failed')
+        path=self.root/'backups'/(old['backup_id']+'.sparkbackup');self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),old['sha256'])
+
+    def test_unexpected_lock_after_intent_keeps_objects_and_requires_attention(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old));store=self.service.storage_store;prepare=store.prepare
+        def extra_lock(*args):
+            result=prepare(*args)
+            with store.connect(write=True) as db:db.execute('INSERT INTO resource_locks VALUES (?,?)',('node:unknown',task['id']))
+            return result
+        with patch.object(store,'prepare',side_effect=extra_lock):self.execute(task)
+        self.assertEqual(self.service.tasks.get(task['id'])['status'],'needs_attention')
+        self.assertTrue((self.root/'backups'/(old['backup_id']+'.sparkbackup')).exists())
+        self.assertEqual(len(self.service.tasks.locks()),2)
