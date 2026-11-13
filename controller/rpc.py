@@ -1,5 +1,6 @@
 """版本化固定 RPC；身份由本机套接字的内核凭据决定。"""
 import platform
+import hashlib
 import json
 import time
 import threading
@@ -12,11 +13,12 @@ from core.modes import ModeStore, plan_mode
 from core.registry import RegistryStore, build_catalog
 from core.database import canonical
 from core.system_versions import make_snapshot
+from core.maintenance import check_request as maintenance_request, maintenance_impact
 from core.model_sources import digest, resolve_model_source
 from .store import TaskStore
 from .configuration_tasks import ACTIONS as CONFIGURATION_ACTIONS, ConfigurationStore, check_payload as configuration_payload
 from .alerts import ACTIONS as ALERT_ACTIONS, NODE_METRICS, AlertStore, check_payload as alert_payload
-from .fleet import FleetReader
+from .fleet import FleetReader, private_file, validate_fleet
 from .recipes import RecipeStore
 from .file_checks import FileCheckStore, ModelFileChecks, check_payload
 from .usage import UsageQueries
@@ -64,7 +66,7 @@ class RPCService:
              'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
-    READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node'}
+    READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -318,6 +320,7 @@ class RPCService:
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
                     'system_snapshots':True,'system_snapshot_versions':[2],
+                    'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':[],
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
@@ -345,6 +348,23 @@ class RPCService:
             return self.alerts.alert_events(**p)
         if method=='storage.summary':
             fields(p);return self.storage_jobs.summary()
+        if method=='maintenance.impact':
+            registry=self.registry.get();maintenance_request(registry,p)
+            path=self.fleet.root/'fleet.json'
+            def connection():
+                try:
+                    private_file(path);value=json.loads(path.read_text());validate_fleet(value)
+                except (OSError,ValueError) as error:raise ValueError('维护预览的节点连接目录未通过校验') from error
+                if value['local_node'] not in registry['nodes'] or registry['nodes'][value['local_node']]['role']!='spark':raise ValueError('维护预览需要已登记的Spark协调节点')
+                return value
+            config=connection()
+            observed=self.fleet.collect(registry['nodes'])
+            if self.registry.get()!=registry or connection()!=config:raise ValueError('读取维护影响期间登记或节点连接已变化，请重新读取')
+            value=maintenance_impact(registry,p,observed,config['local_node'],time.time())
+            value['connection_sha256']=hashlib.sha256(canonical(config).encode()).hexdigest()
+            with self.tasks.connect() as db:
+                value['observed_lock_conflicts']=[dict(row) for row in db.execute('SELECT resource,task_id FROM resource_locks ORDER BY resource') if row['resource'] in value['required_locks']]
+            return value
         if method=='maintenance.node':
             fields(p,('node_id','registry_revision'));node=text(p['node_id'],'节点ID',128);revision=positive(p['registry_revision'],'登记目录修订')
             registry=self.registry.get()
