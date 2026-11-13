@@ -101,11 +101,11 @@ public struct ModelDownloadCatalog: Decodable {
         nodeID = try downloadText(value["node_id"], maximum: 128); _ = try downloadText(value["generation"], maximum: 128)
         _ = try downloadText(value["expected_boot"], pattern: "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
         for key in ["policy_sha256", "component_digest", "transport_pin"] { _ = try downloadText(value[key], pattern: downloadHash) }
-        allowedHosts = try downloadHosts(value["allowed_hosts"]); reserveBytes = try downloadInt(value["reserve_bytes"])
-        let registered = try downloadObject(value["roots"]); try downloadRequire(!registered.isEmpty && registered.count <= 32)
+        let registered = try downloadObject(value["roots"]); try downloadRequire(registered.count <= 16)
+        allowedHosts = registered.isEmpty && value["allowed_hosts"] == .array([]) ? [] : try downloadHosts(value["allowed_hosts"]); reserveBytes = try downloadInt(value["reserve_bytes"], minimum: 1024*1024*1024)
         var parsed: [String: String] = [:]
         for (key, root) in registered { _ = try downloadText(.string(key), maximum: 128); parsed[key] = try downloadRoot(root) }
-        roots = parsed; let enabled = try downloadBool(value["enabled"]), allowed = try downloadBool(raw["can_download"]); canDownload = enabled && allowed
+        roots = parsed; let enabled = try downloadBool(value["enabled"]), allowed = try downloadBool(raw["can_download"]); canDownload = enabled && allowed && !roots.isEmpty && !allowedHosts.isEmpty
     }
     public init(from decoder: Decoder) throws { try self.init(raw: downloadObject(RPCValue(from: decoder))) }
 }
