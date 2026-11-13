@@ -100,6 +100,47 @@ class DownloadRPCTests(unittest.TestCase):
         result=self.call('tasks.result',dict(task_id=control['id']))['result']['download-control'];self.assertEqual(result['download_task_id'],task['id']);self.assertFalse(result['download_complete'])
         withdrawn=dict(request,key='new-pause');self.assertTrue(self.call('tasks.withdraw',withdrawn)['result']['withdrawn']);self.assertFalse(self.call('tasks.submit',withdrawn)['ok'])
 
+    def resume_plan(self,sent=False):
+        task=self.submit();store=self.service.download_store
+        if sent:
+            store.claim_download(task['id'],self.service.download_authority);record=store.begin_download(task['id'],self.service.download_authority);store.save_download_report(task['id'],self.data.report(task['id'],'paused'));store.finish_download_call(task['id'],record['call_id']);original=self.transport.exchange
+            def exchange(node,request,spec,**kwargs):
+                if request['method']=='download.resume':self.node_complete=True
+                if request['method']=='download.status' and not self.node_complete:
+                    self.calls.append(request['method']);self.node_calls.append((node,request['method']));return dict(ok=True,result=self.data.report(task['id'],'paused'))
+                return original(node,request,spec,**kwargs)
+            self.transport.exchange=exchange
+        else:store.signal_download(task['id'],'pause',self.service.download_authority)
+        result=self.call('downloads.resume.preview',dict(task_id=task['id']));self.assertTrue(result['ok'],result)
+        plan=result['result'];return task,dict(key='resume',action='resume_download',payload={k:plan[k] for k in ('task_id','checked_at','plan_sha256')})
+
+    def test_resume_capability_follows_current_admin_and_independent_switch(self):
+        self.assertTrue(self.call('system.capabilities')['result']['download_resume']);self.ready=False;self.assertFalse(self.call('system.capabilities')['result']['download_resume'])
+        self.ready=True;self.roles[self.admin.identity]='operator';self.assertFalse(self.call('system.capabilities')['result']['download_resume'])
+
+    def test_resume_rpc_rebuilds_plan_and_replays_accepted_request_after_expiry(self):
+        task,request=self.resume_plan();response=self.call('tasks.submit',request);self.assertTrue(response['ok'],response);control=response['result'];self.assertEqual(control['action'],'resume_download');self.assertEqual(self.service.tasks.get(task['id'])['status'],'queued')
+        self.ready=False;self.data.now=1121.;self.assertEqual(self.call('tasks.submit',request)['result'],control);self.assertEqual(self.data.count('tasks'),2)
+        for role in ('operator','viewer'):
+            principal=Principal(self.admin.identity,role)
+            for method,params in [('downloads.resume.preview',dict(task_id=task['id'])),('tasks.submit',request),('tasks.withdraw',request),('tasks.get',dict(task_id=control['id']))]:
+                with self.subTest(role=role,method=method):self.assertEqual(self.call(method,params,principal)['error']['code'],'forbidden')
+
+    def test_resume_rpc_withdrawal_and_forged_hash_never_enqueue_original(self):
+        task,request=self.resume_plan();forged=copy.deepcopy(request);forged['payload']['plan_sha256']='f'*64;self.assertFalse(self.call('tasks.submit',forged)['ok'])
+        self.ready=False;withdrawn=self.call('tasks.withdraw',request);self.assertTrue(withdrawn['ok'],withdrawn);self.assertTrue(withdrawn['result']['withdrawn']);self.ready=True
+        self.assertFalse(self.call('tasks.submit',request)['ok']);self.assertEqual(self.service.tasks.get(task['id'])['status'],'paused');self.assertEqual(self.data.count('tasks'),1)
+
+    def test_real_daemon_resumes_same_node_action_and_registers_one_asset(self):
+        task,request=self.resume_plan(True);store=self.service.download_store;original=store.download(task['id']);response=self.call('tasks.submit',request);self.assertTrue(response['ok'],response)
+        server=ControllerServer(self.root,self.service);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            deadline=time.monotonic()+4
+            while store.get(task['id'])['status']!='succeeded' and time.monotonic()<deadline:time.sleep(.01)
+            self.assertEqual(store.get(task['id'])['status'],'succeeded');self.assertEqual(store.download(task['id'])['spec']['request'],original['spec']['request']);self.assertEqual(self.calls.count('download.resume'),1);self.assertNotIn('download.run',self.calls);self.assertEqual(self.data.count('download_assets'),1);self.assertEqual(self.data.count('resource_locks'),0)
+        finally:server.shutdown();thread.join(timeout=3)
+        reopened=RPCService(self.root);reopened.role_lookup=lambda actor:'admin';self.assertEqual(reopened.tasks.find(self.admin.identity,'resume'),response['result']);self.assertEqual(reopened.download_store.asset(task['id'])['total_bytes'],8)
+
     def test_unified_cancel_uses_download_close_rule_and_keeps_sent_locks(self):
         task=self.submit();store=self.service.download_store;store.claim_download(task['id'],self.service.download_authority);store.begin_download(task['id'],self.service.download_authority)
         result=self.call('tasks.cancel',dict(task_id=task['id']));self.assertTrue(result['ok'],result);self.assertEqual(store.download(task['id'])['command'],'cancel');self.assertEqual(self.data.count('resource_locks'),2)
