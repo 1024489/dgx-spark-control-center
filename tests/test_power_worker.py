@@ -204,3 +204,32 @@ class PowerWorkerTests(unittest.TestCase):
             self.policy['enabled'] = False
         worker.join(3); self.assertFalse(worker.is_alive()); self.assertEqual(failures, [])
         self.assertEqual(values[0]['phase'], 'rejected'); self.assertEqual(self.power_calls(), [])
+    def test_global_plan_added_during_real_sqlite_exclusive_wait_is_not_overwritten(self):
+        self.arranged(); self.wall += 60; self.mono += 60; queue = self.queue(); original = queue.phase
+        ready, proceed, attempting = threading.Event(), threading.Event(), threading.Event()
+        values, failures = [], []
+        def committed(db, action_id, phase, **kwargs):
+            if phase == 'firing':
+                ready.set()
+                if not proceed.wait(3): raise AssertionError('未释放本轮SQL提交入口')
+                attempting.set()
+            original(db, action_id, phase, **kwargs)
+        def fire():
+            try: values.append(queue.fire('action-1'))
+            except Exception as error: failures.append(error)
+        blocker = None
+        with patch.object(queue, 'phase', side_effect=committed):
+            worker = threading.Thread(target=fire); worker.start()
+            try:
+                self.assertTrue(ready.wait(3))
+                blocker = sqlite3.connect(self.root / 'power.sqlite', timeout=2); blocker.execute('BEGIN EXCLUSIVE')
+                proceed.set(); self.assertTrue(attempting.wait(3)); time.sleep(.06)
+                self.assertTrue(worker.is_alive(), '原提交须实际等待另一个SQLite连接')
+                self.assertEqual(self.power_calls(), [])
+                self.os.foreign = ['reboot', 2000000000]
+            finally:
+                proceed.set()
+                if blocker is not None: blocker.rollback(); blocker.close()
+                worker.join(4)
+        self.assertFalse(worker.is_alive()); self.assertEqual(failures, [])
+        self.assertEqual(values[0]['phase'], 'rejected'); self.assertEqual(self.power_calls(), [])
