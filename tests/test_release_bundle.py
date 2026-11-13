@@ -27,7 +27,15 @@ class ReleaseBundleTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command,0,'{}','')
             with patch('sys.argv',['deploy','--config',str(config),'--node','head']),patch.object(deploy.subprocess,'run',side_effect=run),contextlib.redirect_stdout(io.StringIO()):
                 deploy.main()
-            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.17.0')
+            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.27.0')
+            self.assertIn('core/node_storage.py', bundle['files'])
+            self.assertIn('controller/storage.py', bundle['files'])
+            self.assertIn('controller/schedules.py', bundle['files'])
+            self.assertIn('controller/backups.py', bundle['files'])
+            self.assertIn('controller/backup_tasks.py', bundle['files'])
+            self.assertIn('controller/diagnostic_access.py', bundle['files'])
+            self.assertIn('controller/alerts.py', bundle['files'])
+            self.assertIn('controller/configuration_tasks.py', bundle['files'])
             self.assertIn('controller/file_checks.py',bundle['files'])
             self.assertIn('controller/usage_source.py',bundle['files']); self.assertIn('core/usage.py',bundle['files'])
             self.assertIn('controller/recipe_assessments.py',bundle['files']); self.assertIn('core/recipe_platform.py',bundle['files'])
@@ -41,8 +49,8 @@ class ReleaseBundleTests(unittest.TestCase):
                 release=Path(isolated)
                 for name,content in bundle['files'].items():
                     path=release/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content)
-                result=subprocess.run(['python3','-I','-B','-c','import sys;sys.path.insert(0,sys.argv[1]);from controller.model_validation_tasks import ModelValidationStore,ModelValidations',str(release)],cwd=release,capture_output=True,text=True,timeout=10)
+                result=subprocess.run(['python3','-I','-B','-c','import sys;sys.path.insert(0,sys.argv[1]);from controller.model_validation_tasks import ModelValidationStore,ModelValidations;from controller.configuration_tasks import ConfigurationStore;from controller.alerts import AlertStore;from controller.daemon import ControllerServer',str(release)],cwd=release,capture_output=True,text=True,timeout=10)
                 self.assertEqual(result.returncode,0,result.stderr)
 
     def test_development_fallback_version_matches_release(self):
-        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.17.0')
+        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.27.0')

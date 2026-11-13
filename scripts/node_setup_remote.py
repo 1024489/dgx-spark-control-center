@@ -102,6 +102,8 @@ def control_files(version):
     if tuple(map(int, version.split('.'))) >= (0, 7, 0):
         names += ('agents/model_control.py', 'agents/model_sandbox.py', 'agents/model_inference.py', 'agents/weight_files.py',
                   'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py')
+    if tuple(map(int,version.split('.'))) >= (0,9,0):
+        names+=('agents/download_control.py','agents/download_network.py','agents/download_worker.py','agents/download_staging.py','agents/storage_inventory.py','core/downloads.py')
     return names
 
 
@@ -130,6 +132,7 @@ def installed_control_files(base):
 def install_control(bundle, home, run=subprocess.run):
     if not isinstance(bundle, dict) or not isinstance(bundle.get('policy'), dict) or bundle['policy'].get('enabled') is not False:
         raise ValueError('控制组件只能安装关闭状态的策略')
+    if 'downloads' in bundle['policy'] and bundle['policy']['downloads'].get('enabled') is not False:raise ValueError('下载能力必须独立保持关闭')
     home = Path(home).resolve(); base = home / '.local/share/sparkmanager-control'; state = home / '.local/state/sparkmanager-control'
     with setup_lock(base, 'install.lock'), setup_lock(state, 'operation.lock'):
         check_runtime_idle(state)
@@ -166,6 +169,7 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 4, 0): allowed.add('agents/model_inventory.py')
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 7, 0): allowed.add('agents/weight_files.py')
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 8, 0): allowed.add('agents/model_runtime.py')
+    if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 10, 0): allowed.add('agents/storage_inventory.py')
     if not isinstance(files, dict) or set(files) != allowed or not all(isinstance(v, str) and len(v.encode()) <= 200000 for v in files.values()):
         raise ValueError('节点组件包路径或内容无效')
     encoded = json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
@@ -214,6 +218,8 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
             if tuple(map(int, bundle['version'].split('.'))) >= (0, 7, 0):
                 worker = bundle['policy']['role'] == 'worker'
                 expected_caps.update(model_probes=False, model_probe_protocol=1 if worker else None, model_validation_bindings=['qwen'] if worker else [])
+            if tuple(map(int,bundle['version'].split('.'))) >= (0,9,0):
+                expected_caps.update(downloads=False,download_protocol=1 if bundle['policy']['role'] in ('head','worker') else None,download_roots=sorted(bundle['policy'].get('downloads',{}).get('roots',{})))
             valid = result.get('id') == request['id'] and caps.get('enabled') is False and all(caps.get(key) == value for key, value in expected_caps.items())
         else:
             valid = caps.get('online') is True
@@ -316,12 +322,12 @@ def _prepare_identity(home, filename, label, run):
 
 def closed_control(control):
     valid_id = lambda value: isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value)
-    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes','model_probes'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or any(control.get(field,False) is not False for field in ('runtime_probes','model_probes')) or not valid_id(control['generation']):
+    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes','model_probes','downloads'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or any(control.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads')) or not valid_id(control['generation']):
         raise ValueError('控制引导配置必须明确关闭')
     roles = control['roles']
     if not isinstance(roles, dict) or set(roles) != {'head', 'worker', 'business'} or not all(valid_id(value) for value in roles.values()) or len(set(roles.values())) != 3:
         raise ValueError('控制引导角色无效')
-    return dict(control, runtime_probes=False, model_probes=False)
+    return dict(control, runtime_probes=False, model_probes=False,downloads=False)
 
 
 def configure_control(control, home):
@@ -354,7 +360,7 @@ def control_preflight(home, run=subprocess.run):
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager/current/spark_rpc.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('协调服务未返回有效能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('execute_modes') is not False or caps.get('verify_recipe_runtime', False) is not False or caps.get('verify_recipe_model',False) is not False or caps.get('worker', {}).get('alive') is not True:
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('execute_modes') is not False or caps.get('verify_recipe_runtime', False) is not False or caps.get('verify_recipe_model',False) is not False or caps.get('download_models',False) is not False or caps.get('worker', {}).get('alive') is not True:
         raise ValueError('协调服务执行能力未关闭或工作线程未就绪')
     try:
         with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=1) as db:
@@ -365,7 +371,7 @@ def control_preflight(home, run=subprocess.run):
     fleet = json.loads(fleet_path.read_text())
     if not isinstance(fleet, dict) or set(fleet) != {'version', 'local_node', 'peers'} or type(fleet['version']) is not int or fleet['version'] != 1 or not isinstance(fleet['peers'], dict):
         raise ValueError('协调端连接目录格式无效')
-    return {'execute_modes': False, 'verify_recipe_runtime': False, 'nonterminal_tasks': count, 'worker_alive': True, 'fleet': fleet,
+    return {'execute_modes': False, 'verify_recipe_runtime': False, 'download_models':False, 'nonterminal_tasks': count, 'worker_alive': True, 'fleet': fleet,
             'component_digest': caps.get('component_digest'), 'server_version': caps.get('server_version')}
 
 
@@ -398,6 +404,7 @@ def writer_context(home, node_id, generation, *, allow_enabled=False):
     info = path.stat()
     if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('控制策略身份或权限无效')
     policy = json.loads(path.read_text())
+    if 'downloads' in policy and (not isinstance(policy['downloads'],dict) or policy['downloads'].get('enabled') is not False):raise ValueError('保护交接前必须独立关闭下载能力')
     if policy.get('node_id') != node_id or policy.get('generation') != generation or type(policy.get('enabled')) is not bool or (not allow_enabled and policy['enabled'] is not False) or policy.get('role') not in ('head', 'worker', 'business'):
         raise ValueError('保护准备只能针对当前关闭的控制策略')
     business = policy['role'] == 'business'; root = home / ('spark-mode-dify' if business else 'spark-mode')
@@ -484,7 +491,7 @@ def control_caps(home, node_id, generation, digest, run, *, enabled=False):
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager-control/current/spark_control.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('保护准备的控制入口未返回能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0'):
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0','0.9.0'):
         raise ValueError('保护准备的节点、版本或关闭状态未通过')
     return caps
 
@@ -683,6 +690,44 @@ def configure_reader(fleet, host_lines, home):
     return {'configured': True}
 
 
+def discover_storage_roots(roots):
+    if not isinstance(roots,dict) or len(roots)>128:raise ValueError('登记存储目录数量无效')
+    pinned={}
+    for key,spec in roots.items():
+        if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}',key) or not isinstance(spec,dict) or set(spec)!={'category','path'}:raise ValueError('登记存储请求字段无效')
+        path=spec['path']
+        if spec['category'] not in ('model_weights','node_logs','node_caches') or not isinstance(path,str) or not 1<len(path)<=4096 or Path(path).anchor!='/' or str(Path(path))!=path or '..' in Path(path).parts or any(ord(c)<32 for c in path):raise ValueError('登记存储类别或路径无效')
+        descriptor=os.open('/',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for name in Path(path).parts[1:]:
+                child=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=descriptor);os.close(descriptor);descriptor=child
+            info=os.fstat(descriptor)
+            pinned[key]=dict(spec,identity=dict(device=info.st_dev,inode=info.st_ino))
+        except OSError as error:raise ValueError('登记目录不可访问或经过符号链接') from error
+        finally:os.close(descriptor)
+    return dict(roots=pinned)
+
+
+def discover_download_roots(roots):
+    if not isinstance(roots,dict) or len(roots)>16 or any(not isinstance(spec,dict) or set(spec)!={'path'} for spec in roots.values()):raise ValueError('下载根发现字段无效')
+    found=discover_storage_roots({key:dict(category='node_caches',**spec) for key,spec in roots.items()})['roots'];result={}
+    for key,spec in found.items():
+        descriptor=os.open('/',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for name in Path(spec['path']).parts[1:]:
+                child=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=descriptor);os.close(descriptor);descriptor=child
+            before=os.fstat(descriptor)
+            if before.st_uid!=os.geteuid() or before.st_mode&0o077 or dict(device=before.st_dev,inode=before.st_ino)!=spec['identity']:raise ValueError('下载根必须私有且身份稳定')
+            with os.scandir(descriptor) as entries:
+                for count,entry in enumerate(entries):
+                    if count>=1024 or (entry.name!='.download.lock' and not re.fullmatch(r'download-[0-9a-f]{32}',entry.name)):raise ValueError('下载根含已有未受管内容')
+            after=os.fstat(descriptor)
+            if (before.st_mtime_ns,before.st_ctime_ns)!=(after.st_mtime_ns,after.st_ctime_ns):raise ValueError('下载根在发现期间变化')
+            result[key]=dict(path=spec['path'],identity=spec['identity'])
+        finally:os.close(descriptor)
+    return dict(roots=result)
+
+
 def discover(home, node_id, kind, observers, run=subprocess.run, *, preserve_observers=False):
     if kind not in ('spark', 'dify') or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', node_id) or not isinstance(observers, dict):
         raise ValueError('发现请求字段无效')
@@ -700,15 +745,24 @@ def discover(home, node_id, kind, observers, run=subprocess.run, *, preserve_obs
         argv = item['Config'].get('Cmd') or []
         allowed = ('--gpu-memory-utilization', '--max-model-len', '--tensor-parallel-size')
         parameters[binding] = {flag: argv[i + 1] for i, flag in enumerate(argv[:-1]) if flag in allowed}
+    storage=None;reader_policy=Path(home)/'.local/state/sparkmanager-node/policy.json'
+    if reader_policy.exists() or reader_policy.is_symlink():
+        info=reader_policy.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1 or info.st_size>1024*1024:raise ValueError('原节点登记策略身份无效')
+        previous=json.loads(reader_policy.read_text())
+        if isinstance(previous,dict) and previous.get('node_id')==node_id and previous.get('kind')==kind and previous.get('legacy_root')==str(root):storage=previous.get('storage_roots')
     with prepared_reader_policy(home, node_id) as preserved:
         if preserved is not None:
             previous = json.loads(preserved)
             if previous.get('node_id') != node_id or previous.get('kind') != kind or previous.get('legacy_root') != str(root) or any(previous.get('files', {}).get(name) != digest for name, digest in files.items()) or (not preserve_observers and previous.get('observers') != registered):
                 raise ValueError('重新发现与已准备保护的身份或观察登记不匹配')
             files = previous['files']; registered = previous['observers']
+            storage=previous.get('storage_roots')
     host_key = Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text().strip()
+    policy={'version': 1, 'node_id': node_id, 'kind': kind, 'legacy_root': str(root), 'files': files, 'observers': registered}
+    if storage is not None:policy['storage_roots']=storage
     return {'home': str(home), 'host_key': public_parts(host_key),
-            'policy': {'version': 1, 'node_id': node_id, 'kind': kind, 'legacy_root': str(root), 'files': files, 'observers': registered},
+            'policy': policy,
             'parameters': parameters}
 
 
@@ -721,9 +775,13 @@ def main():
               'prepare_writer': {'node_id', 'generation', 'component_digest'}, 'restore_writer': {'node_id', 'generation'},
               'transition_writer': {'node_id', 'generation', 'component_digest', 'expected_owner', 'owner'}}
     fields['ownership_preflight'] = {'control'}
+    fields['discover_storage_roots'] = {'roots'}
+    fields['discover_download_roots']={'roots'}
     fields['check_writer_transition'] = fields['transition_writer']
     if action not in fields or set(request) != fields[action]: raise ValueError('不支持的固定引导操作')
     if action == 'install': result = install_node(request['bundle'], home)
+    elif action == 'discover_storage_roots':result=discover_storage_roots(request['roots'])
+    elif action == 'discover_download_roots':result=discover_download_roots(request['roots'])
     elif action == 'authorize': result = authorize_reader(request['public_key'], home)
     elif action == 'reader_key': result = prepare_reader(home)
     elif action == 'configure': result = configure_reader(request['fleet'], request['host_lines'], home)

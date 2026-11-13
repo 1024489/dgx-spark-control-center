@@ -55,6 +55,7 @@ def docker_response(method, target, deadline, clock, connection_factory):
         connection.request(method, target)
         transport = connection.sock
         response = connection.getresponse()
+        remaining(deadline, clock)
         yield response, transport
     finally:
         if response is not None: response.close()
@@ -62,13 +63,17 @@ def docker_response(method, target, deadline, clock, connection_factory):
 
 
 def bounded_body(response, transport, limit, deadline, clock):
+    remaining(deadline, clock)
     raw = bytearray()
-    while True:
+    while not response.isclosed():
         transport.settimeout(remaining(deadline, clock))
         data = response.read1(min(32768, limit+1-len(raw)))
-        if not data: return bytes(raw)
+        if not data: break
         raw.extend(data)
         if len(raw) > limit: raise ValueError('运行时元数据超过读取上限')
+    remaining(deadline, clock)
+    if response.length not in (None,0):raise ValueError('运行时响应正文未完整收到')
+    return bytes(raw)
 
 
 def read_docker_json(kind, identity, *, deadline, clock=time.monotonic, connection_factory=DockerConnection):
@@ -257,7 +262,7 @@ def collect(asset, runner=run_query, archive_reader=read_archive, clock=time.mon
             for package, suffix in (('torch', 'torch/version.py'), ('transformers', 'transformers/__init__.py'), ('ray', 'ray/_version.py')):
                 raw = archive_reader(container, root+'/'+suffix, deadline=deadline, clock=clock)
                 if raw is not None: components[package] = dict(status='read', path=root+'/'+suffix, sha256=hashlib.sha256(raw).hexdigest(), **version_literals(raw))
-    except (OSError, ValueError, SyntaxError, UnicodeError, RecursionError, http.client.HTTPException):
+    except (OSError, ValueError, SyntaxError, UnicodeError, RecursionError, MemoryError, http.client.HTTPException):
         components['read_error'] = {'status': 'unavailable', 'reason': 'runtime_metadata_not_confirmed'}
     for package in ('vllm', 'torch', 'transformers', 'ray'):
         components.setdefault(package, {'status': 'unavailable', 'reason': 'fixed_runtime_file_not_found'})

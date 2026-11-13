@@ -62,6 +62,8 @@ class TaskStore(Database):
                     if blocked['action'] != action or blocked['payload'] != encoded: raise ValueError('幂等键已被不同请求使用')
                     raise ValueError('本次提交已撤销，请重新检查后创建新请求')
                 task_id = uuid.uuid4().hex
+                if action=='verify_backup' and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_removals'").fetchone():
+                    if db.execute("SELECT 1 FROM storage_removals WHERE backup_id=? AND phase IN ('prepared','removed')",(payload.get('backup_id'),)).fetchone():raise ValueError('原备份正在清理或已经移除，核验未受理')
                 if action == 'apply_mode':
                     if not isinstance(payload, dict) or type(payload.get('revision')) is not int:
                         raise ValueError('模式修订参数无效')
@@ -108,18 +110,27 @@ class TaskStore(Database):
                 db.execute('INSERT INTO submission_withdrawals VALUES (?,?,?,?,?)', (actor, key, action, encoded, time.time()))
             return {'withdrawn': True, 'task': None}
 
-    def list(self, limit=100, status=None, after=None):
+    def list(self, limit=100, status=None, after=None, *, summary=False, exclude_actions=()):
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError('任务条数超出范围')
+        if not isinstance(exclude_actions,(tuple,list)) or len(exclude_actions)>32 or any(not isinstance(action,str) for action in exclude_actions):raise ValueError('任务可见动作范围无效')
+        visibility=' AND action NOT IN ('+','.join('?' for action in exclude_actions)+')' if exclude_actions else ''
         with self.connect() as db:
             if status is None:
-                rows = db.execute('SELECT id FROM tasks ORDER BY created_at DESC,id DESC LIMIT ?', (limit,)).fetchall()
+                rows = db.execute('SELECT id FROM tasks WHERE 1=1'+visibility+' ORDER BY created_at DESC,id DESC LIMIT ?', (*exclude_actions,limit)).fetchall()
             elif after is None:
-                rows = db.execute('SELECT id FROM tasks WHERE status=? ORDER BY created_at,id LIMIT ?', (status, limit)).fetchall()
+                rows = db.execute('SELECT id FROM tasks WHERE status=?'+visibility+' ORDER BY created_at,id LIMIT ?', (status,*exclude_actions,limit)).fetchall()
             else:
-                rows = db.execute('SELECT id FROM tasks WHERE status=? AND (created_at,id)>(?,?) ORDER BY created_at,id LIMIT ?',
-                                  (status, after[0], after[1], limit)).fetchall()
-        return [self.get(row['id']) for row in rows]
+                rows = db.execute('SELECT id FROM tasks WHERE status=? AND (created_at,id)>(?,?)'+visibility+' ORDER BY created_at,id LIMIT ?',
+                                  (status,after[0],after[1],*exclude_actions,limit)).fetchall()
+        result=[]
+        for row in rows:
+            task=self.get(row['id'])
+            if summary and task['action']=='download_model' and isinstance(task['payload'],dict):
+                manifest=task['payload'].pop('manifest',None)
+                if isinstance(manifest,dict):task['payload']['manifest_summary']={'source_revision':manifest.get('source_revision'),'file_count':len(manifest['files']) if isinstance(manifest.get('files'),list) else None}
+            result.append(task)
+        return result
 
     def events(self, task_id, after=0):
         with self.connect() as db:

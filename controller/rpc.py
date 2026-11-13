@@ -2,6 +2,8 @@
 import platform
 import json
 import time
+import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,6 +13,8 @@ from core.registry import RegistryStore, build_catalog
 from core.database import canonical
 from core.model_sources import digest, resolve_model_source
 from .store import TaskStore
+from .configuration_tasks import ACTIONS as CONFIGURATION_ACTIONS, ConfigurationStore, check_payload as configuration_payload
+from .alerts import ACTIONS as ALERT_ACTIONS, NODE_METRICS, AlertStore, check_payload as alert_payload
 from .fleet import FleetReader
 from .recipes import RecipeStore
 from .file_checks import FileCheckStore, ModelFileChecks, check_payload
@@ -18,6 +22,11 @@ from .usage import UsageQueries
 from .recipe_assessments import AssessmentStore, RecipeAssessments, check_payload as assessment_payload
 from .recipe_runtime import RuntimeStore, RecipeRuntimes, check_payload as runtime_payload
 from .model_validation_tasks import ModelValidationStore,ModelValidations,check_payload as model_payload
+from .diagnostic_access import DiagnosticAccessStore
+from .schedules import ACTIONS as SCHEDULE_ACTIONS, ScheduleStore, check_payload as schedule_payload
+from .storage import ACTION as STORAGE_ACTION, StorageStore, StorageJobs, check_payload as storage_payload
+from .backup_tasks import ACTIONS as BACKUP_ACTIONS, BackupStore, BackupJobs, CHUNK_BYTES, check_payload as backup_payload
+from .download_tasks import ACTION as DOWNLOAD_ACTION, CONTROL_ACTIONS as DOWNLOAD_CONTROLS,DownloadStore,Downloads,check_payload as download_payload,check_control_payload,check_resume_payload
 
 
 @dataclass(frozen=True)
@@ -50,17 +59,34 @@ def inspect_local():
 
 class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'recipes.assessment.preview', 'recipes.assessment.get', 'recipes.assessments', 'modes.list', 'modes.get', 'modes.preflight',
-             'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'recipes.model.preview','recipes.model.get','recipes.model.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv'}
+             'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'recipes.model.preview','recipes.model.get','recipes.model.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv',
+             'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
+             'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
+    READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
+        if (Path(root)/'RESTORE_OFFLINE.json').exists() or (Path(root)/'RESTORE_OFFLINE.json').is_symlink():
+            raise ValueError('离线恢复目录禁止启动协调服务，请先独立核验并重新纳管')
         if mode_adapter_factory is not None and not callable(mode_adapter_factory):
             raise ValueError('模式执行器必须使用按任务创建适配器的工厂')
         root = Path(root)
         self.tasks = TaskStore(root / 'control.sqlite')
+        self.download_store=DownloadStore(root/'control.sqlite');self.download_transport=None;self.role_lookup=lambda actor:None
+        self.download_wakeup=threading.Event();self.download_health=lambda:{'status':'not_started','alive':False}
+        self.backup_store=BackupStore(root/'control.sqlite')
+        self.storage_store=StorageStore(root/'control.sqlite');self.storage_jobs=StorageJobs(self.storage_store)
+        self.diagnostic_access = DiagnosticAccessStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
+        self.configurations = ConfigurationStore(root / 'control.sqlite')
+        self.alerts = AlertStore(root / 'control.sqlite')
+        self.alert_wakeup = threading.Event()
+        self.alert_health = lambda: {'status': 'not_started', 'alive': False}
+        self.schedules = ScheduleStore(root / 'control.sqlite')
+        self.schedule_wakeup = threading.Event()
+        self.schedule_health = lambda: {'status': 'not_started', 'alive': False}
         self.recipes = RecipeStore(root / 'control.sqlite')
         self.file_check_store = FileCheckStore(root / 'control.sqlite')
         self.assessment_store = AssessmentStore(root / 'control.sqlite')
@@ -78,12 +104,38 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.17.0')
+        self.server_version = metadata.get('version', '0.27.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
         registry = self.registry.get()
         return build_catalog(registry, self.fleet.collect(registry['nodes'])) if registry else {'nodes': {}, 'services': {}}
+
+    def poll_schedules(self, roles, *, now=None):
+        return self.schedules.tick(roles,read_only=self.read_only,execute_modes=self.execute_modes,generation=self.control_generation,now=now)
+
+    def scheduled_task_rejection(self, task_id, roles, *, now=None, completion_only=False):
+        def authority(action):
+            ready=self.execute_modes if action=='apply_mode' else False
+            return {'read_only':self.read_only,'execute_modes':ready,'generation':self.control_generation,
+                    'roles':roles() if callable(roles) else roles}
+        return self.schedules.task_rejection(task_id,authority,now=now,completion_only=completion_only)
+
+    def poll_alerts(self, *, now=None):
+        rules = [rule for rule in self.alerts.rules() if rule['document']['enabled']]
+        catalog = self.registry.get(); nodes = set()
+        if catalog is not None:
+            for rule in rules:
+                if rule['catalog_revision'] != catalog['revision']: continue
+                document = rule['document']; target = document['target']
+                if document['metric'] in NODE_METRICS:
+                    if target in catalog['nodes']: nodes.add(target)
+                elif target in catalog['services']:
+                    service = catalog['services'][target]
+                    nodes.update([service['node']] if document['metric'] == 'queue_waiting' else service['members'])
+        observed = self.fleet.collect(sorted(nodes)) if nodes else {}
+        self.alerts.evaluate(self.registry.get(), observed, now=now, rule_revisions={rule['id']: rule['revision'] for rule in rules})
+        return {'rules': len(rules), 'sampled_nodes': len(nodes)}
 
     def model_source(self, service_id, revision):
         service_id = text(service_id, '服务 ID', 128); revision = positive(revision, '登记目录修订')
@@ -134,6 +186,20 @@ class RPCService:
             text(payload['recipe_id'], '配方 ID', 128); positive(payload['expected_revision'], '修订')
 
     @property
+    def backup_jobs(self):return BackupJobs(self.backup_store,{'version':self.server_version,'digest':self.component_digest})
+
+    @property
+    def download_enabled(self):return not self.read_only and self.download_transport is not None and self.download_transport.ready()
+
+    def download_authority(self,actor):
+        return dict(role=self.role_lookup(actor),read_only=self.read_only,downloads=self.download_enabled,generation=self.download_transport.topology['generation'] if self.download_transport is not None else None)
+
+    @property
+    def downloads(self):
+        if self.download_transport is None:raise NotImplementedError()
+        return Downloads(self.download_store,self.download_transport,self.download_authority)
+
+    @property
     def execute_modes(self):
         factory = self.mode_adapter_factory
         return callable(factory) and not self.read_only and (not hasattr(factory, 'ready') or factory.ready())
@@ -154,12 +220,28 @@ class RPCService:
                 raise ValueError('不支持的固定操作')
             if principal.role not in ('admin', 'operator', 'viewer'):
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
+            download_admin=principal.role=='admin' and self.role_lookup(principal.identity)=='admin'
+            if (method.startswith('downloads.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS))) and not download_admin:return self.error(request_id,'forbidden','模型下载及控制申请需要管理员权限')
+            if not download_admin and method in ('tasks.get','tasks.result','tasks.events','tasks.cancel','tasks.find'):
+                target=self.tasks.find(principal.identity,request['params'].get('key')) if method=='tasks.find' else self.tasks.get(request['params'].get('task_id'))
+                if target is not None and target['action'] in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS):return self.error(request_id,'forbidden','下载任务详情需要管理员权限')
+            if (method.startswith(('backups.','storage.')) or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (*BACKUP_ACTIONS,STORAGE_ACTION))) and principal.role!='admin':
+                return self.error(request_id,'forbidden','备份配置和下载需要管理员权限')
+            if method=='tasks.result' and principal.role!='admin':
+                fields(request['params'],('task_id',))
+                if self.tasks.get(text(request['params']['task_id'],'任务 ID'))['action'] in (*BACKUP_ACTIONS,STORAGE_ACTION):return self.error(request_id,'forbidden','备份结果需要管理员权限')
+            if method == 'diagnostics.access.list' and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '诊断访问审计需要管理员权限')
+            if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in SCHEDULE_ACTIONS and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '预约配置变更需要管理员权限')
             if method in self.WRITES and (self.read_only or principal.role == 'viewer'):
                 return self.error(request_id, 'forbidden', '观察身份或只读服务禁止写操作')
             if method.startswith(('modes.', 'registry.')) and method in self.WRITES and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '模式或登记配置变更需要管理员权限')
-            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in (*self.RECIPE_ACTIONS, 'verify_model_files', 'assess_recipe', 'verify_recipe_runtime','verify_recipe_model') and principal.role != 'admin':
+            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') in (*self.RECIPE_ACTIONS, *CONFIGURATION_ACTIONS, 'verify_model_files', 'assess_recipe', 'verify_recipe_runtime','verify_recipe_model') and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '配方配置及完整文件读取需要管理员权限')
+            if method in ('tasks.submit', 'tasks.withdraw') and request['params'].get('action') == 'alert_rule_save' and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '告警规则配置需要管理员权限')
             if method in ('recipes.runtime.recover','recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw') and principal.role != 'admin':
                 return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
@@ -177,6 +259,37 @@ class RPCService:
         return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': code, 'message': message}}
 
     def dispatch(self, method, p, principal):
+        if method=='downloads.catalog':
+            fields(p,('node_id',));node=text(p['node_id'],'下载节点',128);registry=self.registry.get()
+            if registry is None or registry['nodes'].get(node,{}).get('role')!='spark':raise ValueError('只能查询已登记Spark节点的下载目录')
+            return dict(catalog=self.downloads.transport.catalog(node,write=False),can_download=self.download_enabled)
+        if method=='downloads.preview':
+            fields(p,('node_id','root_id','manifest'))
+            if not self.download_enabled:raise NotImplementedError()
+            return self.downloads.preview(principal.identity,p['node_id'],p['root_id'],p['manifest'])
+        if method=='downloads.resume.preview':
+            fields(p,('task_id',))
+            if not self.download_enabled:raise NotImplementedError()
+            return self.downloads.resume_preview(principal.identity,p['task_id'])
+        if method=='downloads.assets':
+            fields(p,(),('limit','before'));return self.download_store.assets(p.get('limit',100),p.get('before'))
+        if method=='downloads.asset':
+            fields(p,('asset_id',));return self.download_store.asset(text(p['asset_id'],'下载资产ID',128))
+        if method=='downloads.manifest':
+            fields(p,('task_id',));return self.download_store.download(text(p['task_id'],'原下载任务ID',128))['plan']['manifest']
+        if method == 'schedules.list':
+            fields(p, (), ('limit','before','include_archived'))
+            return self.schedules.listing(p.get('limit',100),p.get('before'),p.get('include_archived',False))
+        if method == 'schedules.get':
+            fields(p, ('schedule_id','revision'))
+            return self.schedules.definition(text(p['schedule_id'],'预约ID',128),positive(p['revision'],'预约修订'))
+        if method == 'schedules.runs':
+            fields(p, (), ('limit','before','schedule_id'))
+            schedule_id=text(p['schedule_id'],'预约ID',128) if 'schedule_id' in p else None
+            return self.schedules.runs(p.get('limit',100),p.get('before'),schedule_id)
+        if method == 'diagnostics.access.list':
+            fields(p, (), ('limit', 'before'))
+            return self.diagnostic_access.list(p.get('limit', 100), p.get('before'))
         if method == 'usage.query':
             return self.usage_queries.query(principal.identity,p)
         if method in ('usage.page','usage.csv'):
@@ -191,6 +304,8 @@ class RPCService:
                     'control_generation': self.control_generation if self.execute_modes else None, 'control_message': self.control_message,
                     'inspect': principal.role != 'viewer' and not self.read_only,
                     'registered_catalog': True, 'model_inventory': True, 'model_source_preview': True,
+                    'download_tasks':True,'download_models':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and self.download_enabled,'download_resume':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and self.download_enabled,'download_monitor':self.download_health(),
+                    'download_task_actions':([DOWNLOAD_ACTION,*sorted(DOWNLOAD_CONTROLS)] if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only else []),
                     'model_recipes': True, 'author_recipes': principal.role == 'admin' and not self.read_only, 'deploy_models': False,
                     'verify_model_files': principal.role == 'admin' and not self.read_only,
                     'model_assessments': True, 'assess_recipes': principal.role == 'admin' and not self.read_only,
@@ -199,11 +314,58 @@ class RPCService:
                     'model_verifications':True,'verify_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'model_recovery_requests':True,'recover_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
+                    'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
+                    'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
+                    'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
+                    'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
+                    'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
+                    'schedules': True, 'schedule_task_actions': sorted(SCHEDULE_ACTIONS) if principal.role=='admin' and not self.read_only else [],
+                    'scheduled_actions': ([] if self.read_only or principal.role not in ('admin','operator') else (['create_backup'] if principal.role=='admin' else [])+(['apply_mode','inspect'] if self.execute_modes else ['inspect'])),
+                    'schedule_timezones': ['Asia/Shanghai','UTC'], 'schedule_monitor': self.schedule_health(),
+                    'alerts': True, 'alert_task_actions': sorted(action for action in ALERT_ACTIONS if not self.read_only and (principal.role == 'admin' or principal.role == 'operator' and action != 'alert_rule_save')),
+                    'alert_monitor': self.alert_health(),
                     'usage_query': True,
                     'worker': self.worker_health(), 'component_digest': self.component_digest}
         if method == 'catalog.get':
             fields(p)
             return self.snapshot()
+        if method in ('alerts.rules', 'alerts.states'):
+            fields(p)
+            return self.alerts.rules() if method == 'alerts.rules' else self.alerts.states()
+        if method == 'alerts.list':
+            fields(p, (), ('limit', 'before', 'active_only'))
+            return self.alerts.incidents(**p)
+        if method == 'alerts.get':
+            fields(p, ('incident_id',))
+            return self.alerts.incident(text(p['incident_id'], '告警事件ID', 128))
+        if method == 'alerts.events':
+            fields(p, (), ('after', 'limit', 'incident_id'))
+            return self.alerts.alert_events(**p)
+        if method=='storage.summary':
+            fields(p);return self.storage_jobs.summary()
+        if method=='storage.node':
+            fields(p,('node_id','registry_revision'));node=text(p['node_id'],'节点ID',128);revision=positive(p['registry_revision'],'登记目录修订')
+            registry=self.registry.get()
+            if not registry or registry['revision']!=revision or node not in registry['nodes'] or registry['nodes'][node]['role']!='spark':raise ValueError('节点未登记为Spark或目录修订已变化')
+            value=None
+            try:value=self.fleet.storage_inventory(node)
+            except ValueError:pass
+            latest=self.registry.get()
+            if not latest or latest['revision']!=revision:raise ValueError('读取节点存储期间登记目录已变化，请重新读取')
+            status='unavailable' if value is None else 'unsupported' if not value['supported'] else 'available' if value['complete'] else 'partial'
+            return dict(schema_version=1,registry_revision=revision,node_id=node,status=status,received_at=time.time(),storage=value)
+        if method=='storage.list':
+            fields(p,(),('limit','before'));return self.storage_jobs.listing(**p)
+        if method=='storage.cleanup.preview':
+            fields(p,('backup_id','sha256'));return self.storage_jobs.preview(**p)
+        if method=='backups.list':
+            fields(p,(),('limit','before'));return self.backup_store.listing(**p)
+        if method=='backups.access':
+            fields(p,(),('limit','before'));return self.backup_store.access(**p)
+        if method=='backups.get':
+            fields(p,('backup_id',));return self.backup_store.get_artifact(p['backup_id'])[0]
+        if method=='backups.chunk':
+            fields(p,('backup_id','sha256','offset','length'));return self.backup_jobs.chunk(principal.identity,**p)
         if method == 'registry.get':
             fields(p)
             return {'document': self.registry.get()}
@@ -276,7 +438,8 @@ class RPCService:
             return self.recipes.diff_recipe(text(p['recipe_id'], '配方 ID', 128), positive(p['before_revision'], '修订'), positive(p['after_revision'], '修订'))
         if method == 'registry.save':
             fields(p, ('document', 'expected_revision'))
-            return self.registry.save(p['document'], p['expected_revision'])
+            task = self.configurations.perform(principal.identity, uuid.uuid4().hex, 'registry_save', p)
+            return self.tasks.checkpoints(task['id'])['configuration']['after']
         if method == 'modes.list':
             fields(p)
             return self.modes.list()
@@ -288,30 +451,34 @@ class RPCService:
                         catalog_revision=document.get('catalog_revision'), control_generation=self.control_generation if self.execute_modes else None,
                         checked_at=time.time())
         if method == 'modes.save':
-            fields(p, ('document',), ('mode_id', 'expected_revision', 'catalog_revision'))
-            if 'mode_id' in p:
-                text(p['mode_id'], '模式 ID'); positive(p.get('expected_revision'), '修订')
-            registry = self.registry.get()
-            revision = p.get('catalog_revision')
-            if registry is not None:
-                if positive(revision, '登记目录修订') != registry['revision']:
-                    raise ValueError('登记目录已变化，请刷新目录后再保存模式修订')
-            elif revision is not None:
-                raise ValueError('登记目录尚未配置')
-            return self.modes.save(p['document'], p.get('mode_id'), p.get('expected_revision'), catalog_revision=revision)
+            task = self.configurations.perform(principal.identity, uuid.uuid4().hex, 'mode_save', p)
+            return self.tasks.checkpoints(task['id'])['configuration']['after']
         if method == 'modes.clone':
-            fields(p, ('mode_id', 'revision', 'name'))
-            return self.modes.clone(text(p['mode_id'], '模式 ID'), positive(p['revision'], '修订'), text(p['name'], '名称', 80))
+            task = self.configurations.perform(principal.identity, uuid.uuid4().hex, 'mode_clone', p)
+            return self.tasks.checkpoints(task['id'])['configuration']['after']
         if method in ('modes.archive', 'modes.delete'):
             fields(p, ('mode_id',))
-            action = self.modes.archive if method == 'modes.archive' else self.modes.delete
-            action(text(p['mode_id'], '模式 ID'))
+            mode_id = text(p['mode_id'], '模式 ID')
+            payload = {'mode_id': mode_id, 'expected_revision': self.configurations.current_revision(mode_id)}
+            self.configurations.perform(principal.identity, uuid.uuid4().hex, 'mode_archive' if method.endswith('.archive') else 'mode_delete', payload)
             return {'saved': True}
         if method == 'tasks.submit':
             fields(p, ('key', 'action', 'payload'))
             action = p['action']
             if action == 'inspect':
                 fields(p['payload'])
+            elif action==DOWNLOAD_ACTION:download_payload(p['payload'])
+            elif action=='resume_download':check_resume_payload(p['payload'])
+            elif action in DOWNLOAD_CONTROLS:check_control_payload(p['payload'])
+            elif action==STORAGE_ACTION:storage_payload(p['payload'])
+            elif action in BACKUP_ACTIONS:
+                backup_payload(action,p['payload'])
+            elif action in CONFIGURATION_ACTIONS:
+                configuration_payload(action, p['payload'])
+            elif action in SCHEDULE_ACTIONS:
+                schedule_payload(action,p['payload'])
+            elif action in ALERT_ACTIONS:
+                alert_payload(action, p['payload'])
             elif action in self.RECIPE_ACTIONS:
                 self.recipe_payload(action, p['payload'])
             elif action == 'verify_model_files':
@@ -332,6 +499,31 @@ class RPCService:
             if prior is not None:
                 if prior['action'] != action or canonical(prior['payload']) != canonical(p['payload']): raise ValueError('幂等键已被不同请求使用')
                 return prior
+            if action==DOWNLOAD_ACTION:
+                if not self.download_enabled:raise NotImplementedError()
+                payload=p['payload'];plan=self.downloads.preview(principal.identity,payload['node_id'],payload['root_id'],payload['manifest'],checked_at=payload['checked_at'])
+                task=self.download_store.submit_download(principal.identity,key,payload,plan,self.download_authority);self.download_wakeup.set();return task
+            if action=='pause_download':
+                task=self.download_store.perform_pause(principal.identity,key,p['payload'],self.download_authority);self.download_wakeup.set();return task
+            if action=='resume_download':
+                if not self.download_enabled:raise NotImplementedError()
+                payload=p['payload'];plan=self.downloads.resume_preview(principal.identity,payload['task_id'],checked_at=payload['checked_at'])
+                task=self.download_store.perform_resume(principal.identity,key,payload,plan,self.download_authority);self.download_wakeup.set();return task
+            if action==STORAGE_ACTION:
+                self.storage_jobs.check_submit(p['payload']);return self.tasks.submit(principal.identity,key,action,p['payload'])
+            if action in BACKUP_ACTIONS:
+                if action=='verify_backup' and self.backup_store.get_artifact(p['payload']['backup_id'])[0]['sha256']!=p['payload']['sha256']:raise ValueError('备份摘要不符')
+                return self.tasks.submit(principal.identity,key,action,p['payload'])
+            if action in CONFIGURATION_ACTIONS:
+                return self.configurations.perform(principal.identity, key, action, p['payload'])
+            if action in SCHEDULE_ACTIONS:
+                if action=='schedule_save' and p['payload']['document']['action']=='apply_mode' and not self.execute_modes: raise NotImplementedError()
+                task=self.schedules.perform(principal.identity,key,action,p['payload'],generation=self.control_generation)
+                self.schedule_wakeup.set();return task
+            if action in ALERT_ACTIONS:
+                task = self.alerts.perform(principal.identity, key, action, p['payload'])
+                self.alert_wakeup.set()
+                return task
             if action in self.RECIPE_ACTIONS:
                 args = (principal.identity, key, p['payload'])
                 if action == 'recipe_save':
@@ -361,7 +553,22 @@ class RPCService:
                     plan_mode(document, self.snapshot())
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
+            if p.get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS):
+                fields(p,('key','action','payload'));(download_payload if p['action']==DOWNLOAD_ACTION else check_resume_payload if p['action']=='resume_download' else check_control_payload)(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
+            if p.get('action')==STORAGE_ACTION:
+                fields(p,('key','action','payload'));storage_payload(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
+            if p.get('action') in BACKUP_ACTIONS:
+                fields(p,('key','action','payload'));backup_payload(p['action'],p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             fields(p, ('key', 'action', 'payload'))
+            if p['action'] in SCHEDULE_ACTIONS:
+                schedule_payload(p['action'],p['payload'])
+                return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
+            if p['action'] in ALERT_ACTIONS:
+                alert_payload(p['action'], p['payload'])
+                return self.tasks.withdraw(principal.identity, text(p['key'], '幂等键'), p['action'], p['payload'])
+            if p['action'] in CONFIGURATION_ACTIONS:
+                configuration_payload(p['action'], p['payload'])
+                return self.tasks.withdraw(principal.identity, text(p['key'], '幂等键'), p['action'], p['payload'])
             if p['action']=='verify_recipe_model':
                 model_payload(p['payload']);return self.tasks.withdraw(principal.identity,text(p['key'],'幂等键'),p['action'],p['payload'])
             if p['action'] == 'verify_recipe_runtime':
@@ -386,7 +593,8 @@ class RPCService:
             return {'task': self.tasks.find(principal.identity, text(p['key'], '幂等键'))}
         if method == 'tasks.list':
             fields(p, (), ('limit',))
-            return self.tasks.list(p.get('limit', 100))
+            excluded=() if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' else (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS)
+            return self.tasks.list(p.get('limit',100),summary=True,exclude_actions=excluded)
         if method in ('tasks.get', 'tasks.result', 'tasks.cancel', 'tasks.events'):
             fields(p, ('task_id',), ('after',) if method == 'tasks.events' else ())
             task_id = text(p['task_id'], '任务 ID')
@@ -394,10 +602,14 @@ class RPCService:
             if method == 'tasks.get':
                 return task
             if method == 'tasks.result':
+                if task['action'] == 'inspect':
+                    return self.diagnostic_access.release_result(principal.identity, principal.role, task_id)
                 return self.tasks.checkpoints(task_id)
             if method == 'tasks.cancel':
                 if task['actor'] != principal.identity and principal.role != 'admin':
                     return self._forbidden_cancel()
+                if task['action']==DOWNLOAD_ACTION:
+                    self.download_store.signal_download(task_id,'cancel',lambda unused:self.download_authority(principal.identity));self.download_wakeup.set();return self.tasks.get(task_id)
                 (self.runtime_store if task['action']=='verify_recipe_runtime' else self.model_validation_store if task['action']=='verify_recipe_model' else self.tasks).request_cancel(task_id)
                 return self.tasks.get(task_id)
             after = p.get('after', 0)

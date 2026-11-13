@@ -42,33 +42,36 @@ class ModeStore(Database):
         super().__init__(path, SCHEMA)
 
     def save(self, data, mode_id=None, expected_revision=None, catalog_revision=None):
-        validate_mode(data)
         with self.connect(write=True) as db:
-            if mode_id is None:
-                mode_id = uuid.uuid4().hex
-                revision = 1
-                db.execute('INSERT INTO modes(id,latest) VALUES (?,?)', (mode_id, revision))
-            else:
-                row = db.execute('SELECT latest,archived FROM modes WHERE id=?', (mode_id,)).fetchone()
-                if row is None or row['archived']:
-                    raise ValueError('模式不存在或已归档')
-                if type(expected_revision) is not int or expected_revision != row['latest']:
-                    raise ValueError('修订冲突，请重新读取后编辑')
-                if catalog_revision is None:
-                    previous = db.execute('SELECT payload FROM mode_revisions WHERE mode_id=? AND revision=?', (mode_id, row['latest'])).fetchone()
-                    catalog_revision = json.loads(previous['payload']).get('catalog_revision')
-                revision = row['latest'] + 1
-                db.execute('UPDATE modes SET latest=? WHERE id=?', (revision, mode_id))
-            payload = dict(data, id=mode_id, revision=revision)
-            if catalog_revision is not None:
-                if type(catalog_revision) is not int or catalog_revision < 1:
-                    raise ValueError('登记目录修订无效')
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_revisions'").fetchone():
-                    latest = db.execute('SELECT MAX(revision) FROM registry_revisions').fetchone()[0]
-                    if latest is not None and latest != catalog_revision:
-                        raise ValueError('登记目录已变化，请刷新目录后再保存模式修订')
-                payload['catalog_revision'] = catalog_revision
-            db.execute('INSERT INTO mode_revisions VALUES (?,?,?)', (mode_id, revision, canonical(payload)))
+            return self._save(db, data, mode_id, expected_revision, catalog_revision)
+
+    @staticmethod
+    def _save(db, data, mode_id=None, expected_revision=None, catalog_revision=None):
+        validate_mode(data)
+        if mode_id is None:
+            mode_id, revision = uuid.uuid4().hex, 1
+            db.execute('INSERT INTO modes(id,latest) VALUES (?,?)', (mode_id, revision))
+        else:
+            row = db.execute('SELECT latest,archived FROM modes WHERE id=?', (mode_id,)).fetchone()
+            if row is None or row['archived']:
+                raise ValueError('模式不存在或已归档')
+            if type(expected_revision) is not int or expected_revision != row['latest']:
+                raise ValueError('修订冲突，请重新读取后编辑')
+            if catalog_revision is None:
+                previous = db.execute('SELECT payload FROM mode_revisions WHERE mode_id=? AND revision=?', (mode_id, row['latest'])).fetchone()
+                catalog_revision = json.loads(previous['payload']).get('catalog_revision')
+            revision = row['latest'] + 1
+            db.execute('UPDATE modes SET latest=? WHERE id=?', (revision, mode_id))
+        payload = dict(data, id=mode_id, revision=revision)
+        if catalog_revision is not None:
+            if type(catalog_revision) is not int or catalog_revision < 1:
+                raise ValueError('登记目录修订无效')
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_revisions'").fetchone():
+                latest = db.execute('SELECT MAX(revision) FROM registry_revisions').fetchone()[0]
+                if latest is not None and latest != catalog_revision:
+                    raise ValueError('登记目录已变化，请刷新目录后再保存模式修订')
+            payload['catalog_revision'] = catalog_revision
+        db.execute('INSERT INTO mode_revisions VALUES (?,?,?)', (mode_id, revision, canonical(payload)))
         return payload
 
     def get(self, mode_id, revision):

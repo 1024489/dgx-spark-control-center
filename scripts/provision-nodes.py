@@ -10,6 +10,7 @@ import re
 import shlex
 import subprocess
 import stat
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,7 +21,8 @@ mac_guard = importlib.util.module_from_spec(_guard_spec); _guard_spec.loader.exe
 CONTROL_FILES = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_guard.py', 'core/__init__.py', 'core/database.py',
                  'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py',
                  'agents/model_control.py', 'agents/model_sandbox.py', 'agents/model_inference.py', 'agents/weight_files.py',
-                 'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py')
+                 'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py',
+                 'agents/download_control.py','agents/download_network.py','agents/download_worker.py','agents/download_staging.py','agents/storage_inventory.py','core/downloads.py')
 
 
 def control_source():
@@ -82,11 +84,18 @@ def provision(config, invoke=remote, discover_only=False):
         if value.get('policy', {}).get('node_id') != node['id'] or not isinstance(value.get('host_key'), str) or not value['host_key'].startswith('ssh-ed25519 '):
             raise ValueError('已认证连接返回的节点策略或主机公钥无效')
         discovered[node['id']] = value
+        if 'storage_roots' in node:
+            requested=node['storage_roots'];reply=invoke(node,{'action':'discover_storage_roots','roots':requested})
+            roots=reply.get('roots') if isinstance(reply,dict) else None
+            if not isinstance(requested,dict) or not isinstance(roots,dict) or set(roots)!=set(requested):raise ValueError('存储根目录发现范围不符')
+            for key,spec in roots.items():
+                if not isinstance(spec,dict) or set(spec)!={'category','path','identity'} or {k:spec[k] for k in ('category','path')}!=requested[key] or not isinstance(spec['identity'],dict) or set(spec['identity'])!={'device','inode'} or not all(type(v) is int and v>=0 for v in spec['identity'].values()):raise ValueError('存储目录发现身份不符')
+            discovered[node['id']]['policy']['storage_roots']=roots
     if discover_only: return {'stage': 'discovered', 'discoveries': discovered}
-    files = {name: (ROOT / name).read_text() for name in ('agents/node_rpc.py', 'agents/readonly_probe.py', 'agents/model_inventory.py', 'agents/weight_files.py', 'agents/model_runtime.py')}
+    files = {name: (ROOT / name).read_text() for name in ('agents/node_rpc.py', 'agents/readonly_probe.py', 'agents/model_inventory.py', 'agents/weight_files.py', 'agents/model_runtime.py', 'agents/storage_inventory.py')}
     digest = hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
     for node in nodes:
-        bundle = {'version': '0.8.0', 'digest': digest, 'files': files, 'policy': discovered[node['id']]['policy']}
+        bundle = {'version': '0.10.0', 'digest': digest, 'files': files, 'policy': discovered[node['id']]['policy']}
         receipt = invoke(node, {'action': 'install', 'bundle': bundle})
         if receipt.get('node_id') != node['id'] or receipt.get('readonly') is not True or receipt.get('digest') != digest:
             raise ValueError('节点安装身份与只读能力未通过')
@@ -109,7 +118,7 @@ def provision(config, invoke=remote, discover_only=False):
 def validate_control(config, control):
     nodes, head = validate_config(config)
     identifier = lambda value: isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value)
-    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes','model_probes'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or any(control.get(field,False) is not False for field in ('runtime_probes','model_probes')) or not identifier(control['generation']):
+    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes','model_probes','downloads'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or any(control.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads')) or not identifier(control['generation']):
         raise ValueError('控制引导必须提供关闭状态和控制权版本')
     roles = control['roles']; by_id = {node['id']: node for node in nodes}
     if not isinstance(roles, dict) or set(roles) != {'head', 'worker', 'business'} or not all(identifier(value) and value in by_id for value in roles.values()) or len(set(roles.values())) != 3 or roles['head'] != head['id']:
@@ -120,7 +129,7 @@ def validate_control(config, control):
 
 
 def check_controller(status, nodes, head):
-    if status.get('execute_modes') is not False or status.get('verify_recipe_runtime', False) is not False or status.get('verify_recipe_model',False) is not False or type(status.get('nonterminal_tasks')) is not int or status['nonterminal_tasks'] != 0 or status.get('worker_alive') is not True:
+    if status.get('execute_modes') is not False or status.get('verify_recipe_runtime', False) is not False or status.get('verify_recipe_model',False) is not False or status.get('download_models',False) is not False or type(status.get('nonterminal_tasks')) is not int or status['nonterminal_tasks'] != 0 or status.get('worker_alive') is not True:
         raise ValueError('协调服务未保持关闭、存在未完成任务或工作线程未就绪')
     fleet = status.get('fleet', {})
     if fleet.get('local_node') != head['id'] or not isinstance(fleet.get('peers'), dict):
@@ -146,11 +155,25 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
         if value.get('node_id') != node['id'] or policy.get('node_id') != node['id'] or policy.get('role') != role or policy.get('generation') != control['generation'] or policy.get('enabled') is not False:
             raise ValueError('控制发现的身份、角色或关闭状态未通过')
         discovered[node['id']] = value
-    if discover_only: return {'stage': 'discovered', 'control_enabled': False, 'discoveries': discovered, 'preflight': before}
     files, digest = control_source()
+    if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
+    from agents.download_control import validate_policy
+    for node in nodes:
+        options=node.get('downloads',{})
+        if not isinstance(options,dict) or set(options)-{'roots','allowed_hosts','reserve_bytes'}:raise ValueError('下载引导只接受根、来源和空间保留配置')
+        requested=options.get('roots',{})
+        if not isinstance(requested,dict) or any(not isinstance(spec,dict) or set(spec)!={'path'} for spec in requested.values()) or (requested and node['kind']!='spark'):raise ValueError('下载根只支持明确的Spark独立私有目录')
+        proposed=dict(enabled=False,roots={key:dict(spec,identity=dict(device=0,inode=0)) for key,spec in requested.items()},allowed_hosts=options.get('allowed_hosts',[]),reserve_bytes=options.get('reserve_bytes',8*1024**3),component_digest=digest)
+        validate_policy(proposed)
+        if requested:
+            reply=invoke(node,dict(action='discover_download_roots',roots=requested));roots=reply.get('roots') if isinstance(reply,dict) else None
+            if not isinstance(roots,dict) or set(roots)!=set(requested) or any(not isinstance(spec,dict) or set(spec)!={'path','identity'} or spec['path']!=requested[key]['path'] for key,spec in roots.items()):raise ValueError('下载目录发现范围或路径不符')
+            proposed['roots']=roots;validate_policy(proposed)
+        discovered[node['id']]['policy']['downloads']=proposed
+    if discover_only: return {'stage': 'discovered', 'control_enabled': False, 'discoveries': discovered, 'preflight': before}
     installed = {}
     for node in nodes:
-        bundle = {'version': '0.7.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
+        bundle = {'version': '0.9.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
         receipt = invoke(node, {'action': 'install_control', 'bundle': bundle})
         if receipt.get('node_id') != node['id'] or receipt.get('control_enabled') is not False or receipt.get('digest') != digest or receipt.get('version') != bundle['version']:
             raise ValueError('控制组件安装身份或关闭状态未通过')
@@ -227,7 +250,7 @@ def transition_writers(config, control, legacy_root, expected_owner, owner, invo
         status = check_controller(invoke(head, {'action': 'ownership_preflight', 'control': control}), nodes, head)
         actual = status.get('control')
         validate_control(config, actual)
-        if dict(actual, runtime_probes=False, model_probes=False) != dict(control, runtime_probes=False, model_probes=False):
+        if dict(actual, runtime_probes=False, model_probes=False,downloads=False) != dict(control, runtime_probes=False, model_probes=False,downloads=False):
             raise ValueError('协调端实际控制配置未关闭或身份不匹配')
         return status
     with legacy_switch_lock(legacy_root) as legacy_sources:

@@ -27,6 +27,7 @@ class ProvisionControlTests(unittest.TestCase):
         if action == 'discover_control':
             return {'node_id': node['id'], 'policy': {'version': 1, 'node_id': 'wrong' if self.bad_discovery else node['id'],
                     'role': request['role'], 'generation': request['generation'], 'enabled': False}}
+        if action=='discover_download_roots':return {'roots':{key:dict(spec,identity=dict(device=1,inode=2)) for key,spec in request['roots'].items()}}
         if action == 'install_control':
             return {'node_id': node['id'], 'control_enabled': self.bad_install, 'digest': request['bundle']['digest'], 'version': request['bundle']['version']}
         if action == 'control_key': return {'public_key': 'ssh-ed25519 public-control-only'}
@@ -87,7 +88,24 @@ class ProvisionControlTests(unittest.TestCase):
         provision.provision_controls(self.config, self.control, self.invoke)
         bundles = [request['bundle'] for _, request in self.calls if request['action'] == 'install_control']
         required = {'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py'}
-        self.assertTrue(all(bundle['version'] == '0.7.0' and required <= set(bundle['files']) for bundle in bundles))
+        self.assertTrue(all(bundle['version'] == '0.9.0' and required <= set(bundle['files']) for bundle in bundles))
+        self.assertTrue(all(bundle['policy']['downloads']['enabled'] is False and bundle['policy']['downloads']['component_digest']==bundle['digest'] for bundle in bundles))
+
+    def test_explicit_download_roots_are_pinned_but_remain_independently_closed(self):
+        requested=dict(roots={'weights':dict(path='/registered/downloads')},allowed_hosts=['models.example.org'],reserve_bytes=2*1024**3)
+        self.config['nodes'][1]['downloads']=requested;provision.provision_controls(self.config,self.control,self.invoke)
+        bundle=next(request['bundle'] for node,request in self.calls if node=='worker' and request['action']=='install_control')
+        self.assertEqual(bundle['policy']['downloads']['roots'],{'weights':dict(path='/registered/downloads',identity=dict(device=1,inode=2))})
+        self.assertEqual(bundle['policy']['downloads']['allowed_hosts'],requested['allowed_hosts']);self.assertEqual(bundle['policy']['downloads']['reserve_bytes'],requested['reserve_bytes']);self.assertFalse(bundle['policy']['downloads']['enabled'])
+
+    def test_download_discovery_cannot_substitute_a_different_root(self):
+        self.config['nodes'][1]['downloads']=dict(roots={'weights':dict(path='/registered/downloads')},allowed_hosts=['models.example.org'])
+        def wrong(node,request):
+            result=self.invoke(node,request)
+            if request['action']=='discover_download_roots':result['roots']['weights']['path']='/another/path'
+            return result
+        with self.assertRaises(ValueError):provision.provision_controls(self.config,self.control,wrong)
+        self.assertFalse(any(request['action']=='install_control' for _,request in self.calls))
 
     def test_model_profile_bootstrap_requires_explicit_closed_boolean(self):
         provision.validate_control(self.config,dict(self.control,model_probes=False))

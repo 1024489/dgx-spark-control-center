@@ -17,7 +17,7 @@ class ModelTransportTests(unittest.TestCase):
     def setUp(self):
         fixture.NodeClientTests.setUp(self)
         self.control.update(enabled=False,runtime_probes=False,model_probes=True);self.write('control.json',self.control)
-        self.component_version='0.7.0';self.digest='a'*64;self.enabled=True;self.protocol=1;self.bindings=['qwen']
+        self.component_version='0.8.0';self.digest='a'*64;self.enabled=True;self.protocol=1;self.bindings=['qwen']
         self.transport=ModelControlTransport(self.root,home=self.home,runner=self.runner)
         self.profile=model_validation_profile({'protected':False,'parameters':{'worker':{'model':'/models/main','max_model_len':65536,
             'gpu_memory_utilization':.65,'distributed_executor_backend':'uni'}}})
@@ -49,6 +49,21 @@ class ModelTransportTests(unittest.TestCase):
             self.assertFalse(self.transport.ready())
             if value is not False:
                 with self.assertRaises(ValueError):load_control(self.root)
+
+    def test_download_release_keeps_gpu_protocol_and_exact_component_pin(self):
+        self.component_version='0.9.0';spec=self.spec();self.assertTrue(self.transport.exchange('worker',self.request(),spec)['ok'])
+        self.digest='f'*64
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
+
+    def test_old_gpu_component_only_allows_original_receipt_and_cleanup(self):
+        self.component_version='0.7.0';client=self.transport.client()
+        spec=dict(transport_pin=self.transport.pin(client,'worker'),component_digest=self.digest,
+            **{key:self.request()['params'][key] for key in ('source','manifest_sha256','profile','expected_boot')})
+        with self.assertRaises(ValueError):self.transport.context(['worker'])
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
+        self.assertTrue(self.transport.exchange('worker',self.request('receipt'),spec)['ok'])
+        self.assertTrue(self.transport.exchange('worker',self.request('model.recover'),spec)['ok'])
+        self.assertFalse(any(request['method']=='model.probe' for _,request,_ in self.calls))
 
     def test_service_configuration_uses_independent_profile_and_readonly_is_closed(self):
         service=RPCService(self.root);configure_model_transport(service,self.root,home=self.home,runner=self.runner)

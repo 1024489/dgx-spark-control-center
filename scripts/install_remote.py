@@ -22,7 +22,7 @@ def confirm_control_closed(home):
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
         raise ValueError('安装控制配置必须为私有普通文件')
     value = json.loads(path.read_text())
-    if not isinstance(value, dict) or value.get('enabled') is not False or any(value.get(field,False) is not False for field in ('runtime_probes','model_probes')):
+    if not isinstance(value, dict) or value.get('enabled') is not False or any(value.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads')):
         raise ValueError('模式、运行时及GPU模型执行必须均已关闭')
 
 
@@ -146,7 +146,7 @@ def verify_started(release, bundle, run):
             result = {}
         if result.get('ok') is True:
             caps = result.get('result', {})
-            if result.get('version') != 1 or result.get('id') != 'installation-check' or caps.get('component_digest') != bundle['digest'] or caps.get('server_version') != bundle['version'] or caps.get('execute_modes') is not False or caps.get('verify_recipe_runtime', False) is not False or caps.get('verify_recipe_model',False) is not False:
+            if result.get('version') != 1 or result.get('id') != 'installation-check' or caps.get('component_digest') != bundle['digest'] or caps.get('server_version') != bundle['version'] or caps.get('execute_modes') is not False or caps.get('verify_recipe_runtime', False) is not False or caps.get('verify_recipe_model',False) is not False or caps.get('download_models',False) is not False:
                 raise ValueError('已启动服务的组件身份或保护状态不匹配')
             if caps.get('worker', {}).get('alive') is True:
                 return

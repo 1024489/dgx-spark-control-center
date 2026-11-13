@@ -19,10 +19,15 @@ def identity(value):
     return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value) is not None
 
 
+def require_downloads_settled(db,allow=None):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='download_requests'").fetchone() is not None:
+        if db.execute("SELECT 1 FROM node_actions n JOIN download_requests d ON d.action_id=n.action_id WHERE n.status IS NOT 'succeeded' AND (? IS NULL OR n.action_id<>?) LIMIT 1",(allow,allow)).fetchone():raise ValueError('节点原下载任务尚未确认，拒绝其他变更')
+
+
 class ControlNode:
     def __init__(self, policy, state_dir, runner=subprocess.run, state_reader=None):
         expected = {'version', 'node_id', 'role', 'legacy_root', 'files', 'manifest_sha256', 'generation', 'enabled'}
-        if not isinstance(policy, dict) or set(policy) != expected or type(policy['version']) is not int or policy['version'] != 1:
+        if not isinstance(policy, dict) or not expected<=set(policy) or set(policy)-expected-{'downloads'} or type(policy['version']) is not int or policy['version'] != 1:
             raise ValueError('控制策略字段或版本无效')
         if not identity(policy['node_id']) or not identity(policy['generation']) or policy['role'] not in ('head', 'worker', 'business') or type(policy['enabled']) is not bool:
             raise ValueError('控制策略身份、角色或开关无效')
@@ -33,6 +38,10 @@ class ControlNode:
         if not isinstance(files, dict) or not required <= set(files) or not all(isinstance(name, str) and re.fullmatch(r'[a-z_]+\.py', name) and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) for name, digest in files.items()) or not isinstance(policy['manifest_sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', policy['manifest_sha256']):
             raise ValueError('固定控制源码或部署清单身份无效')
         self.policy = dict(policy); self.root = Path(policy['legacy_root']); self.state_dir = Path(state_dir)
+        self.component_root=Path(__file__).resolve().parents[1]
+        if 'downloads' in policy:
+            from .download_control import validate_policy
+            validate_policy(policy['downloads'])
         self.runner = runner; self.state_reader = state_reader or self.legacy_state
 
     def journal(self):
@@ -182,6 +191,7 @@ class ControlNode:
                     if row['result'] is None: return {'ok': False, 'error': {'code': 'needs_attention', 'message': '上次动作中断或回执未落库，未重复执行'}}
                     return json.loads(row['result'])
                 self.require_writer()
+                if params['operation'] not in ('block','stop'):require_downloads_settled(db)
                 if params['operation'] not in ('block','stop') and ((self.state_dir/'runtime').exists() or (self.state_dir/'runtime').is_symlink()):
                     from .runtime_sandbox import require_settled
                     require_settled(self.state_dir/'runtime')
@@ -219,13 +229,16 @@ class ControlNode:
                 component = json.loads(manifest.read_text()) if manifest.is_file() else {}
                 runtime_supported = self.policy['role'] in ('head', 'worker') and Path(__file__).with_name('runtime_control.py').is_file()
                 model_supported = self.policy['role'] == 'worker' and Path(__file__).with_name('model_control.py').is_file()
+                download_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('download_control.py').is_file()
                 writer = self.writer_state()
                 result = {'ok': True, 'result': {'node_id': self.policy['node_id'], 'role': self.policy['role'], 'enabled': self.policy['enabled'], 'generation': self.policy['generation'],
                                                   'component_digest': component.get('digest'), 'component_version': component.get('version'), 'writer': writer,
                                                   'runtime_probe_protocol': 1 if runtime_supported else None,
                                                   'runtime_probes': runtime_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager',
                                                   'model_probe_protocol': 1 if model_supported else None, 'model_validation_bindings': ['qwen'] if model_supported else [],
-                                                  'model_probes': model_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager'}}
+                                                  'model_probes': model_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager',
+                                                  'download_protocol':1 if download_supported else None,'download_roots':sorted(self.policy.get('downloads',{}).get('roots',{})),'download_features':['catalog','verify','close','ordered_reports','resume_cas'] if download_supported else [],
+                                                  'downloads':download_supported and self.policy['enabled'] and self.policy.get('downloads',{}).get('enabled') is True and writer.get('prepared') is True and writer.get('owner')=='manager'}}
             elif request['method'] == 'action': result = self.action(request['params'])
             elif request['method'] == 'receipt': result = {'ok': True, 'result': self.receipt(request['params'])}
             elif request['method'] in ('runtime.probe', 'runtime.recover'):
@@ -234,6 +247,21 @@ class ControlNode:
             elif request['method'] in ('model.probe', 'model.recover'):
                 from .model_control import run
                 result = run(self, request['params'], recover=request['method'] == 'model.recover')
+            elif request['method'] in ('download.run','download.resume'):
+                from .download_control import run
+                result=run(self,request['params'],resume=request['method']=='download.resume')
+            elif request['method'] in ('download.status','download.signal'):
+                from .download_control import reference
+                result=reference(self,request['params'],signal=request['method']=='download.signal')
+            elif request['method']=='download.describe' and request['params']=={}:
+                from .download_control import describe
+                result=describe(self)
+            elif request['method']=='download.verify':
+                from .download_control import verify
+                result=verify(self,request['params'])
+            elif request['method']=='download.close':
+                from .download_control import close
+                result=close(self,request['params'])
             else: raise ValueError('不支持的固定节点操作')
             return dict(result, version=1, id=request_id)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):

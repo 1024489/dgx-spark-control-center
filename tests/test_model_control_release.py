@@ -23,8 +23,9 @@ class ModelControlReleaseTests(unittest.TestCase):
         self.policy={'version':1,'node_id':'worker','role':'worker','generation':'owner-one','enabled':False,'legacy_root':str(self.legacy),
             'files':{name:hashlib.sha256((self.legacy/name).read_bytes()).hexdigest() for name in names},
             'manifest_sha256':hashlib.sha256((self.legacy/'manifest.json').read_bytes()).hexdigest()}
-        files,digest=provisioning.provision.control_source()
-        self.bundle={'version':'0.7.0','files':files,'digest':digest,'policy':self.policy}
+        files={name:(self.project/name).read_text() for name in installation.setup.control_files('0.8.0')}
+        digest=hashlib.sha256(json.dumps(files,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+        self.bundle={'version':'0.8.0','files':files,'digest':digest,'policy':self.policy}
 
     def run_entry(self,command,**kwargs):
         return subprocess.run(command,env=dict(os.environ,HOME=str(self.home)),cwd=str(self.home),**kwargs)
@@ -35,7 +36,7 @@ class ModelControlReleaseTests(unittest.TestCase):
         bundles=[request['bundle'] for _,request in fixture.calls if request['action']=='install_control']
         required={'agents/model_control.py','agents/model_sandbox.py','agents/model_inference.py','agents/weight_files.py',
                   'core/model_validation.py','core/model_sources.py','core/modes.py','core/runtime_requirements.py'}
-        self.assertTrue(all(bundle['version']=='0.7.0' and required<=set(bundle['files']) for bundle in bundles))
+        self.assertTrue(all(bundle['version']=='0.9.0' and required<=set(bundle['files']) for bundle in bundles))
 
     def test_actual_isolated_bundle_imports_model_entry_and_remains_closed(self):
         installation.setup.install_control(self.bundle,self.home,self.run_entry)
@@ -53,7 +54,7 @@ class ModelControlReleaseTests(unittest.TestCase):
             self.assertEqual(response['error']['code'],'control_rejected',response)
         self.assertFalse((self.home/'.local/state/sparkmanager-control/actions.sqlite').exists())
         caps=installation.setup.control_caps(self.home,'worker','owner-one',self.bundle['digest'],self.run_entry)
-        self.assertEqual(caps['component_version'],'0.7.0')
+        self.assertEqual(caps['component_version'],'0.8.0')
 
     def test_installer_rejects_missing_or_enabled_model_capabilities(self):
         for change in ({'model_probes':True},{'model_probe_protocol':None},{'model_validation_bindings':[]}):

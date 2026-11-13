@@ -20,6 +20,7 @@ from .rpc import Principal, RPCService
 from .runtime import configure_execution
 from .runtime_transport import configure_runtime_transport
 from .model_transport import configure_model_transport
+from .download_transport import configure_download_transport
 
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -61,6 +62,8 @@ class ControllerServer:
         self.stopping = threading.Event()
         self._closed = False
         self.pending_inspection_cleanup = set()
+        self.pending_backup_cleanup = set()
+        self.pending_storage_cleanup = set()
         self.pending_write_attention = set()
         self.pending_file_attention = set()
         self.lock = open(self.root / 'daemon.lock', 'a')
@@ -104,22 +107,105 @@ class ControllerServer:
             self.server = Server(str(self.path), Handler)
             os.chmod(self.path, 0o600)
             self.service.tasks.reconcile_interrupted()
+            self.service.download_store.reconcile_download_calls()
+            self.service.backup_store.reconcile()
+            self.service.storage_jobs.reconcile()
+            roles=self.service.download_transport.topology.get('roles',{}) if self.service.download_transport is not None else {}
+            nodes=sorted({roles[key] for key in ('head','worker') if key in roles}) or [None]
+            self.download_worker_states={node:{'status':'starting'} for node in nodes}
+            self.download_workers={node:threading.Thread(target=self.work_downloads,args=(node,),name='spark-downloads-'+str(node),daemon=True) for node in nodes}
+            self.service.download_health=self.download_health
             self.worker = threading.Thread(target=self.work, name='spark-worker', daemon=True)
             self.worker_state = {'status': 'starting'}
             self.service.worker_health = lambda: dict(self.worker_state, alive=self.worker.is_alive())
+            self.alert_worker = threading.Thread(target=self.work_alerts, name='spark-alerts', daemon=True)
+            self.alert_worker_state = {'status': 'starting'}
+            self.service.alert_health = lambda: dict(self.alert_worker_state, alive=self.alert_worker.is_alive())
+            self.schedule_worker = threading.Thread(target=self.work_schedules, name='spark-schedules', daemon=True)
+            self.schedule_worker_state = {'status': 'starting'}
+            self.service.schedule_health = lambda: dict(self.schedule_worker_state, alive=self.schedule_worker.is_alive())
+            self.service.role_lookup=lambda actor:self.schedule_roles().get(actor)
         except BaseException:
             self.lock.close()
             raise
 
     def serve_forever(self):
         self.worker.start()
+        self.alert_worker.start()
+        self.schedule_worker.start()
+        for worker in self.download_workers.values():worker.start()
         self.server.serve_forever(poll_interval=.1)
+
+    def schedule_roles(self):
+        return {'uid:'+str(uid):role for uid,role in self.roles.items() if type(uid) is int and uid>=0}
+
+    def download_health(self):
+        nodes={str(node):dict(self.download_worker_states[node],alive=worker.is_alive()) for node,worker in self.download_workers.items()}
+        status='degraded' if any(state['status']=='degraded' for state in nodes.values()) else 'starting' if any(state['status']=='starting' for state in nodes.values()) else 'ready'
+        return dict(status=status,alive=all(state['alive'] for state in nodes.values()),nodes=nodes)
+
+    def work_downloads(self,node):
+        cursor=None;reconciled_at=0
+        while not self.stopping.is_set():
+            try:
+                self.service.download_store.retry_finished_calls()
+                if self.service.download_transport is not None:
+                    if time.monotonic()-reconciled_at>=3:
+                        for task_id in self.service.download_store.pending_downloads(node=node):
+                            if self.stopping.is_set():break
+                            self.download_worker_states[node]={'status':'ready','at':time.time(),'active_task_id':task_id}
+                            self.service.downloads.reconcile(task_id,stopping=self.stopping)
+                        reconciled_at=time.monotonic()
+                    batch=self.service.download_store.queued_downloads(after=cursor,node=node)
+                    if not batch:cursor=None
+                    for task in batch:
+                        if self.stopping.is_set():break
+                        self.download_worker_states[node]={'status':'ready','at':time.time(),'active_task_id':task['id']}
+                        cursor=(task['created_at'],task['id']);self.service.downloads.run(task['id'],stopping=self.stopping)
+                pending=self.service.download_store.pending_finished_count()
+                self.download_worker_states[node]={'status':'degraded' if pending else 'ready','at':time.time(),'pending_call_finishes':pending}
+            except Exception:
+                self.download_worker_states[node]={'status':'degraded','at':time.time(),'message':'下载后台核对未完成，保留原请求和资源锁'}
+                print('下载后台发生异常，请核对原任务记录',file=sys.stderr,flush=True)
+            self.service.download_wakeup.wait(.2);self.service.download_wakeup.clear()
+
+    def require_schedule_admission(self, task_id, *, completion_only=False):
+        reason=self.service.scheduled_task_rejection(task_id,self.schedule_roles,completion_only=True) if completion_only else self.service.scheduled_task_rejection(task_id,self.schedule_roles)
+        if reason: raise ValueError('预约执行检查未通过（'+reason+'），未执行')
+
+    def work_schedules(self):
+        while not self.stopping.is_set():
+            try:
+                summary=self.service.poll_schedules(self.schedule_roles)
+                self.schedule_worker_state=dict(summary,status='ready',at=time.time())
+            except Exception:
+                self.schedule_worker_state={'status':'degraded','at':time.time(),'message':'预约判定或持久入队未完成，请核对记录'}
+                print('预约调度发生异常，请核对原预约记录',file=sys.stderr,flush=True)
+            self.service.schedule_wakeup.wait(1)
+            self.service.schedule_wakeup.clear()
+
+    def work_alerts(self):
+        while not self.stopping.is_set():
+            try:
+                summary = self.service.poll_alerts()
+                self.alert_worker_state = dict(summary, status='ready', at=time.time())
+            except Exception:
+                self.alert_worker_state = {'status': 'degraded', 'at': time.time(), 'message': '告警采集或持久判定未完成，稍后重试'}
+                print('告警后台发生异常，请核对告警监控状态', file=sys.stderr, flush=True)
+            self.service.alert_wakeup.wait(10)
+            self.service.alert_wakeup.clear()
 
     def work(self):
         cursor = None
         reconciled_at = 0
         while not self.stopping.is_set():
             try:
+                for task_id in list(self.pending_storage_cleanup):
+                    if self.service.tasks.get(task_id)['status']!='queued':self.service.storage_jobs.settle(task_id)
+                    self.pending_storage_cleanup.discard(task_id)
+                for task_id in list(self.pending_backup_cleanup):
+                    self.service.backup_store.fail(task_id)
+                    self.pending_backup_cleanup.discard(task_id)
                 # 仅补记已停止的写入执行，不重跑节点动作，也不释放其资源锁。
                 for task_id in list(self.pending_write_attention):
                     self.service.tasks.mark_unfinished_write(task_id)
@@ -155,8 +241,26 @@ class ControllerServer:
                     break
                 cursor = (task['created_at'], task['id'])
                 try:
-                    if task['action'] == 'inspect':
-                        self.inspect(task['id'])
+                    scheduled=self.service.schedules.has_task(task['id'])
+                    published=None
+                    if scheduled and task['action']=='create_backup':
+                        try:published=self.service.backup_jobs.published(task['id'])
+                        except (ValueError,OSError):
+                            self.service.tasks.fail_if_queued(task['id'],'原预约归档不可核验，未重新复制')
+                            continue
+                    rejection=self.service.scheduled_task_rejection(task['id'],self.schedule_roles,completion_only=True) if published is not None else self.service.scheduled_task_rejection(task['id'],self.schedule_roles)
+                    if rejection:
+                        self.service.tasks.fail_if_queued(task['id'],'预约执行检查未通过（'+rejection+'），未执行')
+                        continue
+                    admission=(lambda original=task['id'],completion=published is not None:self.require_schedule_admission(original,completion_only=completion)) if scheduled else None
+                    if task['action'] in ('create_backup','verify_backup'):
+                        self.service.backup_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only},before_effect=admission,published=published)
+                    elif task['action']=='download_model':continue
+                    elif task['action']=='cleanup_backup':
+                        self.service.storage_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only})
+                    elif task['action'] == 'inspect':
+                        if admission is None: self.inspect(task['id'])
+                        else: self.inspect(task['id'],before_collection=admission)
                     elif task['action'] == 'verify_model_files':
                         self.service.file_checks.run(task['id'])
                     elif task['action'] == 'assess_recipe':
@@ -170,27 +274,38 @@ class ControllerServer:
                         except (ValueError, NotImplementedError) as exc:
                             self.service.tasks.fail_if_queued(task['id'], '执行适配器配置未通过：' + str(exc))
                             continue
-                        ModeExecutor(self.service.tasks, self.service.modes, adapter).run(task['id'])
+                        executor=ModeExecutor(self.service.tasks,self.service.modes,adapter)
+                        if admission is None: executor.run(task['id'])
+                        else: executor.run(task['id'],before_mutation=admission)
                     else:
                         self.service.tasks.fail_if_queued(task['id'], '该任务能力未接管，未执行')
                 except ValueError:
+                    if task['action']=='cleanup_backup':self.pending_storage_cleanup.add(task['id'])
+                    if task['action'] in ('create_backup','verify_backup'):self.pending_backup_cleanup.add(task['id'])
                     if task['action'] in ('verify_recipe_runtime','verify_recipe_model'): self.pending_write_attention.add(task['id'])
                     if task['action'] == 'verify_model_files': self.pending_file_attention.add(task['id'])
                     if task['action'] == 'assess_recipe': self.pending_inspection_cleanup.add(task['id'])
                     # 排他冲突或取消竞态交给下一轮重新核对。
                     continue
                 except Exception:
+                    if task['action']=='cleanup_backup':self.pending_storage_cleanup.add(task['id'])
+                    if task['action'] in ('create_backup','verify_backup'):self.pending_backup_cleanup.add(task['id'])
                     if task['action'] in ('apply_mode','verify_recipe_runtime','verify_recipe_model'): self.pending_write_attention.add(task['id'])
                     if task['action'] == 'verify_model_files': self.pending_file_attention.add(task['id'])
                     if task['action'] == 'assess_recipe': self.pending_inspection_cleanup.add(task['id'])
                     print('后台任务发生异常，请按任务记录核对', file=sys.stderr, flush=True)
             self.stopping.wait(.2)
 
-    def inspect(self, task_id):
+    def inspect(self, task_id, *, before_collection=None):
         tasks = self.service.tasks
         tasks.claim(task_id, ['controller:inspection'])
         try:
             tasks.transition(task_id, 'running', '读取管理节点只读环境与资源')
+            if before_collection is not None:
+                try: before_collection()
+                except ValueError as exc:
+                    tasks.progress(task_id,str(exc))
+                    raise
             result = self.service.inspector()
             tasks.checkpoint(task_id, 'inspection', result)
             tasks.transition(task_id, 'verifying', '只读诊断结果已保存')
@@ -204,9 +319,15 @@ class ControllerServer:
         if self._closed:
             return
         self.stopping.set()
+        self.service.alert_wakeup.set()
+        self.service.schedule_wakeup.set()
+        self.service.download_wakeup.set()
         self.server.shutdown()
         self.worker.join(timeout=10)
-        if self.worker.is_alive():
+        self.alert_worker.join(timeout=15)
+        self.schedule_worker.join(timeout=10)
+        for worker in self.download_workers.values():worker.join(timeout=15)
+        if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive() or any(worker.is_alive() for worker in self.download_workers.values()):
             raise RuntimeError('后台任务尚未结束，保留服务锁等待进程退出')
         self.server.server_close()
         self.path.unlink(missing_ok=True)
@@ -224,6 +345,7 @@ def main():
     configure_execution(service, args.data_dir)
     configure_runtime_transport(service, args.data_dir)
     configure_model_transport(service, args.data_dir)
+    configure_download_transport(service,args.data_dir)
     server = ControllerServer(args.data_dir, service)
     stopped = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
