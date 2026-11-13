@@ -127,13 +127,13 @@ class ControllerServer:
         return {'uid:'+str(uid):role for uid,role in self.roles.items() if type(uid) is int and uid>=0}
 
     def require_schedule_admission(self, task_id):
-        reason=self.service.scheduled_task_rejection(task_id,self.schedule_roles())
+        reason=self.service.scheduled_task_rejection(task_id,self.schedule_roles)
         if reason: raise ValueError('预约执行检查未通过（'+reason+'），未执行')
 
     def work_schedules(self):
         while not self.stopping.is_set():
             try:
-                summary=self.service.poll_schedules(self.schedule_roles())
+                summary=self.service.poll_schedules(self.schedule_roles)
                 self.schedule_worker_state=dict(summary,status='ready',at=time.time())
             except Exception:
                 self.schedule_worker_state={'status':'degraded','at':time.time(),'message':'预约判定或持久入队未完成，请核对记录'}
@@ -192,7 +192,7 @@ class ControllerServer:
                     break
                 cursor = (task['created_at'], task['id'])
                 try:
-                    rejection=self.service.scheduled_task_rejection(task['id'],self.schedule_roles())
+                    rejection=self.service.scheduled_task_rejection(task['id'],self.schedule_roles)
                     if rejection:
                         self.service.tasks.fail_if_queued(task['id'],'预约执行检查未通过（'+rejection+'），未执行')
                         continue

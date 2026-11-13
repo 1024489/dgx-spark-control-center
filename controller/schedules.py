@@ -75,10 +75,9 @@ class ScheduleStore(TaskStore):
         return json.loads(row['payload'])
 
     @staticmethod
-    def _mode_reason(db, d, generation):
+    def _mode_configuration_reason(db, d):
         if d['action'] != 'apply_mode': return None
         p = d['payload']
-        if generation is None or p['control_generation'] != generation: return 'control_generation_changed'
         current = db.execute('SELECT archived FROM modes WHERE id=?', (p['mode_id'],)).fetchone()
         raw = db.execute('SELECT payload FROM mode_revisions WHERE mode_id=? AND revision=?', (p['mode_id'], p['revision'])).fetchone()
         if current is None or raw is None: return 'mode_missing'
@@ -89,6 +88,11 @@ class ScheduleStore(TaskStore):
         catalog = db.execute('SELECT MAX(revision) FROM registry_revisions').fetchone()[0]
         if mode.get('catalog_revision') != catalog: return 'catalog_changed'
         return None
+
+    @classmethod
+    def _mode_reason(cls, db, d, generation):
+        if d['action']=='apply_mode' and (generation is None or d['payload']['control_generation']!=generation): return 'control_generation_changed'
+        return cls._mode_configuration_reason(db,d)
 
     @staticmethod
     def _next(d, now, creating):
@@ -183,14 +187,21 @@ class ScheduleStore(TaskStore):
         items=[dict(row) for row in rows[:limit]]
         return {'schema_version':1,'items':items,'next_before':items[-1]['seq'] if len(rows)>limit else None}
 
-    @classmethod
-    def _reason(cls, db, saved, roles, read_only, execute_modes, generation):
+    @staticmethod
+    def _policy_reason(saved, roles, read_only, execute_modes, generation, mode_reason):
         d=saved['document']
         if roles.get(saved['owner']) not in ('admin','operator'): return 'role_revoked'
         if read_only: return 'read_only'
         if not d['enabled']: return 'schedule_disabled'
         if d['action']=='apply_mode' and not execute_modes: return 'capability_unavailable'
-        return cls._mode_reason(db,d,generation)
+        if d['action']=='apply_mode' and (generation is None or d['payload']['control_generation']!=generation): return 'control_generation_changed'
+        return mode_reason
+
+    @classmethod
+    def _reason(cls, db, saved, roles, read_only, execute_modes, generation):
+        mode_reason=cls._mode_configuration_reason(db,saved['document'])
+        current_roles=roles() if callable(roles) else roles
+        return cls._policy_reason(saved,current_roles,read_only,execute_modes,generation,mode_reason)
 
     @staticmethod
     def _overlap(db, schedule_id, d):
@@ -241,14 +252,17 @@ class ScheduleStore(TaskStore):
     def has_task(self, task_id):
         with self.connect() as db: return db.execute('SELECT 1 FROM schedule_runs WHERE task_id=?',(task_id,)).fetchone() is not None
 
-    def task_rejection(self, task_id, roles, *, read_only, execute_modes, generation, now=None):
+    def task_rejection(self, task_id, authority, *, now=None):
         if now is not None: timestamp(now)
         with self.connect() as db:
             row=db.execute('SELECT r.scheduled_at,s.payload AS definition,t.actor,t.action,t.payload AS task_payload FROM schedule_runs r JOIN schedule_revisions s ON s.schedule_id=r.schedule_id AND s.revision=r.revision JOIN tasks t ON t.id=r.task_id WHERE r.task_id=?',(task_id,)).fetchone()
             if row is None: return None
             saved=json.loads(row['definition']);d=saved['document']
             if row['actor']!=saved['owner'] or row['action']!=d['action'] or canonical(json.loads(row['task_payload']))!=canonical(d['payload']): return 'task_mismatch'
-            reason=self._reason(db,saved,roles,read_only,execute_modes,generation)
+            mode_reason=self._mode_configuration_reason(db,d)
+            # 所有可能等待的SQL读取完成后，再取当前权限和能力，不能沿用进入检查前的快照。
+            state=authority(d['action'])
+            reason=self._policy_reason(saved,state['roles'],state['read_only'],state['execute_modes'],state['generation'],mode_reason)
             if reason: return reason
             current=timestamp(time.time() if now is None else now)
             if current<row['scheduled_at']: return 'not_due'

@@ -105,9 +105,11 @@ class RPCService:
         return self.schedules.tick(roles,read_only=self.read_only,execute_modes=self.execute_modes,generation=self.control_generation,now=now)
 
     def scheduled_task_rejection(self, task_id, roles, *, now=None):
-        task=self.tasks.get(task_id)
-        return self.schedules.task_rejection(task_id,roles,read_only=self.read_only,
-            execute_modes=self.execute_modes if task['action']=='apply_mode' else False,generation=self.control_generation,now=now)
+        def authority(action):
+            ready=self.execute_modes if action=='apply_mode' else False
+            return {'read_only':self.read_only,'execute_modes':ready,'generation':self.control_generation,
+                    'roles':roles() if callable(roles) else roles}
+        return self.schedules.task_rejection(task_id,authority,now=now)
 
     def poll_alerts(self, *, now=None):
         rules = [rule for rule in self.alerts.rules() if rule['document']['enabled']]
