@@ -57,6 +57,13 @@ class NodeStorageRPCTests(unittest.TestCase):
             for key in ['observed_logical_bytes','observed_allocated_bytes','observed_files']:counts[key]=0
             with self.subTest(target=target),self.assertRaises(ValueError):validate_storage(bad)
 
+    def test_complete_roots_require_their_registered_filesystem_data(self):
+        model=self.root/'model';model.mkdir();info=model.stat()
+        data=collect(dict(kind='spark',storage_roots={'model':dict(category='model_weights',path=str(model),identity=dict(device=info.st_dev,inode=info.st_ino))}),docker_reader=lambda **_:dict(LayersSize=0,Images=[]))
+        for systems in [[],[dict(device=info.st_dev+1,total_bytes=100,available_bytes=50)]]:
+            bad=copy.deepcopy(data);bad['filesystems']=systems
+            with self.subTest(systems=systems),self.assertRaises(ValueError):validate_storage(bad)
+
     def test_registry_change_during_query_rejects_original_result(self):
         def changed(node):
             doc=copy.deepcopy(self.document);doc['nodes']['head']['label']='新修订';self.service.registry.save(doc,1);return value()
