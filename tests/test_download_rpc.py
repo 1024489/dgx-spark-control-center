@@ -104,3 +104,24 @@ class DownloadRPCTests(unittest.TestCase):
             self.assertEqual(latest['status'],'succeeded');self.assertEqual(remote('downloads.assets')['result'][0]['asset_id'],task['id'])
         finally:self.gate.set();server.shutdown();thread.join(timeout=3)
         reopened=RPCService(self.root);self.assertEqual(reopened.download_store.asset(task['id'])['total_bytes'],8);self.assertEqual(reopened.tasks.find(self.admin.identity,'daemon')['id'],task['id'])
+
+    def test_download_wait_does_not_block_independent_inspection(self):
+        self.gate=threading.Event();self.service.inspector=lambda:{'healthy':True};server=ControllerServer(self.root,self.service);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            task=self.submit();deadline=time.monotonic()+3
+            while 'download.run' not in self.calls and time.monotonic()<deadline:time.sleep(.01)
+            self.assertIn('download.run',self.calls);inspection=self.call('tasks.submit',dict(key='independent',action='inspect',payload={}))['result'];deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                latest=self.service.tasks.get(inspection['id'])
+                if latest['status']=='succeeded':break
+                time.sleep(.02)
+            self.assertEqual(latest['status'],'succeeded');self.assertNotEqual(self.service.tasks.get(task['id'])['status'],'succeeded')
+        finally:self.gate.set();server.shutdown();thread.join(timeout=3)
+
+    def test_rejected_second_daemon_does_not_replace_live_authority_resolver(self):
+        server=ControllerServer(self.root,self.service);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            self.assertEqual(self.service.download_authority(self.admin.identity)['role'],'admin')
+            with self.assertRaises(RuntimeError):ControllerServer(self.root,self.service,roles={})
+            self.assertEqual(self.service.download_authority(self.admin.identity)['role'],'admin')
+        finally:server.shutdown();thread.join(timeout=3)
