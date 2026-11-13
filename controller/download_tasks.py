@@ -149,15 +149,15 @@ class DownloadStore(TaskStore):
             if task['status'] in TERMINAL:return
             if not record['dispatched']:raise ValueError('尚未持久发送意图，不能接受节点进度')
             self.require_locks(db,task_id,record['spec'])
-            if record['report']==value:return
-            if record['report'] is not None:
+            if record['report'] is not None and record['report']!=value:
                 previous=record['report']
                 if value['report_revision']<previous['report_revision']:return
                 if value['report_revision']==previous['report_revision']:raise ValueError('相同节点报告修订出现不同内容')
                 if value['committed_bytes']<previous['committed_bytes']:raise ValueError('节点下载已提交字节数不能回退')
             status={'creating':'running','running':'running','paused':'paused','needs_attention':'needs_attention','succeeded':'verifying','cancelled':'needs_attention'}[value['state']]
             if value['state']=='succeeded' and record['command'] is not None:status='needs_attention'
-            if observed_only and value['state'] in ('creating','running'):status='needs_attention'
+            if observed_only and value['state'] in ('creating','running','paused'):status='needs_attention'
+            if record['report']==value and task['status']==status:return
             db.execute('UPDATE download_tasks SET report=? WHERE task_id=?',(canonical(value),task_id));db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));self.result(db,task_id,value)
             self._event(db,task_id,status,'节点下载进度 '+str(value['committed_bytes'])+'/'+str(value['total_bytes'])+' 字节；状态 '+value['state'])
 
@@ -293,10 +293,10 @@ class Downloads:
         if record['command']=='cancel':
             try:
                 if self._close(task_id):return True
-            except (OSError,ValueError):pass
+            except Exception:pass
         response=self._reference(record,'download.signal',command=record['command'])
-        if response['ok'] is True:self.store.save_download_report(task_id,response['result'])
-        return response['ok'] is True and record['command']=='pause' and response['result']['state'] in ('paused','needs_attention','succeeded','cancelled')
+        if response['ok'] is True:self.store.save_download_report(task_id,response['result'],observed_only=True)
+        return False
 
     def reconcile(self,task_id):
         if self.store.get(task_id)['status'] in TERMINAL:return
@@ -334,8 +334,10 @@ class Downloads:
         try:
             while not done.wait(poll_interval):
                 shutting_down=stopping is not None and stopping.is_set()
+                revoked=False
                 try:authorized(self.authority,task['actor'],record['spec']['generation'])
-                except Exception:self.store.attention_download(task_id,pause=True)
+                except Exception:
+                    revoked=True;self.store.attention_download(task_id,pause=True)
                 if shutting_down:self.store.attention_download(task_id,pause=True)
                 try:
                     if self.store.download(task_id)['command'] is not None:
@@ -343,13 +345,14 @@ class Downloads:
                     else:
                         response=self._reference(record,'download.status')
                         if response['ok'] is True:self.store.save_download_report(task_id,response['result'])
-                except Exception:pass
-                if shutting_down:stop.set()
+                except Exception:self.store.attention_download(task_id)
+                if shutting_down or revoked:stop.set()
             if stopping is not None and stopping.is_set():self.store.attention_download(task_id);return
             if self.store.get(task_id)['status'] in TERMINAL:return
             if outcome[0] is None or outcome[0]['ok'] is not True:self.reconcile(task_id);return
             self.store.save_download_report(task_id,outcome[0]['result'])
-            if self.store.download(task_id)['command'] is not None:self.reconcile(task_id)
+            command=self.store.download(task_id)['command']
+            if command=='cancel' or (command=='pause' and outcome[0]['result']['state']!='paused'):self.reconcile(task_id)
             elif outcome[0]['result']['state']=='succeeded':self._verify(task_id)
         except Exception:self.store.attention_download(task_id)
         finally:
