@@ -51,6 +51,9 @@ func alertChecks() throws {
     let decimal = try AlertRuleDraft.parseThreshold("0.60")
     expect(decimal == 0.6, "阈值表单接受等价小数")
     rejects("文本阈值超过精度时拒绝") { _ = try AlertRuleDraft.parseThreshold("9007199254740993") }
+    var invalidEnabled = rule.document; invalidEnabled["enabled"] = .string("false")
+    rejects("启用状态未知不能被当作已停用") { _ = try AlertRule(raw: alertRuleRaw(document: invalidEnabled)) }
+    rejects("最大修订的规则明确不可再编辑，不能夹取旧修订") { _ = try AlertRuleDraft(rule: AlertRule(raw: alertRuleRaw(revision: Int(Int32.max))), catalog: catalog) }
 
     func capabilities(_ role: String, identity: String = "uid:501", supports: Bool = true) throws -> ControllerCapabilities {
         var value: [String: RPCValue] = ["protocol_version": .int(1), "server_version": .string(supports ? "0.20.0":"0.17.0"), "identity": .string(identity), "role": .string(role), "author_modes": .bool(false), "execute_modes": .bool(false), "inspect": .bool(false)]
@@ -81,6 +84,10 @@ func alertChecks() throws {
     let task = try alertTask(save)
     let saved = try AlertOperationOutcome(task: task, checkpoints: report(.alertRuleSave, .object(rule.raw), .object(alertRuleRaw(revision: 2))))
     expect(saved.rule?.revision == 2, "保存结果核对完整正文原CAS及新修订")
+    var lastPayload = payload; lastPayload["expected_revision"] = .int(Int(Int32.max)-1)
+    let lastSave = try OperationSubmission(action: .alertRuleSave, payload: lastPayload, identity: "uid:501", controller: node())
+    let lastOutcome = try AlertOperationOutcome(task: alertTask(lastSave), checkpoints: report(.alertRuleSave, .object(alertRuleRaw(revision: Int(Int32.max)-1)), .object(alertRuleRaw(revision: Int(Int32.max)))))
+    expect(lastOutcome.rule?.revision == Int(Int32.max), "最后合法修订结果仍可核验读取，不等于可再编辑")
     rejects("保存错目录结果不能清记录") {
         var after = alertRuleRaw(revision: 2); after["catalog_revision"] = .int(2)
         _ = try AlertOperationOutcome(task: task, checkpoints: report(.alertRuleSave, .object(rule.raw), .object(after)))
@@ -110,6 +117,14 @@ func alertChecks() throws {
     try page.validate(limit: 100, before: nil, activeOnly: true)
     rejects("分页重复事件不允许追加") { try AlertIncidentPage(items: [incident, incident], nextBefore: 1).validate(limit: 100, before: nil, activeOnly: false) }
     rejects("分页游标必须严格向更早序号推进") { try AlertIncidentPage(items: [incident], nextBefore: 2).validate(limit: 100, before: 1, activeOnly: false) }
+    func events(_ sequence: [Int], next: Int, incidentID: String = "incident_one") throws -> AlertEventPage {
+        let items = sequence.map { RPCValue.object(["seq": .int($0), "rule_id": .string("pressure_rule"), "incident_id": .string(incidentID), "kind": .string("firing"), "at": .int(100), "actor": .null, "payload": .object(["value":.int(95)])]) }
+        return try RPCCodec.decode(JSONEncoder().encode(RPCValue.object(["version":.int(1),"id":.string("r"),"ok":.bool(true),"result":.object(["items":.array(items),"next_after":.int(next)])])), requestID:"r")
+    }
+    try events([1,2], next: 2).validate(after: 0, incidentId: "incident_one")
+    rejects("事件乱序不允许追加") { try events([2,1], next: 1).validate(after: 0, incidentId: "incident_one") }
+    rejects("其他告警事件不能混入详情") { try events([1], next: 1, incidentID:"other").validate(after: 0, incidentId: "incident_one") }
+    rejects("事件结束游标不可凭空推进") { try events([], next: 9).validate(after: 0, incidentId: "incident_one") }
 
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("spark-alert-"+UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
