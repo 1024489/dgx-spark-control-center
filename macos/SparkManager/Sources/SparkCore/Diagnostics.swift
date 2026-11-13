@@ -38,7 +38,7 @@ private func diagnosticSample(_ sample: DeviceSample, cpuPercent: Double?) -> RP
         "memory_bytes": .object(["total": diagnosticNumber(sample.memory.total), "available": diagnosticNumber(sample.memory.available),
                                  "used": diagnosticNumber(sample.memory.used), "swap_used": diagnosticNumber(sample.memory.swapUsed)]),
         "disk_bytes": .object(["total": diagnosticNumber(r.disk?.total), "free": diagnosticNumber(r.disk?.free), "used": diagnosticNumber(r.disk?.used)]),
-        "network": .array(network), "probes": .array(probes), "collector_error_count": .int(r.errors.count),
+        "network": r.network == nil ? .null : .array(network), "probes": .array(probes), "collector_error_count": .int(r.errors.count),
         "network_truncated": .bool((r.network?.count ?? 0) > 128), "probes_truncated": .bool(sample.services.count > 128)
     ])
 }
