@@ -224,7 +224,7 @@ class PowerQueue:
             try:
                 timer = self.timer_state(row['unit'])
                 # 无受理记录的同名单元不能凭名称认领；只等待其消失或已停止证据。
-                if timer is not None and not fenced:self.run(['/usr/bin/systemctl', 'stop', row['unit'] + '.timer'])
+                if timer is not None and not fenced and self.boot_id()==row['boot_id']:self.run(['/usr/bin/systemctl', 'stop', row['unit'] + '.timer'])
                 timer = self.timer_state(row['unit']); stopped = timer is None or timer['ActiveState'] == 'inactive'
             except Exception: pass
             self.phase(db, params['action_id'], 'cancelled', stopped=stopped)
