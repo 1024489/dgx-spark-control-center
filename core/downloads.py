@@ -1,6 +1,7 @@
 """下载来源与完整清单指纹；不操作设备或把文件标记成可部署。"""
 import hashlib
 import json
+import math
 import re
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
@@ -9,6 +10,64 @@ from .database import canonical
 
 MAX_INTEGER=2**63-1
 MAX_MANIFEST_BYTES=512*1024
+
+
+def validate_download_policy(value):
+    if not isinstance(value,dict) or set(value)!={'enabled','roots','allowed_hosts','reserve_bytes','component_digest'} or type(value['enabled']) is not bool or type(value['reserve_bytes']) is not int or not 1024**3<=value['reserve_bytes']<=MAX_INTEGER or not isinstance(value['component_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',value['component_digest']):raise ValueError('独立下载策略格式无效')
+    roots=value['roots']
+    if not isinstance(roots,dict) or len(roots)>16:raise ValueError('下载根登记数量无效')
+    if roots or value['allowed_hosts']:download_hosts(value['allowed_hosts'])
+    elif value['allowed_hosts']!=[]:raise ValueError('下载来源必须为明确列表')
+    for key,spec in roots.items():
+        if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}',key) or not isinstance(spec,dict) or set(spec)!={'path','identity'}:raise ValueError('下载根字段无效')
+        path=spec['path'];info=spec['identity']
+        if not isinstance(path,str) or not 1<len(path)<=4096 or not path.startswith('/') or str(PurePosixPath(path))!=path or '..' in PurePosixPath(path).parts or any(ord(c)<32 or ord(c)==127 for c in path) or not isinstance(info,dict) or set(info)!={'device','inode'} or any(type(v) is not int or v<0 for v in info.values()):raise ValueError('下载根路径或身份无效')
+    paths=[PurePosixPath(spec['path']) for spec in roots.values()]
+    if any(a.is_relative_to(b) or b.is_relative_to(a) for i,a in enumerate(paths) for b in paths[i+1:]):raise ValueError('下载根不能重叠')
+
+
+def _file_identity(value,device,size=None):
+    if not isinstance(value,list) or len(value)!=5 or any(type(v) is not int or not 0<=v<=MAX_INTEGER for v in value) or value[0]!=device or value[1]==0 or (size is not None and value[2]!=size):raise ValueError('下载回执文件或目录身份无效')
+
+
+def validate_download_receipt(value,spec):
+    request=spec['request'];manifest=validate_download_manifest(request['manifest'],allowed_hosts=spec['allowed_hosts']);root=spec['root']
+    keys={'schema_version','task_id','manifest_sha256','source_revision','payload_path','total_bytes','files','directories','download_verified','deployable'}
+    if not isinstance(value,dict) or set(value)!=keys or type(value['schema_version']) is not int or value['schema_version']!=1 or value['task_id']!=request['task_id'] or value['manifest_sha256']!=manifest['manifest_sha256'] or value['source_revision']!=manifest['document']['source_revision'] or type(value['total_bytes']) is not int or value['total_bytes']!=manifest['total_bytes'] or value['download_verified'] is not True or value['deployable'] is not False:raise ValueError('下载完整候选回执身份或结论不符')
+    if value['payload_path']!=root['path']+'/download-'+request['task_id']+'/payload':raise ValueError('下载候选路径超出原任务根')
+    if not isinstance(value['files'],list) or len(value['files'])!=manifest['file_count']:raise ValueError('下载最终文件集合不完整')
+    directories={''}
+    for actual,expected in zip(value['files'],manifest['document']['files']):
+        if not isinstance(actual,dict) or set(actual)!={'path','size','sha256','identity'} or any(actual[k]!=expected[k] for k in ('path','size','sha256')) or type(actual['size']) is not int:raise ValueError('下载最终文件与原清单不符')
+        _file_identity(actual['identity'],root['identity']['device'],expected['size'])
+        directories.update(str(parent) for parent in PurePosixPath(expected['path']).parents if str(parent)!='.')
+    if not isinstance(value['directories'],dict) or set(value['directories'])!=directories:raise ValueError('下载最终目录集合不完整')
+    seen=set()
+    for info in [item['identity'] for item in value['files']]+list(value['directories'].values()):
+        _file_identity(info,root['identity']['device'])
+        if tuple(info[:2]) in seen:raise ValueError('下载回执文件或目录身份重复')
+        seen.add(tuple(info[:2]))
+    return json.loads(canonical(value))
+
+
+def validate_download_report(value,spec,*,verification=False):
+    request=spec['request'];manifest=validate_download_manifest(request['manifest'],allowed_hosts=spec['allowed_hosts'])
+    common={'schema_version','node_id','generation','task_id','action_id','request_sha256','manifest_sha256','receipt'}
+    required=common|({'boot_id','verified_at'} if verification else {'root_id','state','committed_bytes','total_bytes','initialized','reason','updated_at'})
+    if not isinstance(value,dict) or set(value)!=required or type(value['schema_version']) is not int or value['schema_version']!=1 or any(value[key]!=request[key] for key in ('node_id','generation','task_id','action_id','manifest_sha256')) or value['request_sha256']!=spec['request_sha256']:raise ValueError('下载节点回执与原请求身份不符')
+    stamp=value['verified_at'] if verification else value['updated_at']
+    if type(stamp) not in (int,float) or not math.isfinite(stamp) or not 0<=stamp<=MAX_INTEGER:raise ValueError('下载回执时间无效')
+    if verification:
+        if value['boot_id']!=spec['expected_boot']:raise ValueError('下载核验节点启动身份变化')
+        validate_download_receipt(value['receipt'],spec)
+    else:
+        states={'creating','running','paused','needs_attention','cancelled','succeeded'};reasons={'network_or_source_unconfirmed','authority_or_integrity_unconfirmed','insufficient_space','pause_requested','cancel_requested'}
+        if value['root_id']!=request['root_id'] or value['state'] not in states or type(value['committed_bytes']) is not int or type(value['total_bytes']) is not int or value['total_bytes']!=manifest['total_bytes'] or not 0<=value['committed_bytes']<=value['total_bytes'] or type(value['initialized']) is not bool or (not value['initialized'] and value['committed_bytes']!=0):raise ValueError('下载状态、偏移或总量无效')
+        if value['state']=='succeeded':
+            if not value['initialized'] or value['reason'] is not None or value['committed_bytes']!=value['total_bytes']:raise ValueError('下载成功状态缺少完整提交')
+            validate_download_receipt(value['receipt'],spec)
+        elif value['receipt'] is not None or (value['reason'] is not None and value['reason'] not in reasons) or (value['state'] in ('creating','running') and value['reason'] is not None):raise ValueError('下载非成功状态包含候选或未知结论')
+    return json.loads(canonical(value))
 
 
 def download_hosts(values):

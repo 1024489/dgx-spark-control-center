@@ -1,0 +1,55 @@
+"""下载任务仅经原固定控制身份，绑定完整来源、策略、目录和回执。"""
+import hashlib
+import json
+import re
+
+from core.database import canonical
+from core.downloads import validate_download_manifest, validate_download_policy, validate_download_report
+from .recipes import fields
+from .runtime_transport import RuntimeControlTransport
+
+
+class DownloadControlTransport(RuntimeControlTransport):
+    def ready(self):
+        try:return self.client().control.get('downloads') is True
+        except (OSError,ValueError):return False
+
+    def capabilities(self,client,node,write):
+        if node not in (client.control['roles']['head'],client.control['roles']['worker']):raise ValueError('下载只支持登记Spark节点')
+        if write and client.control.get('downloads') is not True:raise ValueError('协调下载能力尚未独立启用')
+        caps=client.capabilities(node);features=caps.get('download_features')
+        if caps.get('component_version')!='0.9.0' or type(caps.get('download_protocol')) is not int or caps['download_protocol']!=1 or type(caps.get('downloads')) is not bool or not isinstance(caps.get('component_digest'),str) or not re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']) or not isinstance(features,list) or not all(isinstance(v,str) for v in features) or len(set(features))!=len(features) or not {'catalog','verify'}<=set(features):raise ValueError('下载节点组件、能力或核验协议不支持')
+        if write and (caps['downloads'] is not True or caps.get('enabled') is not True or caps.get('writer')!={'prepared':True,'owner':'manager','generation':client.control['generation']}):raise ValueError('下载节点尚未启用或交接')
+        return caps
+
+    def catalog(self,node,write=False):
+        client=self.client();pin=self.pin(client,node);caps=self.capabilities(client,node,write)
+        response=client.exchange(node,client.request('download.describe',{}),20)
+        if response['ok'] is not True:raise ValueError('节点下载目录未配置或不可核对')
+        value=response['result'];required={'schema_version','node_id','generation','boot_id','policy_sha256','component_digest','roots','allowed_hosts','reserve_bytes','enabled'}
+        if set(value)!=required or type(value['schema_version']) is not int or value['schema_version']!=1 or value['node_id']!=node or value['generation']!=client.control['generation'] or value['component_digest']!=caps['component_digest'] or not isinstance(value['policy_sha256'],str) or not re.fullmatch(r'[0-9a-f]{64}',value['policy_sha256']) or not isinstance(value['boot_id'],str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',value['boot_id']):raise ValueError('节点下载目录身份或启动代际无效')
+        validate_download_policy({key:value[key] for key in ('enabled','roots','allowed_hosts','reserve_bytes','component_digest')})
+        if caps.get('download_roots')!=sorted(value['roots']) or (write and value['enabled'] is not True):raise ValueError('下载根或独立开关在查询期间变化')
+        if self.pin(self.client(),node)!=pin:raise ValueError('下载目录查询期间控制连接变化')
+        result=json.loads(canonical(value));result.pop('schema_version');result['expected_boot']=result.pop('boot_id');result['transport_pin']=pin;return result
+
+    def exchange(self,node,request,spec):
+        fields(request,('version','id','method','params'));method=request['method'];params=request['params'];original=spec['request']
+        methods={'download.run','download.resume','download.status','download.signal','download.verify'}
+        if type(request['version']) is not int or request['version']!=1 or method not in methods or not isinstance(request['id'],str) or not request['id'] or not isinstance(params,dict):raise ValueError('只允许固定下载协议')
+        full={'node_id','generation','task_id','action_id','expected_boot','root_id','manifest','manifest_sha256','registry_sha256','actor_key_sha256'}
+        required=full if method in ('download.run','download.resume') else {'node_id','generation','task_id','action_id','request_sha256'}|({'command'} if method=='download.signal' else {'expected_boot'} if method=='download.verify' else set())
+        if set(params)!=required or any(params.get(key)!=original[key] for key in ('node_id','generation','task_id','action_id')) or params['node_id']!=node or any(not isinstance(params[k],str) or not re.fullmatch(r'[0-9a-f]{32}',params[k]) for k in ('task_id','action_id')):raise ValueError('下载请求与原任务、节点或动作不符')
+        if method in ('download.run','download.resume'):
+            if canonical({k:v for k,v in params.items() if k!='expected_boot'})!=canonical({k:v for k,v in original.items() if k!='expected_boot'}):raise ValueError('下载来源、目录或认证身份不能换绑')
+            manifest=validate_download_manifest(params['manifest'],allowed_hosts=spec['allowed_hosts'])
+            if manifest['manifest_sha256']!=params['manifest_sha256']:raise ValueError('下载完整清单指纹不符')
+        elif params['request_sha256']!=spec['request_sha256']:raise ValueError('原下载请求指纹不符')
+        if method=='download.signal' and params['command'] not in ('pause','cancel'):raise ValueError('只支持原下载暂停或取消')
+        current=self.catalog(node,write=method in ('download.run','download.resume','download.verify'))
+        if any(current[key]!=spec[key] for key in ('node_id','generation','component_digest','policy_sha256','transport_pin','allowed_hosts','reserve_bytes')) or current['roots'].get(spec['root_id'])!=spec['root']:raise ValueError('原下载组件、策略、目录或连接已改变')
+        if 'expected_boot' in params and (params['expected_boot']!=spec['expected_boot'] or current['expected_boot']!=spec['expected_boot']):raise ValueError('下载执行启动身份未确认')
+        client=self.client();response=client.exchange(node,request,86400 if method in ('download.run','download.resume') else 7200 if method=='download.verify' else 30)
+        if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('下载回执读取期间控制连接变化')
+        if response['ok'] is True:validate_download_report(response['result'],spec,verification=method=='download.verify')
+        return response
