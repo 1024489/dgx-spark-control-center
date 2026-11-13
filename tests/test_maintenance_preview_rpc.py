@@ -49,18 +49,16 @@ class MaintenancePreviewRPCTests(unittest.TestCase):
         for change in [dict(nodes=['business']),dict(force=True),dict(command='shutdown'),dict(registry_revision=2)]:
             with self.subTest(change=change):self.assertFalse(self.call(params=dict(base,**change))['ok'])
     def test_role_revoked_while_original_preview_read_waits_is_not_delivered(self):
-        p=self.preview();role=['admin'];self.service.role_lookup=lambda actor:role[0]
-        store=self.service.maintenance_store;original=store.get_preview;entered=threading.Event();results=[]
-        def waiting(*args):
-            entered.set();return original(*args)
+        p=self.preview();role=['admin'];entered=threading.Event();results=[]
+        def lookup(actor):entered.set();return role[0]
+        self.service.role_lookup=lookup;store=self.service.maintenance_store
         with store.connect(write=True,exclusive=True) as db:
-            with patch.object(store,'get_preview',side_effect=waiting):
-                thread=threading.Thread(target=lambda:results.append(self.call('maintenance.preview.get',dict(preview_id=p['preview_id']))))
-                thread.start()
-                try:
-                    self.assertTrue(entered.wait(2));thread.join(.08);self.assertTrue(thread.is_alive());role[0]='viewer'
-                finally:
-                    db.rollback();thread.join(5)
+            thread=threading.Thread(target=lambda:results.append(self.call('maintenance.preview.get',dict(preview_id=p['preview_id']))))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(2));thread.join(.08);self.assertTrue(thread.is_alive());role[0]='viewer'
+            finally:
+                db.rollback();thread.join(5)
         self.assertFalse(thread.is_alive());self.assertEqual(len(results),1);self.assertFalse(results[0]['ok'],results[0]);self.assertNotIn('result',results[0])
     def test_role_revoked_during_authority_source_read_cannot_save_preview(self):
         role=['admin'];active=[False];self.service.role_lookup=lambda actor:role[0];original=self.service.maintenance_authority
