@@ -36,7 +36,7 @@ def validate(node, params):
 
 
 @contextmanager
-def operation_lock(node,download_action=None):
+def operation_lock(node,download_action=None,*,power_action=None,closing_power=False):
     node.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = node.state_dir.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('节点动作目录必须私有')
@@ -56,10 +56,12 @@ def operation_lock(node,download_action=None):
                 if not side.exists() and not side.is_symlink():continue
                 item=side.lstat()
                 if not stat.S_ISREG(item.st_mode) or item.st_uid!=os.geteuid() or item.st_mode&0o077 or item.st_nlink!=1 or item.st_dev!=info.st_dev:raise ValueError('原节点动作恢复日志身份无效')
-            from .control_rpc import require_downloads_settled
+            from .control_rpc import require_downloads_settled,require_power_settled
             # 允许SQLite恢复自己的热日志；SQL层仍只读，不忽略未完成事务。
             with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=rw',uri=True,timeout=1)) as db:
-                db.execute('PRAGMA query_only=ON');require_downloads_settled(db,download_action)
+                db.execute('PRAGMA query_only=ON')
+                if not closing_power:
+                    require_downloads_settled(db,download_action);require_power_settled(db,power_action)
             after=path.lstat()
             if (info.st_dev,info.st_ino)!=(after.st_dev,after.st_ino):raise ValueError('原节点动作记录在检查期间变化')
         yield

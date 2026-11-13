@@ -24,10 +24,15 @@ def require_downloads_settled(db,allow=None):
         if db.execute("SELECT 1 FROM node_actions n JOIN download_requests d ON d.action_id=n.action_id WHERE n.status IS NOT 'succeeded' AND (? IS NULL OR n.action_id<>?) LIMIT 1",(allow,allow)).fetchone():raise ValueError('节点原下载任务尚未确认，拒绝其他变更')
 
 
+def require_power_settled(db,allow=None):
+    for row in db.execute("SELECT action_id,request FROM node_actions WHERE status IS NOT 'succeeded'"):
+        if row[0]!=allow and json.loads(row[1]).get('kind')=='power.schedule':raise ValueError('原电源安排尚未收尾，拒绝新增负载')
+
+
 class ControlNode:
     def __init__(self, policy, state_dir, runner=subprocess.run, state_reader=None):
         expected = {'version', 'node_id', 'role', 'legacy_root', 'files', 'manifest_sha256', 'generation', 'enabled'}
-        if not isinstance(policy, dict) or not expected<=set(policy) or set(policy)-expected-{'downloads'} or type(policy['version']) is not int or policy['version'] != 1:
+        if not isinstance(policy, dict) or not expected<=set(policy) or set(policy)-expected-{'downloads','power'} or type(policy['version']) is not int or policy['version'] != 1:
             raise ValueError('控制策略字段或版本无效')
         if not identity(policy['node_id']) or not identity(policy['generation']) or policy['role'] not in ('head', 'worker', 'business') or type(policy['enabled']) is not bool:
             raise ValueError('控制策略身份、角色或开关无效')
@@ -42,7 +47,18 @@ class ControlNode:
         if 'downloads' in policy:
             from .download_control import validate_policy
             validate_policy(policy['downloads'])
+        if 'power' in policy:
+            from .power_control import validate_policy
+            validate_policy(policy['power'])
         self.runner = runner; self.state_reader = state_reader or self.legacy_state
+
+    def power_identity(self, expected):
+        from .power_control import helper_identity
+        return helper_identity(expected)
+
+    def power_state(self):
+        from .power_control import state
+        return state(self)
 
     def journal(self):
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -192,6 +208,7 @@ class ControlNode:
                     return json.loads(row['result'])
                 self.require_writer()
                 if params['operation'] not in ('block','stop'):require_downloads_settled(db)
+                if params['operation'] not in ('block','stop'):require_power_settled(db)
                 if params['operation'] not in ('block','stop') and ((self.state_dir/'runtime').exists() or (self.state_dir/'runtime').is_symlink()):
                     from .runtime_sandbox import require_settled
                     require_settled(self.state_dir/'runtime')
@@ -230,9 +247,11 @@ class ControlNode:
                 runtime_supported = self.policy['role'] in ('head', 'worker') and Path(__file__).with_name('runtime_control.py').is_file()
                 model_supported = self.policy['role'] == 'worker' and Path(__file__).with_name('model_control.py').is_file()
                 download_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('download_control.py').is_file()
+                power_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('power_control.py').is_file()
                 writer = self.writer_state()
                 result = {'ok': True, 'result': {'node_id': self.policy['node_id'], 'role': self.policy['role'], 'enabled': self.policy['enabled'], 'generation': self.policy['generation'],
                                                   'component_digest': component.get('digest'), 'component_version': component.get('version'), 'writer': writer,
+                                                  'power_protocol':1 if power_supported else None,'power_maintenance':power_supported and self.policy['enabled'] and self.policy.get('power',{}).get('enabled') is True and writer.get('prepared') is True and writer.get('owner')=='manager',
                                                   'runtime_probe_protocol': 1 if runtime_supported else None,
                                                   'runtime_probes': runtime_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager',
                                                   'model_probe_protocol': 1 if model_supported else None, 'model_validation_bindings': ['qwen'] if model_supported else [],
@@ -241,6 +260,15 @@ class ControlNode:
                                                   'downloads':download_supported and self.policy['enabled'] and self.policy.get('downloads',{}).get('enabled') is True and writer.get('prepared') is True and writer.get('owner')=='manager'}}
             elif request['method'] == 'action': result = self.action(request['params'])
             elif request['method'] == 'receipt': result = {'ok': True, 'result': self.receipt(request['params'])}
+            elif request['method']=='power.describe' and request['params']=={}:
+                from .power_control import describe
+                result=describe(self)
+            elif request['method']=='power.schedule':
+                from .power_control import schedule
+                result=schedule(self,request['params'])
+            elif request['method'] in ('power.status','power.cancel'):
+                from .power_control import reference
+                result=reference(self,request['params'],cancel=request['method']=='power.cancel')
             elif request['method'] in ('runtime.probe', 'runtime.recover'):
                 from .runtime_control import run
                 result = run(self, request['params'], recover=request['method'] == 'runtime.recover')
