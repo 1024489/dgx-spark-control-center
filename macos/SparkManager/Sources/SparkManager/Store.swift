@@ -315,15 +315,19 @@ final class AppStore: ObservableObject {
         return (accepted, accepted ? nil : "本次清理结果尚未确认，请在主窗口核对原待确认请求。")
     }
 
-    func submitDownload(_ operation: OperationSubmission, generation: UUID) async -> Bool {
-        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+    func submitDownload(_ operation: OperationSubmission, generation: UUID) async -> (accepted: Bool, notice: String?) {
+        guard !submissionInFlight else { return (false, "另一请求正在处理，本次下载操作尚未发送。") }; reloadPendingSubmission()
         do {
             guard operation.action.isDownloadOperation, generation == controlGeneration, pendingSubmission == nil, submissionStorageError == nil,
                   let current = capabilities, operation.permitsSubmit(current), operation.matchesController(try management().node) else { throw ValidationError("原下载连接、身份、能力或待确认状态已变化") }
             try operation.validateForRetry(identity: current.identity)
             try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
-        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送下载请求：" + error.localizedDescription; return false }
-        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+        } catch {
+            reloadPendingSubmission(); let message = "尚未发送本次下载请求：" + error.localizedDescription
+            submissionNotice = message; return (false, message)
+        }
+        let accepted = await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+        return (accepted, accepted ? nil : "本次下载操作结果尚未确认，请在主窗口核对原待确认请求。")
     }
 
     func cancelDownload(_ task: ManagedTask, controller: NodeConnection, identity: String, generation: UUID) async -> Bool {

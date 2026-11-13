@@ -260,6 +260,14 @@ public struct ModelDownloadControlOutcome {
         try downloadRequire(report["operation"] == .string(action.rawValue) && report["download_task_id"] == task.payload["task_id"] && report["accepted"] == .bool(true) && report["download_complete"] == .bool(false))
     }
 }
+public extension ManagedTask {
+    /// 允许原任务状态推进，但不接受身份或完整参数被替换。
+    func validateDownloadReference(_ reference: ManagedTask) throws {
+        guard ManagedOperation(rawValue: reference.action)?.isDownloadOperation == true,
+              id == reference.id, actor == reference.actor, idemKey == reference.idemKey,
+              action == reference.action, payload == reference.payload else { throw ValidationError("原下载或控制申请的身份、参数已变化") }
+    }
+}
 private func readDownloadPreview<Value>(fetch: () async throws -> Value, validate: (Value) throws -> Void, now: () -> Date) async throws -> (plan: Value, requestStartedAt: Date) {
     let started = now(), plan = try await fetch(); try Task.checkCancellation(); try validate(plan)
     guard started.timeIntervalSince1970.isFinite, (0...120).contains(now().timeIntervalSince(started)) else { throw ValidationError("读取下载预览已超过确认期限，请重新检查") }

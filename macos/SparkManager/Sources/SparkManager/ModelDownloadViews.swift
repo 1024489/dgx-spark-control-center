@@ -173,12 +173,13 @@ private struct ModelDownloadReviewView: View {
                     Text(downloadConfirmationText(now: context.date, started: review.started, available: available(context.date), sending: sending || store.submissionInFlight, unresolved: store.pendingSubmission != nil || store.submissionStorageError != nil)).font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button("确认下载") {
-                        sending = true
+                        sending = true; notice = nil
                         Task {
                             do {
                                 let operation = try OperationSubmission(download: review.plan, identity: review.identity, controller: review.controller, receivedAt: review.started)
-                                if await store.submitDownload(operation, generation: review.generation) { dismiss() }
-                                else { notice = store.submissionNotice }
+                                let result = await store.submitDownload(operation, generation: review.generation)
+                                if result.accepted { dismiss() }
+                                else { notice = result.notice }
                             } catch { notice = error.localizedDescription }
                             sending = false
                         }
@@ -294,10 +295,9 @@ struct ModelDownloadTaskDetailsView: View {
             let client = try store.management(), latest: ControllerCapabilities = try await client.call("system.capabilities")
             guard latest.allowsDownloadRead else { throw ValidationError("当前身份或组件未提供下载详情能力") }
             let found: ManagedTask = try await client.call("tasks.get", ["task_id": .string(reference.id)])
-            guard found.id == reference.id, found.actor == reference.actor, found.idemKey == reference.idemKey, found.action == reference.action else { throw ValidationError("原下载或控制申请身份已变化") }
+            try found.validateDownloadReference(reference)
             var outcome: ModelDownloadControlOutcome?
             if found.action != "download_model" {
-                guard found.payload == reference.payload else { throw ValidationError("原下载控制申请参数已变化") }
                 let values: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(found.id)])
                 outcome = try ModelDownloadControlOutcome(task: found, checkpoints: values)
             }
@@ -329,8 +329,8 @@ struct ModelDownloadTaskDetailsView: View {
         guard canOperate, let generation, let controller, let identity = caps?.identity else { return }; notice = nil; working = true
         do {
             let operation = try OperationSubmission(action: .pauseDownload, payload: ["task_id": .string(task.id)], identity: identity, controller: controller)
-            _ = await store.submitDownload(operation, generation: generation)
-            if generation == store.controlGeneration { notice = store.submissionNotice }
+            let result = await store.submitDownload(operation, generation: generation)
+            if generation == store.controlGeneration { notice = result.accepted ? "暂停申请已受理；请在原下载任务确认节点是否已暂停。" : result.notice }
         } catch { if generation == store.controlGeneration { notice = error.localizedDescription } }
         working = false; await reload()
     }
@@ -376,12 +376,13 @@ private struct ModelDownloadResumeReviewView: View {
                     Text(downloadConfirmationText(now: context.date, started: review.started, available: available(context.date), sending: sending || store.submissionInFlight, unresolved: store.pendingSubmission != nil || store.submissionStorageError != nil)).font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button("确认续传原任务") {
-                        sending = true
+                        sending = true; notice = nil
                         Task {
                             do {
                                 let operation = try OperationSubmission(resume: review.plan, task: review.task, identity: review.identity, controller: review.controller, receivedAt: review.started)
-                                if await store.submitDownload(operation, generation: review.generation) { dismiss() }
-                                else { notice = store.submissionNotice }
+                                let result = await store.submitDownload(operation, generation: review.generation)
+                                if result.accepted { dismiss() }
+                                else { notice = result.notice }
                             } catch { notice = error.localizedDescription }
                             sending = false
                         }

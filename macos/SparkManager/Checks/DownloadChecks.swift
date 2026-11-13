@@ -59,6 +59,27 @@ func downloadChecks() throws {
     var changedControl = try dlObject(fixture["resume_control"]), controlPayload = try dlObject(changedControl["payload"])
     controlPayload["task_id"] = .string(String(repeating: "f", count: 32)); changedControl["payload"] = .object(controlPayload)
     rejects("下载控制引用不能替换原下载编号") { try downloadTask(changedControl).validateDownloadReference(controlReference) }
+    let projection = try JSONDecoder().decode([String: RPCValue].self, from: Data(downloadReferenceFixtureJSON.utf8))
+    let listedRaw = try dlObject(projection["listed"]), detailRaw = try dlObject(projection["detail"])
+    let listed = try downloadTask(listedRaw), detail = try downloadTask(detailRaw)
+    try detail.validateDownloadReference(listed)
+    expect(true, "正式tasks.list清单摘要可绑定tasks.get完整下载")
+    for (field, value) in [("node_id", RPCValue.string("head")), ("root_id", .string("another-root")), ("checked_at", .int(1)), ("plan_sha256", .string(String(repeating: "f", count: 64)))] {
+        var changed = listedRaw, payload = try dlObject(changed["payload"])
+        payload[field] = value; changed["payload"] = .object(payload)
+        rejects("列表投影不能替换原下载参数："+field) { try detail.validateDownloadReference(downloadTask(changed)) }
+    }
+    for (field, value) in [("source_revision", RPCValue.string(String(repeating: "b", count: 40))), ("file_count", .int(2)), ("unknown", .bool(true))] {
+        var changed = listedRaw, payload = try dlObject(changed["payload"]), summary = try dlObject(payload["manifest_summary"])
+        summary[field] = value; payload["manifest_summary"] = .object(summary); changed["payload"] = .object(payload)
+        rejects("列表清单摘要须与完整清单精确相符："+field) { try detail.validateDownloadReference(downloadTask(changed)) }
+    }
+    var incomplete = listedRaw, projectedPayload = try dlObject(incomplete["payload"])
+    projectedPayload.removeValue(forKey: "manifest_summary"); incomplete["payload"] = .object(projectedPayload)
+    rejects("列表投影缺少清单摘要不能绑定") { try detail.validateDownloadReference(downloadTask(incomplete)) }
+    var extended = listedRaw, extendedPayload = try dlObject(extended["payload"])
+    extendedPayload["unknown"] = .bool(true); extended["payload"] = .object(extendedPayload)
+    rejects("列表投影不能忽略未知参数") { try detail.validateDownloadReference(downloadTask(extended)) }
     let continuing = try OperationSubmission(resume: resume, task: task, identity: operation.identity, controller: node(), receivedAt: received, now: received)
     expect(continuing.action == .resumeDownload && continuing.payload["task_id"] == .string(task.id) && continuing.payload.count == 3, "续传只引用原任务及原确认，不另造下载")
     let pause = try OperationSubmission(action: .pauseDownload, payload: ["task_id": .string(task.id)], identity: operation.identity, controller: node(), now: received)

@@ -379,3 +379,53 @@ let downloadFixtureJSON = #"""
   ]
 }
 """#
+
+// 由0.27候选公开tasks.list/get生成的隔离元数据夹具，不执行下载。
+let downloadReferenceFixtureJSON = #"""
+{
+  "listed": {
+    "id": "7aaab011c9044aef9d642c1af35261ae",
+    "actor": "uid:501",
+    "idem_key": "reference-projection-fixture",
+    "action": "download_model",
+    "payload": {
+      "checked_at": 1000.125,
+      "node_id": "worker",
+      "plan_sha256": "8751209da2d8b39e51e7858f4f23389d95edaa1189c8b1ff3c9fa110e2efa2e0",
+      "root_id": "weights",
+      "manifest_summary": {
+        "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "file_count": 1
+      }
+    },
+    "status": "queued",
+    "created_at": 1794581950.290379
+  },
+  "detail": {
+    "id": "7aaab011c9044aef9d642c1af35261ae",
+    "actor": "uid:501",
+    "idem_key": "reference-projection-fixture",
+    "action": "download_model",
+    "payload": {
+      "checked_at": 1000.125,
+      "manifest": {
+        "files": [
+          {
+            "path": "model.bin",
+            "sha256": "9c56cc51b374c3ba189210d5b6d4bf57790d351c96c47c02190ecf1e430635ab",
+            "size": 8,
+            "url": "https://models.example.org/file"
+          }
+        ],
+        "schema_version": 1,
+        "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "node_id": "worker",
+      "plan_sha256": "8751209da2d8b39e51e7858f4f23389d95edaa1189c8b1ff3c9fa110e2efa2e0",
+      "root_id": "weights"
+    },
+    "status": "queued",
+    "created_at": 1794581950.290379
+  }
+}
+"""#
