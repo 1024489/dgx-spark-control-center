@@ -54,6 +54,8 @@ class PowerControlReleaseTests(unittest.TestCase):
         entry=self.home/'.local/share/sparkmanager-control/current/spark_control.py'
         response=self.fixture.run_entry([sys.executable,'-B',str(entry)],input=canonical(dict(version=1,id='power-closed',method='power.describe',params={})),capture_output=True,text=True,timeout=4)
         value=json.loads(response.stdout);self.assertTrue(value['ok'],value);self.assertFalse(value['result']['enabled']);self.assertEqual(value['result']['actions'],[])
+        preparation=self.fixture.run_entry([sys.executable,'-B',str(entry)],input=canonical(dict(version=1,id='prepare-closed',method='maintenance.describe',params={})),capture_output=True,text=True,timeout=4)
+        prepared=json.loads(preparation.stdout);self.assertTrue(prepared['ok'],prepared);self.assertEqual(prepared['result']['protocol_version'],1);self.assertFalse(prepared['result']['enabled'])
         self.assertFalse((self.home/'.local/state/sparkmanager-control/actions.sqlite').exists())
         installed=entry.parent.resolve()
         self.assertTrue(component_pins(type('Node',(),dict(component_root=installed,policy=self.policy))())())
