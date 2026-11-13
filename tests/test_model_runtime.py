@@ -149,6 +149,15 @@ class ModelRuntimeTests(unittest.TestCase):
         transport=type('ClosedTransport',(),{'settimeout':lambda *_:self.fail('已关闭fd不能设置timeout')})()
         with self.assertRaises(ValueError):runtime.bounded_body(response,transport,100,1,lambda:2)
 
+    def test_head_headers_arriving_after_total_budget_reject_and_release(self):
+        content=b"__version__ = '0.31.0'\n";info=file_stat(size=len(content));now=[0]
+        factory,values=self.connections([Response(archive('_version.py',content),info=info),Response(info=info)])
+        original=values[1].getresponse
+        def delayed():now[0]=2;return original()
+        values[1].getresponse=delayed
+        with self.assertRaises(ValueError):runtime.read_archive(CONTAINER,ROOT+'/vllm/_version.py',deadline=1,clock=lambda:now[0],connection_factory=factory)
+        self.assertTrue(all(value.closed for value in values))
+
     def test_fixed_docker_json_endpoint_ignores_context_and_bounds_stream(self):
         for kind, identity, target in (('image', IMAGE, '/images/'+IMAGE+'/json'), ('container', 'registered-engine', '/containers/registered-engine/json')):
             factory, values = self.connections([Response(json.dumps({'Id': identity}).encode())])
