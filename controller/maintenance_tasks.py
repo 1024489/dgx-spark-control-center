@@ -97,6 +97,11 @@ class MaintenanceStore(TaskStore):
         with self.connect() as db:
             return [(row['id'],json.loads(row['payload'])) for row in db.execute("SELECT t.id,c.payload FROM tasks t JOIN task_checkpoints c ON c.task_id=t.id AND c.name='maintenance-cancel-request' WHERE t.action=? AND t.status NOT IN ('succeeded','cancelled','failed','rolled_back') ORDER BY t.created_at,t.id",(ACTION,))]
 
+    def note(self,task_id,message):
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan=self.task_plan(db,task_id)
+            if task['status'] not in TERMINAL:self._event(db,task_id,task['status'],message)
+
     def pending_observations(self):
         with self.connect() as db:
             return [row[0] for row in db.execute("SELECT t.id FROM tasks t WHERE t.action=? AND t.status IN ('verifying','needs_attention') AND EXISTS(SELECT 1 FROM task_checkpoints c WHERE c.task_id=t.id AND c.name LIKE 'maintenance-intent:%') ORDER BY t.created_at,t.id",(ACTION,))]

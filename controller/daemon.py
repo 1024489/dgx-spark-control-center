@@ -216,7 +216,7 @@ class ControllerServer:
                         seen[task_id]=request['request_id']
                         try:self.service.maintenance_jobs.cancel(task_id,request['actor'],request_id=request['request_id'])
                         except Exception:
-                            self.service.tasks.progress(task_id,'原维护取消未完成，保留原意图和锁；可查询后显式再次取消')
+                            self.service.maintenance_store.note(task_id,'原维护取消未完成，保留原意图和锁；可查询后显式再次取消')
                     batch=self.service.tasks.list(status='queued',after=cursor)
                     if not batch:cursor=None
                     for task in batch:
@@ -227,7 +227,7 @@ class ControllerServer:
                         try:self.service.maintenance_jobs.execute(task['id'])
                         except Exception:
                             if not self.service.tasks.fail_if_queued(task['id'],'原维护执行前检查未通过，未发送节点动作；须重新预检查'):
-                                self.service.tasks.progress(task['id'],'原维护未完成，保留原步骤与资源锁，不重发设备动作')
+                                self.service.maintenance_store.note(task['id'],'原维护未完成，保留原步骤与资源锁，不重发设备动作')
                     if time.monotonic()-observed_at>=3:
                         for task_id in self.service.maintenance_store.pending_observations():
                             if self.stopping.is_set():break
