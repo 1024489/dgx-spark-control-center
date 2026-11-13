@@ -27,6 +27,13 @@ def checked_receipt(value,original):
     if not isinstance(value,dict) or set(value)!=required or any(value[key]!=original[key] for key in SCHEDULE) or type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['unit']!=unit or value['phase'] not in ('prepared','arranged','unconfirmed','cancelled','rejected','firing','sent') or not finite(value['created_at']) or value['not_before']!=value['created_at']+60 or value['cancel_before']!=value['created_at']+55 or not boot(value['current_boot']) or type(value['execution_revoked']) is not bool or value['execution_revoked']!=(value['phase']=='cancelled') or type(value['timer_stop_confirmed']) is not bool or value['power_confirmed'] is not False or value['business_verified'] is not False:raise ValueError('原电源回执身份、阶段或成功边界不符')
 
 
+def checked_completion(value,original,expected=None):
+    fields(value,('protocol_version','scope',*REFERENCES,'recovery_id','recovery_boot','original_expected_boot','root_receipt','interlock_released','completed_at','power_confirmed','services_restored','business_verified'))
+    if type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['scope']!='power_interlock_release' or any(value[key]!=original[key] for key in REFERENCES) or not isinstance(value['recovery_id'],str) or re.fullmatch(r'[0-9a-f]{32}',value['recovery_id']) is None or not boot(value['recovery_boot']) or value['recovery_boot']==original['expected_boot'] or value['original_expected_boot']!=original['expected_boot'] or value['interlock_released'] is not True or not finite(value['completed_at']) or any(value[key] is not False for key in ('power_confirmed','services_restored','business_verified')) or expected is not None and any(value[key]!=item for key,item in expected.items()):raise ValueError('原电源保护收尾身份或成功边界无效')
+    checked_receipt(value['root_receipt'],original)
+    if value['root_receipt']['phase'] not in ('firing','sent') or value['root_receipt']['current_boot']!=value['recovery_boot']:raise ValueError('原电源保护收尾的新启动或发送阶段不符')
+
+
 class PowerControlTransport(RuntimeControlTransport):
     def deadline_client(self,deadline):
         client=self.client()
@@ -79,12 +86,21 @@ class PowerControlTransport(RuntimeControlTransport):
 
     def exchange(self,node,request,spec,*,admit=None,deadline=None):
         fields(request,('version','id','method','params'));method=request['method'];params=request['params'];original=spec['request'];client=self.deadline_client(deadline)
-        if type(request['version']) is not int or request['version']!=1 or not identifier(request['id']) or method not in ('power.schedule','power.status','power.cancel'):raise ValueError('只支持固定电源安排、原状态及原取消')
+        if type(request['version']) is not int or request['version']!=1 or not identifier(request['id']) or method not in ('power.schedule','power.status','power.cancel','power.complete','power.completion'):raise ValueError('只支持固定电源安排、原状态、取消或保护收尾')
         if not isinstance(original,dict) or set(original)!=SCHEDULE or any(not identifier(original[key]) for key in REFERENCES) or any(re.fullmatch(r'[0-9a-f]{32}',original[key]) is None for key in ('task_id','action_id')) or original['node_id']!=node or original['generation']!=client.control['generation'] or original['action'] not in ('reboot','poweroff') or not boot(original['expected_boot']):raise ValueError('持久原电源意图无效')
-        if not isinstance(params,dict) or set(params)!=(SCHEDULE if method=='power.schedule' else REFERENCES) or any(params[key]!=original[key] for key in params) or spec['node_id']!=node or spec['generation']!=original['generation'] or spec['expected_boot']!=original['expected_boot']:raise ValueError('电源请求与冻结的原节点、任务或动作不符')
+        required=SCHEDULE if method=='power.schedule' else REFERENCES|{'recovery_id','recovery_boot'} if method=='power.complete' else REFERENCES
+        if not isinstance(params,dict) or set(params)!=required or any(params[key]!=original[key] for key in params if key in original) or spec['node_id']!=node or spec['generation']!=original['generation'] or spec['expected_boot']!=original['expected_boot']:raise ValueError('电源请求与冻结的原节点、任务或动作不符')
+        if method=='power.complete' and (not isinstance(params['recovery_id'],str) or re.fullmatch(r'[0-9a-f]{32}',params['recovery_id']) is None or not boot(params['recovery_boot']) or params['recovery_boot']==original['expected_boot']):raise ValueError('原电源保护收尾的恢复请求或新启动无效')
         if self.pin(client,node)!=spec['transport_pin']:raise ValueError('原电源控制连接或密钥变化')
         caps=self.capabilities(client,node,method=='power.schedule')
         if caps['component_digest']!=spec['component_digest']:raise ValueError('原电源组件来源改变')
+        if method in ('power.complete','power.completion'):
+            if caps['component_version']!='0.12.0' or type(caps.get('power_completion_protocol')) is not int or caps['power_completion_protocol']!=1 or type(caps.get('power_completion')) is not bool:raise ValueError('原电源保护收尾需要Node0.12固定协议')
+            if method=='power.complete':
+                if client.control['enabled'] is not True or caps['enabled'] is not True or caps['power_completion'] is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=original['generation']):raise ValueError('原电源保护收尾需要当前模式控制和manager授权')
+                if admit is not None:admit()
+                client=self.deadline_client(deadline)
+                if client.control['enabled'] is not True or fingerprint(client.control)!=spec.get('recovery_control_sha256') or self.pin(client,node)!=spec['transport_pin']:raise ValueError('恢复发送前控制来源、开关或信任已经变化')
         if method=='power.schedule':
             current=self.catalog(node,write=True,deadline=deadline)
             if any(current[key]!=spec[key] for key in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','helper_sha256','allowed_uid','expected_boot','expires_at')) or original['action'] not in current['actions']:raise ValueError('电源原来源、授权窗口或启动身份改变')
@@ -94,9 +110,16 @@ class PowerControlTransport(RuntimeControlTransport):
         wire=dict(request,params=dict(original)) if method=='power.cancel' and caps['component_version'] in ('0.10.3','0.11.0','0.12.0') else request
         response=client.exchange(node,wire,45)
         latest=self.deadline_client(deadline)
-        if self.pin(latest,node)!=spec['transport_pin'] or self.capabilities(latest,node,False)['component_digest']!=spec['component_digest']:raise ValueError('电源回执返回期间控制连接或组件变化')
+        latest_caps=self.capabilities(latest,node,False)
+        if self.pin(latest,node)!=spec['transport_pin'] or latest_caps['component_digest']!=spec['component_digest'] or latest_caps['component_version']!=spec['component_version']:raise ValueError('电源回执返回期间控制连接或组件变化')
         if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('核对电源回执期间控制连接变化')
-        if response['ok'] is True:checked_receipt(response['result'],original)
+        if response['ok'] is True:
+            if method=='power.complete':checked_completion(response['result'],original,params)
+            elif method=='power.completion':
+                value=response['result'];fields(value,('protocol_version','scope',*REFERENCES,'completion'))
+                if type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['scope']!='power_interlock_status' or any(value[key]!=original[key] for key in REFERENCES):raise ValueError('原电源保护收尾查询关联不符')
+                if value['completion'] is not None:checked_completion(value['completion'],original)
+            else:checked_receipt(response['result'],original)
         return response
 
 
