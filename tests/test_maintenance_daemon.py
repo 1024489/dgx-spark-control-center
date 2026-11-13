@@ -71,6 +71,17 @@ class MaintenanceDaemonTests(unittest.TestCase):
         self.service=RPCService(self.root);self.service.power_transport=PowerControlTransport(self.root,home=self.home,runner=self.runner);self.service.preparation_transport=MaintenanceControlTransport(self.root,home=self.home,runner=self.runner);self.start();self.wait_status(task['id'],('cancelled',))
         self.assertEqual(self.service.tasks.checkpoints(task['id'])['maintenance-cancel-request'],ticket);self.assertEqual(self.effects,before);self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel'),('worker','power.cancel')])
         self.assertEqual(len({request['params']['action_id'] for _,request,_ in self.calls if request['method']=='power.cancel'}),1)
+    def test_public_worker_observes_new_boot_and_keeps_original_locks_for_recovery(self):
+        task=self.submit();self.wait_status(task['id'],('verifying',));before=list(self.effects)
+        intent=self.service.tasks.checkpoints(task['id'])['maintenance-intent:worker']['request']['params'];value=self.power_values[intent['action_id']];value.update(phase='sent',current_boot='aaaaaaaa-1111-4111-8111-111111111111');later=time.time()+65;self.service.maintenance_store.clock=lambda:later
+        until=time.monotonic()+5
+        while time.monotonic()<until:
+            result=self.socket_call('tasks.result',dict(task_id=task['id']))['result']
+            if 'maintenance-reboot-evidence' in result:break
+            time.sleep(.02)
+        self.assertIn('maintenance-reboot-evidence',result);self.assertTrue(result['maintenance-observation']['report']['power_confirmed']);self.assertFalse(result['maintenance-observation']['report']['services_restored']);self.assertEqual(self.effects,before)
+        with self.service.tasks.connect() as db:self.assertGreater(db.execute('SELECT COUNT(*) FROM resource_locks WHERE task_id=?',(task['id'],)).fetchone()[0],0)
+        self.assertEqual(self.socket_call('tasks.get',dict(task_id=task['id']))['result']['status'],'needs_attention');self.assertEqual(self.power_effects,[('worker','power.schedule')])
     def test_cancel_failure_is_attempted_once_per_explicit_request_and_retry_uses_same_original(self):
         task=self.submit();self.wait_status(task['id'],('verifying',));self.cancel_fail={'worker'};self.socket_call('tasks.cancel',dict(task_id=task['id']));self.wait_status(task['id'],('needs_attention',));time.sleep(.35)
         self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel')]);self.assertTrue(any('原维护取消未完成' in row['message'] for row in self.service.tasks.events(task['id'])));self.cancel_fail=set();self.socket_call('tasks.cancel',dict(task_id=task['id']));self.wait_status(task['id'],('cancelled',));self.assertEqual(self.power_effects,[('worker','power.schedule'),('worker','power.cancel'),('worker','power.cancel')])
