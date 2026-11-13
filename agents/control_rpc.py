@@ -259,6 +259,9 @@ class ControlNode:
             elif request['method']=='download.verify':
                 from .download_control import verify
                 result=verify(self,request['params'])
+            elif request['method']=='download.close':
+                from .download_control import close
+                result=close(self,request['params'])
             else: raise ValueError('不支持的固定节点操作')
             return dict(result, version=1, id=request_id)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):

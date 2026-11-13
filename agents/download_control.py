@@ -151,7 +151,7 @@ def _persist(store,action,sha,result,*,success_guard=None):
     return dict(ok=True,result=result)
 
 
-def run(node,params,*,resume=False):
+def _prepare(node,params):
     fields={'node_id','generation','task_id','action_id','expected_boot','root_id','manifest','manifest_sha256','registry_sha256','actor_key_sha256'}
     if node.policy['role'] not in ('head','worker') or not isinstance(params,dict) or set(params)!=fields:raise ValueError('下载固定请求字段或角色无效')
     node.validate_params({key:params[key] for key in ('node_id','generation','task_id','action_id')},receipt=True)
@@ -162,7 +162,40 @@ def run(node,params,*,resume=False):
     if manifest['manifest_sha256']!=params['manifest_sha256']:raise ValueError('下载完整清单指纹不符')
     policy_sha=hashlib.sha256(canonical(node.policy).encode()).hexdigest();pins=component_pins(node);spec=config['roots'][params['root_id']]
     frozen={key:value for key,value in params.items() if key!='expected_boot'};frozen.update(kind='download',policy_sha256=policy_sha,root=spec)
-    encoded=canonical(frozen);sha=hashlib.sha256(encoded.encode()).hexdigest();action=params['action_id'];task=params['task_id']
+    encoded=canonical(frozen);sha=hashlib.sha256(encoded.encode()).hexdigest()
+    return manifest,policy_sha,pins,spec,encoded,sha
+
+
+def close(node,params):
+    if not isinstance(params,dict) or 'request_sha256' not in params:raise ValueError('关闭下载须提供完整原请求和指纹')
+    original_params={key:value for key,value in params.items() if key!='request_sha256'}
+    manifest,policy_sha,pins,spec,encoded,sha=_prepare(node,original_params)
+    if params['request_sha256']!=sha:raise ValueError('关闭下载的原请求指纹不符')
+    action=params['action_id'];task=params['task_id']
+    with operation_lock(node,download_action=action):
+        authority(node,policy_sha,pins,params['expected_boot']);_root_members(node,spec);store=_store(node)
+        with store.connect(write=True) as db:
+            authority(node,policy_sha,pins,params['expected_boot'])
+            row=db.execute('SELECT * FROM download_requests WHERE action_id=?',(action,)).fetchone()
+            original=db.execute('SELECT * FROM node_actions WHERE action_id=?',(action,)).fetchone()
+            if row is not None:
+                if row['request']!=encoded or row['request_sha256']!=sha or original is None or original['request']!=encoded:raise ValueError('关闭下载的原任务已绑定不同请求')
+                value=json.loads(row['result'])
+                if value['state'] in TERMINAL:return _response(row)
+                value.update(state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
+                db.execute("UPDATE download_requests SET command='cancel',result=? WHERE action_id=?",(canonical(value),action))
+                db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),action))
+            else:
+                if original is not None or (Path(spec['path'])/('download-'+task)).exists():raise ValueError('关闭下载遇到其他原动作或未知目录')
+                value=dict(schema_version=1,node_id=params['node_id'],generation=params['generation'],task_id=task,action_id=action,request_sha256=sha,manifest_sha256=params['manifest_sha256'],root_id=params['root_id'],state='cancelled',committed_bytes=0,total_bytes=manifest['total_bytes'],initialized=False,reason='cancel_requested',receipt=None,updated_at=time.time())
+                db.execute('INSERT INTO node_actions VALUES (?,?,?,?)',(action,encoded,'succeeded',canonical(dict(ok=True,result=value))))
+                db.execute("INSERT INTO download_requests VALUES (?,?,?,'cancel',?)",(action,encoded,sha,canonical(value)))
+            authority(node,policy_sha,pins,params['expected_boot'])
+        return dict(ok=True,result=value)
+
+
+def run(node,params,*,resume=False):
+    manifest,policy_sha,pins,spec,encoded,sha=_prepare(node,params);config=node.policy['downloads'];action=params['action_id'];task=params['task_id']
     with operation_lock(node,download_action=action):
         authority(node,policy_sha,pins,params['expected_boot']);_root_members(node,spec);require_settled(node.state_dir/'runtime');store=_store(node)
         with store.connect(write=True) as db:
