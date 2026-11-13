@@ -71,6 +71,14 @@ class DownloadNetworkTests(unittest.TestCase):
             raw=self.response().replace(b'\r\n\r\n',b'\r\n'+duplicate.encode()+b'\r\n\r\n')
             with self.subTest(duplicate=duplicate),self.assertRaises(ValueError):self.fetch(self.factory([raw]))
 
+    def test_benign_repeated_cookies_are_ignored_not_used_as_authority(self):
+        raw=self.response().replace(b'\r\n\r\n',b'\r\nSet-Cookie: a=one\r\nSet-Cookie: b=two\r\n\r\n')
+        self.assertEqual(self.fetch(self.factory([raw]))['data'],b'4567')
+
+    def test_chunked_token_and_ows_are_case_insensitive(self):
+        raw=b'HTTP/1.1 206 Partial\r\nContent-Range: bytes 4-7/10 \r\nETag: "v1" \r\nTransfer-Encoding: Chunked\r\nConnection: close\r\n\r\n4\r\n4567\r\n0\r\n\r\n'
+        self.assertEqual(self.fetch(self.factory([raw]))['data'],b'4567')
+
     def test_redirect_revalidates_each_origin_and_only_returns_host(self):
         redirect=b'HTTP/1.1 302 Found\r\nLocation: https://cdn.example.org/blob?signature=never-return\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
         result=self.fetch(self.factory([redirect,self.response()]))
