@@ -3,9 +3,12 @@ import copy
 import hashlib
 import json
 import subprocess
+import sqlite3
+import threading
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
-from core.database import canonical
+from core.database import canonical,Database
 import test_node_power as power
 
 BOOT=power.BOOT
@@ -115,13 +118,15 @@ class MaintenanceControlTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             with operation_lock(self.node):pass
     def test_identity_change_after_step_intent_prevents_stop(self):
-        self.set_role('worker')
+        self.set_role('worker');saved=[False];connect=Database.connect
+        @contextmanager
+        def traced(database,*args,**kwargs):
+            with connect(database,*args,**kwargs) as db:
+                db.set_trace_callback(lambda sql:saved.__setitem__(0,True) if sql.startswith('INSERT INTO maintenance_steps') else None);yield db
         def change(kind):
-            if kind!='status':return
-            with self.node.journal().connect() as db:
-                table=db.execute("SELECT 1 FROM sqlite_master WHERE name='maintenance_steps'").fetchone()
-                if table and db.execute('SELECT COUNT(*) FROM maintenance_steps').fetchone()[0]:self.items[self.manifest['containers']['spark-production-relay']['id']]['Image']='sha256:'+'b'*64
-        self.hook=change;self.assertFalse(self.call()['ok']);self.assertEqual(self.effects,[])
+            if kind=='inspect' and saved[0]:self.items[self.manifest['containers']['spark-production-relay']['id']]['Image']='sha256:'+'b'*64
+        self.hook=change
+        with patch.object(Database,'connect',traced):self.assertFalse(self.call()['ok']);self.assertEqual(self.effects,[])
     def test_reopened_vector_gate_prevents_head_auxiliary_stop(self):
         self.assertTrue(self.call()['ok']);self.params.update(action_id='aux-reopened',operation='auxiliary_stop');self.blocked_probe=False;before=list(self.effects)
         self.assertFalse(self.call()['ok']);self.assertEqual(self.effects,before)
@@ -144,12 +149,13 @@ class MaintenanceControlTests(unittest.TestCase):
                 if len(probes)==2:self.raw['route'].update(mode='production')
         self.hook=change;value=self.call();self.assertFalse(value['ok']);self.assertFalse(value['result']['vector_ingress_closed'])
     def test_policy_closes_during_last_source_pin_check_before_stop(self):
-        self.set_role('worker');armed=[False];pins=[];original=self.node.check_pins
+        self.set_role('worker');armed=[False];saved=[False];pins=[];original=self.node.check_pins;connect=Database.connect
+        @contextmanager
+        def traced(database,*args,**kwargs):
+            with connect(database,*args,**kwargs) as db:
+                db.set_trace_callback(lambda sql:saved.__setitem__(0,True) if sql.startswith('INSERT INTO maintenance_steps') else None);yield db
         def hook(kind):
-            if kind!='inspect':return
-            with self.node.journal().connect() as db:
-                exists=db.execute("SELECT 1 FROM sqlite_master WHERE name='maintenance_steps'").fetchone()
-                if exists and db.execute('SELECT COUNT(*) FROM maintenance_steps').fetchone()[0]:armed[0]=True
+            if kind=='inspect' and saved[0]:armed[0]=True
         def check():
             original()
             if armed[0]:
@@ -157,4 +163,31 @@ class MaintenanceControlTests(unittest.TestCase):
                 if len(pins)==2:
                     current=json.loads((self.state_dir/'policy.json').read_text());current['power']['enabled']=False;(self.state_dir/'policy.json').write_text(canonical(current))
         self.hook=hook
-        with patch.object(self.node,'check_pins',side_effect=check):self.assertFalse(self.call()['ok']);self.assertEqual(self.effects,[])
+        with patch.object(Database,'connect',traced),patch.object(self.node,'check_pins',side_effect=check):self.assertFalse(self.call()['ok']);self.assertEqual(self.effects,[])
+    def test_auxiliary_restart_during_later_stop_never_confirms_all_stopped(self):
+        self.assertTrue(self.call()['ok']);self.params.update(action_id='aux-restart',operation='auxiliary_stop')
+        def restart(kind):
+            if kind=='command' and any(op=='stop' for op,_ in self.effects):
+                identity=self.manifest['containers']['spark-production-router']['id'];self.items[identity]['State'].update(Running=True,Status='running');self.raw['containers']['spark-production-router']['running']=True
+        self.hook=restart;value=self.call();self.assertFalse(value['ok']);self.assertFalse(value['result']['auxiliary_stopped'])
+    def sqlite_publish_wait(self,change):
+        self.node.journal();reader=sqlite3.connect(self.state_dir/'actions.sqlite',check_same_thread=False,isolation_level=None,timeout=1);locked=threading.Event();waiting=threading.Event();probes=[];result=[];connect=Database.connect
+        def hold(kind):
+            if kind=='probe':
+                probes.append(1)
+                if len(probes)==2:reader.execute('BEGIN');reader.execute('SELECT * FROM node_actions').fetchall();locked.set()
+        @contextmanager
+        def traced(database,*args,**kwargs):
+            if (args and args[0] or kwargs.get('write')) and locked.is_set():waiting.set()
+            with connect(database,*args,**kwargs) as db:yield db
+        self.hook=hold
+        with patch.object(Database,'connect',traced):
+            thread=threading.Thread(target=lambda:result.append(self.call()));thread.start()
+            try:
+                self.assertTrue(waiting.wait(3));thread.join(.06);self.assertTrue(thread.is_alive());change()
+            finally:reader.rollback();locked.clear();thread.join(6);reader.close()
+        self.assertFalse(thread.is_alive());self.assertEqual(len(result),1);self.assertFalse(result[0]['ok'],result[0])
+    def test_actual_shared_reader_commit_wait_cannot_publish_changed_route(self):
+        self.sqlite_publish_wait(lambda:self.raw['route'].update(mode='production'))
+    def test_actual_shared_reader_commit_wait_cannot_publish_changed_boot(self):
+        self.sqlite_publish_wait(lambda:self.raw['resources'].update(boot_id='99999999-1111-4111-8111-111111111111'))
