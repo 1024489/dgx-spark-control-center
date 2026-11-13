@@ -24,6 +24,7 @@ def counts(value,unknown):
         if unknown:
             if value[key] is not None:raise ValueError('未取得的节点容量不能表示为零')
         else:integer(value[key],20000 if key=='observed_files' else 2**63-1)
+    if not unknown and value['observed_files']==0 and (value['observed_logical_bytes']!=0 or value['observed_allocated_bytes']!=0):raise ValueError('无文件时不能报告已观察字节')
 
 
 def validate_storage(value):
@@ -75,7 +76,7 @@ def validate_storage(value):
         available=[r for r in selected if r['status']!='unavailable'];status='not_configured' if not selected else 'unavailable' if not available else 'available' if all(r['complete'] for r in selected) else 'partial'
         if category['status']!=status or type(category['complete']) is not bool or category['complete']!=(status=='available') or type(category['root_count']) is not int or category['root_count']!=len(selected):raise ValueError('节点分类状态或范围不符')
         counts(category,not available)
-        if available and any(category[k]>sum(r[k] for r in available) for k in COUNTS):raise ValueError('节点分类去重容量大于已观察目录')
+        if available and any(not max(r[k] for r in available)<=category[k]<=sum(r[k] for r in available) for k in COUNTS):raise ValueError('节点分类去重容量不在已观察目录范围')
     devices=set()
     for system in systems:
         fields(system,{'device','total_bytes','available_bytes'})
@@ -85,7 +86,7 @@ def validate_storage(value):
     available=[r for r in roots.values() if r['status']!='unavailable']
     if available:
         fields(total,COUNTS|{'overlap_detected','nonexclusive_files'});counts(total,False);integer(total['nonexclusive_files'],total['observed_files'])
-        if type(total['overlap_detected']) is not bool or any(total[k]>sum(r[k] for r in available) for k in COUNTS):raise ValueError('节点去重总量不符')
+        if type(total['overlap_detected']) is not bool or any(not max(r[k] for r in available)<=total[k]<=sum(r[k] for r in available) for k in COUNTS):raise ValueError('节点去重总量不符')
     elif total is not None:raise ValueError('未取得目录不能报告总容量')
     if value['complete']!=(all(r['complete'] for r in roots.values()) and images['complete']):raise ValueError('节点总体完整性与分项不一致')
     return value
