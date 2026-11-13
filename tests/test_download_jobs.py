@@ -86,6 +86,14 @@ class DownloadJobsTests(unittest.TestCase):
         self.jobs.reconcile(self.task_id)
         self.assertEqual(self.store.get(self.task_id)['status'],'succeeded');self.assertEqual([r['method'] for r in self.calls],['download.status','download.verify'])
 
+    def reconcile_revoked(self,change):
+        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.latest=self.fixture.report(self.task_id,'running');self.fixture.state.update(change)
+        self.jobs.reconcile(self.task_id);self.assertEqual(self.store.download(self.task_id)['command'],'pause');self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual(self.fixture.count('resource_locks'),2)
+        self.assertEqual([r['method'] for r in self.calls],['download.signal']);self.assertEqual(self.fixture.count('download_assets'),0)
+
+    def test_reconcile_after_restart_with_revoked_actor_requests_original_pause(self):self.reconcile_revoked(dict(role='operator'))
+    def test_reconcile_after_restart_with_download_switch_closed_requests_original_pause(self):self.reconcile_revoked(dict(downloads=False))
+
     def test_unconfirmed_close_never_finishes_cancel_or_releases_locks(self):
         self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.signal_download(self.task_id,'cancel',self.fixture.authority);self.latest=self.fixture.report(self.task_id,'running');original=self.exchange
         def denied(node,request,spec,**kwargs):
