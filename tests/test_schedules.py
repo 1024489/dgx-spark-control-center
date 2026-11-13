@@ -1,5 +1,6 @@
 """预约修订和触发入队原子持久，实际执行前重核权限与时间窗口。"""
 import os
+import sqlite3
 import tempfile
 import threading
 import time
@@ -275,6 +276,57 @@ class ScheduleDaemonTests(unittest.TestCase):
         self.wait(lambda:self.service.tasks.get(run['task_id'])['status'] in ('failed','succeeded'))
         self.assertEqual(self.service.tasks.get(run['task_id'])['status'],'failed');self.assertEqual(adapter.calls,[])
         self.assertEqual(adapter.catalog['services']['chat2']['state'],'running')
+
+    def test_role_revoked_while_final_database_read_is_blocked_is_not_a_stale_snapshot(self):
+        adapter=Adapter();self.service.mode_adapter_factory=lambda task_id:adapter
+        original=self.service.scheduled_task_rejection
+        reached=threading.Event();locked=threading.Event();reading=threading.Event();returned=threading.Event()
+        seen=[]
+        def check(task_id,roles,*,now=None):
+            if threading.current_thread().name=='spark-worker':
+                seen.append(task_id)
+                if len(seen)==2:
+                    reached.set();locked.wait(3);reading.set()
+                    result=original(task_id,roles,now=now);returned.set();return result
+            return original(task_id,roles,now=now)
+        self.service.scheduled_task_rejection=check
+        item=self.service.modes.save(mode());self.save('apply_mode',{'mode_id':item['id'],'revision':1,'control_generation':'generation-1'})
+        self.assertTrue(reached.wait(2))
+        connection=sqlite3.connect(self.root/'control.sqlite',timeout=1,isolation_level=None)
+        try:
+            connection.execute('BEGIN EXCLUSIVE');locked.set()
+            self.assertTrue(reading.wait(1));self.assertFalse(returned.wait(.05))
+            self.server.roles[os.geteuid()]='viewer'
+        finally:
+            connection.rollback();connection.close();locked.set()
+        task_id=seen[-1]
+        self.wait(lambda:self.service.tasks.get(task_id)['status'] in ('failed','succeeded'))
+        self.assertEqual(self.service.tasks.get(task_id)['status'],'failed');self.assertEqual(adapter.calls,[])
+
+    def test_readonly_changed_during_last_metadata_read_is_rechecked(self):
+        adapter=Adapter();self.service.mode_adapter_factory=lambda task_id:adapter
+        original=self.service.schedules.task_rejection
+        reached=threading.Event();locked=threading.Event();reading=threading.Event();returned=threading.Event()
+        seen=[]
+        def check(*args,**kwargs):
+            if threading.current_thread().name=='spark-worker':
+                seen.append(args[0])
+                if len(seen)==2:
+                    reached.set();locked.wait(3);reading.set()
+                    result=original(*args,**kwargs);returned.set();return result
+            return original(*args,**kwargs)
+        self.service.schedules.task_rejection=check
+        item=self.service.modes.save(mode());self.save('apply_mode',{'mode_id':item['id'],'revision':1,'control_generation':'generation-1'})
+        self.assertTrue(reached.wait(2))
+        connection=sqlite3.connect(self.root/'control.sqlite',timeout=1,isolation_level=None)
+        try:
+            connection.execute('BEGIN EXCLUSIVE');locked.set()
+            self.assertTrue(reading.wait(1));self.assertFalse(returned.wait(.05));self.service.read_only=True
+        finally:
+            connection.rollback();connection.close();locked.set()
+        task_id=seen[-1]
+        self.wait(lambda:self.service.tasks.get(task_id)['status'] in ('failed','succeeded'))
+        self.assertEqual(self.service.tasks.get(task_id)['status'],'failed');self.assertEqual(adapter.calls,[])
 
 
 if __name__=='__main__':unittest.main()
