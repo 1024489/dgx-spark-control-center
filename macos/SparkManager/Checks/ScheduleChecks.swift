@@ -27,6 +27,9 @@ func scheduleChecks() throws {
     let page: [String: RPCValue] = ["schema_version": .int(1), "items": .array([item]), "next_before": .int(7)]
     let decodedPage = try ScheduledPage(raw: page)
     expect(decodedPage.nextBefore == 7, "预约分页保留服务端游标")
+    try decodedPage.validate(limit: 20, before: 8, includeArchived: false)
+    rejects("分页不能返回原游标及更早请求的页") { try decodedPage.validate(limit: 20, before: 7, includeArchived: false) }
+    rejects("请求条数必须有效") { try decodedPage.validate(limit: 0, before: nil, includeArchived: false) }
     var bad = page; bad["next_before"] = .int(8)
     rejects("错误分页游标") { _ = try ScheduledPage(raw: bad) }
     bad = page; bad["items"] = .array([item, item])
@@ -46,6 +49,10 @@ func scheduleChecks() throws {
     rejects("错过窗口不能携带已执行任务") { _ = try ScheduledRun(raw: contradictory) }
     contradictory = run; contradictory["reason"] = .string("expired")
     rejects("正常入队不能同时声称窗口过期") { _ = try ScheduledRun(raw: contradictory) }
+    let runPage = try ScheduledRunPage(raw: ["schema_version": .int(1), "items": .array([.object(run)]), "next_before": .null])
+    try runPage.validate(limit: 20, before: nil, scheduleId: "schedule-1")
+    rejects("发生历史必须属于所选预约") { try runPage.validate(limit: 20, before: nil, scheduleId: "other") }
+    rejects("发生历史不能重复原游标") { try runPage.validate(limit: 20, before: 1, scheduleId: "schedule-1") }
     let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
     let oldCaps = try decoder.decode(ControllerCapabilities.self, from: Data("{\"protocol_version\":1,\"server_version\":\"0.17.0\",\"identity\":\"uid:501\",\"role\":\"admin\",\"author_modes\":false,\"execute_modes\":false,\"inspect\":true}".utf8))
     expect(oldCaps.schedules == nil, "旧协调版本不推定支持预约")
