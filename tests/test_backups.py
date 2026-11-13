@@ -5,6 +5,8 @@ import json
 import os
 import sqlite3
 import tempfile
+import subprocess
+import sys
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -177,3 +179,23 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(receipt['manifest']['source_component'],{'version':'0.17.0','digest':'b'*64})
         unknown=self.backups.create('b'*32)
         self.assertIsNone(unknown['manifest']['source_component'])
+
+    def test_process_exit_immediately_after_publication_can_replay_same_backup(self):
+        program='''
+import os,sys
+from pathlib import Path
+from unittest.mock import patch
+from controller.backups import ManagementBackup
+link,rename=os.link,os.rename
+def publish_link(*args,**kwargs):
+ link(*args,**kwargs);os._exit(42)
+def publish_rename(*args,**kwargs):
+ rename(*args,**kwargs);os._exit(42)
+with patch('controller.backups.os.link',publish_link),patch('controller.backups.os.rename',publish_rename):
+ ManagementBackup(Path(sys.argv[1])).create('a'*32)
+'''
+        result=subprocess.run([sys.executable,'-c',program,str(self.root)],capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,42,result.stderr)
+        package=self.root/'backups'/('a'*32+'.sparkbackup');digest=hashlib.sha256(package.read_bytes()).hexdigest()
+        replay=self.backups.create('a'*32)
+        self.assertEqual(replay['sha256'],digest);self.assertEqual(package.stat().st_nlink,1)
