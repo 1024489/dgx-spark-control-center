@@ -5,10 +5,12 @@ func modeTransferChecks() throws {
     func decode<T: Decodable>(_ raw: [String: Any]) throws -> T {
         try RPCCodec.decode(JSONSerialization.data(withJSONObject: ["version":1,"id":"transfer","ok":true,"result":raw]),requestID:"transfer")
     }
-    func catalog(_ revision: Int = 7, protected: Bool = true, pairMembers: [String:String] = ["local-a":"engine","local-b":"engine"], driver: String = "legacy_engine", actions: [String] = ["start","stop"]) throws -> ServiceCatalog {
-        try decode(["registry_revision":revision,"nodes":["local-a":["label":"本地一","role":"spark","online":true],"local-b":["label":"本地二","role":"spark","online":true],"guard":["label":"保护节点","role":"guard","online":true]],"services":[
+    func catalog(_ revision: Int? = 7, protected: Bool = true, pairMembers: [String:String] = ["local-a":"engine","local-b":"engine"], driver: String = "legacy_engine", actions: [String] = ["start","stop"]) throws -> ServiceCatalog {
+        var raw: [String:Any] = ["nodes":["local-a":["label":"本地一","role":"spark","online":true],"local-b":["label":"本地二","role":"spark","online":true],"guard":["label":"保护节点","role":"guard","online":true]],"services":[
             "local-vector":["label":"向量","node":"local-a","members":["local-a":"embed"],"allocations":["local-a":8],"state":"running","protected":protected,"driver":"legacy_engine","actions":["start","stop"],"depends_on":[]],
-            "local-pair":["label":"双机","node":"local-a","members":pairMembers,"allocations":["local-a":40,"local-b":40],"state":"stopped","protected":false,"driver":driver,"actions":actions,"depends_on":[]]]])
+            "local-pair":["label":"双机","node":"local-a","members":pairMembers,"allocations":["local-a":40,"local-b":40],"state":"stopped","protected":false,"driver":driver,"actions":actions,"depends_on":[]]]]
+        if let revision { raw["registry_revision"] = revision }
+        return try decode(raw)
     }
     let local = try catalog()
     let mode: ModeRevision = try decode(["id":"private-source-id","name":"机密名称 10.8.1.1","description":"TOKEN_NEVER_EXPORT","scope":["local-b","local-a"],"desired":["local-vector":"running","local-pair":"running"],"revision":3,"catalog_revision":7])
@@ -45,6 +47,13 @@ func modeTransferChecks() throws {
     let future: ModeRevision = try decode(["id":"future","name":"名称","description":"","scope":["local-a"],"desired":["local-vector":"running"],"revision":1,"catalog_revision":7,"credential_ref":"private"])
     rejects("未来未知模式字段不能静默丢弃导出") { _ = try ModeTransferTemplate(exporting:future,catalog:local) }
     let raw = try JSONSerialization.jsonObject(with:data) as! [String:Any]
+    var stoppedRaw = raw
+    var stoppedTargets = stoppedRaw["targets"] as! [[String:Any]]
+    stoppedTargets[vector.id-1]["protected"] = false; stoppedTargets[vector.id-1]["state"] = "stopped"
+    stoppedRaw["targets"] = stoppedTargets
+    let stoppedTemplate = try ModeTransferTemplate(data:JSONSerialization.data(withJSONObject:stoppedRaw))
+    rejects("缺失目录修订不能跳过本地受保护服务的停止校验") { _ = try stoppedTemplate.mappedDraft(name:"名称",description:"",devices:devices,services:services,catalog:catalog(nil)) }
+    rejects("缺失目录修订不能生成未绑定草稿") { _ = try restored.mappedDraft(name:"名称",description:"",devices:devices,services:services,catalog:catalog(nil)) }
     func rejecting(_ label:String,_ change:(inout [String:Any])->Void) {
         var bad=raw;change(&bad)
         rejects(label) { _ = try ModeTransferTemplate(data:JSONSerialization.data(withJSONObject:bad)) }
