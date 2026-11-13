@@ -259,3 +259,35 @@ class BackupTaskTests(unittest.TestCase):
                 self.assertEqual(self.service.tasks.get(task_id)['status'],'succeeded')
                 self.assertEqual(self.service.backup_store.get_artifact(task_id)[0]['sha256'],receipt['sha256'])
         finally:server.shutdown();thread.join(timeout=5)
+
+    def test_published_proof_never_recreates_missing_archive_and_still_checks_authority(self):
+        for index,role in enumerate(['admin','viewer']):
+            with self.subTest(role=role):
+                task=self.submit(key='proof-'+str(index));receipt=self.service.backup_jobs.engine.create(task['id'])
+                proof=self.service.backup_jobs.published(task['id']);self.assertEqual(proof,receipt)
+                (self.root/'backups'/(task['id']+'.sparkbackup')).unlink()
+                with patch('controller.backups.ManagementBackup.create',side_effect=AssertionError('禁止重新复制')):
+                    if role=='admin':
+                        with self.assertRaises((ValueError,OSError)):
+                            self.service.backup_jobs.run(task['id'],lambda _:dict(role=role,read_only=False),published=proof)
+                    else:
+                        self.service.backup_jobs.run(task['id'],lambda _:dict(role=role,read_only=False),published=proof)
+                self.assertEqual(self.service.tasks.get(task['id'])['status'],'failed')
+                self.assertEqual(self.service.backup_store.listing()['items'],[])
+
+    def test_corrupt_scheduled_publication_fails_and_next_backup_runs(self):
+        first=time.time()+.1
+        d=dict(name='损坏归档恢复',description='',action='create_backup',payload={},first_run_at=first,interval_seconds=None,timezone='UTC',enabled=True,grace_seconds=30)
+        result=self.call('tasks.submit',dict(key='bad-publication',action='schedule_save',payload=dict(document=d)));self.assertTrue(result['ok'],result)
+        self.service.poll_schedules({self.admin.identity:'admin'},now=first);task_id=self.service.schedules.runs()['items'][0]['task_id']
+        self.service.backup_jobs.engine.create(task_id);(self.root/'backups'/(task_id+'.sparkbackup')).write_bytes(b'broken ZIP')
+        server=ControllerServer(self.root,self.service,roles={os.geteuid():'admin'});thread=threading.Thread(target=server.serve_forever)
+        try:
+            with patch('controller.backups.ManagementBackup.create',side_effect=AssertionError('禁止重复制损坏归档')):
+                thread.start();deadline=time.monotonic()+2
+                while self.service.tasks.get(task_id)['status']!='failed' and time.monotonic()<deadline:time.sleep(.02)
+                self.assertEqual(self.service.tasks.get(task_id)['status'],'failed')
+            following=self.submit(key='after-corrupt');deadline=time.monotonic()+5
+            while self.service.tasks.get(following['id'])['status']!='succeeded' and time.monotonic()<deadline:time.sleep(.02)
+            self.assertEqual(self.service.tasks.get(following['id'])['status'],'succeeded')
+        finally:server.shutdown();thread.join(timeout=5)
