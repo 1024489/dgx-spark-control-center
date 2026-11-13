@@ -1,5 +1,4 @@
 """先撤销再受理的持久屏障；仅使用私有SQLite和合成系统调用。"""
-import copy
 import json
 import threading
 import unittest
