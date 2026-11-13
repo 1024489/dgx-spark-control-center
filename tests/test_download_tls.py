@@ -1,5 +1,8 @@
 """真实TLS合成文件验收；连接替身仅改目的端口，保留证书及主机名验证。"""
 import http.server
+import hashlib
+import json
+import os
 import socket
 import ssl
 import subprocess
@@ -13,6 +16,7 @@ from unittest.mock import patch
 
 from agents.download_network import PinnedHTTPSConnection, fetch_block
 from agents import download_worker
+from agents.download_staging import DownloadStaging
 
 
 class DownloadTLSTests(unittest.TestCase):
@@ -101,3 +105,23 @@ m.worker_main()
         self.mode='trickle';started=time.monotonic()
         with self.assertRaises(ValueError):self.isolated(timeout=.4)
         self.assertLess(time.monotonic()-started,2);self.assertEqual(len(self.requests),3)
+
+    def test_real_tls_to_durable_files_replays_only_uncommitted_range(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve();os.chmod(root,0o700);info=root.stat()
+            config=dict(spec=dict(path=str(root),identity=dict(device=info.st_dev,inode=info.st_ino)),task_id='1'*32,manifest=dict(schema_version=1,source_revision='a'*40,files=[dict(path='weights.bin',url='https://models.example.org/file',size=8,sha256=hashlib.sha256(b'abcdefgh').hexdigest())]),allowed_hosts=['models.example.org'],binding=dict(node_id='worker',generation='generation1',registry_sha256='b'*64,actor_key_sha256='c'*64),block_size=4,rate=0)
+            with DownloadStaging(**dict(config,create=True)) as session:
+                session.recover_file(0);session.append(0,self.isolated())
+            def interrupt(phase):
+                if phase=='data_synced':raise RuntimeError('合成落盘后丢失提交')
+            with DownloadStaging(**dict(config,checkpoint=interrupt)) as session:
+                progress=session.recover_file(0)
+                with self.assertRaises(RuntimeError):session.append(0,self.isolated(offset=progress['committed_bytes'],etag=progress['etag']))
+            with DownloadStaging(**config) as session:
+                progress=session.recover_file(0);self.assertEqual(progress['committed_bytes'],4)
+                session.append(0,self.isolated(offset=4,etag=progress['etag']));receipt=session.publish()
+                self.assertIsNone(session.db.execute('SELECT intent FROM files').fetchone()[0])
+                self.assertEqual(session.db.execute('SELECT COUNT(*),SUM(size) FROM chunks').fetchone()[:],(2,8))
+                published=json.loads(session.db.execute("SELECT value FROM metadata WHERE name='published'").fetchone()[0]);self.assertEqual(published,receipt)
+            self.assertEqual(Path(receipt['payload_path'],'weights.bin').read_bytes(),b'abcdefgh');self.assertFalse(receipt['deployable'])
+            self.assertEqual([request['Range'] for request in self.requests],['bytes=0-3','bytes=4-7','bytes=4-7'])
