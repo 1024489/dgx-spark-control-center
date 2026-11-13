@@ -303,6 +303,10 @@ class Downloads:
         record=self.store.download(task_id)
         if not record['dispatched']:return
         try:
+            task=self.store.get(task_id)
+            try:authorized(self.authority,task['actor'],record['spec']['generation'])
+            except Exception:
+                self.store.attention_download(task_id,pause=True);record=self.store.download(task_id)
             if record['command'] is not None:
                 if not self._signal(task_id):self.store.attention_download(task_id)
                 return
