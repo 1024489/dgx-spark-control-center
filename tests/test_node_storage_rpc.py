@@ -64,6 +64,18 @@ class NodeStorageRPCTests(unittest.TestCase):
             bad=copy.deepcopy(data);bad['filesystems']=systems
             with self.subTest(systems=systems),self.assertRaises(ValueError):validate_storage(bad)
 
+    def test_global_unique_counts_must_also_match_known_category_unions(self):
+        roots={}
+        for key in ['models_a','models_b']:
+            model=self.root/key;model.mkdir();(model/'weight').write_bytes(b'weights');info=model.stat()
+            roots[key]=dict(category='model_weights',path=str(model),identity=dict(device=info.st_dev,inode=info.st_ino))
+        actual=collect(dict(kind='spark',storage_roots=roots),docker_reader=lambda **_:dict(LayersSize=0,Images=[]));validate_storage(actual)
+        self.assertEqual(actual['categories']['model_weights']['observed_logical_bytes'],14)
+        for target in ['unique_registered_files','category']:
+            bad=copy.deepcopy(actual);summary=bad[target] if target!='category' else bad['categories']['model_weights']
+            for key in ['observed_logical_bytes','observed_allocated_bytes','observed_files']:summary[key]=bad['roots']['models_a'][key]
+            with self.subTest(target=target),self.assertRaises(ValueError):validate_storage(bad)
+
     def test_registry_change_during_query_rejects_original_result(self):
         def changed(node):
             doc=copy.deepcopy(self.document);doc['nodes']['head']['label']='新修订';self.service.registry.save(doc,1);return value()
