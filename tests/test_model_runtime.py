@@ -124,6 +124,31 @@ class ModelRuntimeTests(unittest.TestCase):
         finally:
             for peer in peers: peer.close()
 
+    def test_success_json_and_archive_with_truncated_content_length_are_rejected(self):
+        content=b"__version__ = '0.31.0'\n";info=file_stat(size=len(content))
+        for kind in ['json','archive']:
+            with self.subTest(kind=kind):
+                peers=[]
+                def factory(**kwargs):
+                    client,server=socket.socketpair();peers.append(server)
+                    server.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,65536);server.settimeout(1)
+                    body=b'{}' if kind=='json' else archive('_version.py',content)
+                    header=base64.b64encode(json.dumps(info).encode())
+                    server.sendall(b'HTTP/1.1 200 OK\r\nConnection: close\r\nX-Docker-Container-Path-Stat: '+header+b'\r\nContent-Length: '+str(len(body)+10).encode()+b'\r\n\r\n'+body)
+                    server.shutdown(socket.SHUT_WR)
+                    connection=http.client.HTTPConnection('localhost');connection.sock=client;return connection
+                try:
+                    with self.assertRaises(ValueError):
+                        if kind=='json':runtime.read_docker_json('image',IMAGE,deadline=time.monotonic()+2,connection_factory=factory)
+                        else:runtime.read_archive(CONTAINER,ROOT+'/vllm/_version.py',deadline=time.monotonic()+2,connection_factory=factory)
+                finally:
+                    for peer in peers:peer.close()
+
+    def test_already_closed_body_still_checks_total_deadline(self):
+        response=type('ClosedResponse',(),{'isclosed':lambda _:True,'length':0})()
+        transport=type('ClosedTransport',(),{'settimeout':lambda *_:self.fail('已关闭fd不能设置timeout')})()
+        with self.assertRaises(ValueError):runtime.bounded_body(response,transport,100,1,lambda:2)
+
     def test_fixed_docker_json_endpoint_ignores_context_and_bounds_stream(self):
         for kind, identity, target in (('image', IMAGE, '/images/'+IMAGE+'/json'), ('container', 'registered-engine', '/containers/registered-engine/json')):
             factory, values = self.connections([Response(json.dumps({'Id': identity}).encode())])
