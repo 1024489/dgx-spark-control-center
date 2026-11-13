@@ -115,6 +115,13 @@ class PowerInstallation:
     def remove(self, path):
         path.unlink(); self.sync(path.parent)
 
+    def clear_intent(self, path, content):
+        try: self.remove(path)
+        except Exception:
+            # unlink后的目录同步也可能失败，须重新留下可核对的原意图。
+            if self.read(path, 0o600) is None: self.write(path, content, 0o600)
+            raise
+
     @contextmanager
     def locked(self):
         self.directory(self.state, create=True, private=True)
@@ -233,7 +240,7 @@ class PowerInstallation:
         self.policy(policy_text, policy); self.idle(policy)
         self.apply(value['before'], allowed)
         if self.snapshot() != value['before']: raise ValueError('安装恢复回读不符')
-        self.remove(path); return dict(recovered=True)
+        self.clear_intent(path, raw); return dict(recovered=True)
 
     def transaction(self, before, after):
         if self.snapshot() != before: raise ValueError('发布前原文件已变化')
@@ -242,9 +249,11 @@ class PowerInstallation:
         try:
             self.apply(after, {key:(before[key], after[key]) for key in self.paths})
             if self.snapshot() != after: raise ValueError('安装后文件回读不符')
-            self.remove(path)
+            self.clear_intent(path, canonical(value))
         except Exception as error:
-            try: self.recover_locked()
+            try:
+                recovered = self.recover_locked()
+                if recovered.get('recovered') is not True or self.snapshot() != before: raise ValueError('原文件尚未确认恢复')
             except Exception as restore: raise ValueError('组件发布或恢复未确认，保留原安装意图') from restore
             raise ValueError('组件发布未完成，已恢复原文件') from error
 
