@@ -20,6 +20,11 @@ provision=load('download_provision',ROOT/'scripts/provision-nodes.py')
 
 
 class DownloadPackagingTests(unittest.TestCase):
+    def test_provision_script_can_resolve_own_dependencies_outside_checkout(self):
+        program='import sys\nsys.path.insert(0,'+repr(str(ROOT/'tests'))+')\nfrom test_provision_controls import ProvisionControlTests,provision\nt=ProvisionControlTests();t.setUp()\nresult=provision.provision_controls(t.config,t.control,t.invoke)\nassert result["control_enabled"] is False\nprint("closed")\n'
+        result=subprocess.run([sys.executable,'-I','-c',program],cwd='/private/tmp',capture_output=True,text=True,timeout=4)
+        self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stdout.strip(),'closed')
+
     def test_new_release_has_all_fixed_dependencies_without_changing_old_layout(self):
         self.assertEqual(set(setup.control_files('0.9.0')),set(CONTROL_FILES));self.assertEqual(set(provision.CONTROL_FILES),set(CONTROL_FILES))
         self.assertEqual(len(setup.control_files('0.8.0')),17)
