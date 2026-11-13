@@ -1,0 +1,59 @@
+"""新boot后显式关闭原Node电源保护；Root和系统命令均为夹具。"""
+import copy
+import json
+import sqlite3
+import threading
+import time
+import unittest
+from agents.runtime_control import operation_lock
+import test_node_power as fixture
+
+
+class NodePowerCompletionTests(unittest.TestCase):
+    save_policy=fixture.NodePowerTests.save_policy
+    ref=fixture.NodePowerTests.ref
+    call=fixture.NodePowerTests.call
+    runner=fixture.NodePowerTests.runner
+    def setUp(self):
+        fixture.NodePowerTests.setUp(self);self.boot=fixture.BOOT;self.root_queue.boot_id=lambda:self.boot;self.assertTrue(self.call()['ok'])
+        self.completion=dict(self.ref(),recovery_id='c'*32,recovery_boot=fixture.NEXT_BOOT)
+    def sent(self):
+        self.now+=60;self.mono+=60;self.assertEqual(self.root_queue.fire(self.params['action_id'])['phase'],'sent');self.boot=fixture.NEXT_BOOT;self.node_state['boot_id']=self.boot
+    def complete(self,params=None):return self.call('power.complete',self.completion if params is None else params)
+    def completed_rows(self):
+        with self.node.journal().connect() as db:return db.execute('SELECT COUNT(*) FROM power_completions').fetchone()[0]
+    def test_new_boot_completion_closes_only_original_interlock_and_late_status_keeps_it_closed(self):
+        self.sent()
+        with self.assertRaises(ValueError):
+            with operation_lock(self.node):pass
+        before=copy.deepcopy(self.os.calls);value=self.complete();self.assertTrue(value['ok'],value);value=value['result'];self.assertTrue(value['interlock_released']);self.assertEqual(value['scope'],'power_interlock_release');self.assertEqual(value['recovery_boot'],fixture.NEXT_BOOT)
+        self.assertFalse(value['services_restored']);self.assertFalse(value['power_confirmed']);self.assertFalse(value['business_verified']);self.assertEqual(self.os.calls,before)
+        self.assertTrue(self.call('power.status',self.ref())['ok'])
+        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions WHERE action_id=?',(self.params['action_id'],)).fetchone()[0],'succeeded')
+        with operation_lock(self.node):pass
+    def test_original_boot_arranged_cancelled_or_unconfirmed_cannot_release_new_boot_guard(self):
+        self.assertFalse(self.complete()['ok']);self.sent()
+        for phase in ('arranged','cancelled','unconfirmed'):
+            with self.root_queue.journal() as db:self.root_queue.phase(db,self.params['action_id'],phase)
+            with self.subTest(phase=phase):self.assertFalse(self.complete()['ok'])
+        self.assertEqual(self.completed_rows(),0)
+    def test_same_request_after_closure_is_cached_and_query_returns_same_marker(self):
+        self.sent();value=self.complete();self.assertTrue(value['ok'],value);self.node.policy['enabled']=False;self.power['enabled']=False;self.save_policy();self.root_policy['enabled']=False
+        before=len(self.calls);self.assertEqual(self.complete(),value);status=self.call('power.completion',self.ref());self.assertTrue(status['ok'],status);self.assertEqual(status['result']['completion'],value['result']);self.assertEqual(len(self.calls),before)
+    def test_original_completion_cannot_be_rebound_to_another_recovery_request(self):
+        self.sent();self.assertTrue(self.complete()['ok'])
+        for changes in (dict(recovery_id='d'*32),dict(recovery_boot=fixture.BOOT),dict(task_id='other'),dict(command='start')):
+            with self.subTest(changes=changes):self.assertFalse(self.complete(dict(self.completion,**changes))['ok'])
+        self.assertEqual(self.completed_rows(),1)
+    def test_live_writer_policy_and_current_boot_are_required_before_first_release(self):
+        self.sent();self.node.policy['enabled']=False;self.save_policy();self.assertFalse(self.complete()['ok']);self.node.policy['enabled']=True;self.save_policy();self.node_state['boot_id']=fixture.BOOT;self.assertFalse(self.complete()['ok']);self.assertEqual(self.completed_rows(),0)
+    def test_sql_reader_wait_rechecks_current_boot_before_publishing_marker(self):
+        self.sent();blocker=sqlite3.connect(self.state_dir/'actions.sqlite');blocker.execute('BEGIN');blocker.execute('SELECT * FROM node_actions').fetchall();entered=threading.Event();results=[];calls=[]
+        def after(method):
+            if method=='status':
+                calls.append(1)
+                if len(calls)==2:entered.set()
+        self.after=after;thread=threading.Thread(target=lambda:results.append(self.complete()));thread.start()
+        try:self.assertTrue(entered.wait(2));thread.join(.06);self.assertTrue(thread.is_alive());self.node_state['boot_id']=fixture.BOOT
+        finally:blocker.rollback();blocker.close();thread.join(3)
+        self.assertFalse(thread.is_alive());self.assertFalse(results[0]['ok']);self.assertEqual(self.completed_rows(),0)
