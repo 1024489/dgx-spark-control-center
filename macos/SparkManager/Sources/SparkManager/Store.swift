@@ -46,6 +46,7 @@ final class AppStore: ObservableObject {
     @Published private(set) var pendingSubmission: PendingSubmission?
     @Published private(set) var submissionInFlight = false
     @Published private(set) var submissionStorageError: String?
+    @Published private(set) var lastInspection: InspectionReference?
     @Published var submissionNotice: String?
     @Published private(set) var controlGeneration = UUID()
     private let directory: URL
@@ -97,6 +98,7 @@ final class AppStore: ObservableObject {
         if previousController != nextController {
             searchSelection = nil
             controlGeneration = UUID(); capabilities = nil; modes = []; tasks = []; serviceCatalog = nil; controlError = nil
+            lastInspection = nil
             modelInventory = nil; inventoryRefreshing = false; inventoryError = nil
             recipes = []; recipesRefreshing = false; recipesError = nil; recipesReceivedAt = nil
         }
@@ -248,13 +250,19 @@ final class AppStore: ObservableObject {
         return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
-    func inspectController() async {
+    @discardableResult
+    func inspectController() async -> InspectionReference? {
+        guard !submissionInFlight else { return nil }
+        reloadPendingSubmission()
         let generation = controlGeneration
         do {
-            let _: ManagedTask = try await management().call("tasks.submit", ["key": .string(UUID().uuidString), "action": .string("inspect"), "payload": .object([:])])
-            guard generation == controlGeneration else { return }
-            await refreshControl()
-        } catch { if generation == controlGeneration { controlError = error.localizedDescription } }
+            guard pendingSubmission == nil, submissionStorageError == nil, let capabilities else { throw ValidationError("请先处理原待确认操作并连接管理节点") }
+            let operation = try OperationSubmission(action: .inspect, payload: [:], identity: capabilities.identity, controller: management().node)
+            guard operation.permitsSubmit(capabilities) else { throw ValidationError("当前身份或组件不支持只读诊断采集") }
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { submissionNotice = "尚未发送诊断请求：" + error.localizedDescription; return nil }
+        guard await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission), generation == controlGeneration else { return nil }
+        return lastInspection
     }
 
     func submitAlertOperation(_ action: ManagedOperation, payload: [String: RPCValue], controller: NodeConnection, identity: String, generation: UUID, reviewedAt: Date) async -> Bool {
@@ -404,6 +412,10 @@ final class AppStore: ObservableObject {
     private func acceptedSubmission(_ submission: PendingSubmission, task: ManagedTask, identity: String, session: UUID) async throws {
         try submission.validateAccepted(task, identity: identity)
         var configurationNotice: String?
+        if case .operation(let operation) = submission, operation.action == .inspect {
+            let reference = try InspectionReference(submission: operation, task: task)
+            if session == controlGeneration { lastInspection = reference }
+        }
         if case .operation(let operation) = submission, operation.action.isModeConfiguration {
             let values: [String: RPCValue] = try await ManagementClient(node: submission.controller).call("tasks.result", ["task_id": .string(task.id)])
             let outcome = try ModeConfigurationOutcome(task: task, checkpoints: values)
@@ -504,7 +516,9 @@ final class AppStore: ObservableObject {
             let found: TaskLookup = try await client.call("tasks.find", ["key": .string(submission.key)])
             if let task = found.task { try await acceptedSubmission(submission, task: task, identity: current.identity, session: session); return true }
             guard allowSubmit else {
-                submissionNotice = "尚未找到已受理任务；可重试原请求，或撤销未受理提交。查询结果不代表迟到请求已经停止。"
+                submissionNotice = submission.action == .inspect
+                    ? "尚未找到原诊断任务；可按原编号继续重试只读采集。当前组件不支持撤销诊断请求，原记录保留。"
+                    : "尚未找到已受理任务；可重试原请求，或撤销未受理提交。查询结果不代表迟到请求已经停止。"
                 return false
             }
             guard session == controlGeneration, submission.permitsSubmit(current) else {

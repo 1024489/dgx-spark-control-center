@@ -64,6 +64,7 @@ struct AlertConsoleView: View {
     private var currentBefore: Int? { cursors.last ?? nil }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            DiagnosticConsoleView()
             if store.capabilities == nil {
                 Text("尚未连接管理协调节点，请先核对连接和管理状态。").foregroundStyle(.secondary)
             } else if store.capabilities?.alerts != true {
@@ -131,7 +132,7 @@ struct AlertConsoleView: View {
                     Button("更早一页") { if let nextBefore { cursors.append(nextBefore); clearPage(); Task { await reload() } } }.disabled(loading || nextBefore == nil)
                     Spacer()
                 }
-                Text("诊断包和Mac通知尚未接入。此页不替代设备、服务和业务入口的实际健康核对。").font(.caption).foregroundStyle(.secondary)
+                Text("Mac通知尚未接入。此页不替代设备、服务和业务入口的实际健康核对。").font(.caption).foregroundStyle(.secondary)
             }
         }
         .task {

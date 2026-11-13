@@ -18,8 +18,8 @@ cat > "$SPARK_APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Spark 管理中心</string>
 <key>CFBundleDisplayName</key><string>Spark 管理中心</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.25.0</string>
-<key>CFBundleVersion</key><string>29</string>
+<key>CFBundleShortVersionString</key><string>0.26.0</string>
+<key>CFBundleVersion</key><string>30</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>通过已配置的 SSH 连接读取和管理你的 DGX Spark。</string>
