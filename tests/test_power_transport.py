@@ -56,7 +56,7 @@ class PowerTransportTests(unittest.TestCase):
         value=self.transport.catalog('worker',write=True)
         for key,expected in dict(node_id='worker',generation='owner-one',component_digest=self.digest,helper_sha256=self.helper,allowed_uid=501,expected_boot=BOOT,expires_at=self.expires).items():self.assertEqual(value[key],expected)
         self.assertEqual(value['actions'],['reboot','poweroff']);self.assertIn('transport_pin',value);self.assertIn('control_sha256',value)
-        self.assertEqual([item[1]['method'] for item in self.calls],['capabilities','power.describe'])
+        self.assertEqual([item[1]['method'] for item in self.calls],['capabilities','power.describe','capabilities'])
     def test_fixed_schedule_uses_dedicated_key_and_keeps_power_unconfirmed(self):
         spec=self.spec();result=self.transport.exchange('worker',self.request(),spec)
         self.assertTrue(result['ok']);self.assertFalse(result['result']['power_confirmed']);self.assertFalse(result['result']['business_verified'])
@@ -93,11 +93,26 @@ class PowerTransportTests(unittest.TestCase):
         self.after=close
         with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
         self.assertFalse(any(item[1]['method']=='power.schedule' for item in self.calls))
+    def test_component_changes_during_describe_are_rejected_before_schedule(self):
+        spec=self.spec()
+        def changed(method):
+            if method=='power.describe':self.digest='f'*64
+        self.after=changed
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
+        self.assertFalse(any(item[1]['method']=='power.schedule' for item in self.calls))
+    def test_component_changes_during_return_keep_original_result_unconfirmed(self):
+        spec=self.spec()
+        for method in ('power.status','power.schedule'):
+            self.digest='a'*64
+            def changed(actual):
+                if actual==method:self.digest='f'*64
+            self.after=changed
+            with self.subTest(method=method),self.assertRaises(ValueError):self.transport.exchange('worker',self.request(method),spec)
     def test_original_status_and_cancel_survive_switch_and_root_window_closure(self):
         spec=self.spec();self.control['power_maintenance']=False;self.write('control.json',self.control);self.enabled=False
         self.description.update(enabled=False,actions=[],reason='closed',root=None);self.calls.clear()
         for method in ('power.status','power.cancel'):self.assertTrue(self.transport.exchange('worker',self.request(method),spec)['ok'])
-        self.assertEqual([item[1]['method'] for item in self.calls],['capabilities','power.status','capabilities','power.cancel'])
+        self.assertEqual([item[1]['method'] for item in self.calls],['capabilities','power.status','capabilities','capabilities','power.cancel','capabilities'])
     def test_receipt_binding_unknown_phase_or_false_success_is_not_accepted(self):
         spec=self.spec()
         for change in [dict(task_id='3'*32),dict(unit='foreign'),dict(phase='completed'),dict(power_confirmed=True),dict(business_verified=True),dict(execution_revoked=True),dict(not_before=self.now+59),dict(extra=True)]:

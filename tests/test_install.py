@@ -40,6 +40,18 @@ class InstallTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, json.dumps(response), '')
         return subprocess.CompletedProcess(args, 3 if 'is-active' in args else 0, 'ActiveState=inactive\nMainPID=0\n' if 'show' in args else '', '')
 
+    def test_independent_power_switch_must_be_explicitly_closed_before_installation(self):
+        path=self.home/'.local/state/sparkmanager/control.json';path.parent.mkdir(parents=True,mode=0o700)
+        for value in (True,0,None,'false'):
+            path.write_text(json.dumps(dict(enabled=False,power_maintenance=value)));path.chmod(0o600)
+            with self.subTest(value=value),self.assertRaises(ValueError):installer.confirm_control_closed(self.home)
+        path.write_text(json.dumps(dict(enabled=False,power_maintenance=False)));installer.confirm_control_closed(self.home)
+    def test_live_power_transport_cannot_pass_started_service_closed_acceptance(self):
+        bundle=payload()
+        for value in (True,0,None):
+            def run(args,**kwargs):return subprocess.CompletedProcess(args,0,json.dumps(dict(version=1,id='installation-check',ok=True,result=dict(component_digest=bundle['digest'],server_version=bundle['version'],execute_modes=False,maintenance_transport_enabled=value,worker=dict(alive=True)))), '')
+            with self.subTest(value=value),self.assertRaises(ValueError):installer.verify_started(self.home,bundle,run)
+
     def test_first_install_is_private_and_only_touches_own_service(self):
         result = installer.install_bundle(payload(), self.home, self.run_command)
         base = self.home / '.local/share/sparkmanager'

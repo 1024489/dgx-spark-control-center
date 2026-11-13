@@ -122,6 +122,11 @@ class WriterWorkflowTests(unittest.TestCase):
         before=dict(self.owners)
         with self.assertRaises(ValueError):self.change_owners('legacy','handoff')
         self.assertEqual(self.owners,before)
+    def test_absent_and_explicit_closed_power_switch_support_both_handoff_directions(self):
+        self.preflight_change={'control':dict(self.control,power_maintenance=False)}
+        self.assertEqual(self.change_owners('legacy','handoff')['owner'],'handoff')
+        base=dict(self.control);self.control['power_maintenance']=False;self.preflight_change={'control':base}
+        self.assertEqual(self.change_owners('handoff','legacy')['owner'],'legacy')
 
     def test_runtime_profile_enabled_preflight_cannot_transition_any_node(self):
         self.preflight_change = {'verify_recipe_runtime': True}

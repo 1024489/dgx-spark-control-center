@@ -65,6 +65,10 @@ class ProvisionControlTests(unittest.TestCase):
             self.calls = []; self.bad_preflight = value
             with self.assertRaises(ValueError): provision.provision_controls(self.config, self.control, self.invoke)
             self.assertEqual([request['action'] for _, request in self.calls], ['control_preflight'])
+    def test_active_power_transport_blocks_coordinator_bootstrap(self):
+        self.bad_preflight=dict(power_maintenance=True)
+        with self.assertRaises(ValueError):provision.provision_controls(self.config,self.control,self.invoke)
+        self.assertEqual([request['action'] for _,request in self.calls],['control_preflight'])
 
     def test_same_node_ids_cannot_hide_different_coordinator_endpoints(self):
         for field, value in (('host', '192.0.2.99'), ('user', 'another-user'), ('ssh_port', 2222)):

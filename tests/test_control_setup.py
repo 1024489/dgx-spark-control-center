@@ -34,6 +34,14 @@ class ControlSetupTests(unittest.TestCase):
                                'component_digest': meta['digest'], 'component_version': meta['version']}}
         return subprocess.CompletedProcess(args, 0, json.dumps(response), '')
 
+    def test_live_power_transport_refuses_control_bootstrap_before_discovery(self):
+        state=self.home/'.local/state/sparkmanager';state.mkdir(parents=True,mode=0o700)
+        with sqlite3.connect(state/'control.sqlite') as db:db.execute('CREATE TABLE tasks(status TEXT)')
+        (state/'control.sqlite').chmod(0o600);path=state/'fleet.json';path.write_text(json.dumps(dict(version=1,local_node='head',peers={})));path.chmod(0o600)
+        def run(args,**kwargs):
+            request=json.loads(kwargs['input']);return subprocess.CompletedProcess(args,0,json.dumps(dict(version=1,id=request['id'],ok=True,result=dict(execute_modes=False,maintenance_transport_enabled=True,worker=dict(alive=True)))), '')
+        with self.assertRaises(ValueError):setup.control_preflight(self.home,run)
+
     def test_preflight_checks_live_capability_and_entire_task_database(self):
         state = self.home / '.local/state/sparkmanager'; state.mkdir(parents=True, mode=0o700)
         database = state / 'control.sqlite'
