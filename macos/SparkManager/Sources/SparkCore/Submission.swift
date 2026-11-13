@@ -58,6 +58,7 @@ public struct ModeSubmission: Codable, Identifiable, Equatable {
 }
 
 public struct SubmissionJournal {
+    private static let maximumRecordBytes = 2*1024*1024
     public let directory: URL
     private let syncDirectoryDescriptor: (Int32) -> Int32
     public var fileURL: URL { directory.appendingPathComponent("pending-mode.local.json") }
@@ -85,7 +86,7 @@ public struct SubmissionJournal {
             throw ValidationError("提交记录无法读取，不能视为空记录")
         }
         guard (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
-              info.st_size >= 0, info.st_size <= 65_536 else { throw ValidationError("提交记录身份、权限或大小无效") }
+              info.st_size >= 0, info.st_size <= Self.maximumRecordBytes else { throw ValidationError("提交记录身份、权限或大小无效") }
         let submission = try JSONDecoder().decode(PendingSubmission.self, from: Data(contentsOf: fileURL))
         try submission.validate(); return submission
     }
@@ -168,8 +169,10 @@ public struct SubmissionJournal {
 
     private func savePending(_ submission: PendingSubmission) throws {
         try submission.validate()
+        let method = submission.action.recoveryNamespace.map { $0 + ".recover" } ?? "tasks.submit"
+        _ = try RPCCodec.request(id: UUID().uuidString, method: method, params: submission.parameters)
         let encoded = try JSONEncoder().encode(submission)
-        guard encoded.count <= 65_536 else { throw ValidationError("提交记录超过可恢复大小，未保存或发送请求") }
+        guard encoded.count <= Self.maximumRecordBytes else { throw ValidationError("提交记录超过可恢复大小，未保存或发送请求") }
         try withLock {
             if let existing = try loadUnlocked() {
                 guard existing == submission else { throw ValidationError("已有操作提交待确认，不能创建新的提交") }
