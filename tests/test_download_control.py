@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -192,3 +194,10 @@ class DownloadControlTests(unittest.TestCase):
         self.fetch_hook=drift;result=self.call(params=dict(self.params(),task_id='3'*32,action_id='4'*32))
         self.assertEqual(result['result']['state'],'needs_attention');self.assertEqual(result['result']['committed_bytes'],0)
         self.assertEqual((self.downloads/('download-'+'3'*32)/'payload/weights.bin').read_bytes(),b'')
+
+    def test_real_hot_node_journal_recovers_before_download_barrier_query(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'));first=self.call();self.assertEqual(first['result']['state'],'paused')
+        path=self.state/'actions.sqlite';program='import sqlite3,os,sys\ndb=sqlite3.connect(sys.argv[1]);db.execute("PRAGMA cache_size=1");db.execute("BEGIN IMMEDIATE");db.execute("UPDATE download_requests SET result=?",("x"*40000,));os._exit(17)\n'
+        result=subprocess.run([sys.executable,'-I','-c',program,str(path)],capture_output=True,text=True,timeout=3);self.assertEqual(result.returncode,17,result.stderr)
+        journal=Path(str(path)+'-journal');self.assertTrue(journal.exists());self.assertNotEqual(journal.read_bytes()[:8],b'\x00'*8)
+        self.fetch_hook=None;resumed=self.call('download.resume');self.assertTrue(resumed['ok'],resumed);self.assertEqual(resumed['result']['state'],'succeeded')
