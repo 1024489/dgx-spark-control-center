@@ -75,7 +75,11 @@ class DownloadControlTests(unittest.TestCase):
 
     def test_completed_resume_sql_wait_then_revocation_never_clears_original_pause(self):
         self.enable();first=self.call();ref={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')};ref['request_sha256']=first['result']['request_sha256'];paused=self.call('download.signal',dict(ref,command='pause'))['result']
-        params=dict(self.params(),expected_report_revision=paused['report_revision']);original=sqlite3.connect;reader=original(self.state/'actions.sqlite');reader.execute('BEGIN');reader.execute('SELECT * FROM node_actions').fetchall();waiting=threading.Event();responses=[]
+        params=dict(self.params(),expected_report_revision=paused['report_revision']);original=sqlite3.connect;reader=None;waiting=threading.Event();responses=[];store_ready=threading.Event();proceed=threading.Event();original_store=download_control._store
+        def stored(node):
+            value=original_store(node);store_ready.set()
+            if not proceed.wait(timeout=3):raise AssertionError('未启动目标续传事务')
+            return value
         def connect(*args,**kwargs):
             db=original(*args,**kwargs);writing=[False]
             def trace(sql):
@@ -83,12 +87,15 @@ class DownloadControlTests(unittest.TestCase):
                 if sql=='BEGIN EXCLUSIVE' or (sql=='COMMIT' and writing[0]):waiting.set()
             db.set_trace_callback(trace);return db
         try:
-            with patch('core.database.sqlite3.connect',side_effect=connect):
-                thread=threading.Thread(target=lambda:responses.append(self.call('download.resume',params)));thread.start();self.assertTrue(waiting.wait(timeout=3));(self.state/'policy.json').write_text(canonical(dict(self.policy,enabled=False)));reader.rollback();reader.close();reader=None;thread.join(timeout=4)
+            with patch('core.database.sqlite3.connect',side_effect=connect),patch.object(download_control,'_store',side_effect=stored):
+                thread=threading.Thread(target=lambda:responses.append(self.call('download.resume',params)));thread.start();self.assertTrue(store_ready.wait(timeout=3));reader=original(self.state/'actions.sqlite');reader.execute('BEGIN');reader.execute('SELECT * FROM node_actions').fetchall();proceed.set()
+                self.assertTrue(waiting.wait(timeout=3));(self.state/'policy.json').write_text(canonical(dict(self.policy,enabled=False)));reader.rollback();reader.close();reader=None;thread.join(timeout=4)
             self.assertFalse(thread.is_alive());self.assertFalse(responses[0]['ok'])
             with original(self.state/'actions.sqlite') as db:self.assertEqual(db.execute('SELECT command FROM download_requests').fetchone()[0],'pause')
         finally:
             if reader is not None:reader.rollback();reader.close()
+            proceed.set()
+            if 'thread' in locals():thread.join(timeout=4)
 
     def ref(self):
         result=self.call('download.status',dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=self.request_sha))
