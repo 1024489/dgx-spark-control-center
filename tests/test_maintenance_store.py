@@ -149,3 +149,35 @@ class MaintenanceStoreTests(unittest.TestCase):
         finally:blocker.rollback();blocker.close();thread.join(3)
         self.assertFalse(thread.is_alive());self.assertEqual(len(errors),1);self.assertIsInstance(errors[0],ValueError)
         with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM tasks').fetchone()[0],0)
+    def test_preview_sqlite_wait_cannot_publish_stale_node_description(self):
+        report=self.report();request=copy.deepcopy(self.request);ready=threading.Event();errors=[]
+        def preview():
+            ready.set()
+            try:self.store.create_preview('admin',request,report,'head')
+            except BaseException as error:errors.append(error)
+        blocker=sqlite3.connect(self.store.path);blocker.execute('BEGIN EXCLUSIVE');thread=threading.Thread(target=preview);thread.start()
+        try:self.assertTrue(ready.wait(2));time.sleep(.06);self.assertTrue(thread.is_alive());self.now[0]+=40
+        finally:blocker.rollback();blocker.close();thread.join(3)
+        self.assertFalse(thread.is_alive());self.assertEqual(len(errors),1);self.assertIsInstance(errors[0],ValueError)
+        with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM maintenance_previews').fetchone()[0],0)
+    def test_authority_read_cannot_outlive_submit_confirmation_window(self):
+        p=self.preview();calls=[]
+        def authority(actor):
+            calls.append(1)
+            if len(calls)==2:self.now[0]=p['expires_at']+1
+            return self.authority(actor)
+        with self.assertRaises(ValueError):self.store.submit_maintenance('admin','late',self.payload(p),authority)
+        with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM tasks').fetchone()[0],0)
+    def test_authority_read_cannot_outlive_claim_confirmation_window(self):
+        p=self.preview();task=self.submit(p)
+        def authority(actor):self.now[0]=p['expires_at']+1;return self.authority(actor)
+        with self.assertRaises(ValueError):self.store.claim_maintenance(task['id'],authority)
+        self.assertEqual(self.locks(),[]);self.assertEqual(self.store.get(task['id'])['status'],'queued')
+    def test_negative_drain_cannot_invent_confirmed_changes_without_original_boots(self):
+        task=self.submit();self.store.claim_maintenance(task['id'],self.authority);plan=self.store.checkpoints(task['id'])['maintenance-plan'];base=self.baseline(plan);self.store.begin_drain(task['id'],base,self.authority);self.store.request_cancel(task['id'],'admin',self.authority)
+        original={n:BOOT for n in base['entries']};wrong=dict(original,worker='22222222-2222-4222-8222-222222222222')
+        for boot_ids,reason in [({},'failed'),(wrong,'failed'),(original,'not_confirmed')]:
+            with self.subTest(reason=reason,boot_ids=boot_ids),self.assertRaises(ValueError):self.store.record_drain_result(task['id'],dict(drain_verified=False,changes_confirmed=True,boot_ids=boot_ids,reason=reason))
+        with self.assertRaises(UnconfirmedNodeAction):self.store.finish_cancel(task['id'],'admin',self.authority)
+        self.assertTrue(self.locks())
+        self.store.record_drain_result(task['id'],dict(drain_verified=False,changes_confirmed=True,boot_ids=original,reason='failed'));self.store.finish_cancel(task['id'],'admin',self.authority);self.assertEqual(self.store.get(task['id'])['status'],'cancelled')
