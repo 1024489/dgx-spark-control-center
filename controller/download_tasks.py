@@ -419,6 +419,7 @@ class Downloads:
     def preview(self,actor,node_id,root_id,manifest,*,checked_at=None):
         text(actor,200);text(node_id,128);text(root_id,128);started=time.time() if checked_at is None else checked_at
         if type(started) not in (int,float) or not math.isfinite(started) or not 0<=time.time()-started<=CONFIRM_SECONDS:raise ValueError('下载预览确认时间无效或过期')
+        started=float(started)
         authorized(self.authority,actor)
         with self.store.connect() as db:registry=self.store.registry(db)
         if registry['nodes'].get(node_id,{}).get('role')!='spark':raise ValueError('只能下载至已登记Spark节点')
@@ -434,6 +435,7 @@ class Downloads:
     def resume_preview(self,actor,task_id,*,checked_at=None):
         text(actor,200);text(task_id,128);started=time.time() if checked_at is None else checked_at
         if type(started) not in (int,float) or not math.isfinite(started) or not 0<=time.time()-started<=CONFIRM_SECONDS:raise ValueError('续传预览确认时间无效或过期')
+        started=float(started)
         authorized(self.authority,actor)
         self.store.retry_finished_calls()
         with self.store.connect() as db:record=self.store.resume_ready(db,task_id,self.authority)
