@@ -21,6 +21,8 @@ SCHEMA = '''CREATE TABLE IF NOT EXISTS power_actions(
 action_id TEXT PRIMARY KEY, request TEXT NOT NULL, actor_uid INTEGER NOT NULL,
 phase TEXT NOT NULL, created_at REAL NOT NULL, created_mono REAL NOT NULL,
 boot_id TEXT NOT NULL, unit TEXT NOT NULL UNIQUE, timer_stop_confirmed INTEGER NOT NULL DEFAULT 0);'''
+CANCEL_FENCES = '''CREATE TABLE IF NOT EXISTS power_cancel_fences(
+action_id TEXT PRIMARY KEY REFERENCES power_actions(action_id));'''
 
 
 def identifier(value):
@@ -117,7 +119,7 @@ class PowerQueue:
             private_object(path, os.geteuid())
             db = sqlite3.connect(path, timeout=2); db.row_factory = sqlite3.Row
             try:
-                db.execute('PRAGMA synchronous=FULL'); db.execute(SCHEMA); db.commit()
+                db.execute('PRAGMA synchronous=FULL'); db.execute(SCHEMA); db.execute(CANCEL_FENCES); db.commit()
                 yield db
             finally: db.close()
         finally: os.close(descriptor)
@@ -199,18 +201,30 @@ class PowerQueue:
         with self.journal() as db: return self.receipt(self.original(db, params, caller_uid))
 
     def cancel(self, params, *, caller_uid):
-        self.validate(params, caller_uid)
+        full=isinstance(params,dict) and set(params)=={'node_id','generation','task_id','action_id','action','expected_boot'}
+        self.validate(params, caller_uid, schedule=full)
         with self.journal() as db:
+            if db.execute('SELECT 1 FROM power_actions WHERE action_id=?',(params['action_id'],)).fetchone() is None:
+                if not full:raise ValueError('未受理意图的撤销需要完整原请求')
+                now,mono=self.wall(),self.mono();boot_identity(self.boot_id())
+                if not number(now) or not number(mono):raise ValueError('撤销记录时钟无效')
+                unit='spark-maint-'+hashlib.sha256((params['node_id']+':'+params['action_id']).encode()).hexdigest()
+                # 与原意图原子提交；迟到schedule只能读到cancelled，不能再安排。
+                db.execute('INSERT INTO power_actions VALUES (?,?,?,?,?,?,?,?,0)',(params['action_id'],canonical(params),caller_uid,'cancelled',now,mono,params['expected_boot'],unit))
+                db.execute('INSERT INTO power_cancel_fences VALUES (?)',(params['action_id'],));db.commit()
             row = self.original(db, params, caller_uid)
-            if row['phase'] == 'cancelled': return self.receipt(row)
-            age, elapsed = self.wall() - row['created_at'], self.mono() - row['created_mono']
-            if row['phase'] not in ('prepared', 'arranged', 'unconfirmed') or self.boot_id() != row['boot_id'] or not 0 <= age < 55 or not 0 <= elapsed < 55 or abs(age - elapsed) > 5:
-                raise ValueError('电源发送已开始或安全取消窗口未确认')
+            if row['phase']=='rejected' or row['phase']=='cancelled' and row['timer_stop_confirmed']:return self.receipt(row)
+            if row['phase']!='cancelled':
+                age, elapsed = self.wall() - row['created_at'], self.mono() - row['created_mono']
+                if row['phase'] not in ('prepared', 'arranged', 'unconfirmed') or self.boot_id() != row['boot_id'] or not 0 <= age < 55 or not 0 <= elapsed < 55 or abs(age - elapsed) > 5:
+                    raise ValueError('电源发送已开始或安全取消窗口未确认')
             # 先持久撤销，计时器并发启动的fire也会在同一排他锁下拒绝发送。
             self.phase(db, params['action_id'], 'cancelled'); stopped = False
+            fenced=db.execute('SELECT 1 FROM power_cancel_fences WHERE action_id=?',(params['action_id'],)).fetchone() is not None
             try:
                 timer = self.timer_state(row['unit'])
-                if timer is not None: self.run(['/usr/bin/systemctl', 'stop', row['unit'] + '.timer'])
+                # 无受理记录的同名单元不能凭名称认领；只等待其消失或已停止证据。
+                if timer is not None and not fenced:self.run(['/usr/bin/systemctl', 'stop', row['unit'] + '.timer'])
                 timer = self.timer_state(row['unit']); stopped = timer is None or timer['ActiveState'] == 'inactive'
             except Exception: pass
             self.phase(db, params['action_id'], 'cancelled', stopped=stopped)

@@ -191,12 +191,17 @@ class PowerInstallation:
                 if [row[0] for row in db.execute('PRAGMA integrity_check')] != ['ok'] or db.execute('PRAGMA foreign_key_check').fetchall(): raise ValueError('电源历史库校验失败')
                 if {row[1] for row in db.execute('PRAGMA table_info(power_actions)')} != {'action_id','request','actor_uid','phase','created_at','created_mono','boot_id','unit','timer_stop_confirmed'}: raise ValueError('电源历史库结构不兼容')
                 rows = list(db.execute('SELECT * FROM power_actions'))
+                fenced=set()
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='power_cancel_fences'").fetchone():
+                    if {row[1] for row in db.execute('PRAGMA table_info(power_cancel_fences)')}!={'action_id'}:raise ValueError('撤销屏障结构不兼容')
+                    fenced={row[0] for row in db.execute('SELECT action_id FROM power_cancel_fences')}
+                    if not fenced<={row['action_id'] for row in rows}:raise ValueError('撤销屏障原意图缺失')
             units = []
             for row in rows:
                 params = json.loads(row['request'])
                 if not isinstance(params, dict) or params.get('node_id') != metadata['node_id'] or row['actor_uid'] != metadata['allowed_uid'] or not identifier(row['action_id']) or params.get('action_id') != row['action_id'] or row['unit'] != 'spark-maint-'+hashlib.sha256((params['node_id']+':'+row['action_id']).encode()).hexdigest(): raise ValueError('原电源记录身份不符')
                 if row['phase'] not in ('cancelled','rejected') or row['phase'] == 'cancelled' and row['timer_stop_confirmed'] != 1: raise ValueError('原电源意图或计时安排仍未收尾')
-                units.append(row['unit'])
+                if row['action_id'] not in fenced:units.append(row['unit'])
             return sorted(set(units))
         except (sqlite3.Error, ValueError, TypeError) as error: raise ValueError('原电源意图或历史库不能确认为空闲') from error
 

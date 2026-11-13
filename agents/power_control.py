@@ -176,11 +176,11 @@ def reference(node,params,cancel=False):
     with operation_lock(node,closing_power=True):
         read_policy(node);store,row,request=original(node,params)
         if node.power_identity(request['helper_pin']['sha256'])!=request['helper_pin']:raise ValueError('原root程序身份已变化')
-        value=checked_receipt(root_call(node,'status',params),request['params'])
-        if cancel and value['phase'] not in ('cancelled','rejected'):
+        if cancel:
             with store.connect() as db:db.execute('CREATE TABLE IF NOT EXISTS power_cancellations(action_id TEXT PRIMARY KEY REFERENCES node_actions(action_id),request TEXT NOT NULL)')
             with store.connect(write=True) as db:db.execute('INSERT OR IGNORE INTO power_cancellations VALUES (?,?)',(params['action_id'],canonical(params)))
             read_policy(node)
             if node.power_identity(request['helper_pin']['sha256'])!=request['helper_pin']:raise ValueError('原root程序身份已变化')
-            value=checked_receipt(root_call(node,'cancel',params),request['params'])
+            value=checked_receipt(root_call(node,'cancel',request['params']),request['params'])
+        else:value=checked_receipt(root_call(node,'status',params),request['params'])
         return save(store,params['action_id'],value)
