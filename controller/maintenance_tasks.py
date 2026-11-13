@@ -288,12 +288,13 @@ class MaintenanceStore(TaskStore):
     def request_cancel(self,task_id,actor,authority):
         with self.connect(write=True,exclusive=True) as db:
             task,plan=self.task_plan(db,task_id);self.permission(actor,authority)
-            if task['status']=='cancelled':return
+            if task['status']=='cancelled':return dict(status='cancelled',checkpoints=self.checkpoints_db(db,task_id))
             if task['status'] in TERMINAL:raise ValueError('已结束的维护不能取消')
             if task['status']=='queued':
                 db.execute("UPDATE tasks SET status='cancelled' WHERE id=?",(task_id,));self._event(db,task_id,'cancelled','管理员 '+actor+' 在执行前取消维护；未发节点意图')
             elif not self.cancelled_db(db,task_id):
                 db.execute('INSERT INTO cancel_requests VALUES (?,?)',(task_id,self.clock()));self._event(db,task_id,task['status'],'管理员 '+actor+' 请求原维护取消；等待原变更及逐节点关闭确认')
+            return dict(status='cancelled' if task['status']=='queued' else task['status'],checkpoints=self.checkpoints_db(db,task_id))
 
     def finish_cancel(self,task_id,actor,authority):
         with self.connect(write=True,exclusive=True) as db:

@@ -70,9 +70,11 @@ class MaintenancePower(MaintenancePreparations):
         self.store.permission(actor,self.authority)
         if task['status']=='cancelled':return
         saved=self.store.checkpoints(task_id)
-        try:self.store.request_cancel(task_id,actor,self.authority)
+        try:
+            current=self.store.request_cancel(task_id,actor,self.authority)
+            if current['status']=='cancelled':return
+            saved=current['checkpoints']
         except sqlite3.Error as error:local_error=error
-        if task['status']=='queued' and local_error is None:return
         intents={node:saved['maintenance-intent:'+node] for node in plan['nodes'] if 'maintenance-intent:'+node in saved}
         receipts={node:saved['maintenance-node:'+node] for node in plan['nodes'] if 'maintenance-node:'+node in saved}
         self.cancel_snapshot(task_id,actor,plan,intents,receipts,finish=local_error is None)
