@@ -303,7 +303,7 @@ public struct AlertNotificationLedger: Codable, Equatable {
             known[incident.id] = current
             let eligible = current.closeReason == nil && !current.baseline && !current.firingSent && !current.silenced && !current.acknowledged && incident.rule.isEnabled
             if !eligible {
-                for index in notices.indices where notices[index].incidentId == incident.id && notices[index].kind == .firing && [.ready, .failed].contains(notices[index].state) { notices[index].state = .suppressed }
+                for index in notices.indices where notices[index].incidentId == incident.id && notices[index].kind == .firing && notices[index].state == .ready { notices[index].state = .suppressed }
             }
             if eligible, let metric = current.metric { enqueue(incident.id, kind: .firing, metric: metric, now: now) }
             if current.closeReason == "recovered", current.firingSent, !current.silenced, let metric = current.metric { enqueue(incident.id, kind: .recovered, metric: metric, now: now) }
