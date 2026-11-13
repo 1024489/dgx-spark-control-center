@@ -18,7 +18,7 @@ class Client(legacy.Client):
     call=NodeController.call
     request=NodeController.request
     def __init__(self,reader,store,task_id):
-        super().__init__(reader);self.tasks=store;self.task_id=task_id;self.control=dict(enabled=True,generation='drain-owner');self.before=lambda:None
+        super().__init__(reader);self.tasks=store;self.task_id=task_id;self.control=dict(enabled=False,power_maintenance=True,generation='drain-owner');self.before=lambda:None
     def command(self,node):return ['fixture',node]
     def exchange(self,node,request,timeout):
         self.before();p=request['params'];value=legacy.Client.call(self,node,p['operation'],p['target'],expected_boot=p['expected_boot'],require_blocked=p['require_blocked'])
@@ -55,6 +55,13 @@ class MaintenanceDrainTests(unittest.TestCase):
     def test_dependency_stop_precedes_protected_dependency(self):
         self.reader.values['worker']['services']['qwen'].update(state='running',ready=True);self.prepare();self.adapter.run()
         calls=self.client.calls;self.assertLess(calls.index(('worker','stop','qwen')),calls.index(('worker','stop','embedding')))
+    def test_maintenance_is_independent_of_mode_gate_and_still_requires_power_gate(self):
+        self.prepare();self.adapter.run();self.assertFalse(self.client.control['enabled'])
+        with self.assertRaises(ValueError):NodeController.call(self.client,'worker','stop','qwen',expected_boot=BOOTS['worker'],require_blocked=True)
+    def test_closed_power_gate_rejects_before_node_intent_or_mutation(self):
+        self.prepare();self.client.control['enabled']=True;self.client.control['power_maintenance']=False
+        with self.assertRaises(RuntimeError):self.adapter.run()
+        self.assertEqual(self.client.calls,[]);self.assertFalse(any(k.startswith('node-intent:') for k in self.store.checkpoints(self.task['id'])))
     def test_drain_cannot_run_twice_or_after_restart(self):
         self.prepare();self.adapter.run();before=list(self.client.calls)
         with self.assertRaises(ValueError):self.adapter.run()
