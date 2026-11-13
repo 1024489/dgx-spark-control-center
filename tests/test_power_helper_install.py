@@ -174,4 +174,23 @@ class PowerHelperInstallTests(unittest.TestCase):
         self.assertNotIn('Defaults fdexec=', text)
         self.assertIn('sha256:' + self.bundle()['sha256'], text)
         self.assertTrue(text.endswith('/usr/local/libexec/sparkmanager-power.py ""\n'))
+    def test_pending_unlink_then_directory_sync_failure_never_claims_false_rollback(self):
+        for operation in ('install', 'uninstall'):
+            with self.subTest(operation=operation):
+                self.root = Path(self.tmp.name).resolve()/('finish-' + operation); self.install(); before = self.snapshot()
+                installer = self.installer(); pending = installer.state/'pending-install.json'
+                original_remove, original_sync = installer.remove, installer.sync; removing, failed = [False], [False]
+                def remove(path):
+                    removing[0] = path == pending
+                    try: original_remove(path)
+                    finally: removing[0] = False
+                def sync(directory):
+                    if removing[0] and directory == installer.state and not failed[0]:
+                        failed[0] = True; self.assertFalse(pending.exists()); raise OSError('已unlink后目录同步失败')
+                    original_sync(directory)
+                with patch.object(installer, 'remove', side_effect=remove), patch.object(installer, 'sync', side_effect=sync), self.assertRaises(ValueError):
+                    if operation == 'install': installer.install(self.bundle('0.1.1'), expected_digest=self.bundle('0.1.1')['digest'], **self.identity)
+                    else: installer.uninstall()
+                self.assertTrue(failed[0]); self.assertEqual(self.snapshot(), before)
+                self.assertFalse(pending.exists())
 
