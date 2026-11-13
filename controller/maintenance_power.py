@@ -10,15 +10,18 @@ from .power_transport import REFERENCES
 
 
 class MaintenancePower(MaintenancePreparations):
-    def schedule(self,task_id,node,deadline):
+    def schedule(self,task_id,node,deadline,intents,receipts):
         _,plan=self.plan(task_id);deadline=min(time.monotonic()+10,deadline-20);self.power_sources(plan,deadline=deadline)
         params=dict(node_id=node,generation=plan['control_generation'],task_id=task_id,action_id=uuid.uuid4().hex,action=plan['request']['action'],expected_boot=plan['nodes'][node]['expected_boot'])
         request=dict(version=1,id=uuid.uuid4().hex,method='power.schedule',params=params)
+        recorded_at=self.store.clock()
         if not self.store.record_power_intent(task_id,node,request,self.authority):raise UnconfirmedNodeAction('原电源意图已存在，不重复安排')
+        intents[node]=dict(request=request,recorded_at=recorded_at)
         def admission():
             self.power_sources(plan,deadline=deadline);self.store.admit_power(task_id,self.authority)
         value=self.power.exchange(node,request,dict(plan['nodes'][node],request=params),admit=admission,deadline=deadline)
         if value['ok'] is not True:raise UnconfirmedNodeAction('原电源安排未取得确认')
+        receipts[node]=value['result']
         self.store.record_power_result(task_id,node,value['result'])
         if value['result']['phase']!='arranged':raise UnconfirmedNodeAction('原电源未确认安排，不继续后续节点')
         return value['result']
@@ -26,32 +29,35 @@ class MaintenancePower(MaintenancePreparations):
     def execute(self,task_id):
         task,plan=self.plan(task_id)
         if task['status']!='queued':raise ValueError('原维护任务已开始或中断，不能重新执行')
-        deadline=None
+        deadline=None;intents={};receipts={}
         try:
             self.prepare_services(task_id)
             deadline=time.monotonic()+40
             for node in plan['impact']['power_order']:
-                receipt=self.schedule(task_id,node,deadline)
+                receipt=self.schedule(task_id,node,deadline,intents,receipts)
                 deadline=min(deadline,time.monotonic()+receipt['cancel_before']-time.time()-5)
             return self.store.record_arrangements(task_id,self.authority)
         except Exception as error:
             # 取消每个已持久化意图，包括“发送前/回执前中断”的同一原动作。
-            if self.store.get(task_id)['status'] not in ('queued','cancelled','failed','succeeded','rolled_back'):
-                abort_error=None
-                try:self.store.abort_arrangements(task_id)
-                except sqlite3.Error as failure:abort_error=failure
-                try:self.cancel(task_id,task['actor'],internal=True,finish=abort_error is None,deadline=deadline)
-                except Exception as cancel_error:raise UnconfirmedNodeAction('原维护与原取消均未完成；原意图和完整锁仍保留') from cancel_error
-                if abort_error is not None:raise UnconfirmedNodeAction('原安排已尝试撤销，本机中止记录仍未确认，保留锁') from abort_error
+            abort_error=None
+            try:self.store.abort_arrangements(task_id)
+            except (sqlite3.Error,ValueError) as failure:abort_error=failure
+            try:self.cancel_snapshot(task_id,task['actor'],plan,intents,receipts,finish=abort_error is None)
+            except Exception as cancel_error:raise UnconfirmedNodeAction('原维护与原取消均未完成；原意图和完整锁仍保留') from cancel_error
+            if abort_error is not None:raise UnconfirmedNodeAction('原安排已尝试撤销，本机中止记录仍未确认，保留锁') from abort_error
             raise UnconfirmedNodeAction('原维护未完成；仅尝试取消原安排，未补发或恢复服务') from error
 
     def original_power(self,task_id,node,method,*,deadline=None):
         _,plan=self.plan(task_id);intent=self.store.checkpoints(task_id).get('maintenance-intent:'+node)
         if intent is None:raise ValueError('原电源意图不存在')
+        value=self.exchange_original(node,method,plan,intent,deadline)
+        self.store.record_power_result(task_id,node,value);return value
+
+    def exchange_original(self,node,method,plan,intent,deadline):
         original=intent['request']['params'];request=dict(version=1,id=uuid.uuid4().hex,method=method,params={key:original[key] for key in REFERENCES})
         value=self.power.exchange(node,request,dict(plan['nodes'][node],request=original),deadline=deadline)
         if value['ok'] is not True:raise UnconfirmedNodeAction('原电源查询或取消尚未确认')
-        self.store.record_power_result(task_id,node,value['result']);return value['result']
+        return value['result']
 
     def reconcile(self,task_id):
         _,plan=self.plan(task_id);saved=self.store.checkpoints(task_id);nodes={}
@@ -59,25 +65,35 @@ class MaintenancePower(MaintenancePreparations):
             if 'maintenance-intent:'+node in saved:nodes[node]=self.original_power(task_id,node,'power.status')
         return dict(schema_version=1,scope='power_arrangements_only',plan_sha256=plan['plan_sha256'],nodes=nodes,services_restored=False,power_confirmed=False,business_verified=False)
 
-    def cancel(self,task_id,actor,*,internal=False,finish=True,deadline=None):
+    def cancel(self,task_id,actor):
         task,plan=self.plan(task_id);local_error=None
-        if not internal:
-            self.store.permission(actor,self.authority)
-            try:self.store.request_cancel(task_id,actor,self.authority)
-            except sqlite3.Error as error:local_error=error
+        self.store.permission(actor,self.authority)
+        saved=self.store.checkpoints(task_id)
+        try:self.store.request_cancel(task_id,actor,self.authority)
+        except sqlite3.Error as error:local_error=error
         if self.store.get(task_id)['status']=='cancelled':return
-        saved=self.store.checkpoints(task_id);errors=[];deadline=time.monotonic()+20 if deadline is None else deadline
-        nodes=sorted(plan['impact']['power_order'],key=lambda node:saved.get('maintenance-node:'+node,{}).get('cancel_before',float('inf')))
+        intents={node:saved['maintenance-intent:'+node] for node in plan['nodes'] if 'maintenance-intent:'+node in saved}
+        receipts={node:saved['maintenance-node:'+node] for node in plan['nodes'] if 'maintenance-node:'+node in saved}
+        self.cancel_snapshot(task_id,actor,plan,intents,receipts,finish=local_error is None)
+        if local_error is not None:raise UnconfirmedNodeAction('原安排已尝试撤销，本机取消请求未确认，保留锁') from local_error
+
+    def cancel_snapshot(self,task_id,actor,plan,intents,receipts,*,finish):
+        # 仅使用已经提交的原意图快照；外部撤销全部尝试后才逐一补记SQLite。
+        errors=[];results={}
+        def cutoff(node):return min(intents[node]['recorded_at']+55,receipts.get(node,{}).get('cancel_before',float('inf')))-5
+        nodes=sorted(intents,key=cutoff)
         for node in nodes:
-            if 'maintenance-intent:'+node not in saved:continue
-            if closed(saved.get('maintenance-node:'+node,dict(phase='unconfirmed'))):continue
+            if closed(receipts.get(node,dict(phase='unconfirmed'))):continue
             try:
-                value=self.original_power(task_id,node,'power.cancel',deadline=min(deadline,time.monotonic()+10))
+                deadline=time.monotonic()+min(10,cutoff(node)-time.time())
+                value=self.exchange_original(node,'power.cancel',plan,intents[node],deadline);results[node]=value
                 if not closed(value):raise UnconfirmedNodeAction('原电源取消或timer停止未确认')
+            except Exception as error:errors.append(error)
+        for node,value in results.items():
+            try:self.store.record_power_result(task_id,node,value)
             except Exception as error:errors.append(error)
         if errors:
             self.store.abort_arrangements(task_id);raise UnconfirmedNodeAction('部分原电源取消未确认，已继续核对其他节点；保留完整锁') from errors[0]
-        if local_error is not None:raise UnconfirmedNodeAction('原安排已尝试撤销，本机取消请求未确认，保留锁') from local_error
         if not finish:return
         try:self.store.finish_cancel(task_id,actor,self.authority)
         except Exception:
