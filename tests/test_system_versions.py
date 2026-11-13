@@ -1,7 +1,7 @@
 """系统版本快照的严格格式、来源绑定和未知差异合约。"""
 import copy
 import unittest
-from core.system_versions import FIELDS, SOURCES, LIMITATIONS, validate_inventory, make_snapshot, validate_snapshot, compare_snapshots
+from core.system_versions import FIELDS, SOURCES, LIMITATIONS, validate_inventory, make_snapshot, validate_snapshot, compare_snapshots, snapshot_digest
 
 
 def inventory(at=100):
@@ -23,6 +23,15 @@ class SystemVersionTests(unittest.TestCase):
         before=make_snapshot('head',1,'a'*64,inventory(100.0000001),102)
         after=make_snapshot('head',1,'a'*64,inventory(100.0000002),102)
         self.assertNotEqual(before['sha256'],after['sha256'])
+    def test_out_of_calendar_integer_times_cannot_alias_after_binary64_conversion(self):
+        huge=2**53
+        forged=self.snapshot();forged['received_at']=huge+2;forged['inventory'].update(sampled_at=huge,completed_at=huge+1)
+        body={k:v for k,v in forged.items() if k!='sha256'};forged['sha256']=snapshot_digest(body)
+        forged['inventory']['sampled_at']=huge+1
+        with self.assertRaises(ValueError):validate_snapshot(forged)
+        for stamp in [2**53,2**53+1,10**1000]:
+            with self.subTest(stamp=stamp),self.assertRaises(ValueError):make_snapshot('head',1,'a'*64,inventory(stamp),stamp+2)
+        validate_snapshot(make_snapshot('head',1,'a'*64,inventory(253402300797),253402300799))
     def test_unknown_is_not_equal_even_when_both_values_missing(self):
         a=inventory();a['values']['bios_version']=None;a['issues']['bios_version']='unavailable';a['complete']=False;validate_inventory(a)
         b=copy.deepcopy(a);b.update(sampled_at=110,completed_at=111)
