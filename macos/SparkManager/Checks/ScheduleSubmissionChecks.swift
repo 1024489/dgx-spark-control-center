@@ -11,7 +11,7 @@ func scheduleSubmissionChecks() throws {
     expect(create.permitsSubmit(allowed) && create.permitsWithdrawal(allowed), "预约配置复用原身份统一提交与撤销")
     expect(!create.permitsSubmit(denied) && !create.permitsSubmit(missing), "预约配置必须有明确管理员动作能力")
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("schedule-submit-"+UUID().uuidString)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: directory) }
     try SubmissionJournal(directory: directory).saveOperation(create)
     expect(tryLoad(directory) == .operation(create), "重开统一journal保留预约原键与正文")

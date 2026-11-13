@@ -2,6 +2,8 @@ import Foundation
 
 public enum ManagedOperation: String, Codable {
     case inspect = "inspect"
+    case scheduleSave = "schedule_save"
+    case scheduleArchive = "schedule_archive"
     case applyMode = "apply_mode"
     case modeSave = "mode_save"
     case modeClone = "mode_clone"
@@ -26,10 +28,13 @@ public enum ManagedOperation: String, Codable {
 
     public var isModeConfiguration: Bool { [.modeSave, .modeClone, .modeArchive].contains(self) }
     public var isAlertOperation: Bool { [.alertRuleSave, .alertAcknowledge, .alertSilence].contains(self) }
+    public var isScheduleConfiguration: Bool { [.scheduleSave, .scheduleArchive].contains(self) }
 
     public var displayName: String {
         switch self {
         case .inspect: return "管理节点只读诊断"
+        case .scheduleSave: return "保存预约配置"
+        case .scheduleArchive: return "归档预约配置"
         case .applyMode: return "应用运行模式"
         case .modeSave: return "保存模式配置"
         case .modeClone: return "复制模式配置"
@@ -106,6 +111,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
         if action == .inspect { return capabilities.inspect && ["admin", "operator"].contains(capabilities.role) }
+        if action.isScheduleConfiguration { return capabilities.allowsScheduleConfiguration(action, payload: payload) }
         if action.isAlertOperation { return capabilities.allowsAlertOperation(action) }
         if action == .registrySave { return capabilities.allowsConfiguration(action) }
         if action.isModeConfiguration { return capabilities.allowsModeConfiguration(action) }
@@ -134,6 +140,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
         if action == .inspect { return false }
+        if action.isScheduleConfiguration { return capabilities.schedules == true && capabilities.role == "admin" && capabilities.scheduleTaskActions?.contains(action.rawValue) == true }
         if action.isAlertOperation { return capabilities.allowsAlertOperation(action) }
         if action == .registrySave { return capabilities.allowsConfiguration(action) }
         if action.isModeConfiguration { return capabilities.allowsModeConfiguration(action) }
@@ -185,6 +192,9 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         case .inspect:
             try fields(payload, required: [])
             guard catalogRevision == nil else { throw ValidationError("只读诊断不能携带目录修订") }
+        case .scheduleSave, .scheduleArchive:
+            try checkScheduleConfigurationPayload(action, payload)
+            guard catalogRevision == nil else { throw ValidationError("预约配置不能额外携带目录修订") }
         case .alertRuleSave, .alertAcknowledge, .alertSilence: try checkAlertPayload(action, payload)
         case .registrySave: _ = try RegistryDraft(payload: payload)
         case .modeSave, .modeClone, .modeArchive:
