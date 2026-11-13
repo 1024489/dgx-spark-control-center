@@ -1,0 +1,116 @@
+"""下载固定入口复用真实控制权夹具，网络仅用合成分段替身。"""
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from agents import download_control
+from agents.control_rpc import ControlNode
+from core.database import canonical
+from core.downloads import validate_download_manifest
+from writer_fixture import prepare_writer
+
+BOOT='11111111-2222-3333-4444-555555555555'
+
+
+class DownloadControlTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name).resolve();self.legacy=self.root/'legacy';self.legacy.mkdir(mode=0o700)
+        names=('remote_agent.py','resources.py','production_routes.py','power_control.py')
+        for name in names:(self.legacy/name).write_text('# 固定组件\n')
+        (self.legacy/'manifest.json').write_text('{}')
+        self.state=self.root/'state';self.state.mkdir(mode=0o700);self.downloads=self.root/'downloads';self.downloads.mkdir(mode=0o700);info=self.downloads.stat()
+        self.config=dict(enabled=False,roots={'weights':dict(path=str(self.downloads),identity=dict(device=info.st_dev,inode=info.st_ino))},allowed_hosts=['models.example.org'],reserve_bytes=1024**3,component_digest='d'*64)
+        self.policy=dict(version=1,node_id='worker',role='worker',legacy_root=str(self.legacy),files={name:hashlib.sha256((self.legacy/name).read_bytes()).hexdigest() for name in names},manifest_sha256=hashlib.sha256((self.legacy/'manifest.json').read_bytes()).hexdigest(),generation='owner-one',enabled=False,downloads=self.config)
+        self.body=b'a'*(4*1024*1024)+b'last';self.manifest=dict(schema_version=1,source_revision='a'*40,files=[dict(path='weights.bin',url='https://models.example.org/weights',size=len(self.body),sha256=hashlib.sha256(self.body).hexdigest())])
+        self.calls=[];self.fetch_hook=None
+        self.patches=[patch.object(download_control,'read_boot_id',return_value=BOOT),patch.object(download_control,'fetch_block_isolated',side_effect=self.fetch),patch.object(download_control,'component_pins',return_value=lambda:True)]
+        for item in self.patches:item.start();self.addCleanup(item.stop)
+        self.node=self.make_node()
+
+    def make_node(self):
+        path=self.state/'policy.json';path.write_text(canonical(self.policy));path.chmod(0o600)
+        return ControlNode(self.policy,self.state,runner=lambda *a,**kw:self.fail('下载不得启停服务'))
+
+    def enable(self):
+        self.policy['enabled']=True;self.config['enabled']=True;prepare_writer(self.policy,self.state);self.node=self.make_node()
+
+    def params(self):
+        return dict(node_id='worker',generation='owner-one',task_id='1'*32,action_id='2'*32,expected_boot=BOOT,root_id='weights',manifest=copy.deepcopy(self.manifest),manifest_sha256=validate_download_manifest(self.manifest,allowed_hosts=self.config['allowed_hosts'])['manifest_sha256'],registry_sha256='b'*64,actor_key_sha256='c'*64)
+
+    def call(self,method='download.run',params=None):
+        return self.node.handle(dict(version=1,id='download-test',method=method,params=self.params() if params is None else params))
+
+    def ref(self):
+        result=self.call('download.status',dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=self.request_sha))
+        return result
+
+    def fetch(self,url,**params):
+        self.calls.append(params['offset'])
+        if self.fetch_hook is not None:self.fetch_hook(params)
+        return dict(data=self.body[params['offset']:params['offset']+params['length']],offset=params['offset'],total_size=len(self.body),source_host='models.example.org',etag='"v1"',resume_supported=True)
+
+    def test_closed_download_or_unowned_control_never_creates_task(self):
+        self.assertFalse(self.call()['ok']);self.assertFalse((self.state/'actions.sqlite').exists());self.assertEqual(self.calls,[])
+        self.policy['enabled']=True;self.config['enabled']=True;self.node=self.make_node();self.assertFalse(self.call()['ok']);self.assertEqual(list(self.downloads.iterdir()),[])
+
+    def test_success_is_idempotent_and_bound_to_original_actor_root_and_manifest(self):
+        self.enable();result=self.call();self.assertTrue(result['ok'],result);value=result['result'];self.request_sha=value['request_sha256']
+        self.assertEqual(value['state'],'succeeded');self.assertEqual(value['committed_bytes'],len(self.body));self.assertFalse(value['receipt']['deployable']);self.assertEqual(self.calls,[0,4*1024*1024]);self.assertEqual(self.call()['result'],value)
+        self.assertEqual(self.ref()['result'],value)
+        for changes in [dict(actor_key_sha256='f'*64),dict(root_id='unknown'),dict(registry_sha256='f'*64),dict(task_id='3'*32)]:
+            with self.subTest(changes=changes):self.assertFalse(self.call(params=dict(self.params(),**changes))['ok'])
+
+    def test_wrong_boot_low_space_or_unmanaged_root_never_fetches(self):
+        self.enable();self.assertFalse(self.call(params=dict(self.params(),expected_boot='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'))['ok'])
+        with patch.object(download_control,'available_bytes',return_value=1):self.assertFalse(self.call()['ok'])
+        (self.downloads/'existing-model').write_bytes(b'preserve');self.assertFalse(self.call()['ok']);self.assertEqual(self.calls,[]);self.assertEqual((self.downloads/'existing-model').read_bytes(),b'preserve')
+
+    def test_pending_original_gpu_action_blocks_new_download(self):
+        self.enable()
+        with self.node.journal().connect(write=True) as db:db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',('original-gpu',canonical(dict(kind='model.probe')),'unconfirmed'))
+        self.assertFalse(self.call()['ok']);self.assertEqual(self.calls,[])
+
+    def test_network_failure_pauses_and_explicit_resume_keeps_same_prefix(self):
+        self.enable()
+        def fail(params):
+            if params['offset']>0:raise ValueError('合成断网 secret-signature')
+        self.fetch_hook=fail;first=self.call();self.assertTrue(first['ok'],first);self.assertEqual(first['result']['state'],'paused');self.assertNotIn('secret-signature',canonical(first));self.request_sha=first['result']['request_sha256']
+        self.assertEqual(self.call()['result'],first['result']);self.assertEqual(self.calls,[0,4*1024*1024]);self.fetch_hook=None
+        result=self.call('download.resume');self.assertEqual(result['result']['state'],'succeeded');self.assertEqual(self.calls,[0,4*1024*1024,4*1024*1024]);self.assertEqual(self.ref()['result'],result['result'])
+
+    def test_live_progress_pause_and_resume_without_repeating_committed_segment(self):
+        self.enable();entered=threading.Event();release=threading.Event();results=[]
+        def wait(params):
+            if params['offset']>0:entered.set();release.wait(timeout=4)
+        self.fetch_hook=wait;thread=threading.Thread(target=lambda:results.append(self.call()));thread.start()
+        try:
+            self.assertTrue(entered.wait(timeout=3))
+            with self.node.journal().connect() as db:self.request_sha=db.execute('SELECT request_sha256 FROM download_requests').fetchone()[0]
+            progress=self.ref();self.assertTrue(progress['ok'],progress);self.assertEqual(progress['result']['committed_bytes'],4*1024*1024)
+            ref=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=self.request_sha,command='pause')
+            self.assertTrue(self.call('download.signal',ref)['ok'])
+        finally:release.set();thread.join(timeout=5);self.assertFalse(thread.is_alive())
+        self.assertEqual(results[0]['result']['state'],'paused');self.fetch_hook=None;self.assertEqual(self.call('download.resume')['result']['state'],'succeeded')
+
+    def test_cancelled_task_keeps_files_and_never_resumes(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'))
+        first=self.call();self.request_sha=first['result']['request_sha256'];ref=dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=self.request_sha,command='cancel')
+        cancelled=self.call('download.signal',ref);self.assertEqual(cancelled['result']['state'],'cancelled');self.assertTrue((self.downloads/('download-'+'1'*32)).exists());self.fetch_hook=None
+        self.assertEqual(self.call('download.resume')['result']['state'],'cancelled');self.assertEqual(self.calls,[0])
+
+    def test_policy_or_component_change_after_fetch_does_not_append(self):
+        self.enable()
+        def change(params):(self.state/'policy.json').write_text(canonical(dict(self.policy,enabled=False)))
+        self.fetch_hook=change;result=self.call();self.assertTrue(result['ok'],result);self.assertEqual(result['result']['state'],'needs_attention');self.assertEqual(result['result']['committed_bytes'],0)
+        path=self.downloads/('download-'+'1'*32)/'payload/weights.bin';self.assertEqual(path.read_bytes(),b'')
+
+    def test_capabilities_separate_downloads_from_other_control_switches(self):
+        caps=self.call('capabilities',{})['result'];self.assertEqual(caps['download_protocol'],1);self.assertFalse(caps['downloads']);self.assertEqual(caps['download_roots'],['weights'])
+        self.enable();self.assertTrue(self.call('capabilities',{})['result']['downloads'])
