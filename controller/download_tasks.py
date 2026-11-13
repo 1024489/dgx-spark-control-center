@@ -4,6 +4,7 @@ import json
 import math
 import re
 import time
+import threading
 import uuid
 
 from core.database import canonical
@@ -142,7 +143,7 @@ class DownloadStore(TaskStore):
     def result(db,task_id,report,asset_id=None):
         db.execute('INSERT OR REPLACE INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-result',canonical(DownloadStore.summary(report,asset_id))))
 
-    def save_download_report(self,task_id,report):
+    def save_download_report(self,task_id,report,*,observed_only=False):
         with self.connect(write=True) as db:
             record=self._record(db,task_id);value=validate_download_report(report,record['spec']);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
             if task['status'] in TERMINAL:return
@@ -155,8 +156,17 @@ class DownloadStore(TaskStore):
                 if value['committed_bytes']<previous['committed_bytes']:raise ValueError('节点下载已提交字节数不能回退')
             status={'creating':'running','running':'running','paused':'paused','needs_attention':'needs_attention','succeeded':'verifying','cancelled':'needs_attention'}[value['state']]
             if value['state']=='succeeded' and record['command'] is not None:status='needs_attention'
+            if observed_only and value['state'] in ('creating','running'):status='needs_attention'
             db.execute('UPDATE download_tasks SET report=? WHERE task_id=?',(canonical(value),task_id));db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));self.result(db,task_id,value)
             self._event(db,task_id,status,'节点下载进度 '+str(value['committed_bytes'])+'/'+str(value['total_bytes'])+' 字节；状态 '+value['state'])
+
+    def attention_download(self,task_id,*,pause=False):
+        with self.connect(write=True) as db:
+            record=self._record(db,task_id);task=db.execute('SELECT status FROM tasks WHERE id=?',(task_id,)).fetchone()
+            if task['status'] in TERMINAL:return
+            if pause and record['command'] is None:db.execute("UPDATE download_tasks SET command='pause' WHERE task_id=?",(task_id,))
+            if task['status']!='needs_attention':
+                db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(task_id,));self._event(db,task_id,'needs_attention','下载控制或节点执行尚未确认，保留原请求和资源锁；未重发下载')
 
     def signal_download(self,task_id,command,authority):
         if command not in ('pause','cancel'):raise ValueError('下载只接受暂停或取消')
@@ -259,3 +269,87 @@ class Downloads:
         with self.store.connect() as db:self.store.validate_plan(db,actor,{k:plan[k] for k in PAYLOAD},plan)
         authorized(self.authority,actor,spec['generation'])
         return json.loads(canonical(plan))
+
+    def _exchange(self,request,spec,**kwargs):return self.transport.exchange(spec['node_id'],request,spec,**kwargs)
+
+    def _reference(self,record,method,**extra):
+        spec=record['spec'];params={k:spec['request'][k] for k in ('node_id','generation','task_id','action_id')};params.update(request_sha256=spec['request_sha256'],**extra)
+        return self._exchange(dict(version=1,id=uuid.uuid4().hex,method=method,params=params),spec)
+
+    def _close(self,task_id):
+        record=self.store.download(task_id);request=self.store.record_download_close(task_id);response=self._exchange(request,record['spec'])
+        if response['ok'] is not True:return False
+        self.store.confirm_download_close(task_id,response['result']);return True
+
+    def _verify(self,task_id):
+        record=self.store.download(task_id);request=self.store.record_download_verify(task_id,self.authority);response=self._exchange(request,record['spec']);received=time.time()
+        if response['ok'] is not True:raise ValueError('原节点新鲜核验尚未确认')
+        self.store.register_download(task_id,response['result'],received,self.authority)
+
+    def _signal(self,task_id):
+        record=self.store.download(task_id)
+        if record['command'] is None:return False
+        if record['command']=='cancel':
+            try:
+                if self._close(task_id):return True
+            except (OSError,ValueError):pass
+        response=self._reference(record,'download.signal',command=record['command'])
+        if response['ok'] is True:self.store.save_download_report(task_id,response['result'])
+        return response['ok'] is True and record['command']=='pause' and response['result']['state'] in ('paused','needs_attention','succeeded','cancelled')
+
+    def reconcile(self,task_id):
+        if self.store.get(task_id)['status'] in TERMINAL:return
+        record=self.store.download(task_id)
+        if not record['dispatched']:return
+        try:
+            if record['command'] is not None:
+                if not self._signal(task_id):self.store.attention_download(task_id)
+                return
+            response=self._reference(record,'download.status')
+            if response['ok'] is not True:raise ValueError('原节点下载状态未知')
+            self.store.save_download_report(task_id,response['result'],observed_only=True)
+            if response['result']['state']=='succeeded':self._verify(task_id)
+        except Exception:self.store.attention_download(task_id)
+
+    def run(self,task_id,*,poll_interval=1.,stopping=None):
+        if self.store.get(task_id)['status']!='queued':return
+        task=self.store.get(task_id);record=self.store.download(task_id)
+        try:
+            authorized(self.authority,task['actor'],record['spec']['generation'])
+            with self.store.connect() as db:self.store.validate_plan(db,task['actor'],task['payload'],record['plan'])
+        except Exception:
+            self.store.fail_if_queued(task_id,'下载受理检查已失效，未发送节点请求');return
+        try:self.store.claim_download(task_id,self.authority)
+        except ValueError:return
+        try:record=self.store.begin_download(task_id,self.authority)
+        except Exception:
+            self.store.attention_download(task_id);return
+        done=threading.Event();stop=threading.Event();outcome=[];request=dict(version=1,id=uuid.uuid4().hex,method='download.run',params=record['spec']['request'])
+        def invoke():
+            try:outcome.append(self._exchange(request,record['spec'],cancel_event=stop))
+            except Exception:outcome.append(None)
+            finally:done.set()
+        thread=threading.Thread(target=invoke,name='download-call');thread.start()
+        try:
+            while not done.wait(poll_interval):
+                shutting_down=stopping is not None and stopping.is_set()
+                try:authorized(self.authority,task['actor'],record['spec']['generation'])
+                except Exception:self.store.attention_download(task_id,pause=True)
+                if shutting_down:self.store.attention_download(task_id,pause=True)
+                try:
+                    if self.store.download(task_id)['command'] is not None:
+                        if self._signal(task_id):stop.set()
+                    else:
+                        response=self._reference(record,'download.status')
+                        if response['ok'] is True:self.store.save_download_report(task_id,response['result'])
+                except Exception:pass
+                if shutting_down:stop.set()
+            if stopping is not None and stopping.is_set():self.store.attention_download(task_id);return
+            if self.store.get(task_id)['status'] in TERMINAL:return
+            if outcome[0] is None or outcome[0]['ok'] is not True:self.reconcile(task_id);return
+            self.store.save_download_report(task_id,outcome[0]['result'])
+            if self.store.download(task_id)['command'] is not None:self.reconcile(task_id)
+            elif outcome[0]['result']['state']=='succeeded':self._verify(task_id)
+        except Exception:self.store.attention_download(task_id)
+        finally:
+            stop.set();thread.join()

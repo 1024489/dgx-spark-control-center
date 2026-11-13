@@ -33,7 +33,7 @@ class DownloadControlTransport(RuntimeControlTransport):
         if self.pin(self.client(),node)!=pin:raise ValueError('下载目录查询期间控制连接变化')
         result=json.loads(canonical(value));result.pop('schema_version');result['expected_boot']=result.pop('boot_id');result['transport_pin']=pin;return result
 
-    def exchange(self,node,request,spec):
+    def exchange(self,node,request,spec,*,cancel_event=None):
         fields(request,('version','id','method','params'));method=request['method'];params=request['params'];original=spec['request']
         methods={'download.run','download.resume','download.status','download.signal','download.verify','download.close'}
         if not isinstance(spec['root_id'],str) or spec['root_id']!=original['root_id']:raise ValueError('下载计划根编号与原请求根不符，未发送')
@@ -59,7 +59,10 @@ class DownloadControlTransport(RuntimeControlTransport):
         current=self.catalog(node,write=method in ('download.run','download.resume','download.verify'))
         if any(current[key]!=spec[key] for key in ('node_id','generation','component_digest','policy_sha256','transport_pin','allowed_hosts','reserve_bytes')) or current['roots'].get(spec['root_id'])!=spec['root']:raise ValueError('原下载组件、策略、目录或连接已改变')
         if 'expected_boot' in params and (params['expected_boot']!=spec['expected_boot'] or current['expected_boot']!=spec['expected_boot']):raise ValueError('下载执行启动身份未确认')
-        client=self.client();response=client.exchange(node,request,86400 if method in ('download.run','download.resume') else 7200 if method=='download.verify' else 30)
+        client=self.client()
+        if cancel_event is not None:
+            client.runner=lambda command,**kwargs:self.runner(command,cancel_event=cancel_event,**kwargs)
+        response=client.exchange(node,request,86400 if method in ('download.run','download.resume') else 7200 if method=='download.verify' else 30)
         if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('下载回执读取期间控制连接变化')
         if response['ok'] is True:validate_download_report(response['result'],spec,verification=method=='download.verify')
         return response
