@@ -17,6 +17,11 @@ private func diagnosticRevision(_ value: Int?) -> RPCValue {
 private func diagnosticCode(_ value: String, allowed: Set<String>) -> RPCValue {
     .string(allowed.contains(value) ? value : "unknown")
 }
+private func diagnosticVersion(_ value: RPCValue?) -> RPCValue {
+    guard case let .string(value)? = value,
+          value.range(of: "^[0-9]{1,4}(\\.[0-9]{1,4}){0,3}$", options: .regularExpression) != nil else { return .null }
+    return .string(value)
+}
 private func diagnosticSample(_ sample: DeviceSample, cpuPercent: Double?) -> RPCValue {
     let r = sample.resources
     let network = (r.network ?? [:]).keys.sorted().prefix(128).enumerated().map { index, name -> RPCValue in
@@ -70,11 +75,16 @@ public struct DiagnosticInspection {
             sequence = event.seq
         }
         let sample = try DeviceSample.decode(JSONEncoder().encode(raw))
+        var environment: [String: RPCValue] = [:], docker: [String: RPCValue] = [:]
+        if case let .object(values) = raw, case let .object(values)? = values["environment"] { environment = values }
+        if case let .object(values)? = environment["docker"] { docker = values }
         taskId = task.id; identity = task.actor; collectedAt = sample.resources.sampledAt
         projected = .object([
             "task_id": .string(task.id), "created_at": diagnosticTime(task.createdAt),
             "system": diagnosticCode(system, allowed: ["Linux", "Darwin"]),
             "architecture": diagnosticCode(architecture, allowed: ["aarch64", "arm64", "x86_64"]),
+            "python_version": diagnosticVersion(environment["python"]), "docker_version": diagnosticVersion(docker["version"]),
+            "docker_available": { if case let .bool(value)? = docker["available"] { return RPCValue.bool(value) }; return .null }(),
             "sample": diagnosticSample(sample, cpuPercent: nil),
             // 仅输出结构化阶段，不复制可能带路径、凭据或业务内容的原文消息。
             "events": .array(events.map { .object(["seq": .int($0.seq), "status": .string($0.status), "at": diagnosticTime($0.at)]) })
@@ -109,9 +119,6 @@ public struct DiagnosticPackage {
         guard diagnosticTime(time) != .null, readings.count <= 32, Set(readings.map(\.id)).count == readings.count,
               readings.allSatisfy({ !$0.id.isEmpty }), tasks.count <= 200 else { throw ValidationError("诊断生成时间、节点范围或任务数量无效") }
         guard capabilities.protocolVersion == 1, capabilities.identity == inspection.identity else { throw ValidationError("诊断协议版本或认证身份不匹配") }
-        func version(_ value: String) -> RPCValue {
-            value.range(of: "^[0-9]{1,4}(\\.[0-9]{1,4}){0,3}$", options: .regularExpression) != nil ? .string(value) : .null
-        }
         let ids = Set(readings.map(\.id)).union(catalog?.nodes.keys.map { $0 } ?? []).sorted()
         guard ids.count <= 32, (catalog?.services.count ?? 0) <= 128 else { throw ValidationError("诊断登记目录超出支持范围") }
         let aliases = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, "N\($0.offset + 1)") })
@@ -156,8 +163,8 @@ public struct DiagnosticPackage {
                      "status": diagnosticCode(task.status, allowed: diagnosticStatuses), "created_at": diagnosticTime(task.createdAt)])
         }
         payload = [
-            "created_at": .number(time), "app_version": version(appVersion), "app_build": version(build),
-            "controller": .object(["protocol_version": .int(capabilities.protocolVersion), "server_version": version(capabilities.serverVersion),
+            "created_at": .number(time), "app_version": diagnosticVersion(.string(appVersion)), "app_build": diagnosticVersion(.string(build)),
+            "controller": .object(["protocol_version": .int(capabilities.protocolVersion), "server_version": diagnosticVersion(.string(capabilities.serverVersion)),
                                    "inspect_available": .bool(capabilities.inspect), "mode_execution_available": .bool(capabilities.executeModes)]),
             "configuration": configuration, "nodes": .array(nodes), "tasks": .array(taskRows), "inspection": inspection.projected,
             "coverage": .object(["catalog_included": .bool(catalog != nil), "modes_included": .bool(modes != nil),

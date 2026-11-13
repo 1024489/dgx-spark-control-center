@@ -259,7 +259,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         try validate()
         guard current == identity else { throw ValidationError("认证身份已变化，请切回原身份查询此次提交") }
         // 空参数只读采集可继续查原键并重试；其他操作仍需要120秒内确认。
-        guard now.timeIntervalSince(createdAt) >= 0, action == .inspect || now.timeIntervalSince(createdAt) <= 120 else { throw ValidationError("提交确认已过期，请查询原任务或撤销未受理请求") }
+        guard now.timeIntervalSince1970.isFinite, now.timeIntervalSince(createdAt) >= 0, action == .inspect || now.timeIntervalSince(createdAt) <= 120 else { throw ValidationError("提交确认已过期，请查询原任务或撤销未受理请求") }
     }
 
     public func validateAccepted(_ task: ManagedTask, identity current: String) throws {
