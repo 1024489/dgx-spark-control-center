@@ -36,7 +36,7 @@ class ModelControlReleaseTests(unittest.TestCase):
         bundles=[request['bundle'] for _,request in fixture.calls if request['action']=='install_control']
         required={'agents/model_control.py','agents/model_sandbox.py','agents/model_inference.py','agents/weight_files.py',
                   'core/model_validation.py','core/model_sources.py','core/modes.py','core/runtime_requirements.py'}
-        self.assertTrue(all(bundle['version']=='0.11.0' and required<=set(bundle['files']) for bundle in bundles))
+        self.assertTrue(all(bundle['version']=='0.12.0' and required<=set(bundle['files']) for bundle in bundles))
 
     def test_actual_isolated_bundle_imports_model_entry_and_remains_closed(self):
         installation.setup.install_control(self.bundle,self.home,self.run_entry)
