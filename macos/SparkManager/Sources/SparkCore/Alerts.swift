@@ -64,12 +64,13 @@ public struct AlertRule: Decodable, Equatable, Identifiable {
     public init(raw: [String: RPCValue]) throws {
         self.raw = raw; id = try alertText(raw["id"], id: true); revision = try alertInteger(raw["revision"])
         catalogRevision = try alertInteger(raw["catalog_revision"]); document = try alertObject(raw["document"])
+        guard case .bool = document["enabled"] else { throw ValidationError("告警启用状态未知，不能当作已停用") }
         name = try alertText(document["name"], maximum: 80)
     }
     public init(from decoder: Decoder) throws { try self.init(raw: alertObject(RPCValue(from: decoder))) }
     public func validateEditable() throws {
         guard Set(raw.keys) == ["id", "revision", "catalog_revision", "document"] else { throw ValidationError("规则包含未来字段，当前应用不能覆盖编辑") }
-        try checkAlertPayload(.alertRuleSave, ["rule_id": .string(id), "expected_revision": .int(revision == Int(Int32.max) ? revision-1 : revision), "catalog_revision": .int(catalogRevision), "document": .object(document)])
+        try checkAlertPayload(.alertRuleSave, ["rule_id": .string(id), "expected_revision": .int(revision), "catalog_revision": .int(catalogRevision), "document": .object(document)])
     }
 }
 
@@ -223,8 +224,8 @@ public struct AlertOperationOutcome {
         operation = action
         if action == .alertRuleSave {
             let after = try AlertRule(raw: alertObject(report["after"]))
-            try after.validateEditable()
-            guard case let .int(expected)? = task.payload["expected_revision"], task.payload["rule_id"] == .string(after.id), after.revision == expected+1,
+            guard Set(after.raw.keys) == ["id", "revision", "catalog_revision", "document"],
+                  case let .int(expected)? = task.payload["expected_revision"], task.payload["rule_id"] == .string(after.id), after.revision == expected+1,
                   task.payload["catalog_revision"] == .int(after.catalogRevision), task.payload["document"] == .object(after.document) else { throw ValidationError("告警规则结果与原CAS、目录或正文不一致") }
             if expected == 0 { guard report["before"] == .null else { throw ValidationError("新规则原状态非空") } }
             else { let before = try AlertRule(raw: alertObject(report["before"])); guard before.id == after.id, before.revision == expected else { throw ValidationError("告警规则原修订不一致") } }
