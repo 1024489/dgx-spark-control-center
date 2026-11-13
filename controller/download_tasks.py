@@ -287,6 +287,12 @@ class Downloads:
         if response['ok'] is not True:raise ValueError('原节点新鲜核验尚未确认')
         self.store.register_download(task_id,response['result'],received,self.authority)
 
+    def _attention_or_close(self,task_id):
+        self.store.attention_download(task_id)
+        if self.store.get(task_id)['status'] not in TERMINAL and self.store.download(task_id)['command']=='cancel':
+            try:self._close(task_id)
+            except Exception:pass
+
     def _signal(self,task_id):
         record=self.store.download(task_id)
         if record['command'] is None:return False
@@ -314,7 +320,7 @@ class Downloads:
             if response['ok'] is not True:raise ValueError('原节点下载状态未知')
             self.store.save_download_report(task_id,response['result'],observed_only=True)
             if response['result']['state']=='succeeded':self._verify(task_id)
-        except Exception:self.store.attention_download(task_id)
+        except Exception:self._attention_or_close(task_id)
 
     def run(self,task_id,*,poll_interval=1.,stopping=None):
         if self.store.get(task_id)['status']!='queued':return
@@ -358,6 +364,6 @@ class Downloads:
             command=self.store.download(task_id)['command']
             if command=='cancel' or (command=='pause' and outcome[0]['result']['state']!='paused'):self.reconcile(task_id)
             elif outcome[0]['result']['state']=='succeeded':self._verify(task_id)
-        except Exception:self.store.attention_download(task_id)
+        except Exception:self._attention_or_close(task_id)
         finally:
             stop.set();thread.join()
