@@ -27,8 +27,8 @@ class ReleaseBundleTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command,0,'{}','')
             with patch('sys.argv',['deploy','--config',str(config),'--node','head']),patch.object(deploy.subprocess,'run',side_effect=run),contextlib.redirect_stdout(io.StringIO()):
                 deploy.main()
-            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.37.0')
-            self.assertIn('controller/maintenance_power.py',bundle['files']);self.assertIn('controller/maintenance_preparation.py',bundle['files']);self.assertIn('controller/maintenance_transport.py',bundle['files']);self.assertEqual(len(bundle['files']),50);self.assertIn('controller/maintenance_drain.py', bundle['files']);self.assertIn('controller/maintenance_tasks.py', bundle['files']);self.assertIn('core/maintenance.py', bundle['files']);self.assertIn('controller/power_transport.py',bundle['files'])
+            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.38.0')
+            self.assertIn('controller/maintenance_evidence.py',bundle['files']);self.assertIn('controller/maintenance_power.py',bundle['files']);self.assertIn('controller/maintenance_preparation.py',bundle['files']);self.assertIn('controller/maintenance_transport.py',bundle['files']);self.assertEqual(len(bundle['files']),51);self.assertIn('controller/maintenance_drain.py', bundle['files']);self.assertIn('controller/maintenance_tasks.py', bundle['files']);self.assertIn('core/maintenance.py', bundle['files']);self.assertIn('controller/power_transport.py',bundle['files'])
             self.assertIn('core/node_storage.py', bundle['files'])
             self.assertIn('controller/storage.py', bundle['files'])
             self.assertIn('controller/schedules.py', bundle['files'])
@@ -54,4 +54,10 @@ class ReleaseBundleTests(unittest.TestCase):
                 self.assertEqual(result.returncode,0,result.stderr)
 
     def test_development_fallback_version_matches_release(self):
-        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.37.0')
+        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.38.0')
+
+    def test_maintenance_observation_protocol_advertises_boot_evidence_without_recovery_claim(self):
+        from controller.rpc import Principal
+        with tempfile.TemporaryDirectory() as folder:
+            value=RPCService(folder).handle(dict(version=1,id='evidence-caps',method='system.capabilities',params={}),Principal('uid:501','viewer'))['result']
+            self.assertEqual(value['maintenance_observation_versions'],[1,2]);self.assertTrue(value['maintenance_boot_evidence']);self.assertEqual(value['maintenance_actions'],[])
