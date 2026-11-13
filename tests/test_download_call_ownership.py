@@ -1,5 +1,6 @@
 """续传前必须证明原协调调用已结束；旧调用不能清除新调用的占用。"""
 import unittest
+from unittest.mock import patch
 import test_download_tasks as fixture
 import test_download_jobs as job_fixture
 
@@ -28,3 +29,8 @@ class DownloadCallOwnershipTests(unittest.TestCase):
     def test_completed_background_run_clears_only_call_not_history(self):
         data=job_fixture.DownloadJobsTests();data.setUp();self.addCleanup(data.doCleanups);data.jobs.run(data.task_id,poll_interval=.01)
         self.assertFalse(data.store.download(data.task_id)['call_active']);self.assertEqual(data.store.get(data.task_id)['status'],'succeeded');self.assertEqual(data.fixture.count('download_assets'),1)
+
+    def test_local_thread_start_failure_keeps_unconfirmed_intent_but_releases_call_ownership(self):
+        data=job_fixture.DownloadJobsTests();data.setUp();self.addCleanup(data.doCleanups)
+        with patch('controller.download_tasks.threading.Thread.start',side_effect=RuntimeError('合成启动失败')):data.jobs.run(data.task_id,poll_interval=.01)
+        self.assertFalse(data.store.download(data.task_id)['call_active']);self.assertEqual(data.store.get(data.task_id)['status'],'needs_attention');self.assertEqual(data.fixture.count('resource_locks'),2)
