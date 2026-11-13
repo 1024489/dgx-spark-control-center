@@ -14,6 +14,7 @@ from .download_network import MAX_BLOCK, fetch_block, remaining, strong_etag
 
 REQUEST_LIMIT=16384
 HEADER_LIMIT=4096
+NETWORK_HARD_TIMEOUT=12
 
 
 def validate_request(request):
@@ -91,6 +92,8 @@ def fetch_block_isolated(url,*,total_size,offset,length,allowed_hosts,etag=None,
 
 def worker_main():
     try:
+        # 使用内核默认终止信号；父进程已死亡、DNS阻塞时也不依赖Python回调。
+        signal.signal(signal.SIGALRM,signal.SIG_DFL);signal.setitimer(signal.ITIMER_REAL,NETWORK_HARD_TIMEOUT)
         raw=sys.stdin.buffer.read(REQUEST_LIMIT+1)
         if len(raw)>REQUEST_LIMIT:raise ValueError('网络子进程输入超限')
         request=json.loads(raw,object_pairs_hook=strict_object);validate_request(request)
