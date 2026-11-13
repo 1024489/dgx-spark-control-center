@@ -41,6 +41,57 @@ func alertNotificationReaderChecks() async throws {
     expect(wrongIDRejected, "原编号恢复读取不能接受其他告警")
 }
 
+@MainActor
+func alertNotificationDispatchChecks() async throws {
+    let scope = try AlertNotificationScope(controller: node(), identity: "notice-test")
+    var initial = AlertNotificationLedger(scope: scope); initial.setEnabled(true)
+    try initial.observe(active: [], checked: [], now: 100)
+    try initial.observe(active: [noticeIncident("dispatch", seq: 1)], checked: [], now: 110)
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("notice-dispatch-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try AlertNotificationStore(directory: directory); try store.save(initial, replacing: nil)
+    var memory = initial, sendCalls = 0
+    try await AlertNotificationDispatcher.deliver(id: initial.pending[0].id, current: initial, persist: { next, previous in
+        try store.save(next, replacing: previous)
+    }, publish: { memory = $0 }, send: { _ in
+        let durable = try store.load(scope: scope)
+        expect(memory.notices[0].state == .attempting && durable == memory, "系统即时前台回调之前，内存与持久意图都已是attempting")
+        sendCalls += 1
+    })
+    let sent = try store.load(scope: scope)
+    expect(sendCalls == 1 && sent?.notices[0].state == .sent && memory == sent, "系统受理之后再持久保存发送回执")
+    let work = AlertNotificationWork()
+    work.start(); let token = try work.token()
+    var blocked = initial, wouldSend = false
+    do {
+        try await AlertNotificationDispatcher.deliver(id: initial.pending[0].id, current: initial, persist: { next, _ in
+            blocked = next
+            if next.notices[0].state == .attempting { _ = work.stop() }
+        }, publish: { _ in }, send: { _ in
+            try work.check(token); wouldSend = true
+        })
+    } catch {}
+    expect(!wouldSend && blocked.notices[0].state == .failed, "持久意图后停止生命周期，尚未开始的系统发送被拦截")
+    work.start()
+    let manualToken = try work.token()
+    var release: CheckedContinuation<Void, Never>?
+    var entered = false, finished = false
+    let manual = Task { @MainActor in
+        await work.perform {
+            entered = true
+            await withCheckedContinuation { release = $0 }
+            do { try work.check(manualToken); wouldSend = true } catch {}
+            finished = true
+        }
+    }
+    while !entered { await Task.yield() }
+    let handle = work.stop()
+    expect(handle != nil && !finished, "停止能取得手动工作句柄，不能只等待定时循环")
+    release?.resume()
+    await handle?.value; _ = await manual.value
+    expect(finished && !wouldSend, "等待原手动句柄完成后收尾，停止后的旧代际不能新增系统通知")
+}
+
 func alertNotificationChecks() throws {
     let scope = try AlertNotificationScope(controller: node(), identity: "SECRET_IDENTITY")
     var renamed = node(); renamed.label = "另一名称"; renamed.probes = []
