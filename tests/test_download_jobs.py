@@ -1,0 +1,84 @@
+"""后台长请求与原节点状态/信号协作，观察歧义不重发下载。"""
+import copy
+import subprocess
+import threading
+import unittest
+
+from controller.download_tasks import Downloads
+from test_download_tasks import DownloadTaskTests
+
+
+class DownloadJobsTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture=DownloadTaskTests();self.fixture.setUp();self.addCleanup(self.fixture.doCleanups);self.store=self.fixture.store
+        self.calls=[];self.on_run=None;self.latest=None;self.delayed=False;self.stop_seen=False;self.failed_status=False;self.closed=False
+        self.jobs=Downloads(self.store,self,self.fixture.authority);plan=self.fixture.preview();self.task_id=self.fixture.submit(plan)['id']
+
+    def catalog(self,node,write=False):return copy.deepcopy(self.fixture.catalog)
+
+    def exchange(self,node,request,spec,*,cancel_event=None):
+        method=request['method'];self.calls.append(copy.deepcopy(request));self.assertEqual(node,'worker');self.assertEqual(request['params']['task_id'],self.task_id)
+        if method=='download.run':
+            self.latest=self.fixture.report(self.task_id,'running')
+            if self.on_run:self.on_run()
+            if self.delayed:
+                self.assertIsNotNone(cancel_event)
+                if not cancel_event.wait(timeout=3):raise AssertionError('本次调用未被回收')
+                self.stop_seen=True;raise subprocess.TimeoutExpired('fixed',3)
+            return dict(ok=True,result=self.fixture.report(self.task_id))
+        if method=='download.status':
+            if self.failed_status:return dict(ok=False,error=dict(code='control_rejected'))
+            return dict(ok=True,result=self.latest)
+        if method=='download.signal':
+            self.latest=self.fixture.report(self.task_id,'paused' if request['params']['command']=='pause' else 'cancelled');return dict(ok=True,result=self.latest)
+        if method=='download.close':
+            self.closed=True;self.latest=self.fixture.report(self.task_id,'cancelled');return dict(ok=True,result=self.latest)
+        if method=='download.verify':return dict(ok=True,result=self.fixture.verification(self.task_id))
+        raise AssertionError(method)
+
+    def test_background_run_verifies_and_registers_without_mac_client(self):
+        self.jobs.run(self.task_id,poll_interval=.01)
+        self.assertEqual(self.store.get(self.task_id)['status'],'succeeded');self.assertEqual(self.fixture.count('download_assets'),1);self.assertEqual(self.fixture.count('resource_locks'),0)
+        self.assertEqual([r['method'] for r in self.calls],['download.run','download.verify'])
+
+    def test_ambiguous_long_call_queries_same_action_without_repeating_run(self):
+        def lost():raise subprocess.TimeoutExpired('fixed',1)
+        self.on_run=lost;self.jobs.run(self.task_id,poll_interval=.01)
+        self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual(self.fixture.count('resource_locks'),2)
+        self.assertEqual([r['method'] for r in self.calls].count('download.run'),1);self.assertIn('download.status',[r['method'] for r in self.calls])
+
+    def test_cancel_before_request_arrival_closes_original_and_reaps_local_call(self):
+        self.delayed=True;self.failed_status=True;self.on_run=lambda:self.store.signal_download(self.task_id,'cancel',self.fixture.authority)
+        self.jobs.run(self.task_id,poll_interval=.01)
+        self.assertTrue(self.closed);self.assertTrue(self.stop_seen);self.assertEqual(self.store.get(self.task_id)['status'],'cancelled');self.assertEqual(self.fixture.count('resource_locks'),0)
+        self.assertEqual([r['method'] for r in self.calls].count('download.run'),1);self.assertEqual(self.fixture.count('download_assets'),0)
+
+    def test_permission_revocation_requests_pause_and_keeps_original_locks(self):
+        self.delayed=True;self.on_run=lambda:self.fixture.state.update(role='operator')
+        self.jobs.run(self.task_id,poll_interval=.01)
+        self.assertTrue(self.stop_seen);self.assertEqual(self.fixture.count('resource_locks'),2);self.assertEqual(self.fixture.count('download_assets'),0)
+        self.assertEqual(self.store.download(self.task_id)['command'],'pause');self.assertIn('download.signal',[r['method'] for r in self.calls])
+
+    def test_shutdown_keeps_unconfirmed_remote_intent_and_reaps_local_call(self):
+        self.delayed=True;stopping=threading.Event();self.on_run=stopping.set
+        self.jobs.run(self.task_id,poll_interval=.01,stopping=stopping)
+        self.assertTrue(self.stop_seen);self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual(self.fixture.count('resource_locks'),2)
+        self.assertEqual([r['method'] for r in self.calls].count('download.run'),1)
+
+    def test_reconcile_after_coordinator_restart_reads_original_without_restart(self):
+        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.latest=self.fixture.report(self.task_id,'running')
+        self.jobs.reconcile(self.task_id)
+        self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual([r['method'] for r in self.calls],['download.status']);self.assertEqual(self.fixture.count('resource_locks'),2)
+
+    def test_reconcile_completed_node_requires_new_verify_before_asset(self):
+        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.reconcile_interrupted();self.latest=self.fixture.report(self.task_id)
+        self.jobs.reconcile(self.task_id)
+        self.assertEqual(self.store.get(self.task_id)['status'],'succeeded');self.assertEqual([r['method'] for r in self.calls],['download.status','download.verify'])
+
+    def test_unconfirmed_close_never_finishes_cancel_or_releases_locks(self):
+        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.signal_download(self.task_id,'cancel',self.fixture.authority);self.latest=self.fixture.report(self.task_id,'running');original=self.exchange
+        def denied(node,request,spec,**kwargs):
+            if request['method']=='download.close':return dict(ok=False,error=dict(code='control_rejected'))
+            return original(node,request,spec,**kwargs)
+        self.exchange=denied;self.jobs.reconcile(self.task_id)
+        self.assertEqual(self.fixture.count('resource_locks'),2);self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention')

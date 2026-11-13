@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import subprocess
+import threading
 import unittest
 
 from controller.download_transport import DownloadControlTransport
@@ -60,6 +61,10 @@ class DownloadTransportTests(unittest.TestCase):
         self.assertTrue(self.transport.exchange('worker',self.request(),spec)['ok'])
         command,request,kwargs=self.calls[-1];self.assertIn(str(self.root/'ssh/control_ed25519'),command);self.assertIn('StrictHostKeyChecking=yes',command);self.assertNotIn('shell',kwargs)
         self.assertEqual(request['params']['manifest'],self.manifest)
+
+    def test_optional_cancel_event_reaches_only_local_call_not_node_payload(self):
+        spec=self.spec();stop=threading.Event();request=self.request();self.transport.exchange('worker',request,spec,cancel_event=stop)
+        self.assertIs(self.calls[-1][2]['cancel_event'],stop);self.assertEqual(self.calls[-1][1],request)
 
     def test_close_transmits_full_original_request_when_coordinator_new_writes_are_closed(self):
         spec=self.spec();self.control['downloads']=False;self.write('control.json',self.control)
