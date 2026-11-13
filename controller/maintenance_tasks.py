@@ -52,7 +52,8 @@ class MaintenanceStore(TaskStore):
         expected=maintenance_impact(plan['registry'],plan['request'],{},plan['coordinator_node'],plan['created_at']);impact=plan['impact']
         for key in ('action','registry_revision','registry_sha256','power_nodes','power_order','coordinator_targeted','affected_nodes','guard_nodes','dependency_stop_order','protected_services','required_locks'):
             if canonical(impact.get(key))!=canonical(expected[key]):raise ValueError('维护影响与登记范围或资源锁不符')
-        if {key:fingerprint([{k:v for k,v in row.items() if k!='state'} for row in impact.get('services',[])]) for key in ('services',)}!={'services':fingerprint([{k:v for k,v in row.items() if k!='state'} for row in expected['services']])}:raise ValueError('维护服务影响来源不符')
+        if fingerprint([{k:v for k,v in row.items() if k!='state'} for row in impact.get('services',[])])!=fingerprint([{k:v for k,v in row.items() if k!='state'} for row in expected['services']]):raise ValueError('维护服务影响来源不符')
+        if not finite(impact.get('checked_at')) or not -5<=plan['created_at']-impact['checked_at']<=30:raise ValueError('维护影响采样已过期')
         if not isinstance(plan['nodes'],dict) or set(plan['nodes'])!=set(expected['power_nodes']):raise ValueError('维护电源节点范围不符')
         for node,spec in plan['nodes'].items():
             fields(spec,('node_id','generation','component_version','component_digest','transport_pin','control_sha256','helper_sha256','allowed_uid','expected_boot','expires_at','sampled_at','enabled','actions','reason','status'))
@@ -63,10 +64,10 @@ class MaintenanceStore(TaskStore):
     def create_preview(self,actor,request,report,coordinator_node):
         text(actor,200)
         if any(report.get(key) is not False for key in ('execution_available','drain_verified','power_confirmed','business_verified')):raise ValueError('只接受尚未执行的维护预检查')
-        now=self.clock();nodes=json.loads(canonical(report['nodes']));generations={value.get('generation') for value in nodes.values()}
+        nodes=json.loads(canonical(report['nodes']));generations={value.get('generation') for value in nodes.values()}
         if len(generations)!=1:raise ValueError('维护节点控制代次不一致')
         with self.connect(write=True) as db:
-            registry=self.registry(db)
+            registry=self.registry(db);now=self.clock()
             plan=dict(schema_version=1,preview_id=uuid.uuid4().hex,actor=actor,request=json.loads(canonical(request)),registry=registry,impact=json.loads(canonical(report['impact'])),nodes=nodes,coordinator_node=coordinator_node,control_generation=next(iter(generations)),created_at=now,expires_at=min(now+120,min(value['expires_at']-90 for value in nodes.values())))
             plan['plan_sha256']=fingerprint(plan);self.validate_plan(plan)
             if not finite(self.clock()) or self.clock()>plan['expires_at']:raise ValueError('维护预检查在保存期间过期')
@@ -86,9 +87,9 @@ class MaintenanceStore(TaskStore):
 
     def live(self,db,plan,actor,authority,*,fresh=False):
         if self.registry(db)!=plan['registry']:raise ValueError('维护登记目录已变化')
+        self.permission(actor,authority,generation=plan['control_generation'],write=True)
         now=self.clock()
         if not finite(now) or now<plan['created_at']-5 or fresh and now>plan['expires_at'] or any(now+90>spec['expires_at'] for spec in plan['nodes'].values()):raise ValueError('维护确认或原电源授权窗口已过期')
-        self.permission(actor,authority,generation=plan['control_generation'],write=True)
 
     def submit_maintenance(self,actor,key,payload,authority):
         text(actor,200);text(key,200);check_payload(payload);encoded=canonical(payload)
@@ -153,7 +154,7 @@ class MaintenanceStore(TaskStore):
             task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id);baseline=saved.get('maintenance-drain-intent')
             if task['status']!='waiting_drain' or baseline is None or type(report['drain_verified']) is not bool or type(report['changes_confirmed']) is not bool:raise ValueError('维护排空回执阶段无效')
             expected={n:value['boot_id'] for n,value in baseline['entries'].items()}
-            if report['drain_verified'] and (not report['changes_confirmed'] or report['boot_ids']!=expected or report['reason'] is not None) or not report['drain_verified'] and report['reason'] not in ('cancelled','failed','not_confirmed'):raise ValueError('排空或原变更回执不完整')
+            if report['changes_confirmed'] and (report['boot_ids']!=expected or report['reason']=='not_confirmed') or report['drain_verified'] and (not report['changes_confirmed'] or report['reason'] is not None) or not report['drain_verified'] and report['reason'] not in ('cancelled','failed','not_confirmed'):raise ValueError('排空或原变更回执不完整')
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,'maintenance-drain-result',canonical(report)))
             if report['drain_verified'] and not self.cancelled_db(db,task_id):
                 db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','排空回执已保存；电源仍需逐节点原意图')
