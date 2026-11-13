@@ -168,3 +168,12 @@ class BackupTests(unittest.TestCase):
         with patch('controller.backups.sync_directory',side_effect=broken):
             with self.assertRaises(OSError):self.backups.restore('a'*32,receipt['sha256'],target)
         with self.assertRaises(ValueError):RPCService(target)
+
+    def test_backup_distinguishes_backup_tool_version_from_source_component(self):
+        source={'version':'0.17.0','digest':'b'*64}
+        engine=ManagementBackup(self.root,source_component=source);source['version']='9.9.9'
+        receipt=engine.create('a'*32)
+        self.assertEqual(receipt['manifest']['backup_component_version'],'0.23.0')
+        self.assertEqual(receipt['manifest']['source_component'],{'version':'0.17.0','digest':'b'*64})
+        unknown=self.backups.create('b'*32)
+        self.assertIsNone(unknown['manifest']['source_component'])
