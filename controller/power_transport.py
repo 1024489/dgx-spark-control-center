@@ -64,7 +64,7 @@ class PowerControlTransport(RuntimeControlTransport):
         if self.pin(latest,node)!=pin or fingerprint(latest.control)!=control:raise ValueError('读取电源授权期间控制连接或开关变化')
         return dict(node_id=node,generation=client.control['generation'],component_version=caps['component_version'],component_digest=caps['component_digest'],transport_pin=pin,control_sha256=control,enabled=value['enabled'],actions=list(value['actions']),reason=value['reason'],**identity)
 
-    def exchange(self,node,request,spec):
+    def exchange(self,node,request,spec,*,admit=None):
         fields(request,('version','id','method','params'));method=request['method'];params=request['params'];original=spec['request'];client=self.client()
         if type(request['version']) is not int or request['version']!=1 or not identifier(request['id']) or method not in ('power.schedule','power.status','power.cancel'):raise ValueError('只支持固定电源安排、原状态及原取消')
         if not isinstance(original,dict) or set(original)!=SCHEDULE or any(not identifier(original[key]) for key in REFERENCES) or any(re.fullmatch(r'[0-9a-f]{32}',original[key]) is None for key in ('task_id','action_id')) or original['node_id']!=node or original['generation']!=client.control['generation'] or original['action'] not in ('reboot','poweroff') or not boot(original['expected_boot']):raise ValueError('持久原电源意图无效')
@@ -75,6 +75,7 @@ class PowerControlTransport(RuntimeControlTransport):
         if method=='power.schedule':
             current=self.catalog(node,write=True)
             if any(current[key]!=spec[key] for key in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','helper_sha256','allowed_uid','expected_boot','expires_at')) or original['action'] not in current['actions']:raise ValueError('电源原来源、授权窗口或启动身份改变')
+            if admit is not None:admit()
             client=self.client()
             if self.pin(client,node)!=spec['transport_pin'] or fingerprint(client.control)!=spec['control_sha256'] or client.control.get('power_maintenance') is not True:raise ValueError('电源发送前控制配置已变化')
         wire=dict(request,params=dict(original)) if method=='power.cancel' and caps['component_version'] in ('0.10.3','0.11.0') else request
