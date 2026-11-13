@@ -22,6 +22,7 @@ from .usage import UsageQueries
 from .recipe_assessments import AssessmentStore, RecipeAssessments, check_payload as assessment_payload
 from .recipe_runtime import RuntimeStore, RecipeRuntimes, check_payload as runtime_payload
 from .model_validation_tasks import ModelValidationStore,ModelValidations,check_payload as model_payload
+from .diagnostic_access import DiagnosticAccessStore
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,7 @@ def inspect_local():
 class RPCService:
     READS = {'system.capabilities', 'catalog.get', 'registry.get', 'inventory.get', 'models.source', 'models.weights.preview', 'models.weights.baseline', 'models.weights.baselines', 'recipes.list', 'recipes.get', 'recipes.diff', 'recipes.assessment.preview', 'recipes.assessment.get', 'recipes.assessments', 'modes.list', 'modes.get', 'modes.preflight',
              'recipes.runtime.preview', 'recipes.runtime.get', 'recipes.runtime.recovery.find', 'recipes.model.preview','recipes.model.get','recipes.model.recovery.find', 'tasks.list', 'tasks.find', 'tasks.get', 'tasks.events', 'tasks.result', 'usage.query', 'usage.page', 'usage.csv',
-             'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events'}
+             'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -64,6 +65,7 @@ class RPCService:
             raise ValueError('模式执行器必须使用按任务创建适配器的工厂')
         root = Path(root)
         self.tasks = TaskStore(root / 'control.sqlite')
+        self.diagnostic_access = DiagnosticAccessStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
         self.configurations = ConfigurationStore(root / 'control.sqlite')
@@ -87,7 +89,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.20.0')
+        self.server_version = metadata.get('version', '0.21.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -179,6 +181,8 @@ class RPCService:
                 raise ValueError('不支持的固定操作')
             if principal.role not in ('admin', 'operator', 'viewer'):
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
+            if method == 'diagnostics.access.list' and principal.role != 'admin':
+                return self.error(request_id, 'forbidden', '诊断访问审计需要管理员权限')
             if method in self.WRITES and (self.read_only or principal.role == 'viewer'):
                 return self.error(request_id, 'forbidden', '观察身份或只读服务禁止写操作')
             if method.startswith(('modes.', 'registry.')) and method in self.WRITES and principal.role != 'admin':
@@ -204,6 +208,9 @@ class RPCService:
         return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': code, 'message': message}}
 
     def dispatch(self, method, p, principal):
+        if method == 'diagnostics.access.list':
+            fields(p, (), ('limit', 'before'))
+            return self.diagnostic_access.list(p.get('limit', 100), p.get('before'))
         if method == 'usage.query':
             return self.usage_queries.query(principal.identity,p)
         if method in ('usage.page','usage.csv'):
@@ -227,6 +234,7 @@ class RPCService:
                     'model_recovery_requests':True,'recover_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
+                    'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
                     'alerts': True, 'alert_task_actions': sorted(action for action in ALERT_ACTIONS if not self.read_only and (principal.role == 'admin' or principal.role == 'operator' and action != 'alert_rule_save')),
                     'alert_monitor': self.alert_health(),
                     'usage_query': True,
@@ -445,6 +453,8 @@ class RPCService:
             if method == 'tasks.get':
                 return task
             if method == 'tasks.result':
+                if task['action'] == 'inspect':
+                    return self.diagnostic_access.release_result(principal.identity, principal.role, task_id)
                 return self.tasks.checkpoints(task_id)
             if method == 'tasks.cancel':
                 if task['actor'] != principal.identity and principal.role != 'admin':
