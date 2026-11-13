@@ -60,7 +60,7 @@ class DownloadControlTests(unittest.TestCase):
         return dict(params,request_sha256=hashlib.sha256(canonical(frozen).encode()).hexdigest())
 
     def test_close_before_arrival_persists_cancel_and_late_run_never_creates_payload(self):
-        self.enable();params=self.close_params();closed=self.call('download.close',params)
+        self.enable();self.assertIn('close',self.call('capabilities',{})['result']['download_features']);params=self.close_params();closed=self.call('download.close',params)
         self.assertTrue(closed['ok'],closed);value=closed['result'];self.assertEqual(value['state'],'cancelled');self.assertFalse(value['initialized']);self.assertEqual(value['committed_bytes'],0)
         self.node=self.make_node();self.assertEqual(self.call()['result'],value);self.assertEqual(self.call('download.resume')['result'],value)
         self.assertEqual(self.call('download.close',params)['result'],value);self.assertEqual(self.calls,[]);self.assertEqual(list(self.downloads.iterdir()),[])
