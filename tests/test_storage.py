@@ -230,3 +230,44 @@ class StorageTests(unittest.TestCase):
             principal=Principal(role,role)
             for method,params in [('tasks.result',dict(task_id=task['id'])),('storage.list',{}),('storage.cleanup.preview',dict(backup_id=old['backup_id'],sha256=old['sha256']))]:
                 self.assertEqual(self.call(method,params,principal)['error']['code'],'forbidden')
+
+    def test_readonly_change_during_last_sql_lock_check_prevents_unlink(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old));store=self.service.storage_store;check=store.check_locks
+        reader=sqlite3.connect(self.root/'control.sqlite',isolation_level=None,check_same_thread=False)
+        blocked=threading.Event();calls=[]
+        def held_check(task_id):
+            calls.append(task_id)
+            if len(calls)==2:reader.execute('BEGIN EXCLUSIVE');blocked.set()
+            return check(task_id)
+        try:
+            with patch.object(store,'check_locks',side_effect=held_check),ThreadPoolExecutor(max_workers=1) as pool:
+                future=pool.submit(self.execute,task)
+                try:self.assertTrue(blocked.wait(2));self.service.read_only=True
+                finally:reader.execute('ROLLBACK')
+                self.assertEqual(future.result(timeout=5)['status'],'failed')
+            self.assertTrue((self.root/'backups'/(old['backup_id']+'.sparkbackup')).exists())
+        finally:reader.close()
+
+    def test_cancel_between_read_and_claim_does_not_kill_worker(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old));claim=self.service.storage_store.claim;cancelled=threading.Event()
+        def cancel_first(task_id,resources):
+            self.service.tasks.request_cancel(task_id);cancelled.set();return claim(task_id,resources)
+        server=ControllerServer(self.root,self.service);thread=threading.Thread(target=server.serve_forever)
+        try:
+            with patch.object(self.service.storage_store,'claim',side_effect=cancel_first):
+                thread.start();self.assertTrue(cancelled.wait(2));server.worker.join(timeout=.7)
+                self.assertTrue(server.worker.is_alive(),'取消竞态不能结束整个任务线程')
+            next_task=self.good('tasks.submit',dict(key='after-cancel',action='inspect',payload={}))
+            self.wait_status(next_task['id'],'succeeded');self.assertEqual(self.service.tasks.get(task['id'])['status'],'cancelled')
+        finally:server.shutdown();thread.join(timeout=5)
+
+    def test_restored_name_requires_successful_directory_sync_before_unlock(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old));jobs=self.service.storage_jobs
+        with patch.object(ArchiveDirectory,'sync',side_effect=SimulatedCrash):
+            with self.assertRaises(SimulatedCrash):self.execute(task)
+        # 恢复时rename成功而fsync失败；下一次必须补同步后才能解锁。
+        with patch.object(ArchiveDirectory,'sync',side_effect=OSError('目录同步暂不可用')):
+            jobs.settle(task['id']);jobs.settle(task['id'])
+        self.assertEqual(self.service.tasks.get(task['id'])['status'],'needs_attention')
+        self.assertEqual(self.service.storage_store.intent(task['id'])['phase'],'prepared')
+        jobs.settle(task['id']);self.assertEqual(self.service.tasks.get(task['id'])['status'],'failed')
