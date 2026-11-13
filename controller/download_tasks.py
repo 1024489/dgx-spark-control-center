@@ -18,7 +18,7 @@ SCHEMA='''CREATE TABLE IF NOT EXISTS download_tasks(
 task_id TEXT PRIMARY KEY REFERENCES tasks(id),plan TEXT NOT NULL,spec TEXT NOT NULL,
 command TEXT,dispatched INTEGER NOT NULL DEFAULT 0,report TEXT);
 CREATE TABLE IF NOT EXISTS download_assets(seq INTEGER PRIMARY KEY AUTOINCREMENT,
-task_id TEXT NOT NULL UNIQUE REFERENCES download_tasks(task_id),verification TEXT NOT NULL,registered_at REAL NOT NULL);'''
+task_id TEXT NOT NULL UNIQUE REFERENCES download_tasks(task_id),verification TEXT NOT NULL,registered_at REAL NOT NULL,summary TEXT NOT NULL);'''
 PAYLOAD=('node_id','root_id','manifest','checked_at','plan_sha256')
 SPEC=('node_id','generation','expected_boot','policy_sha256','component_digest','transport_pin','root_id','root','allowed_hosts','reserve_bytes')
 PLAN=('version','actor','node_id','root_id','manifest','manifest_sha256','total_bytes','file_count','reserve_bytes',
@@ -47,6 +47,13 @@ class DownloadStore(TaskStore):
     def __init__(self,path):
         super().__init__(path);RegistryStore(path)
         with self.connect() as db:db.executescript(SCHEMA)
+        with self.connect(write=True) as db:
+            if 'summary' not in {row['name'] for row in db.execute('PRAGMA table_info(download_assets)')}:db.execute('ALTER TABLE download_assets ADD COLUMN summary TEXT')
+            while True:
+                row=db.execute('SELECT a.*,d.plan FROM download_assets a JOIN download_tasks d ON d.task_id=a.task_id WHERE a.summary IS NULL ORDER BY a.seq LIMIT 1').fetchone()
+                if row is None:break
+                summary=self._asset_summary(row['task_id'],json.loads(row['plan']),json.loads(row['verification']),row['registered_at'])
+                db.execute('UPDATE download_assets SET summary=? WHERE seq=?',(canonical(summary),row['seq']))
 
     @staticmethod
     def registry(db):
@@ -142,6 +149,10 @@ class DownloadStore(TaskStore):
             if not record['dispatched']:raise ValueError('尚未持久发送意图，不能接受节点进度')
             self.require_locks(db,task_id,record['spec'])
             if record['report']==value:return
+            if record['report'] is not None:
+                previous=record['report'];rank={'creating':0,'running':1,'paused':2,'succeeded':3,'needs_attention':4,'cancelled':5}
+                if value['updated_at']<previous['updated_at'] or (value['updated_at']==previous['updated_at'] and rank[value['state']]<rank[previous['state']]):return
+                if value['committed_bytes']<previous['committed_bytes']:raise ValueError('节点下载已提交字节数不能回退')
             status={'creating':'running','running':'running','paused':'paused','needs_attention':'needs_attention','succeeded':'verifying','cancelled':'needs_attention'}[value['state']]
             if value['state']=='succeeded' and record['command'] is not None:status='needs_attention'
             db.execute('UPDATE download_tasks SET report=? WHERE task_id=?',(canonical(value),task_id));db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));self.result(db,task_id,value)
@@ -191,7 +202,8 @@ class DownloadStore(TaskStore):
         return request
 
     def register_download(self,task_id,verification,received_at,authority):
-        with self.connect(write=True) as db:
+        # 先等待读者退出再核权，避免COMMIT等待跨过最后授权/观察窗口。
+        with self.connect(write=True,exclusive=True) as db:
             record=self._record(db,task_id);value=validate_download_report(verification,record['spec'],verification=True);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
             existing=db.execute('SELECT verification FROM download_assets WHERE task_id=?',(task_id,)).fetchone()
             if existing is not None:
@@ -202,14 +214,19 @@ class DownloadStore(TaskStore):
                 if task['status']!='verifying' or record['command'] is not None or record['report'] is None or record['report']['state']!='succeeded' or canonical(record['report']['receipt'])!=canonical(value['receipt']) or intent is None or type(received_at) not in (int,float) or not math.isfinite(received_at) or not 0<=time.time()-received_at<=CONFIRM_SECONDS:raise ValueError('新鲜完整核验、取消意图或原下载状态已变化')
                 request=json.loads(intent['payload'])['request']
                 if request['method']!='download.verify' or request['params']['request_sha256']!=record['spec']['request_sha256'] or request['params']['expected_boot']!=value['boot_id']:raise ValueError('资产核验不是原固定请求')
-                db.execute('INSERT INTO download_assets(task_id,verification,registered_at) VALUES (?,?,?)',(task_id,canonical(value),time.time()));db.execute("UPDATE tasks SET status='succeeded' WHERE id=?",(task_id,));self.result(db,task_id,record['report'],task_id)
+                registered=time.time();summary=self._asset_summary(task_id,record['plan'],value,registered)
+                db.execute('INSERT INTO download_assets(task_id,verification,registered_at,summary) VALUES (?,?,?,?)',(task_id,canonical(value),registered,canonical(summary)));db.execute("UPDATE tasks SET status='succeeded' WHERE id=?",(task_id,));self.result(db,task_id,record['report'],task_id)
                 self._event(db,task_id,'succeeded','原节点完整下载已重新核验并登记；未加载、部署或上线模型');db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
         return self.asset(task_id)
 
     @staticmethod
+    def _asset_summary(task_id,plan,value,registered_at):
+        return dict(asset_id=task_id,node_id=plan['node_id'],root_id=plan['root_id'],source_revision=plan['manifest']['source_revision'],manifest_sha256=plan['manifest_sha256'],total_bytes=plan['total_bytes'],file_count=plan['file_count'],download_verified=True,deployable=False,verified_at=value['verified_at'],registered_at=registered_at)
+
+    @staticmethod
     def _asset(row,*,detail):
-        plan=json.loads(row['plan']);value=json.loads(row['verification']);result=dict(seq=row['seq'],asset_id=row['task_id'],node_id=plan['node_id'],root_id=plan['root_id'],source_revision=plan['manifest']['source_revision'],manifest_sha256=plan['manifest_sha256'],total_bytes=plan['total_bytes'],file_count=plan['file_count'],download_verified=True,deployable=False,verified_at=value['verified_at'],registered_at=row['registered_at'])
-        if detail:result.update(manifest=plan['manifest'],receipt=value['receipt'])
+        result=dict(seq=row['seq'],**json.loads(row['summary']))
+        if detail:result.update(manifest=json.loads(row['plan'])['manifest'],receipt=json.loads(row['verification'])['receipt'])
         return result
 
     def asset(self,task_id):
@@ -221,7 +238,7 @@ class DownloadStore(TaskStore):
     def assets(self,limit=100,before=None):
         if type(limit) is not int or not 1<=limit<=200 or (before is not None and (type(before) is not int or before<1)):raise ValueError('下载资产分页范围无效')
         with self.connect() as db:
-            rows=db.execute('SELECT a.*,d.plan FROM download_assets a JOIN download_tasks d ON d.task_id=a.task_id WHERE (? IS NULL OR a.seq<?) ORDER BY a.seq DESC LIMIT ?',(before,before,limit)).fetchall()
+            rows=db.execute('SELECT seq,summary FROM download_assets WHERE (? IS NULL OR seq<?) ORDER BY seq DESC LIMIT ?',(before,before,limit)).fetchall()
             return [self._asset(row,detail=False) for row in rows]
 
 

@@ -23,12 +23,13 @@ class Database:
             db.executescript(schema)
 
     @contextmanager
-    def connect(self, write=False):
+    def connect(self, write=False, *, exclusive=False):
+        if exclusive and not write:raise ValueError('排他事务必须显式写入')
         db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
         try:
-            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            db.execute('BEGIN EXCLUSIVE' if exclusive else 'BEGIN IMMEDIATE' if write else 'BEGIN')
             yield db
             if db.in_transaction:
                 db.commit()
