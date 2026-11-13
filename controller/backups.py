@@ -236,6 +236,10 @@ class ManagementBackup:
             data,_=private_read(path,MAX_CONFIG)
             if json.loads(data)!=report:raise ValueError('原离线恢复报告不一致')
         else:write_new(path,canonical(report).encode())
+        sync_file(target/'RESTORE_OFFLINE.json')
+        for name in receipt['manifest']['files']:
+            sync_file(target/'control.sqlite' if name=='control.sqlite' else target/'original-configuration'/Path(name).name)
+        sync_file(path)
         if (target/'original-configuration').exists():sync_directory(target/'original-configuration')
         sync_directory(target);sync_directory(target.parent)
         return {'verified':True,'backup_id':backup_id,'sha256':expected_sha256,'tables':summary,'services_restored':False}
