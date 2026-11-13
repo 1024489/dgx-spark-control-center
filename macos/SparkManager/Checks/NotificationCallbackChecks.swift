@@ -9,6 +9,10 @@ func notificationCallbackChecks() async throws {
     }
     expect(allowed, "系统回调只接受首个结果，不重复恢复continuation")
     completion?(.success(false))
+    let background: Int = try await NotificationCallback.wait { finish in
+        DispatchQueue.global().async { finish(.success(42)) }
+    }
+    expect(background == 42, "后台线程的系统回调安全返回原主actor工作")
     var starts = 0, alreadyCancelled = false
     let cancelledBeforeStart = Task { @MainActor in
         do { let _: Bool = try await NotificationCallback.wait { finish in starts += 1; finish(.success(true)) } }
@@ -31,6 +35,9 @@ func notificationCallbackChecks() async throws {
         }
     }
     while pending == nil { await Task.yield() }
+    var overlappingWork = false
+    let started = await work.perform { overlappingWork = true }
+    expect(!started && !overlappingWork, "后台工作占用时返回明确的未开始状态，不吞掉并发确认")
     let rescue = Task { @MainActor in
         try? await Task.sleep(nanoseconds: 150_000_000)
         callbackArrived = true; pending?(.success(true)); pending?(.success(false))
