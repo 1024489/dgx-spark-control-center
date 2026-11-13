@@ -180,3 +180,15 @@ class DownloadControlTests(unittest.TestCase):
         with patch.object(download_control,'_persist',side_effect=persist):result=self.call()
         self.assertEqual(result['result']['state'],'needs_attention');self.assertIsNone(result['result']['receipt'])
         with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions').fetchone()[0],'unconfirmed')
+
+    def test_actual_component_bundle_pin_accepts_complete_copy_and_rejects_drift_before_append(self):
+        self.enable();self.patches[2].stop();package=self.root/'component';package.mkdir(mode=0o700);source=Path(__file__).resolve().parent.parent
+        contents={name:(source/name).read_text() for name in download_control.CONTROL_FILES};digest=hashlib.sha256(canonical(contents).encode()).hexdigest()
+        for name,content in dict(contents,**{'release.json':canonical(dict(version='0.9.0',digest=digest))}).items():
+            path=package/name;path.parent.mkdir(mode=0o700,exist_ok=True);path.write_text(content);path.chmod(0o600)
+        self.config['component_digest']=digest;self.node=self.make_node();self.node.component_root=package
+        self.assertEqual(self.call()['result']['state'],'succeeded')
+        def drift(params):(package/'agents/download_worker.py').write_text('# 合成源码漂移\n')
+        self.fetch_hook=drift;result=self.call(params=dict(self.params(),task_id='3'*32,action_id='4'*32))
+        self.assertEqual(result['result']['state'],'needs_attention');self.assertEqual(result['result']['committed_bytes'],0)
+        self.assertEqual((self.downloads/('download-'+'3'*32)/'payload/weights.bin').read_bytes(),b'')
