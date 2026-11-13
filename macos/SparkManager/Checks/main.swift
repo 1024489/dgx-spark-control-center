@@ -390,6 +390,7 @@ if ProcessInfo.processInfo.environment["SPARK_BACKUP_CASE"] == "schedule" { try 
 if ProcessInfo.processInfo.environment["SPARK_BACKUP_CASE"] == "readback" { try await backupReadbackChecks() }
 try backupChecks()
 try storageChecks()
+try await storageTimingChecks()
 try await backupDownloadChecks()
 try backupScheduleChecks()
 try await backupReadbackChecks()
@@ -407,6 +408,12 @@ try notificationRetryChecks()
 try FileManager.default.removeItem(at: journalDirectory)
 try FileManager.default.removeItem(at: unifiedDirectory)
 print("原生连接与状态合约通过：\(checks) 项")
+if CommandLine.arguments.contains("--storage-prepare") || CommandLine.arguments.contains("--storage-resume") {
+    let paths = Array(CommandLine.arguments.suffix(4))
+    guard paths.count == 4, ["--storage-prepare", "--storage-resume"].contains(paths[0]) else { throw ValidationError("存储验收需要模式、隔离目录、候选库和Python路径") }
+    do { try storageFixtureChecks(directory: URL(fileURLWithPath: paths[1]), repository: URL(fileURLWithPath: paths[2]), python: URL(fileURLWithPath: paths[3]), preparing: paths[0] == "--storage-prepare"); exit(0) }
+    catch { print("原生存储联调未通过：" + error.localizedDescription); exit(1) }
+}
 if CommandLine.arguments.contains("--backup-prepare") || CommandLine.arguments.contains("--backup-resume") {
     let paths = Array(CommandLine.arguments.suffix(4))
     guard paths.count == 4, ["--backup-prepare", "--backup-resume"].contains(paths[0]) else { throw ValidationError("备份验收需要模式、隔离目录、候选库和Python路径") }

@@ -77,3 +77,15 @@ func storageChecks() throws {
     report["removed_bytes"] = .int(200)
     rejects("报告字节数不能冒用其他归档") { _ = try StorageCleanupOutcome(task: task(), checkpoints: ["storage_intent": .object(raw), "storage_cleanup": .object(report)]) }
 }
+
+func storageTimingChecks() async throws {
+    var now = Date(timeIntervalSince1970: 1000)
+    let item = try StorageArtifact(raw: storageItem()), plan = try StorageCleanupPlan(raw: storagePlan())
+    let preview = try await StorageCleanupPlan.read(artifact: item, fetch: { now = now.addingTimeInterval(90); return plan }, now: { now })
+    expect(preview.requestStartedAt.timeIntervalSince1970 == 1000, "清理预览的确认窗口包含RPC读取耗时")
+    rejects("90秒预览结束后不能重新获得完整120秒") { _ = try OperationSubmission(cleanup: preview.plan, artifact: item, identity: "uid:501", controller: node(), receivedAt: preview.requestStartedAt, now: now.addingTimeInterval(31)) }
+    do {
+        _ = try await StorageCleanupPlan.read(artifact: item, fetch: { now = now.addingTimeInterval(121); return plan }, now: { now })
+        expect(false, "超过确认窗口的预览响应不能用于提交")
+    } catch { expect(true, "耗时预览响应已被拒绝") }
+}
