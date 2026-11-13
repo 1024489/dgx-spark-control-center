@@ -77,9 +77,11 @@ class FleetReader:
         return self.collect(node_ids, method='inventory')
 
     def storage_inventory(self,node):
-        pin=self.weight_identity(node)
-        value=self.weight_query(node,'storage.inventory',{},'storage',12,pin)
-        return validate_storage(value)
+        try:
+            pin=self.weight_identity(node)
+            value=self.weight_query(node,'storage.inventory',{},'storage',12,pin)
+            return validate_storage(value)
+        except (OSError,subprocess.SubprocessError) as error:raise ValueError('节点存储连接未取得，容量未知') from error
 
     def command(self, node, config):
         if node == config['local_node']:

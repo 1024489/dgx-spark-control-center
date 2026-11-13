@@ -34,7 +34,7 @@ def validate_storage(value):
     roots=value['roots'];categories=value['categories'];systems=value['filesystems'];images=value['docker_images'];total=value['unique_registered_files']
     if not isinstance(roots,dict) or len(roots)>128 or not isinstance(categories,dict) or not isinstance(systems,list) or len(systems)>128:raise ValueError('节点目录或文件系统范围超限')
     limitations=value['limitations']
-    if not isinstance(limitations,list) or not 1<=len(limitations)<=32 or len(set(limitations))!=len(limitations):raise ValueError('节点存储覆盖限制缺失或重复')
+    if not isinstance(limitations,list) or not 1<=len(limitations)<=32 or not all(isinstance(v,str) for v in limitations) or len(set(limitations))!=len(limitations):raise ValueError('节点存储覆盖限制缺失或重复')
     for item in limitations:label(item)
     fields(images,{'status','layers_bytes','items','complete'})
     if images['status'] not in ('available','partial','unavailable','unsupported') or type(images['complete']) is not bool or images['complete']!=(images['status']=='available') or not isinstance(images['items'],list) or len(images['items'])>4096:raise ValueError('Docker存储状态无效')
@@ -67,7 +67,7 @@ def validate_storage(value):
         for n in identity.values():integer(n)
         if status not in ('available','partial','unavailable') or type(root['complete']) is not bool or root['complete']!=(status=='available') or type(root['overlap_detected']) is not bool:raise ValueError('节点目录状态无效')
         reasons=root['reasons']
-        if not isinstance(reasons,list) or len(reasons)>32 or len(set(reasons))!=len(reasons) or bool(reasons)==root['complete']:raise ValueError('节点目录不完整原因无效')
+        if not isinstance(reasons,list) or len(reasons)>32 or not all(isinstance(v,str) for v in reasons) or len(set(reasons))!=len(reasons) or bool(reasons)==root['complete']:raise ValueError('节点目录不完整原因无效')
         for reason in reasons:label(reason)
         counts(root,status=='unavailable')
     for kind,category in categories.items():
