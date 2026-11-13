@@ -1,0 +1,173 @@
+"""私有管理状态备份；恢复只生成禁止执行的离线核验目录。"""
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import tempfile
+import time
+import zipfile
+
+from core.database import canonical
+
+MAX_DATABASE = 1024*1024*1024
+MAX_CONFIG = 2*1024*1024
+CONFIGURATION = {'configuration/fleet.json':'fleet.json', 'configuration/control.json':'control.json',
+                 'configuration/known_hosts':'ssh/known_hosts'}
+
+
+def private_directory(path):
+    info=path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
+        raise ValueError('备份目录必须私有且归当前用户所有')
+
+
+def private_read(path, maximum):
+    if path.is_symlink(): raise ValueError('备份文件不能为符号链接')
+    descriptor=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        before=os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_uid!=os.geteuid() or before.st_nlink!=1 or before.st_mode&0o077 or before.st_size>maximum:
+            raise ValueError('备份文件身份、权限或大小无效')
+        data=bytearray()
+        while len(data)<=maximum:
+            chunk=os.read(descriptor,min(65536,maximum+1-len(data)))
+            if not chunk:break
+            data.extend(chunk)
+        after=os.fstat(descriptor)
+        identity=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+        if len(data)>maximum or identity(before)!=identity(after) or identity(after)!=identity(path.lstat()): raise ValueError('读取期间备份文件发生变化')
+        return bytes(data),identity(after)
+    finally:os.close(descriptor)
+
+
+def write_new(path,data):
+    fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'wb') as stream:stream.write(data);stream.flush();os.fsync(stream.fileno())
+
+
+def sync_directory(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
+def table_summary(db):
+    if db.execute('PRAGMA integrity_check').fetchone()[0]!='ok' or db.execute('PRAGMA foreign_key_check').fetchall(): raise ValueError('备份数据库完整性或外键未通过')
+    result={}
+    for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
+        quoted='"'+name.replace('"','""')+'"'
+        rows=[]
+        for row in db.execute('SELECT * FROM '+quoted):
+            values=[{'blob_hex':value.hex()} if isinstance(value,bytes) else value for value in row]
+            rows.append(hashlib.sha256(canonical(values).encode()).hexdigest())
+        result[name]={'rows':len(rows),'sha256':hashlib.sha256(canonical(sorted(rows)).encode()).hexdigest()}
+    return result
+
+
+class ManagementBackup:
+    def __init__(self,root):
+        original=Path(root)
+        if original.is_symlink():raise ValueError('备份根目录不能为链接')
+        self.root=original.resolve(strict=True);private_directory(self.root)
+
+    @staticmethod
+    def identifier(value):
+        if not isinstance(value,str) or re.fullmatch(r'[0-9a-f]{32}',value) is None:raise ValueError('备份编号无效')
+        return value
+
+    def directory(self):
+        private_directory(self.root);directory=self.root/'backups'
+        if directory.is_symlink():raise ValueError('备份目录不能为链接')
+        directory.mkdir(mode=0o700,exist_ok=True);private_directory(directory);return directory
+
+    def configuration(self):
+        result={}
+        for name,relative in CONFIGURATION.items():
+            path=self.root/relative
+            if path.is_symlink():raise ValueError('配置文件不能为链接')
+            if path.exists():
+                if relative.startswith('ssh/'):
+                    private_directory(self.root/'ssh')
+                result[name]=private_read(path,MAX_CONFIG)
+        return result
+
+    def create(self,backup_id):
+        backup_id=self.identifier(backup_id);directory=self.directory();destination=directory/(backup_id+'.sparkbackup')
+        if destination.exists() or destination.is_symlink():return self.inspect(backup_id)
+        configuration=self.configuration();source=self.root/'control.sqlite'
+        if source.is_symlink():raise ValueError('数据库不能为链接')
+        info=source.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_size>MAX_DATABASE:raise ValueError('数据库文件身份、权限或大小无效')
+        with tempfile.TemporaryDirectory(prefix='.backup-',dir=directory) as temporary:
+            stage=Path(temporary);snapshot=stage/'control.sqlite';write_new(snapshot,b'')
+            started=time.monotonic()
+            def progress(*_):
+                if time.monotonic()-started>30:raise TimeoutError('数据库备份超过时间预算')
+            with sqlite3.connect(source.as_uri()+'?mode=ro',uri=True,timeout=5) as db, sqlite3.connect(snapshot) as target:
+                db.execute('PRAGMA query_only=ON');db.execute('BEGIN');db.execute('SELECT COUNT(*) FROM sqlite_master').fetchone()
+                db.backup(target,pages=256,progress=progress,sleep=.05)
+                target.execute('PRAGMA journal_mode=DELETE');target.commit();summary=table_summary(target)
+            after=source.lstat()
+            if (info.st_dev,info.st_ino)!=(after.st_dev,after.st_ino) or stat.S_ISLNK(after.st_mode):raise ValueError('备份期间数据库身份变化')
+            if self.configuration()!=configuration:raise ValueError('备份期间外部配置发生变化')
+            files={'control.sqlite':snapshot.read_bytes(),**{name:item[0] for name,item in configuration.items()}}
+            if len(files['control.sqlite'])>MAX_DATABASE:raise ValueError('备份数据库超过大小限制')
+            manifest={'format_version':1,'backup_id':backup_id,'created_at':time.time(),'component_version':'0.23.0','credentials_included':False,
+                      'files':{name:{'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()} for name,data in files.items()},'tables':summary}
+            package=stage/'archive';write_new(package,b'')
+            with zipfile.ZipFile(package,'w',compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr('manifest.json',canonical(manifest).encode())
+                for name,data in files.items():archive.writestr(name,data)
+            with package.open('rb') as stream:os.fsync(stream.fileno())
+            # 发布不覆盖已有对象；失败后原临时对象由本次上下文回收。
+            os.link(package,destination,follow_symlinks=False);package.unlink();sync_directory(directory)
+        return self.inspect(backup_id)
+
+    def inspect(self,backup_id,expected_sha256=None):
+        backup_id=self.identifier(backup_id)
+        if expected_sha256 is not None and (not isinstance(expected_sha256,str) or re.fullmatch(r'[0-9a-f]{64}',expected_sha256) is None):raise ValueError('备份摘要无效')
+        package=self.directory()/(backup_id+'.sparkbackup');data,_=private_read(package,MAX_DATABASE+8*MAX_CONFIG)
+        digest=hashlib.sha256(data).hexdigest()
+        if expected_sha256 is not None and digest!=expected_sha256:raise ValueError('备份文件摘要不符')
+        import io
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            names=archive.namelist();infos=archive.infolist()
+            allowed={'manifest.json','control.sqlite',*CONFIGURATION}
+            if len(names)!=len(set(names)) or not {'manifest.json','control.sqlite'}<=set(names) or not set(names)<=allowed:
+                raise ValueError('备份成员不完整、重复或包含未知路径')
+            if any(i.compress_type!=zipfile.ZIP_STORED or i.flag_bits&1 or i.file_size>(MAX_DATABASE if i.filename=='control.sqlite' else MAX_CONFIG) for i in infos):raise ValueError('备份成员大小或编码不支持')
+            manifest=json.loads(archive.read('manifest.json'))
+            if not isinstance(manifest,dict) or set(manifest)!={'format_version','backup_id','created_at','component_version','credentials_included','files','tables'} or manifest['format_version']!=1 or manifest['backup_id']!=backup_id or manifest['credentials_included'] is not False:
+                raise ValueError('备份清单版本或身份不符')
+            if type(manifest['created_at']) not in (int,float) or not math.isfinite(manifest['created_at']) or manifest['created_at']<0 or not isinstance(manifest['files'],dict) or set(manifest['files'])!=set(names)-{'manifest.json'}:raise ValueError('备份清单字段无效')
+            for name in manifest['files']:
+                content=archive.read(name)
+                if manifest['files'][name]!={'bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}:raise ValueError('备份成员摘要不符')
+        return {'backup_id':backup_id,'sha256':digest,'bytes':len(data),'credentials_included':False,'contains_private_configuration':True,'manifest':manifest}
+
+    def restore(self,backup_id,expected_sha256,target):
+        receipt=self.inspect(backup_id,expected_sha256);target=Path(target)
+        private_directory(target.parent)
+        if target.exists() or target.is_symlink():raise ValueError('恢复目录已存在，不能覆盖')
+        target.mkdir(mode=0o700)
+        marker={'format_version':1,'backup_id':backup_id,'sha256':expected_sha256,'execution_allowed':False}
+        write_new(target/'RESTORE_OFFLINE.json',canonical(marker).encode());sync_directory(target)
+        # 原配置只存档，不安装到可执行入口；旧任务、锁和编号原样保留。
+        package=self.directory()/(backup_id+'.sparkbackup')
+        data,_=private_read(package,MAX_DATABASE+8*MAX_CONFIG)
+        if hashlib.sha256(data).hexdigest()!=expected_sha256:raise ValueError('恢复前备份发生变化')
+        import io
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for name in receipt['manifest']['files']:
+                destination=target/'control.sqlite' if name=='control.sqlite' else target/'original-configuration'/Path(name).name
+                if destination.parent!=target:destination.parent.mkdir(mode=0o700,exist_ok=True)
+                write_new(destination,archive.read(name))
+        with sqlite3.connect((target/'control.sqlite').as_uri()+'?mode=ro',uri=True) as db:
+            db.execute('PRAGMA query_only=ON');summary=table_summary(db)
+        if summary!=receipt['manifest']['tables']:raise ValueError('恢复数据库行摘要与原备份不符')
+        write_new(target/'restore-report.json',canonical({'verified':True,'tables':summary,'services_restored':False}).encode());sync_directory(target)
+        return {'verified':True,'backup_id':backup_id,'sha256':expected_sha256,'tables':summary,'services_restored':False}

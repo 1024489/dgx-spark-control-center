@@ -63,6 +63,8 @@ class RPCService:
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
+        if (Path(root)/'RESTORE_OFFLINE.json').exists() or (Path(root)/'RESTORE_OFFLINE.json').is_symlink():
+            raise ValueError('离线恢复目录禁止启动协调服务，请先独立核验并重新纳管')
         if mode_adapter_factory is not None and not callable(mode_adapter_factory):
             raise ValueError('模式执行器必须使用按任务创建适配器的工厂')
         root = Path(root)
