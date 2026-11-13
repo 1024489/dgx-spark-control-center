@@ -59,7 +59,6 @@ class ControllerServer:
         if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
             raise ValueError('管理数据目录须归当前账号所有且权限为 0700')
         self.roles = roles if roles is not None else {os.geteuid(): 'admin'}
-        self.service.role_lookup=lambda actor:self.schedule_roles().get(actor)
         self.stopping = threading.Event()
         self._closed = False
         self.pending_inspection_cleanup = set()
@@ -121,6 +120,7 @@ class ControllerServer:
             self.schedule_worker = threading.Thread(target=self.work_schedules, name='spark-schedules', daemon=True)
             self.schedule_worker_state = {'status': 'starting'}
             self.service.schedule_health = lambda: dict(self.schedule_worker_state, alive=self.schedule_worker.is_alive())
+            self.service.role_lookup=lambda actor:self.schedule_roles().get(actor)
         except BaseException:
             self.lock.close()
             raise
