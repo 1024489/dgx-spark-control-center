@@ -77,6 +77,12 @@ class MaintenanceControlTransport(RuntimeControlTransport):
         for node,spec in context['nodes'].items():
             caps=self.capabilities(client,node,write)
             if caps['component_version']!=spec['component_version'] or caps['component_digest']!=spec['component_digest'] or self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('原维护节点或控制身份来源改变')
+        return self.local_source(context,write)
+
+    def local_source(self,context,write=False):
+        client=self.client()
+        for node,spec in context['nodes'].items():
+            if self.pin(client,node)!=spec['transport_pin']:raise ValueError('末次本机维护连接身份或信任库改变')
         latest=self.client()
         if write and (fingerprint(latest.control)!=context['control_sha256'] or latest.control.get('power_maintenance') is not True):raise ValueError('末次维护来源核验后原控制配置或开关改变')
         return latest
@@ -118,6 +124,7 @@ class MaintenanceControlTransport(RuntimeControlTransport):
         if method=='maintenance.prepare':
             client=self.check_context(context)
             if admit is not None:admit()
+            client=self.local_source(context,True)
         response=client.exchange(node,request,600 if method=='maintenance.prepare' else 45);self._source(context,False);role=context['nodes'][node]['role']
         if method=='maintenance.prepare':
             if 'result' in response:checked_preparation(response['result'],original,role)
@@ -140,9 +147,10 @@ class _MaintenanceActionClient(NodeController):
         self.transport,self.context,self.admit=transport,context,admit
 
     def exchange(self,node,request,timeout):
-        if request['method']=='action':self.transport.check_context(self.context);self.admit()
-        else:self.transport._source(self.context,False)
-        value=super().exchange(node,request,timeout);self.transport._source(self.context,False);return value
+        if request['method']=='action':
+            self.transport.check_context(self.context);self.admit();client=self.transport.local_source(self.context,True)
+        else:client=self.transport._source(self.context,False)
+        value=client.exchange(node,request,timeout);self.transport._source(self.context,False);return value
 
 
 def configure_maintenance_transport(service,root,*,home=None,runner=None):

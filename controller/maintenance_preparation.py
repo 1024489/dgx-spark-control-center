@@ -33,7 +33,7 @@ class MaintenancePreparations:
     def power_sources(self,plan):
         for node,spec in plan['nodes'].items():
             current=self.power.catalog(node,write=True)
-            if any(current[key]!=spec[key] for key in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','helper_sha256','allowed_uid','expected_boot','expires_at')):raise ValueError('原维护电源授权来源或窗口发生变化')
+            if plan['request']['action'] not in current['actions'] or any(current[key]!=spec[key] for key in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','helper_sha256','allowed_uid','expected_boot','expires_at')):raise ValueError('原维护电源动作、授权来源或窗口发生变化')
 
     def run(self,task_id,node,operation):
         _,plan=self.plan(task_id);self.power_sources(plan)
