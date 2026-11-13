@@ -301,14 +301,18 @@ final class AppStore: ObservableObject {
         return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
-    func submitStorageCleanup(_ plan: StorageCleanupPlan, artifact: StorageArtifact, controller: NodeConnection, identity: String, generation: UUID, receivedAt: Date) async -> Bool {
-        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+    func submitStorageCleanup(_ plan: StorageCleanupPlan, artifact: StorageArtifact, controller: NodeConnection, identity: String, generation: UUID, receivedAt: Date) async -> (accepted: Bool, notice: String?) {
+        guard !submissionInFlight else { return (false, "另一请求正在处理，本次清理尚未发送。") }; reloadPendingSubmission()
         do {
             guard generation == controlGeneration, pendingSubmission == nil, submissionStorageError == nil, capabilities?.identity == identity, capabilities?.allowsStorageCleanup == true, try management().node == controller else { throw ValidationError("原存储连接、权限或待确认状态已变化") }
             let operation = try OperationSubmission(cleanup: plan, artifact: artifact, identity: identity, controller: controller, receivedAt: receivedAt)
             try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
-        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送清理请求：" + error.localizedDescription; return false }
-        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+        } catch {
+            reloadPendingSubmission(); let message = "尚未发送本次清理请求：" + error.localizedDescription
+            submissionNotice = message; return (false, message)
+        }
+        let accepted = await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+        return (accepted, accepted ? nil : "本次清理结果尚未确认，请在主窗口核对原待确认请求。")
     }
 
     func downloadBackup(_ artifact: BackupArtifact, to destination: URL, controller: NodeConnection, identity: String, generation: UUID) async {

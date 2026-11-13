@@ -121,6 +121,7 @@ private struct StorageReviewView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @StorageState private var sending = false
+    @StorageState private var notice: String?
     let review: StorageReview
     private func available(at now: Date) -> Bool {
         review.plan.eligible && (0...120).contains(now.timeIntervalSince(review.receivedAt)) && review.generation == store.controlGeneration && review.identity == store.capabilities?.identity && review.controller == (try? store.management().node) && store.capabilities?.allowsStorageCleanup == true && !sending && !store.submissionInFlight && store.pendingSubmission == nil && store.submissionStorageError == nil
@@ -143,7 +144,7 @@ private struct StorageReviewView: View {
                         }
                     }
                     Text("确认后清理协调节点上的这一份归档，保留历史登记和任务。此操作不能撤销；已有Mac下载副本保持。文件系统实际可用空间变化需重新读取确认。").font(.callout)
-                    if let notice = store.submissionNotice { Text(notice).font(.caption).foregroundStyle(.secondary) }
+                    if let notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
             TimelineView(.periodic(from: Date(), by: 1)) { context in
@@ -151,10 +152,12 @@ private struct StorageReviewView: View {
                     Text(available(at: context.date) ? "确认有效期剩余\(max(0, 120-Int(context.date.timeIntervalSince(review.receivedAt))))秒" : "当前不可提交；过期或条件变化后请关闭并重新预览。").font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button("确认清理这一份归档", role: .destructive) {
-                        sending = true
+                        sending = true; notice = nil
                         Task {
-                            let accepted = await store.submitStorageCleanup(review.plan, artifact: review.artifact, controller: review.controller, identity: review.identity, generation: review.generation, receivedAt: review.receivedAt)
-                            sending = false; if accepted { dismiss() }
+                            let result = await store.submitStorageCleanup(review.plan, artifact: review.artifact, controller: review.controller, identity: review.identity, generation: review.generation, receivedAt: review.receivedAt)
+                            sending = false
+                            if result.accepted { dismiss() }
+                            else { notice = result.notice }
                         }
                     }.disabled(!available(at: context.date))
                 }
