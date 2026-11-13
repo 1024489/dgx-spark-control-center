@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import patch
 
@@ -158,3 +159,74 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(self.service.tasks.get(task['id'])['status'],'needs_attention')
         self.assertTrue((self.root/'backups'/(old['backup_id']+'.sparkbackup')).exists())
         with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM resource_locks').fetchone()[0],2)
+
+    def test_download_audit_holds_shared_lock_until_cleanup_rechecks_reference(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old))
+        entered=threading.Event();release=threading.Event();record=self.service.backup_store.record_access
+        def held_audit(*args):
+            entered.set()
+            if not release.wait(4):raise RuntimeError('测试下载审计等待超时')
+            return record(*args)
+        with patch.object(self.service.backup_store,'record_access',side_effect=held_audit),ThreadPoolExecutor(max_workers=2) as pool:
+            download=pool.submit(self.good,'backups.chunk',dict(backup_id=old['backup_id'],sha256=old['sha256'],offset=0,length=100))
+            try:
+                self.assertTrue(entered.wait(2));cleanup=pool.submit(self.execute,task)
+                self.assertTrue((self.root/'backups'/(old['backup_id']+'.sparkbackup')).exists())
+            finally:release.set()
+            self.assertEqual(download.result(timeout=5)['bytes'],100);self.assertEqual(cleanup.result(timeout=5)['status'],'failed')
+        self.assertTrue((self.root/'backups'/(old['backup_id']+'.sparkbackup')).exists())
+
+    def test_role_revoked_while_intent_commit_is_blocked_prevents_rename(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old));store=self.service.storage_store;prepare=store.prepare
+        reader=sqlite3.connect(self.root/'control.sqlite',isolation_level=None,check_same_thread=False)
+        admitted=threading.Event();roles={'role':'admin'};active=[]
+        def blocked_prepare(*args):
+            reader.execute('BEGIN');reader.execute('SELECT count(*) FROM sqlite_master').fetchone();active.append(True)
+            return prepare(*args)
+        def authority(_):
+            if active:admitted.set()
+            return dict(role=roles['role'],read_only=False)
+        try:
+            with patch.object(store,'prepare',side_effect=blocked_prepare),ThreadPoolExecutor(max_workers=1) as pool:
+                future=pool.submit(self.service.storage_jobs.run,task['id'],authority)
+                try:self.assertTrue(admitted.wait(2));roles['role']='viewer'
+                finally:reader.execute('ROLLBACK')
+                future.result(timeout=5)
+            self.assertEqual(self.service.tasks.get(task['id'])['status'],'failed')
+            self.assertTrue((self.root/'backups'/(old['backup_id']+'.sparkbackup')).exists())
+        finally:reader.close()
+
+    def test_new_verification_rejected_by_transaction_after_intent(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old));prepare=self.service.storage_store.prepare;rejections=[]
+        def check_reference(*args):
+            result=prepare(*args)
+            with self.assertRaises(ValueError):self.service.tasks.submit(self.admin.identity,'late-verification','verify_backup',dict(backup_id=old['backup_id'],sha256=old['sha256']))
+            rejections.append(True);return result
+        with patch.object(self.service.storage_store,'prepare',side_effect=check_reference):self.assertEqual(self.execute(task)['status'],'succeeded')
+        self.assertEqual(rejections,[True])
+
+    def test_changed_quarantine_is_kept_with_lock_for_attention(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old));calls=[]
+        def authority(_):
+            calls.append(1)
+            if len(calls)==4:
+                path=self.root/'backups'/('.retiring-'+task['id']+'.sparkbackup');data=path.read_bytes();path.write_bytes(b'X'+data[1:])
+            return dict(role='admin',read_only=False)
+        self.service.storage_jobs.run(task['id'],authority)
+        self.assertEqual(self.service.tasks.get(task['id'])['status'],'needs_attention')
+        self.assertTrue((self.root/'backups'/('.retiring-'+task['id']+'.sparkbackup')).exists())
+        with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM resource_locks').fetchone()[0],1)
+
+    def test_cancellation_during_checking_has_no_intent_or_file_effect(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old));prepare=self.service.storage_store.prepare
+        def cancel_first(*args):self.service.tasks.request_cancel(task['id']);return prepare(*args)
+        with patch.object(self.service.storage_store,'prepare',side_effect=cancel_first):self.assertEqual(self.execute(task)['status'],'cancelled')
+        self.assertIsNone(self.service.storage_store.intent(task['id']))
+        self.assertTrue((self.root/'backups'/(old['backup_id']+'.sparkbackup')).exists())
+
+    def test_result_and_preview_reject_operator_and_viewer(self):
+        old=self.backup('old');self.backup('latest');task=self.submit(self.preview(old));self.execute(task)
+        for role in ['operator','viewer']:
+            principal=Principal(role,role)
+            for method,params in [('tasks.result',dict(task_id=task['id'])),('storage.list',{}),('storage.cleanup.preview',dict(backup_id=old['backup_id'],sha256=old['sha256']))]:
+                self.assertEqual(self.call(method,params,principal)['error']['code'],'forbidden')
