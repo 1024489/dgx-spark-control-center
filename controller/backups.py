@@ -56,6 +56,15 @@ def sync_directory(path):
     finally:os.close(fd)
 
 
+def sync_file(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid!=os.geteuid():raise ValueError('备份文件身份无效')
+        os.fsync(fd)
+    finally:os.close(fd)
+
+
 def table_summary(db):
     if db.execute('PRAGMA integrity_check').fetchone()[0]!='ok' or db.execute('PRAGMA foreign_key_check').fetchall(): raise ValueError('备份数据库完整性或外键未通过')
     result={}
@@ -83,7 +92,7 @@ class ManagementBackup:
     def directory(self):
         private_directory(self.root);directory=self.root/'backups'
         if directory.is_symlink():raise ValueError('备份目录不能为链接')
-        directory.mkdir(mode=0o700,exist_ok=True);private_directory(directory);return directory
+        directory.mkdir(mode=0o700,exist_ok=True);private_directory(directory);sync_directory(self.root);return directory
 
     def configuration(self):
         result={}
@@ -98,7 +107,8 @@ class ManagementBackup:
 
     def create(self,backup_id):
         backup_id=self.identifier(backup_id);directory=self.directory();destination=directory/(backup_id+'.sparkbackup')
-        if destination.exists() or destination.is_symlink():return self.inspect(backup_id)
+        if destination.exists() or destination.is_symlink():
+            receipt=self.inspect(backup_id);sync_file(destination);sync_directory(directory);return receipt
         configuration=self.configuration();source=self.root/'control.sqlite'
         if source.is_symlink():raise ValueError('数据库不能为链接')
         info=source.lstat()
@@ -156,7 +166,9 @@ class ManagementBackup:
         return {'backup_id':backup_id,'sha256':digest,'bytes':len(data),'credentials_included':False,'contains_private_configuration':True,'manifest':manifest}
 
     def restore(self,backup_id,expected_sha256,target):
-        receipt=self.inspect(backup_id,expected_sha256);target=Path(target)
+        target=Path(target)
+        if not target.is_absolute():raise ValueError('恢复目标必须为绝对路径')
+        receipt=self.inspect(backup_id,expected_sha256)
         private_directory(target.parent)
         if target.exists() or target.is_symlink():raise ValueError('恢复目录已存在，不能覆盖')
         target.mkdir(mode=0o700)
@@ -175,5 +187,7 @@ class ManagementBackup:
         with closing(sqlite3.connect((target/'control.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
             db.execute('PRAGMA query_only=ON');summary=table_summary(db)
         if summary!=receipt['manifest']['tables']:raise ValueError('恢复数据库行摘要与原备份不符')
-        write_new(target/'restore-report.json',canonical({'verified':True,'tables':summary,'services_restored':False}).encode());sync_directory(target)
+        write_new(target/'restore-report.json',canonical({'verified':True,'tables':summary,'services_restored':False}).encode())
+        if (target/'original-configuration').exists():sync_directory(target/'original-configuration')
+        sync_directory(target);sync_directory(target.parent)
         return {'verified':True,'backup_id':backup_id,'sha256':expected_sha256,'tables':summary,'services_restored':False}
