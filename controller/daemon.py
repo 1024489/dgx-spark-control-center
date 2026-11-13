@@ -127,7 +127,7 @@ class ControllerServer:
             self.schedule_worker = threading.Thread(target=self.work_schedules, name='spark-schedules', daemon=True)
             self.schedule_worker_state = {'status': 'starting'}
             self.service.schedule_health = lambda: dict(self.schedule_worker_state, alive=self.schedule_worker.is_alive())
-            self.maintenance_worker=threading.Thread(target=self.work_maintenance,name='spark-maintenance',daemon=True)
+            self.maintenance_worker=threading.Thread(target=self.work_maintenance,name='spark-maintenance',daemon=False)
             self.maintenance_worker_state=dict(status='starting')
             self.service.maintenance_health=lambda:dict(self.maintenance_worker_state,alive=self.maintenance_worker.is_alive() and not self.stopping.is_set())
             self.service.role_lookup=lambda actor:self.schedule_roles().get(actor)
@@ -378,7 +378,7 @@ class ControllerServer:
         self.worker.join(timeout=10)
         self.alert_worker.join(timeout=15)
         self.schedule_worker.join(timeout=10)
-        self.maintenance_worker.join(timeout=10)
+        self.maintenance_worker.join(timeout=35)
         for worker in self.download_workers.values():worker.join(timeout=15)
         if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive() or self.maintenance_worker.is_alive() or any(worker.is_alive() for worker in self.download_workers.values()):
             raise RuntimeError('后台任务尚未结束，保留服务锁等待进程退出')
