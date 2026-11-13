@@ -1,5 +1,8 @@
 """公开维护任务沿原计划受理、撤销和身份门禁；所有设备为夹具。"""
 import unittest
+import sqlite3
+import threading
+import time
 from controller.rpc import Principal
 import test_maintenance_power as power
 
@@ -42,3 +45,20 @@ class MaintenancePublicTests(unittest.TestCase):
         value=self.submit();self.assertTrue(value['ok'],value);self.task=value['result'];self.perform();self.control['power_maintenance']=False;self.write('control.json',self.control)
         before=list(self.power_effects);value=self.call('tasks.cancel',dict(task_id=self.task['id']));self.assertTrue(value['ok'],value);self.assertEqual(self.power_effects,before)
         saved=self.service.tasks.checkpoints(self.task['id']);request=saved['maintenance-cancel-request'];self.assertEqual(request['actor'],'uid:501');self.assertTrue(request['request_id']);self.assertTrue(self.service.tasks.cancel_requested(self.task['id']))
+    def waiting(self,method,params):
+        blocker=sqlite3.connect(self.service.tasks.path);blocker.execute('BEGIN EXCLUSIVE');started=threading.Event();results=[]
+        def read():started.set();results.append(self.call(method,params))
+        thread=threading.Thread(target=read);thread.start()
+        try:self.assertTrue(started.wait(2));time.sleep(.06);self.assertTrue(thread.is_alive());self.actor_role='viewer'
+        finally:blocker.rollback();blocker.close();thread.join(3)
+        self.assertFalse(thread.is_alive());return results[0]
+    def test_waiting_sensitive_reads_and_same_key_receipt_recheck_live_admin_before_delivery(self):
+        task=self.submit()['result']
+        for method,params in [('tasks.get',dict(task_id=task['id'])),('tasks.result',dict(task_id=task['id'])),('tasks.events',dict(task_id=task['id'])),('tasks.find',dict(key='public-maintenance')),('tasks.submit',dict(key='public-maintenance',action='maintain_power',payload=self.payload))]:
+            self.actor_role='admin'
+            with self.subTest(method=method):self.assertFalse(self.waiting(method,params)['ok'])
+    def test_waiting_task_list_excludes_maintenance_after_live_role_revocation(self):
+        task=self.submit()['result'];value=self.waiting('tasks.list',{});self.assertTrue(value['ok'],value);self.assertNotIn(task['id'],[v['id'] for v in value['result']])
+    def test_waiting_withdraw_cannot_write_tombstone_after_live_admin_revocation(self):
+        value=self.waiting('tasks.withdraw',dict(key='public-maintenance',action='maintain_power',payload=self.payload));self.assertFalse(value['ok'],value)
+        with self.service.tasks.connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM submission_withdrawals WHERE action='maintain_power'").fetchone()[0],0)
