@@ -155,3 +155,11 @@ class DownloadTaskTests(unittest.TestCase):
         with self.store.connect(write=True) as db:db.execute("CREATE TRIGGER fail_download BEFORE INSERT ON download_tasks BEGIN SELECT RAISE(ABORT,'synthetic rollback'); END")
         with self.assertRaises(sqlite3.IntegrityError):self.submit(plan)
         self.assertEqual(self.count('tasks'),0);self.assertEqual(self.count('task_events'),0);self.assertEqual(self.count('task_checkpoints'),0)
+
+    def test_slow_authority_check_cannot_admit_or_dispatch_an_expired_plan(self):
+        plan=self.preview()
+        def delayed(actor):self.now=1121.;return self.authority(actor)
+        with self.assertRaises(ValueError):self.store.submit_download(self.actor,'download',self.payload(plan),plan,delayed)
+        self.assertEqual(self.count('tasks'),0);self.now=1000.;task=self.submit(plan);self.store.claim_download(task['id'],self.authority)
+        with self.assertRaises(ValueError):self.store.begin_download(task['id'],delayed)
+        self.assertFalse(self.store.download(task['id'])['dispatched']);self.assertNotIn('download-intent',self.store.checkpoints(task['id']))
