@@ -42,6 +42,10 @@ func scheduleChecks() throws {
     var missed = run; missed["status"] = .string("missed"); missed["reason"] = .string("expired"); missed["task_id"] = .null; missed["task_status"] = .null
     let missedRun = try ScheduledRun(raw: missed)
     expect(missedRun.taskId == nil, "错过窗口保留未执行状态")
+    var contradictory = run; contradictory["status"] = .string("missed"); contradictory["reason"] = .string("expired")
+    rejects("错过窗口不能携带已执行任务") { _ = try ScheduledRun(raw: contradictory) }
+    contradictory = run; contradictory["reason"] = .string("expired")
+    rejects("正常入队不能同时声称窗口过期") { _ = try ScheduledRun(raw: contradictory) }
     let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
     let oldCaps = try decoder.decode(ControllerCapabilities.self, from: Data("{\"protocol_version\":1,\"server_version\":\"0.17.0\",\"identity\":\"uid:501\",\"role\":\"admin\",\"author_modes\":false,\"execute_modes\":false,\"inspect\":true}".utf8))
     expect(oldCaps.schedules == nil, "旧协调版本不推定支持预约")
