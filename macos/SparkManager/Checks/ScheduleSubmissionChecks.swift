@@ -40,6 +40,11 @@ func scheduleSubmissionChecks() throws {
     let archive = try OperationSubmission(action: .scheduleArchive, payload: ["schedule_id": .string("schedule-1"), "expected_revision": .int(2)], identity: create.identity, controller: node())
     let archived = try ScheduleConfigurationOutcome(task: task(archive), checkpoints: ["schedule": .object(["operation": .string("schedule_archive"), "before": definition(2), "after": .object(["id": .string("schedule-1"), "revision": .int(2), "archived": .bool(true)])])])
     expect(archived.archived && archived.scheduleId == "schedule-1", "归档绑定原预约修订")
+    guard case var .object(futureBefore) = definition(2) else { throw ValidationError("测试格式无效") }
+    var futureDocument = document; futureDocument["future_policy"] = .bool(true)
+    futureBefore["future_field"] = .int(1); futureBefore["document"] = .object(futureDocument)
+    let futureArchive = try ScheduleConfigurationOutcome(task: task(archive), checkpoints: ["schedule": .object(["operation": .string("schedule_archive"), "before": .object(futureBefore), "after": .object(["id": .string("schedule-1"), "revision": .int(2), "archived": .bool(true)])])])
+    expect(futureArchive.archived, "未知配置可按精确CAS归档，不覆盖正文且能清原提交")
     rejects("编辑预约必须成对携带CAS") { _ = try OperationSubmission(action: .scheduleSave, payload: ["document": .object(document), "schedule_id": .string("s")], identity: create.identity, controller: node()) }
     var modeDocument = document; modeDocument["action"] = .string("apply_mode"); modeDocument["payload"] = .object(["mode_id": .string("mode-4"), "revision": .int(3), "control_generation": .string("generation-1")])
     let mode = try OperationSubmission(action: .scheduleSave, payload: ["document": .object(modeDocument)], identity: create.identity, controller: node())
