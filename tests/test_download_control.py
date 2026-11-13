@@ -49,7 +49,23 @@ class DownloadControlTests(unittest.TestCase):
         return dict(node_id='worker',generation='owner-one',task_id='1'*32,action_id='2'*32,expected_boot=BOOT,root_id='weights',manifest=copy.deepcopy(self.manifest),manifest_sha256=validate_download_manifest(self.manifest,allowed_hosts=self.config['allowed_hosts'])['manifest_sha256'],registry_sha256='b'*64,actor_key_sha256='c'*64)
 
     def call(self,method='download.run',params=None):
-        return self.node.handle(dict(version=1,id='download-test',method=method,params=self.params() if params is None else params))
+        if params is None:
+            params=self.params()
+            if method=='download.resume':
+                with self.node.journal().connect() as db:row=db.execute('SELECT result FROM download_requests WHERE action_id=?',(params['action_id'],)).fetchone()
+                params['expected_report_revision']=json.loads(row['result'])['report_revision'] if row else 1
+        return self.node.handle(dict(version=1,id='download-test',method=method,params=params))
+
+    def test_late_resume_cannot_clear_a_newer_pause(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'));first=self.call();old=dict(self.params(),expected_report_revision=first['result']['report_revision'])
+        ref={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')};ref.update(request_sha256=first['result']['request_sha256']);paused=self.call('download.signal',dict(ref,command='pause'));self.assertTrue(paused['ok'],paused)
+        before=len(self.calls);self.fetch_hook=None;late=self.call('download.resume',old);self.assertFalse(late['ok']);self.assertEqual(len(self.calls),before)
+        self.assertEqual(self.call('download.status',ref)['result']['state'],'paused')
+
+    def test_replayed_resume_does_not_repeat_network_after_new_pause(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'));first=self.call();params=dict(self.params(),expected_report_revision=first['result']['report_revision'])
+        resumed=self.call('download.resume',params);self.assertTrue(resumed['ok'],resumed);self.assertEqual(resumed['result']['state'],'paused');before=len(self.calls)
+        self.assertFalse(self.call('download.resume',params)['ok']);self.assertEqual(len(self.calls),before)
 
     def ref(self):
         result=self.call('download.status',dict(**{key:self.params()[key] for key in ('node_id','generation','task_id','action_id')},request_sha256=self.request_sha))
@@ -183,7 +199,7 @@ class DownloadControlTests(unittest.TestCase):
 
     def test_paused_completed_candidate_requires_explicit_original_resume_before_verify(self):
         self.enable();first=self.call();ref={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')};ref.update(request_sha256=first['result']['request_sha256']);self.assertTrue(self.call('download.signal',dict(ref,command='pause'))['ok'])
-        self.assertFalse(self.call('download.verify',dict(ref,expected_boot=BOOT))['ok']);self.assertEqual(self.call('download.resume')['result'],first['result'])
+        self.assertFalse(self.call('download.verify',dict(ref,expected_boot=BOOT))['ok']);resumed=self.call('download.resume')['result'];self.assertEqual(resumed['state'],'succeeded');self.assertEqual(resumed['receipt'],first['result']['receipt']);self.assertGreater(resumed['report_revision'],first['result']['report_revision'])
         self.assertTrue(self.call('download.verify',dict(ref,expected_boot=BOOT))['ok']);self.assertEqual(self.calls,[0,4*1024*1024])
 
     def test_wrong_boot_low_space_or_unmanaged_root_never_fetches(self):
