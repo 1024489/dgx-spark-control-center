@@ -1,5 +1,6 @@
 """管理员持久维护预览可重开查询；无执行器时仍不能提交维护电源任务。"""
 import unittest
+import threading
 from unittest.mock import patch
 from controller.rpc import Principal
 import test_power_transport as fixture
@@ -44,3 +45,30 @@ class MaintenancePreviewRPCTests(unittest.TestCase):
         base=dict(action='reboot',nodes=['worker'],registry_revision=1)
         for change in [dict(nodes=['business']),dict(force=True),dict(command='shutdown'),dict(registry_revision=2)]:
             with self.subTest(change=change):self.assertFalse(self.call(params=dict(base,**change))['ok'])
+    def test_role_revoked_while_original_preview_read_waits_is_not_delivered(self):
+        p=self.preview();role=['admin'];self.service.role_lookup=lambda actor:role[0]
+        store=self.service.maintenance_store;original=store.get_preview;entered=threading.Event();results=[]
+        def waiting(*args):
+            entered.set();return original(*args)
+        with store.connect() as db:
+            db.execute('BEGIN EXCLUSIVE')
+            with patch.object(store,'get_preview',side_effect=waiting):
+                thread=threading.Thread(target=lambda:results.append(self.call('maintenance.preview.get',dict(preview_id=p['preview_id']))))
+                thread.start()
+                try:
+                    self.assertTrue(entered.wait(2));thread.join(.08);self.assertTrue(thread.is_alive());role[0]='viewer'
+                finally:
+                    db.rollback();thread.join(5)
+        self.assertFalse(thread.is_alive());self.assertEqual(len(results),1);self.assertFalse(results[0]['ok'],results[0]);self.assertNotIn('result',results[0])
+    def test_role_revoked_during_authority_source_read_cannot_save_preview(self):
+        role=['admin'];active=[False];self.service.role_lookup=lambda actor:role[0];original=self.service.maintenance_authority
+        def authority(actor):
+            active[0]=True
+            try:return original(actor)
+            finally:active[0]=False
+        def ready():
+            if active[0]:role[0]='viewer'
+            return True
+        with patch.object(self.service,'maintenance_authority',side_effect=authority),patch.object(self.service.power_transport,'ready',side_effect=ready):
+            self.assertFalse(self.call()['ok'])
+        with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM maintenance_previews').fetchone()[0],0)
