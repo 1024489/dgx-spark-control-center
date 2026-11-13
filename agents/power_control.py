@@ -146,12 +146,18 @@ def save(store,action_id,value):
     return result
 
 
-def completion_guard(node,request,recovery_boot):
+def completion_source(node,request):
     current=read_policy(node)
     if current['enabled'] is not True:raise ValueError('原电源保护收尾需要当前节点控制授权')
     node.check_pins();node.require_writer()
     if node.power_identity(request['helper_pin']['sha256'])!=request['helper_pin']:raise ValueError('原Root来源已变化')
+    read_policy(node)
+
+
+def completion_guard(node,request,recovery_boot):
+    completion_source(node,request)
     if node.power_state().get('boot_id')!=recovery_boot:raise ValueError('恢复启动身份已变化')
+    completion_source(node,request)
 
 
 def completion(node,params):
