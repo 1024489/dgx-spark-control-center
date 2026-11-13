@@ -1,0 +1,63 @@
+"""节点容量只读取已登记Spark并绑定目录修订；失败保留未知。"""
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agents.storage_inventory import collect
+from controller.fleet import FleetReader
+from controller.rpc import RPCService,Principal
+from core.node_storage import validate_storage
+
+
+def value():return collect(dict(kind='spark'),docker_reader=lambda **_:dict(LayersSize=0,Images=[]))
+
+
+class NodeStorageRPCTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name).resolve();self.service=RPCService(self.root)
+        self.document=dict(version=1,nodes={'head':dict(label='测试节点',role='spark',reserved_memory_gib=0),'guard':dict(label='业务保护节点',role='guard',reserved_memory_gib=0)},services={})
+        self.service.registry.save(self.document,0);self.admin=Principal('admin','admin')
+    def call(self,method='storage.node',params=None,principal=None):
+        return self.service.handle(dict(version=1,id='node-storage',method=method,params=dict(node_id='head',registry_revision=1) if params is None else params),principal or self.admin)
+
+    def test_explicit_capability_and_admin_readonly_query(self):
+        self.assertTrue(self.call('system.capabilities',{})['result'].get('node_storage'))
+        self.service.read_only=True
+        with patch.object(self.service.fleet,'storage_inventory',return_value=value()) as reader:
+            result=self.call();self.assertTrue(result['ok'],result);self.assertEqual(result['result']['status'],'available');self.assertEqual(result['result']['registry_revision'],1);reader.assert_called_once_with('head')
+        self.assertIsNone(result['result']['storage']['categories']['model_weights']['observed_logical_bytes'])
+
+    def test_viewer_unknown_node_wrong_revision_and_extra_path_do_not_query(self):
+        with patch.object(self.service.fleet,'storage_inventory',side_effect=AssertionError('不得查询')):
+            for role in ['viewer','operator']:self.assertEqual(self.call(principal=Principal(role,role))['error']['code'],'forbidden')
+            for params in [dict(node_id='missing',registry_revision=1),dict(node_id='guard',registry_revision=1),dict(node_id='head',registry_revision=2),dict(node_id='head',registry_revision=1,path='/')]:self.assertFalse(self.call(params=params)['ok'])
+
+    def test_old_node_failure_is_unavailable_not_offline_or_zero(self):
+        with patch.object(self.service.fleet,'storage_inventory',side_effect=ValueError('旧节点未提供该方法')):
+            result=self.call();self.assertTrue(result['ok'],result);r=result['result'];self.assertEqual(r['status'],'unavailable');self.assertIsNone(r['storage']);self.assertNotIn('online',r)
+
+    def test_registry_change_during_query_rejects_original_result(self):
+        def changed(node):
+            doc=copy.deepcopy(self.document);doc['nodes']['head']['label']='新修订';self.service.registry.save(doc,1);return value()
+        with patch.object(self.service.fleet,'storage_inventory',side_effect=changed):self.assertFalse(self.call()['ok'])
+
+    def test_schema_rejects_ambiguous_metrics_and_unknown_fields(self):
+        original=value();validate_storage(original)
+        for field,changed in [('schema_version',2),('complete',1),('scope','whole_disk'),('sampled_at',float('inf')),('roots',[]),('unknown',True)]:
+            bad=copy.deepcopy(original);bad[field]=changed
+            with self.subTest(field=field),self.assertRaises(ValueError):validate_storage(bad)
+        bad=copy.deepcopy(original);bad['categories']['node_logs']['observed_logical_bytes']=0
+        with self.assertRaises(ValueError):validate_storage(bad)
+
+    def test_transport_query_pins_node_and_only_sends_fixed_storage_request(self):
+        (self.root/'fleet.json').write_text(json.dumps(dict(version=1,local_node='head',peers={})));(self.root/'fleet.json').chmod(0o600);calls=[]
+        def runner(command,**kwargs):
+            request=json.loads(kwargs['input']);calls.append(request);return subprocess.CompletedProcess(command,0,json.dumps(dict(version=1,ok=True,result=dict(node_id='head',online=True,observed_at=100,storage=value()))),'')
+        fleet=FleetReader(self.root,home=self.root,runner=runner);result=fleet.storage_inventory('head');self.assertTrue(result['supported']);self.assertEqual(calls,[dict(version=1,method='storage.inventory',params={})])
+        with patch.object(fleet,'weight_identity',side_effect=['a'*64,'a'*64,'b'*64]):
+            with self.assertRaises(ValueError):fleet.storage_inventory('head')
