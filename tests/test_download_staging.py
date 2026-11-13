@@ -133,6 +133,11 @@ class DownloadStagingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 with self.session():pass
 
+    def test_denied_policy_does_not_create_root_lock_or_task(self):
+        with self.assertRaises(ValueError):
+            with self.session(create=True,guard=lambda:False):pass
+        self.assertEqual(list(self.root.iterdir()),[])
+
     def test_policy_cancellation_between_data_and_commit_leaves_recoverable_intent(self):
         self.first();allowed=[True]
         def checkpoint(phase):
