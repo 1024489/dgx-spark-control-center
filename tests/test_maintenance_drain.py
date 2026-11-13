@@ -8,6 +8,7 @@ from core.maintenance import maintenance_impact
 from core.registry import RegistryStore
 from controller.maintenance_tasks import MaintenanceStore
 from controller.node_client import NodeController
+from controller.errors import UnconfirmedNodeAction
 import test_legacy as legacy
 
 BOOTS={name:f'{index:08x}-1111-4111-8111-111111111111' for index,name in enumerate(('head','worker','business'),1)}
@@ -84,8 +85,8 @@ class MaintenanceDrainTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.adapter.run()
         self.assertFalse(any(operation=='stop' for _,operation,_ in self.client.calls));self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention')
     def test_unconfirmed_node_action_keeps_intent_and_stops_progress(self):
-        self.prepare();self.client.fail=('worker','block','all')
-        with self.assertRaises(ValueError):self.adapter.run()
+        self.prepare();self.client.before=lambda:(_ for _ in ()).throw(TimeoutError('注入动作及回执通道不可达'))
+        with self.assertRaises(UnconfirmedNodeAction):self.adapter.run()
         saved=self.store.checkpoints(self.task['id']);self.assertEqual(len([k for k in saved if k.startswith('node-intent:')]),1)
         self.assertFalse(saved['maintenance-drain-result']['changes_confirmed']);self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention')
     def test_drain_journal_rejects_injection_duplicate_step_and_revoked_authority(self):

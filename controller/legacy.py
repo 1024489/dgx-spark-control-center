@@ -91,11 +91,11 @@ class LegacyModeAdapter:
         if role == 'worker' and binding == 'container.spark-deepseek-v4-flash': return 'deepseek'
         raise ValueError('该既有驱动不支持此节点部署绑定')
 
-    def _spec(self, step):
+    def _spec(self, step, *, allow_protected=False):
         if not isinstance(step, dict) or set(step) != {'service', 'node', 'action'} or step['service'] not in self.registry['services']:
             raise ValueError('服务步骤未登记')
         spec = self.registry['services'][step['service']]
-        if step['node'] != spec['node'] or step['action'] not in spec['actions'] or (step['action'] == 'stop' and spec['protected']):
+        if step['node'] != spec['node'] or step['action'] not in spec['actions'] or (step['action'] == 'stop' and spec['protected'] and not allow_protected):
             raise ValueError('服务步骤超出能力或保护范围')
         driver = spec['driver']
         if driver == 'legacy_engine':

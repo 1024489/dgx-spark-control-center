@@ -161,6 +161,30 @@ class MaintenanceStore(TaskStore):
             if report['drain_verified'] and not self.cancelled_db(db,task_id):
                 db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','排空回执已保存；电源仍需逐节点原意图')
 
+    def record_drain_node_intent(self,task_id,action_id,request,authority):
+        fields(request,('version','id','method','params'));params=request['params']
+        fields(params,('node_id','generation','task_id','action_id','operation','target','expected_boot','require_blocked'))
+        if type(request['version']) is not int or request['version']!=1 or not identifier(request['id']) or request['method']!='action' or not isinstance(action_id,str) or re.fullmatch(r'[0-9a-f]{32}',action_id) is None or params['action_id']!=action_id or params['task_id']!=task_id or type(params['require_blocked']) is not bool:raise ValueError('维护排空节点原请求无效')
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id);baseline=saved.get('maintenance-drain-intent')
+            if task['status']!='waiting_drain' or baseline is None or self.cancelled_db(db,task_id) or params['generation']!=plan['control_generation']:raise ValueError('维护不在原排空阶段或已取消')
+            node=params['node_id'];entry=baseline['entries'].get(node)
+            if entry is None or params['expected_boot']!=entry['boot_id']:raise ValueError('维护节点动作必须绑定原启动身份')
+            allowed={(n,'block','all' if n not in plan['impact']['guard_nodes'] else '') for n in baseline['entries']}
+            for key in plan['impact']['dependency_stop_order']:
+                spec=plan['registry']['services'][key]
+                if 'stop' not in spec['actions']:continue
+                if spec['driver']=='legacy_engine':
+                    allowed.update((n,'stop','deepseek' if binding=='container.spark-deepseek-v4-flash' else binding) for n,binding in spec['members'].items() if binding in ('qwen','deepseek','embedding','container.spark-deepseek-v4-flash'))
+                elif spec['driver']=='legacy_video':allowed.add((spec['node'],'stop','video'))
+                elif spec['driver']=='legacy_route':allowed.add((spec['node'],'route','head'))
+            step=(node,params['operation'],params['target'])
+            if step not in allowed or params['require_blocked']!=(params['operation']!='block'):raise ValueError('维护节点动作超出原排空停止范围')
+            for name,value in saved.items():
+                if name.startswith('node-intent:') and tuple(value['params'][k] for k in ('node_id','operation','target'))==step:raise ValueError('原维护节点步骤已有意图，不重复发送')
+            self.live(db,plan,task['actor'],authority)
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'node-intent:'+action_id,canonical(request)))
+
     def record_power_intent(self,task_id,node,request,authority):
         fields(request,('version','id','method','params'));params=request['params']
         # 先等既有读者退出，再取授权与时间，避免COMMIT等待后放出陈旧发送许可。
