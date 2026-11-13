@@ -50,6 +50,13 @@ func downloadChecks() throws {
     expect(complete.assetRegistered && complete.committedBytes == 8, "下载成功结果核对原任务和独立资产引用")
     var forged = try dlObject(fixture["succeeded_checkpoints"]), result = try dlObject(forged["download-result"]); result["task_id"] = .string(String(repeating: "f", count: 32)); forged["download-result"] = .object(result)
     rejects("其他下载进度不能冒用当前任务") { _ = try ModelDownloadProgress(task: downloadTask(dlObject(fixture["succeeded_task"])), checkpoints: forged) }
+    var replacedTask = try dlObject(fixture["succeeded_task"]), changedPayload = try dlObject(replacedTask["payload"]), changedManifest = try dlObject(changedPayload["manifest"])
+    var changedFile = plan.manifest.files[0].raw; changedFile["sha256"] = .string(String(repeating: "f", count: 64)); changedManifest["files"] = .array([.object(changedFile)]); changedPayload["manifest"] = .object(changedManifest); replacedTask["payload"] = .object(changedPayload)
+    rejects("摘要和结果相同仍不能替换原任务清单文件") { _ = try ModelDownloadProgress(task: downloadTask(replacedTask), checkpoints: dlObject(fixture["succeeded_checkpoints"])) }
+    let localTime = Date(timeIntervalSince1970: 2000)
+    let skewedDownload = try OperationSubmission(download: plan, identity: operation.identity, controller: node(), receivedAt: localTime, now: localTime)
+    let skewedResume = try OperationSubmission(resume: resume, task: task, identity: operation.identity, controller: node(), receivedAt: localTime, now: localTime)
+    expect(skewedDownload.action == .downloadModel && skewedResume.action == .resumeDownload, "本机确认时限不要求Mac与节点墙钟同步")
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("spark-download-journal-"+UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]); defer { try? FileManager.default.removeItem(at: directory) }
     let journal = SubmissionJournal(directory: directory); try journal.saveOperation(continuing)
