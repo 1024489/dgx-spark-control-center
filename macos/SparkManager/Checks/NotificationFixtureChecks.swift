@@ -3,7 +3,7 @@ import CryptoKit
 import SparkCore
 
 @MainActor
-func notificationFixtureChecks(directory: URL, preparing: Bool, probePersistence: Bool = false) async throws {
+func notificationFixtureChecks(directory: URL, preparing: Bool, probePersistence: Bool = false, preparingRetry: Bool = false, readingV1: Bool = false) async throws {
     let scope = try AlertNotificationScope(controller: node(), identity: "notification-fixture")
     let preparedURL = directory.appendingPathComponent("prepared.local.json")
     let stateURL = directory.appendingPathComponent("notification-" + scope.key + ".local.json")
@@ -27,6 +27,15 @@ func notificationFixtureChecks(directory: URL, preparing: Bool, probePersistence
         try store.save(ledger, replacing: nil)
         let before = ledger, id = ledger.pending[0].id
         try ledger.beginDelivery(id: id); try store.save(ledger, replacing: before)
+        if preparingRetry {
+            let unresolved = ledger
+            let review = try ledger.retryReview(id: id, now: 120)
+            try ledger.retry(review, incident: noticeIncident("original", seq: 1), now: 121)
+            try store.save(ledger, replacing: unresolved)
+            let queued = ledger; try ledger.beginDelivery(id: id)
+            try store.save(ledger, replacing: queued)
+            guard ledger.retryRecord(id: id)?.count == 1 else { throw ValidationError("原通知再次提示审计未保留") }
+        }
         guard try store.load(scope: scope) == ledger, ledger.pending.isEmpty else { throw ValidationError("原发送意图未确认持久") }
         try write(["scope": scope.key, "notice_id": id, "pid": ProcessInfo.processInfo.processIdentifier,
                    "sha256": digest(Data(contentsOf: stateURL)), "system_calls": 0], to: preparedURL)
@@ -40,6 +49,13 @@ func notificationFixtureChecks(directory: URL, preparing: Bool, probePersistence
           ledger.notices[0].id == id, ledger.notices[0].state == .attempting, ledger.pending.isEmpty else { throw ValidationError("原进程、原范围或原通知意图不匹配") }
     let original = try Data(contentsOf: stateURL)
     guard prepared["sha256"] as? String == digest(original) else { throw ValidationError("原通知状态字节已变化") }
+    if readingV1 {
+        let document = try JSONSerialization.jsonObject(with: original) as! [String: Any]
+        guard document["schemaVersion"] as? Int == 1, ledger.retryRecord(id: id) == nil,
+              try Data(contentsOf: stateURL) == original else { throw ValidationError("不是原v1意图或读取改动了旧状态") }
+        print("旧v1通知原意图只读兼容通过，原ID、未确认状态与字节保持；没有系统通知调用。")
+        return
+    }
     var wouldSend = false, rejected = false, persistCalls = 0, publishCalls = 0
     let persistProbe: (AlertNotificationLedger, AlertNotificationLedger) async throws -> Void = { _, _ in
         persistCalls += 1
