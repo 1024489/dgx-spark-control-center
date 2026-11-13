@@ -14,6 +14,7 @@ from pathlib import Path
 from core.modes import identifier
 from core.database import canonical
 from core.node_storage import validate_storage
+from core.system_versions import validate_inventory as validate_system_inventory
 
 REQUEST = json.dumps({'version': 1, 'method': 'status', 'params': {}})
 
@@ -93,6 +94,11 @@ class FleetReader:
             value=self.weight_query(node,'storage.inventory',{},'storage',12,pin)
             return validate_storage(value)
         except (OSError,subprocess.SubprocessError) as error:raise ValueError('节点存储连接未取得，容量未知') from error
+
+    def system_inventory(self,node):
+        pin=self.weight_identity(node)
+        value=self.weight_query(node,'system.inventory',{},'system',12,pin)
+        return dict(transport_pin=pin,inventory=validate_system_inventory(value))
 
     def command(self, node, config):
         if node == config['local_node']:

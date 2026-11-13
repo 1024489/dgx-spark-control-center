@@ -11,6 +11,7 @@ from agents.readonly_probe import sample
 from core.modes import ModeStore, plan_mode
 from core.registry import RegistryStore, build_catalog
 from core.database import canonical
+from core.system_versions import make_snapshot
 from core.model_sources import digest, resolve_model_source
 from .store import TaskStore
 from .configuration_tasks import ACTIONS as CONFIGURATION_ACTIONS, ConfigurationStore, check_payload as configuration_payload
@@ -63,7 +64,7 @@ class RPCService:
              'alerts.rules', 'alerts.states', 'alerts.list', 'alerts.get', 'alerts.events', 'diagnostics.access.list',
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
-    READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest'}
+    READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -104,7 +105,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.27.0')
+        self.server_version = metadata.get('version', '0.28.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -316,6 +317,7 @@ class RPCService:
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
+                    'system_snapshots':True,
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
@@ -343,6 +345,19 @@ class RPCService:
             return self.alerts.alert_events(**p)
         if method=='storage.summary':
             fields(p);return self.storage_jobs.summary()
+        if method=='maintenance.node':
+            fields(p,('node_id','registry_revision'));node=text(p['node_id'],'节点ID',128);revision=positive(p['registry_revision'],'登记目录修订')
+            registry=self.registry.get()
+            if not registry or registry['revision']!=revision or node not in registry['nodes'] or registry['nodes'][node]['role']!='spark':raise ValueError('系统快照节点未登记为Spark或目录修订已变化')
+            snapshot=None
+            try:
+                value=self.fleet.system_inventory(node)
+                snapshot=make_snapshot(node,revision,value['transport_pin'],value['inventory'],time.time())
+            except (OSError,ValueError):pass
+            latest=self.registry.get()
+            if not latest or latest['revision']!=revision:raise ValueError('读取系统快照期间登记目录已变化，请重新读取')
+            status='unavailable' if snapshot is None else 'available' if snapshot['inventory']['complete'] else 'partial'
+            return dict(schema_version=1,registry_revision=revision,node_id=node,status=status,snapshot=snapshot)
         if method=='storage.node':
             fields(p,('node_id','registry_revision'));node=text(p['node_id'],'节点ID',128);revision=positive(p['registry_revision'],'登记目录修订')
             registry=self.registry.get()

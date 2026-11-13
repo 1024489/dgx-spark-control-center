@@ -13,6 +13,7 @@ from .readonly_probe import service_probe
 from .model_inventory import collect as collect_inventory
 from .model_runtime import collect as collect_runtime, read_docker_json
 from .storage_inventory import collect as collect_storage, validate_roots
+from .system_inventory import collect as collect_system
 from .weight_files import anchor, build_manifest, canonical, hash_busy, _hash_weight_file as hash_weight_file, reader_lease, hash_request, settle_request
 
 
@@ -180,13 +181,18 @@ class ReadOnlyNode:
 
     def handle(self, request):
         try:
-            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory', 'storage.inventory', 'model.runtime', 'weights.manifest', 'weights.hash_file', 'weights.busy', 'weights.settle') or not isinstance(request['params'], dict):
+            if not isinstance(request, dict) or set(request) != {'version', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or request['method'] not in ('status', 'inventory', 'storage.inventory', 'system.inventory', 'model.runtime', 'weights.manifest', 'weights.hash_file', 'weights.busy', 'weights.settle') or not isinstance(request['params'], dict):
                 raise ValueError('此固定入口只允许已定义的只读查询')
             if request['method'] == 'model.runtime':
                 return {'version':1,'ok':True,'result':self.runtime(request['params'])}
             if request['method'].startswith('weights.'):
                 return {'version': 1, 'ok': True, 'result': self.weights(request['method'], request['params'])}
             if request['params'] != {}: raise ValueError('固定状态查询不接受参数')
+            if request['method']=='system.inventory':
+                if self.policy['kind']!='spark': raise ValueError('系统版本采集只支持登记Spark')
+                with reader_lease(Path.home()):
+                    self.check_pins();value=collect_system();self.check_pins()
+                return {'version':1,'ok':True,'result':dict(node_id=self.policy['node_id'],online=True,observed_at=time.time(),system=value)}
             if request['method']=='storage.inventory':
                 with reader_lease(Path.home()):
                     self.check_pins();value=collect_storage(self.policy);self.check_pins()

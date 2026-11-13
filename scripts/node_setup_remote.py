@@ -170,6 +170,7 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 7, 0): allowed.add('agents/weight_files.py')
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 8, 0): allowed.add('agents/model_runtime.py')
     if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 10, 0): allowed.add('agents/storage_inventory.py')
+    if not control and tuple(map(int, bundle['version'].split('.'))) >= (0, 11, 0): allowed.update(('agents/system_inventory.py','core/__init__.py','core/system_versions.py'))
     if not isinstance(files, dict) or set(files) != allowed or not all(isinstance(v, str) and len(v.encode()) <= 200000 for v in files.values()):
         raise ValueError('节点组件包路径或内容无效')
     encoded = json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
