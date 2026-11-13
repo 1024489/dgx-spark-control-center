@@ -45,6 +45,19 @@ func nodeStorageChecks() throws {
     rejecting("分类汇总不能低于任何成员目录") { inventory in
         if case var .object(categories)? = inventory["categories"], case var .object(category)? = categories["model_weights"] { category["observed_logical_bytes"] = .int(0); categories["model_weights"] = .object(category); inventory["categories"] = .object(categories) }
     }
+    for target in ["category", "total"] {
+        rejecting("节点总量必须与同分类多根的并集一致："+target) { inventory in
+            if case var .object(roots)? = inventory["roots"], case var .object(root)? = roots["models"] {
+                root["path"] = .string("/tmp/models2"); root["identity"] = .object(["device": .int(1), "inode": .int(3)]); roots["models2"] = .object(root); inventory["roots"] = .object(roots)
+            }
+            if case var .object(categories)? = inventory["categories"], case var .object(category)? = categories["model_weights"] {
+                category["root_count"] = .int(2)
+                if target == "category" { category["observed_logical_bytes"] = .int(14); category["observed_allocated_bytes"] = .int(8192); category["observed_files"] = .int(2) }
+                categories["model_weights"] = .object(category); inventory["categories"] = .object(categories)
+            }
+            if target == "total", case var .object(total)? = inventory["unique_registered_files"] { total["observed_logical_bytes"] = .int(14); total["observed_allocated_bytes"] = .int(8192); total["observed_files"] = .int(2); inventory["unique_registered_files"] = .object(total) }
+        }
+    }
     rejecting("文件系统设备必须匹配登记目录") { $0["filesystems"] = .array([.object(["device": .int(2), "total_bytes": .int(100), "available_bytes": .int(50)])]) }
     rejecting("文件系统可用空间不能超过总量") { $0["filesystems"] = .array([.object(["device": .int(1), "total_bytes": .int(100), "available_bytes": .int(101)])]) }
     rejecting("未知共享量不能同时报告独占空间") { inventory in
