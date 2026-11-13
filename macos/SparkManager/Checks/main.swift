@@ -390,6 +390,7 @@ if ProcessInfo.processInfo.environment["SPARK_BACKUP_CASE"] == "schedule" { try 
 if ProcessInfo.processInfo.environment["SPARK_BACKUP_CASE"] == "readback" { try await backupReadbackChecks() }
 try backupChecks()
 try storageChecks()
+try downloadChecks()
 try nodeStorageChecks()
 try await nodeStorageReadChecks()
 try nodeStorageCandidateChecksIfRequested()
