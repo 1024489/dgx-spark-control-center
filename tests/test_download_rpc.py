@@ -123,7 +123,8 @@ class DownloadRPCTests(unittest.TestCase):
         try:
             task=self.submit();deadline=time.monotonic()+3
             while 'download.run' not in self.calls and time.monotonic()<deadline:time.sleep(.01)
-            self.assertIn('download.run',self.calls);inspection=self.call('tasks.submit',dict(key='independent',action='inspect',payload={}))['result'];deadline=time.monotonic()+3
+            self.assertIn('download.run',self.calls);monitor=self.call('system.capabilities')['result']['download_monitor']['nodes']['worker'];self.assertEqual(monitor['status'],'ready');self.assertEqual(monitor['active_task_id'],task['id'])
+            inspection=self.call('tasks.submit',dict(key='independent',action='inspect',payload={}))['result'];deadline=time.monotonic()+3
             while time.monotonic()<deadline:
                 latest=self.service.tasks.get(inspection['id'])
                 if latest['status']=='succeeded':break
