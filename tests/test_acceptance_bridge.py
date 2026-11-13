@@ -54,7 +54,11 @@ class AcceptanceBridgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='bridge-exit-', dir='/private/tmp') as temporary:
             root = Path(temporary)
             (root/'.sparkmanager-fixture').write_text('sparkmanager.gui-fixture.v1\n')
-            process = subprocess.Popen([sys.executable, str(Path(__file__).with_name('acceptance_bridge.py')), 'serve', os.environ['SPARK_ACCEPTANCE_REPOSITORY'], str(root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            command = [sys.executable]
+            if os.environ.get('SPARK_ACCEPTANCE_COVERAGE_CONFIG'):
+                command += ['-m','coverage','run','--rcfile',os.environ['SPARK_ACCEPTANCE_COVERAGE_CONFIG']]
+            command += [str(Path(__file__).with_name('acceptance_bridge.py')), 'serve', os.environ['SPARK_ACCEPTANCE_REPOSITORY'], str(root)]
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 deadline = time.monotonic()+5
                 while not (root/'backend/control.sock').exists() and process.poll() is None and time.monotonic()<deadline: time.sleep(.02)
