@@ -166,3 +166,31 @@ class AcceptanceBridgeTests(unittest.TestCase):
                 if path==stage:stage.rmdir()
                 return result
             with patch.object(Path,'lstat',remove_after_read):self.assertEqual(validate_fixture_root(root),root)
+
+    def test_storage_fixed_queries_and_cleanup_action_are_allowed(self):
+        for method in ['storage.summary','storage.list','storage.cleanup.preview']:
+            self.assertEqual(checked_request(control_command,self.encoded(method))['method'],method)
+        for method in ['tasks.submit','tasks.withdraw']:
+            self.assertEqual(checked_request(control_command,self.encoded(method,dict(key='storage',action='cleanup_backup',payload={})))['params']['action'],'cleanup_backup')
+
+    def test_only_exact_private_cleanup_quarantine_name_is_accepted(self):
+        from acceptance_bridge import validate_fixture_root
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+            root=Path(temporary);(root/'.sparkmanager-fixture').write_text('sparkmanager.gui-fixture.v1\n')
+            backend=root/'backend';backend.mkdir(mode=0o700);archives=backend/'backups';archives.mkdir(mode=0o700)
+            stage=archives/('.retiring-'+'a'*32+'.sparkbackup');stage.write_bytes(b'archive');stage.chmod(0o600)
+            self.assertEqual(validate_fixture_root(root),root)
+            stage.rename(archives/'.retiring-invalid.sparkbackup')
+            with self.assertRaises(ValueError):validate_fixture_root(root)
+
+    def test_cleanup_receipt_suppression_and_preview_delay_are_exact(self):
+        from acceptance_bridge import should_suppress,response_delay
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as temporary:
+            root=Path(temporary);marker=root/'suppress-next-cleanup';marker.touch();(root/'delay-storage-preview').touch()
+            request=checked_request(control_command,self.encoded('tasks.submit',dict(action='cleanup_backup',key='cleanup-key',payload={})))
+            task=dict(id='a'*32,actor='uid:'+str(os.geteuid()),action='cleanup_backup',idem_key='cleanup-key',payload={},status='failed')
+            response=dict(version=1,id='acceptance',ok=True,result=task)
+            self.assertFalse(should_suppress(root,request,response));self.assertTrue(marker.exists())
+            task['status']='queued';self.assertTrue(should_suppress(root,request,response));self.assertFalse(marker.exists())
+            self.assertEqual(response_delay(root,dict(method='storage.cleanup.preview'),dict(ok=True)),7)
+            self.assertEqual(response_delay(root,dict(method='storage.cleanup.preview'),dict(ok=False)),0)
