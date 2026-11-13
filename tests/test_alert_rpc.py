@@ -95,6 +95,30 @@ class AlertRPCTests(unittest.TestCase):
         self.assertEqual(service.alerts.states()[0]['reason'], 'catalog_changed')
         self.assertEqual(service.alerts.incidents(active_only=True)['items'], [])
 
+    def test_rule_added_during_collection_is_not_mistaken_for_failed_sampling(self):
+        data = registry(); data.pop('revision'); data['nodes']['other'] = copy.deepcopy(data['nodes']['n'])
+        self.service.registry.save(data, 1)
+        self.assertTrue(self.call('tasks.submit', self.request(catalog_revision=2))['ok'])
+        entered, release = threading.Event(), threading.Event()
+        class Reader:
+            def collect(self, nodes):
+                entered.set(); release.wait(3)
+                return samples(100)
+        self.service.fleet = Reader()
+        thread = threading.Thread(target=lambda: self.service.poll_alerts(now=100))
+        thread.start(); self.addCleanup(lambda: (release.set(), thread.join(3)))
+        self.assertTrue(entered.wait(2))
+        request = self.request(rule_id='other-errors', catalog_revision=2,
+                               document=rule('collector_error', target='other', for_seconds=0))
+        request['key'] = 'other-rule'
+        self.assertTrue(self.call('tasks.submit', request)['ok'])
+        release.set(); thread.join(3); self.assertFalse(thread.is_alive())
+        incidents = self.service.alerts.incidents()['items']
+        self.assertFalse(any(item['rule_id'] == 'other-errors' for item in incidents))
+        state = next(item for item in self.service.alerts.states() if item['rule_id'] == 'other-errors')
+        self.assertEqual(state['status'], 'unknown')
+        self.assertEqual(state['reason'], 'rule_changed_during_collection')
+
 
 class AlertDaemonTests(unittest.TestCase):
     def setUp(self):
