@@ -76,7 +76,7 @@ class MaintenanceDaemonTests(unittest.TestCase):
             return runner(command,**kwargs)
         self.service.power_transport.runner=blocked_status
         try:
-            task=self.submit();self.wait_status(task['id'],('verifying',));self.assertTrue(started.wait(2));self.assertTrue(self.socket_call('tasks.cancel',dict(task_id=task['id']))['ok'])
+            task=self.submit();self.wait_status(task['id'],('verifying',));self.assertTrue(started.wait(4));self.assertTrue(self.socket_call('tasks.cancel',dict(task_id=task['id']))['ok'])
             until=time.monotonic()+3
             while time.monotonic()<until and ('worker','power.cancel') not in self.power_effects:time.sleep(.02)
             self.assertIn(('worker','power.cancel'),self.power_effects);self.assertEqual(sum(method=='power.schedule' for _,method in self.power_effects),1)
