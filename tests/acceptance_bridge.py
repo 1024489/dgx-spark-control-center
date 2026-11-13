@@ -64,7 +64,10 @@ def main():
     try:
         while not stopping.wait(.2):
             if not worker.is_alive(): raise RuntimeError('隔离守护进程意外退出')
-    finally: server.close(); worker.join(timeout=10)
+    finally:
+        try: server.shutdown()
+        finally: worker.join(timeout=10)
+        if worker.is_alive(): raise RuntimeError("隔离服务线程未退出")
     return 0
 
 
