@@ -52,6 +52,9 @@ final class AppStore: ObservableObject {
     var openManagementWindow: (() -> Void)?
     private let directory: URL
     lazy var alertNotifications = AlertNotificationController(store: self, directory: directory.appendingPathComponent("alert-notifications"))
+    private(set) var diagnosticAudit: DiagnosticLocalAuditStore?
+    @Published private(set) var diagnosticAuditError: String?
+    private let diagnosticWork = AlertNotificationWork()
     private var resourceCache: ResourceHistoryStore?
     private var resourceWrites = ResourceWriteBuffer()
     private var resourceWriter: Task<Void, Never>?
@@ -72,6 +75,8 @@ final class AppStore: ObservableObject {
         } catch { message = "连接配置未能读取：" + error.localizedDescription }
         do { resourceCache = try ResourceHistoryStore(directory: directory.appendingPathComponent("resource-cache")) }
         catch { resourceHistoryError = error.localizedDescription }
+        do { diagnosticAudit = try DiagnosticLocalAuditStore(directory: directory.appendingPathComponent("diagnostic-access")) }
+        catch { diagnosticAuditError = error.localizedDescription }
         reloadPendingSubmission()
         do { try samplingSchedule.synchronize(config.nodes) }
         catch { message = error.localizedDescription }
@@ -640,6 +645,7 @@ final class AppStore: ObservableObject {
     func startMonitoring() {
         guard !monitoringStarted else { return }
         monitoringStarted = true
+        diagnosticWork.start()
         alertNotifications.start()
         resourceMonitor = Task { [weak self] in
             while !Task.isCancelled, self != nil {
@@ -658,6 +664,7 @@ final class AppStore: ObservableObject {
 
     func stopMonitoring() {
         monitoringStarted = false
+        diagnosticWork.stop()
         alertNotifications.stop()
         resourceMonitor?.cancel(); resourceMonitor = nil
         controlMonitor?.cancel(); controlMonitor = nil
@@ -667,11 +674,17 @@ final class AppStore: ObservableObject {
     func shutdownMonitoring() async {
         let monitors = [resourceMonitor,controlMonitor].compactMap { $0 }
         let notifications = alertNotifications.stop()
+        let diagnostics = diagnosticWork.stop()
         let samples = Array(samplingTasks.values)
         stopMonitoring()
         await SSHConnectionLifecycle.shutdown()
         for task in monitors+samples { await task.value }
         for task in notifications { await task.value }
+        await diagnostics?.value
+    }
+
+    func performDiagnosticWork(_ operation: @escaping @MainActor () async -> Void) async -> Bool {
+        await diagnosticWork.perform(operation)
     }
 
     func refresh(force: Bool = false) async { pumpSampling(force: force) }

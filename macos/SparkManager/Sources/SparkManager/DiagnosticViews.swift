@@ -11,6 +11,7 @@ struct DiagnosticConsoleView: View {
     @DiagnosticViewState private var origin: NodeConnection?
     @DiagnosticViewState private var generation: UUID?
     @DiagnosticViewState private var identity: String?
+    @DiagnosticViewState private var localReference: DiagnosticLocalReference?
     @DiagnosticViewState private var loading = false
     @DiagnosticViewState private var error: String?
     @DiagnosticViewState private var savedURL: URL?
@@ -53,19 +54,26 @@ struct DiagnosticConsoleView: View {
                 }
                 if store.capabilities?.inspect != true { Text("当前身份或管理组件尚未提供诊断采集能力。").font(.caption).foregroundStyle(.secondary) }
                 DiagnosticAccessHistoryView()
+                DiagnosticLocalHistoryView()
             }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
         }
         .onChange(of: store.controlGeneration) { _, _ in clear() }
     }
 
-    private func clear() { package = nil; origin = nil; generation = nil; identity = nil; savedURL = nil; error = nil }
+    private func clear() { package = nil; origin = nil; generation = nil; identity = nil; localReference = nil; savedURL = nil; error = nil }
     private func context(_ reference: InspectionReference, generation: UUID) throws {
+        try Task.checkCancellation()
         guard generation == store.controlGeneration, try store.management().node == reference.submission.controller,
               store.capabilities?.identity == reference.submission.identity else { throw ValidationError("原诊断连接或认证身份已变化") }
     }
     private func collect(creating: Bool) async {
         guard !loading else { return }
-        clear(); loading = true; defer { loading = false }
+        loading = true; defer { loading = false }
+        let started = await store.performDiagnosticWork { await collectCurrent(creating: creating) }
+        if !started { error = "诊断预览尚未受理：另一诊断操作正在进行或应用正在退出。" }
+    }
+    private func collectCurrent(creating: Bool) async {
+        clear()
         let session = store.controlGeneration
         do {
             let reference: InspectionReference
@@ -107,22 +115,54 @@ struct DiagnosticConsoleView: View {
                                                build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
                                                capabilities: capabilities, catalog: catalog, modes: modes, tasks: tasks,
                                                readings: readings, inspection: inspection)
-            package = result; origin = reference.submission.controller; generation = session; identity = capabilities.identity
-        } catch { if session == store.controlGeneration { self.error = "诊断预览未完成：" + error.localizedDescription + "。已受理的原任务仍可从任务中心查看。" } }
+            guard let audit = store.diagnosticAudit else { throw ValidationError("本机诊断访问记录不可用：" + (store.diagnosticAuditError ?? "未载入存储")) }
+            let local = try DiagnosticLocalReference(controller: reference.submission.controller, identity: capabilities.identity,
+                                                     taskId: result.inspectionTaskId, packageSha256: result.payloadSHA256)
+            _ = try await Task.detached(priority: .utility) { try audit.recordPreview(local, now: Date().timeIntervalSince1970) }.value
+            try context(reference, generation: session)
+            package = result; localReference = local; origin = reference.submission.controller; generation = session; identity = capabilities.identity
+        } catch is CancellationError {}
+        catch { if session == store.controlGeneration { self.error = "诊断预览未完成：" + error.localizedDescription + "。已受理的原任务仍可从任务中心查看。" } }
     }
     private func save(_ package: DiagnosticPackage) async {
-        guard current, let origin, let identity else { return }
+        guard !loading, current, let origin, let identity, let localReference,
+              localReference.taskId == package.inspectionTaskId, localReference.packageSha256 == package.payloadSHA256 else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]; panel.nameFieldStringValue = "Spark-诊断-" + Date().formatted(.iso8601.year().month().day().dateSeparator(.omitted)) + "-" + String(package.payloadSHA256.prefix(8)) + ".json"
         panel.message = "仅保存预览中的筛选内容。请选择新的文件名，已有文件不会被覆盖。"; panel.prompt = "保存诊断包"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         loading = true; defer { loading = false }
+        savedURL = nil; error = nil
+        let started = await store.performDiagnosticWork { await saveCurrent(package, reference: localReference, to: url, origin: origin, identity: identity) }
+        if !started { error = "诊断导出尚未受理：另一诊断操作正在进行或应用正在退出。" }
+    }
+    private func saveCurrent(_ package: DiagnosticPackage, reference: DiagnosticLocalReference, to url: URL, origin: NodeConnection, identity: String) async {
         do {
             let capabilities: ControllerCapabilities = try await ManagementClient(node: origin).call("system.capabilities")
             guard current, capabilities.identity == identity else { throw ValidationError("保存前原连接或身份已变化") }
-            try await Task.detached(priority: .utility) { try package.write(to: url) }.value
-            guard current, self.package?.payloadSHA256 == package.payloadSHA256 else { throw ValidationError("原预览或连接已变化；文件已写入原预览内容，请重新核对") }
-            savedURL = url; error = nil
-        } catch { self.error = "诊断文件未确认保存：" + error.localizedDescription }
+            guard let audit = store.diagnosticAudit else { throw ValidationError("本机诊断访问记录不可用") }
+            let result = try await DiagnosticExportDispatcher.export(reference: reference, begin: { value in
+                try await Task.detached(priority: .utility) { try audit.beginExport(value, now: Date().timeIntervalSince1970) }.value
+            }, finish: { original, disposition in
+                _ = try await Task.detached(priority: .utility) { try audit.finishExport(original, result: disposition, now: Date().timeIntervalSince1970) }.value
+            }, check: {
+                try Task.checkCancellation()
+                guard current, self.package?.payloadSHA256 == package.payloadSHA256, self.localReference == reference else { throw ValidationError("原诊断预览或连接已变化") }
+            }, write: { try await Task.detached(priority: .utility) { try package.write(to: url) }.value })
+            if Task.isCancelled { return }
+            guard current else {
+                store.message = result.state == .saved ? "原诊断文件已写入所选位置，请结合原连接的本机访问记录核对。" : "原连接已变化，诊断导出结果请查本机访问记录。"
+                return
+            }
+            switch result.state {
+            case .saved:
+                savedURL = url; error = result.auditConfirmed ? nil : "文件已保存并核对，但本机访问回执未确认，请查看原导出记录。" + (result.detail ?? "")
+            case .writeFailed:
+                error = "文件写入未确认，可能留有部分文件；" + (result.detail ?? "请检查所选位置。")
+            case .cancelledBeforeWrite:
+                error = "诊断导出在写入前取消；" + (result.detail ?? "请重新检查原预览。")
+            }
+        } catch is CancellationError {}
+        catch { self.error = "诊断导出意图未确认，未开始写入文件：" + error.localizedDescription }
     }
 }

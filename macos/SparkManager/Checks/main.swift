@@ -398,6 +398,13 @@ try FileManager.default.removeItem(at: journalDirectory)
 try FileManager.default.removeItem(at: unifiedDirectory)
 print("原生连接与状态合约通过：\(checks) 项")
 
+if CommandLine.arguments.contains("--diagnostic-local-prepare") || CommandLine.arguments.contains("--diagnostic-local-resume") {
+    let paths = Array(CommandLine.arguments.dropFirst())
+    guard paths.count == 2 else { fatalError("本机诊断验收需要阶段和原目录") }
+    do { try diagnosticLocalFixtureChecks(directory: URL(fileURLWithPath: paths[1]), preparing: paths[0] == "--diagnostic-local-prepare"); exit(0) }
+    catch { print(error.localizedDescription); exit(1) }
+}
+
 if CommandLine.arguments.contains("--notification-prepare") || CommandLine.arguments.contains("--notification-resume") || CommandLine.arguments.contains("--notification-fault") || CommandLine.arguments.contains("--notification-retry-prepare") || CommandLine.arguments.contains("--notification-format-read") || CommandLine.arguments.contains("--notification-retry-resume") {
     let paths = Array(CommandLine.arguments.dropFirst())
     guard paths.count == 2 else { fatalError("通知验收需要阶段和私有目录") }
