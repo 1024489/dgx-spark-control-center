@@ -57,4 +57,4 @@ class PreparedRPCTests(unittest.TestCase):
     def test_no_preparation_transport_keeps_historical_v1_readonly_preview(self):
         self.service.preparation_transport=None;v=self.call();self.assertTrue(v['ok'],v);self.assertEqual(v['result']['schema_version'],1)
     def test_saved_v2_still_does_not_expose_public_power_execution(self):
-        v=self.call();self.assertTrue(v['ok'],v);p=v['result'];submitted=self.call('tasks.submit',dict(key='not-enabled',action='maintain_power',payload={k:p[k] for k in ('preview_id','plan_sha256','control_generation')}));self.assertFalse(submitted['ok']);self.assertEqual(self.call('system.capabilities',{})['result']['maintenance_actions'],[])
+        v=self.call();self.assertTrue(v['ok'],v);p=v['result'];submitted=self.call('tasks.submit',dict(key='not-enabled',action='maintain_power',payload={k:p[k] for k in ('preview_id','plan_sha256','control_generation')}));self.assertFalse(submitted['ok']);caps=self.call('system.capabilities',{})['result'];self.assertEqual(caps['maintenance_actions'],[]);self.assertEqual(caps['maintenance_plan_versions'],[1,2]);self.assertTrue(caps['maintenance_preparation_preflight'])
