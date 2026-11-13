@@ -1,7 +1,9 @@
 """维护范围预览：依赖影响不扩大电源目标，也不授权执行。"""
 import copy
+from contextlib import contextmanager
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -167,6 +169,42 @@ class MaintenanceImpactRPCTests(unittest.TestCase):
         with self.service.tasks.connect() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM tasks').fetchone()[0], 1)
             self.assertEqual(db.execute('SELECT task_id FROM resource_locks').fetchone()[0], task['id'])
+
+    def test_source_changes_while_waiting_for_resource_lock_read_are_rechecked(self):
+        for change in ('registry', 'fleet'):
+            with self.subTest(change=change):
+                entered, proceed = threading.Event(), threading.Event(); response = []
+                original = self.service.tasks.connect
+                @contextmanager
+                def waiting(*args, **kwargs):
+                    entered.set()
+                    if not proceed.wait(3): raise AssertionError('未解除本轮读入口挂闸')
+                    with original(*args, **kwargs) as db: yield db
+                revision = self.service.registry.get()['revision']
+                params = dict(action='reboot', nodes=['worker'], registry_revision=revision)
+                with patch.object(self.service.tasks, 'connect', side_effect=waiting), patch.object(self.service.fleet, 'collect', return_value=self.observed):
+                    worker = threading.Thread(target=lambda: response.append(self.call(params))); worker.start()
+                    try:
+                        self.assertTrue(entered.wait(3), '请求须确实到达资源锁读取入口')
+                        if change == 'registry':
+                            doc = copy.deepcopy(self.doc); doc['nodes']['worker']['label'] = '等待SQL期间更改'; self.service.registry.save(doc, revision)
+                        else:
+                            config = copy.deepcopy(self.config); config['peers']['worker']['host'] = '192.0.2.88'; self.fleet.write_text(json.dumps(config))
+                    finally: proceed.set(); worker.join(4)
+                self.assertFalse(worker.is_alive()); self.assertEqual(len(response), 1)
+                self.assertFalse(response[0]['ok'], '等待资源锁读取之后不得发布原来源预览')
+
+    def test_freshness_is_measured_after_potentially_blocking_lock_read(self):
+        now = time.time(); self.observed = samples(self.doc, now); clock = [now]
+        original = self.service.tasks.connect
+        @contextmanager
+        def waiting(*args, **kwargs):
+            clock[0] = now + 40
+            with original(*args, **kwargs) as db: yield db
+        with patch.object(self.service.tasks, 'connect', side_effect=waiting), patch('controller.rpc.time.time', side_effect=lambda: clock[0]):
+            value = self.preview()
+        self.assertEqual(value['node_observations']['worker']['status'], 'stale')
+        self.assertEqual(value['checked_at'], now + 40)
 
     def test_source_digest_changes_on_directory_or_connection_change(self):
         first = self.preview(); doc = copy.deepcopy(self.doc); doc['nodes']['worker']['label'] = '新名称'; self.service.registry.save(doc, 1)
