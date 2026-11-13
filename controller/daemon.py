@@ -151,12 +151,14 @@ class ControllerServer:
                     if time.monotonic()-reconciled_at>=3:
                         for task_id in self.service.download_store.pending_downloads(node=node):
                             if self.stopping.is_set():break
+                            self.download_worker_states[node]={'status':'ready','at':time.time(),'active_task_id':task_id}
                             self.service.downloads.reconcile(task_id,stopping=self.stopping)
                         reconciled_at=time.monotonic()
                     batch=self.service.download_store.queued_downloads(after=cursor,node=node)
                     if not batch:cursor=None
                     for task in batch:
                         if self.stopping.is_set():break
+                        self.download_worker_states[node]={'status':'ready','at':time.time(),'active_task_id':task['id']}
                         cursor=(task['created_at'],task['id']);self.service.downloads.run(task['id'],stopping=self.stopping)
                 self.download_worker_states[node]={'status':'ready','at':time.time()}
             except Exception:
