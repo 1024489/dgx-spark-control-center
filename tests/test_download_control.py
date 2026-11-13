@@ -159,6 +159,15 @@ class DownloadControlTests(unittest.TestCase):
         for changes in [dict(actor_key_sha256='f'*64),dict(root_id='unknown'),dict(registry_sha256='f'*64),dict(task_id='3'*32)]:
             with self.subTest(changes=changes):self.assertFalse(self.call(params=dict(self.params(),**changes))['ok'])
 
+    def test_report_revision_survives_process_reload_and_wall_clock_rollback(self):
+        self.enable();self.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'))
+        with patch.object(download_control.time,'time',return_value=1010.):first=self.call()
+        self.assertTrue(first['ok'],first);self.assertEqual(first['result']['state'],'paused');revision=first['result']['report_revision'];self.fetch_hook=None;self.node=self.make_node()
+        with patch.object(download_control.time,'time',return_value=1005.):second=self.call('download.resume')
+        self.assertEqual(second['result']['state'],'succeeded');self.assertGreater(second['result']['report_revision'],revision);self.assertLess(second['result']['updated_at'],first['result']['updated_at'])
+        self.assertEqual(self.call()['result'],second['result']);ref={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')};ref.update(request_sha256=second['result']['request_sha256'],expected_boot=BOOT)
+        self.assertEqual(self.call('download.verify',ref)['result']['report_revision'],second['result']['report_revision'])
+
     def test_wrong_boot_low_space_or_unmanaged_root_never_fetches(self):
         self.enable();self.assertFalse(self.call(params=dict(self.params(),expected_boot='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'))['ok'])
         with patch.object(download_control,'available_bytes',return_value=1):self.assertFalse(self.call()['ok'])

@@ -51,10 +51,10 @@ class DownloadTaskTests(unittest.TestCase):
     def report(self,task_id,state='succeeded'):
         spec=self.store.download(task_id)['spec'];params=spec['request']
         receipt=dict(schema_version=1,task_id=task_id,manifest_sha256=params['manifest_sha256'],source_revision='a'*40,payload_path=spec['root']['path']+'/download-'+task_id+'/payload',total_bytes=8,files=[dict(path='model.bin',size=8,sha256=self.manifest['files'][0]['sha256'],identity=[1,4,8,5,6])],directories={'':[1,3,4096,5,6]},download_verified=True,deployable=False)
-        return dict(schema_version=1,node_id='worker',generation='owner-one',task_id=task_id,action_id=params['action_id'],request_sha256=spec['request_sha256'],manifest_sha256=params['manifest_sha256'],root_id='weights',state=state,committed_bytes=8 if state=='succeeded' else 4,total_bytes=8,initialized=True,reason=None if state in ('succeeded','running') else 'cancel_requested' if state=='cancelled' else 'pause_requested',receipt=receipt if state=='succeeded' else None,updated_at=self.now)
+        return dict(schema_version=1,report_revision={'running':2,'paused':3,'succeeded':4,'cancelled':4,'needs_attention':5}[state],node_id='worker',generation='owner-one',task_id=task_id,action_id=params['action_id'],request_sha256=spec['request_sha256'],manifest_sha256=params['manifest_sha256'],root_id='weights',state=state,committed_bytes=8 if state=='succeeded' else 4,total_bytes=8,initialized=True,reason=None if state in ('succeeded','running') else 'cancel_requested' if state=='cancelled' else 'pause_requested',receipt=receipt if state=='succeeded' else None,updated_at=self.now)
 
     def verification(self,task_id):
-        report=self.report(task_id);return {**{k:report[k] for k in ('schema_version','node_id','generation','task_id','action_id','request_sha256','manifest_sha256','receipt')},'boot_id':BOOT,'verified_at':self.now}
+        report=self.report(task_id);return {**{k:report[k] for k in ('schema_version','report_revision','node_id','generation','task_id','action_id','request_sha256','manifest_sha256','receipt')},'boot_id':BOOT,'verified_at':self.now}
 
     def count(self,table):
         with self.store.connect() as db:return db.execute('SELECT count(*) FROM '+table).fetchone()[0]
@@ -259,12 +259,12 @@ class DownloadTaskTests(unittest.TestCase):
         old=self.report(task_id,'running');old['updated_at']=1005.;self.store.save_download_report(task_id,old)
         self.assertEqual(self.store.download(task_id)['report'],complete);self.assertEqual(self.store.get(task_id)['status'],'verifying')
         same_time=dict(old,committed_bytes=8,updated_at=1010.);self.store.save_download_report(task_id,same_time);self.assertEqual(self.store.download(task_id)['report'],complete)
-        changed=dict(complete,state='needs_attention',receipt=None,reason='authority_or_integrity_unconfirmed',updated_at=1011.);self.store.save_download_report(task_id,changed)
+        changed=dict(complete,state='needs_attention',report_revision=5,receipt=None,reason='authority_or_integrity_unconfirmed',updated_at=1011.);self.store.save_download_report(task_id,changed)
         self.assertEqual(self.store.download(task_id)['report'],changed);self.assertEqual(self.store.get(task_id)['status'],'needs_attention')
 
     def test_later_report_cannot_roll_back_committed_bytes(self):
         task_id=self.running();first=self.report(task_id,'running');self.store.save_download_report(task_id,first)
-        with self.assertRaises(ValueError):self.store.save_download_report(task_id,dict(first,committed_bytes=0,updated_at=1011.))
+        with self.assertRaises(ValueError):self.store.save_download_report(task_id,dict(first,report_revision=3,committed_bytes=0,updated_at=1011.))
         self.assertEqual(self.store.download(task_id)['report'],first)
 
     def reject_registration_wait(self,change):
@@ -299,3 +299,13 @@ class DownloadTaskTests(unittest.TestCase):
             db=original(*args,**kwargs);db.set_authorizer(authorize);return db
         with patch('core.database.sqlite3.connect',side_effect=connect):summary=self.store.assets()[0]
         self.assertEqual(summary['asset_id'],task_id);self.assertEqual(summary['total_bytes'],8);self.assertNotIn('manifest',summary);self.assertNotIn('receipt',summary)
+
+    def test_report_revision_orders_new_completion_and_integrity_failure_after_clock_rollback(self):
+        task_id=self.running();first=dict(self.report(task_id,'running'),updated_at=1010.);self.store.save_download_report(task_id,first)
+        completed=dict(self.report(task_id),updated_at=1005.);self.store.save_download_report(task_id,completed);self.assertEqual(self.store.get(task_id)['status'],'verifying');self.assertEqual(self.store.download(task_id)['report'],completed)
+        failed=dict(completed,state='needs_attention',report_revision=5,receipt=None,reason='authority_or_integrity_unconfirmed',updated_at=1000.);self.store.save_download_report(task_id,failed)
+        self.assertEqual(self.store.get(task_id)['status'],'needs_attention');self.assertEqual(self.store.download(task_id)['report'],failed)
+
+    def test_same_report_revision_with_conflicting_content_is_rejected(self):
+        task_id=self.running();first=self.report(task_id,'running');self.store.save_download_report(task_id,first)
+        with self.assertRaises(ValueError):self.store.save_download_report(task_id,dict(first,updated_at=1011.))

@@ -5,12 +5,12 @@ import threading
 import unittest
 
 from controller.download_tasks import Downloads
-from test_download_tasks import DownloadTaskTests
+import test_download_tasks as fixture
 
 
 class DownloadJobsTests(unittest.TestCase):
     def setUp(self):
-        self.fixture=DownloadTaskTests();self.fixture.setUp();self.addCleanup(self.fixture.doCleanups);self.store=self.fixture.store
+        self.fixture=fixture.DownloadTaskTests();self.fixture.setUp();self.addCleanup(self.fixture.doCleanups);self.store=self.fixture.store
         self.calls=[];self.on_run=None;self.latest=None;self.delayed=False;self.stop_seen=False;self.failed_status=False;self.closed=False
         self.jobs=Downloads(self.store,self,self.fixture.authority);plan=self.fixture.preview();self.task_id=self.fixture.submit(plan)['id']
 
