@@ -8,7 +8,7 @@ class ModeExecutor:
     def __init__(self, tasks, modes, adapter):
         self.tasks, self.modes, self.adapter = tasks, modes, adapter
 
-    def run(self, task_id):
+    def run(self, task_id, *, before_mutation=None):
         task = self.tasks.get(task_id)
         if task['status'] in TERMINAL:
             return task
@@ -33,6 +33,7 @@ class ModeExecutor:
                 'entries': locked_catalog.get('entries', {}), 'lock_resources': plan['lock_resources'],
             })
             self.tasks.transition(task_id, 'waiting_drain', '检查通过，暂停新增请求并等待排空')
+            if before_mutation is not None: before_mutation()
             gate_attempted = True
             self.adapter.drain(locked_plan)
             current_plan, _ = self._plan(target, plan['lock_resources'])

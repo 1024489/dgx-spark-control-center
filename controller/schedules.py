@@ -205,7 +205,7 @@ class ScheduleStore(TaskStore):
     def tick(self, roles, *, read_only, execute_modes, generation, now=None):
         now=timestamp(time.time() if now is None else now); summary={'considered':0,'submitted':0,'skipped':0}
         with self.connect(write=True) as db:
-            rows=db.execute('SELECT s.id,s.latest,st.revision,st.next_index,st.next_at FROM schedules s JOIN schedule_runtime st ON st.schedule_id=s.id WHERE s.archived=0 AND st.next_at<=? ORDER BY st.next_at,s.seq LIMIT 20',(now,)).fetchall()
+            rows=db.execute('SELECT s.id,s.latest,st.revision,st.next_index,st.next_at FROM schedules s JOIN schedule_runtime st ON st.schedule_id=s.id WHERE s.archived=0 AND st.next_at<=? ORDER BY st.next_at,s.seq LIMIT 128',(now,)).fetchall()
             for row in rows:
                 if row['latest']!=row['revision']: raise ValueError('预约当前修订和调度状态不一致')
                 saved=self._revision(db,row['id'],row['revision']);d=saved['document'];check_payload('schedule_save',{'document':d})
@@ -238,8 +238,11 @@ class ScheduleStore(TaskStore):
                 summary['considered']+=1;summary['submitted' if task_id else 'skipped']+=1
         return summary
 
+    def has_task(self, task_id):
+        with self.connect() as db: return db.execute('SELECT 1 FROM schedule_runs WHERE task_id=?',(task_id,)).fetchone() is not None
+
     def task_rejection(self, task_id, roles, *, read_only, execute_modes, generation, now=None):
-        now=timestamp(time.time() if now is None else now)
+        if now is not None: timestamp(now)
         with self.connect() as db:
             row=db.execute('SELECT r.scheduled_at,s.payload AS definition,t.actor,t.action,t.payload AS task_payload FROM schedule_runs r JOIN schedule_revisions s ON s.schedule_id=r.schedule_id AND s.revision=r.revision JOIN tasks t ON t.id=r.task_id WHERE r.task_id=?',(task_id,)).fetchone()
             if row is None: return None
@@ -247,5 +250,7 @@ class ScheduleStore(TaskStore):
             if row['actor']!=saved['owner'] or row['action']!=d['action'] or canonical(json.loads(row['task_payload']))!=canonical(d['payload']): return 'task_mismatch'
             reason=self._reason(db,saved,roles,read_only,execute_modes,generation)
             if reason: return reason
-            if d['action']=='apply_mode' and now-row['scheduled_at']>d['grace_seconds']: return 'expired'
+            current=timestamp(time.time() if now is None else now)
+            if current<row['scheduled_at']: return 'not_due'
+            if current-row['scheduled_at']>d['grace_seconds']: return 'expired'
         return None

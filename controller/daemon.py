@@ -126,6 +126,10 @@ class ControllerServer:
     def schedule_roles(self):
         return {'uid:'+str(uid):role for uid,role in self.roles.items() if type(uid) is int and uid>=0}
 
+    def require_schedule_admission(self, task_id):
+        reason=self.service.scheduled_task_rejection(task_id,self.schedule_roles())
+        if reason: raise ValueError('预约执行检查未通过（'+reason+'），未执行')
+
     def work_schedules(self):
         while not self.stopping.is_set():
             try:
@@ -192,8 +196,10 @@ class ControllerServer:
                     if rejection:
                         self.service.tasks.fail_if_queued(task['id'],'预约执行检查未通过（'+rejection+'），未执行')
                         continue
+                    admission=(lambda original=task['id']:self.require_schedule_admission(original)) if self.service.schedules.has_task(task['id']) else None
                     if task['action'] == 'inspect':
-                        self.inspect(task['id'])
+                        if admission is None: self.inspect(task['id'])
+                        else: self.inspect(task['id'],before_collection=admission)
                     elif task['action'] == 'verify_model_files':
                         self.service.file_checks.run(task['id'])
                     elif task['action'] == 'assess_recipe':
@@ -207,7 +213,9 @@ class ControllerServer:
                         except (ValueError, NotImplementedError) as exc:
                             self.service.tasks.fail_if_queued(task['id'], '执行适配器配置未通过：' + str(exc))
                             continue
-                        ModeExecutor(self.service.tasks, self.service.modes, adapter).run(task['id'])
+                        executor=ModeExecutor(self.service.tasks,self.service.modes,adapter)
+                        if admission is None: executor.run(task['id'])
+                        else: executor.run(task['id'],before_mutation=admission)
                     else:
                         self.service.tasks.fail_if_queued(task['id'], '该任务能力未接管，未执行')
                 except ValueError:
@@ -223,11 +231,16 @@ class ControllerServer:
                     print('后台任务发生异常，请按任务记录核对', file=sys.stderr, flush=True)
             self.stopping.wait(.2)
 
-    def inspect(self, task_id):
+    def inspect(self, task_id, *, before_collection=None):
         tasks = self.service.tasks
         tasks.claim(task_id, ['controller:inspection'])
         try:
             tasks.transition(task_id, 'running', '读取管理节点只读环境与资源')
+            if before_collection is not None:
+                try: before_collection()
+                except ValueError as exc:
+                    tasks.progress(task_id,str(exc))
+                    raise
             result = self.service.inspector()
             tasks.checkpoint(task_id, 'inspection', result)
             tasks.transition(task_id, 'verifying', '只读诊断结果已保存')
