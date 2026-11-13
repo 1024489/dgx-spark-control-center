@@ -118,6 +118,10 @@ class PowerTransportTests(unittest.TestCase):
         self.description.update(enabled=False,actions=[],reason='closed',root=None);self.calls.clear()
         for method in ('power.status','power.cancel'):self.assertTrue(self.transport.exchange('worker',self.request(method),spec)['ok'])
         self.assertEqual([item[1]['method'] for item in self.calls],['capabilities','power.status','capabilities','capabilities','power.cancel','capabilities'])
+    def test_cancel_transmits_complete_original_to_fence_late_node_acceptance(self):
+        spec=self.spec();self.transport.exchange('worker',self.request('power.cancel'),spec)
+        sent=next(item[1] for item in reversed(self.calls) if item[1]['method']=='power.cancel')
+        self.assertEqual(sent['params'],self.params())
     def test_receipt_binding_unknown_phase_or_false_success_is_not_accepted(self):
         spec=self.spec()
         for change in [dict(task_id='3'*32),dict(unit='foreign'),dict(phase='completed'),dict(power_confirmed=True),dict(business_verified=True),dict(execution_revoked=True),dict(not_before=self.now+59),dict(extra=True)]:
