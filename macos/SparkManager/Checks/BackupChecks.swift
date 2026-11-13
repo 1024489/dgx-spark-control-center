@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 import SparkCore
 
 func backupHash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
@@ -115,4 +116,43 @@ func backupScheduleChecks() throws {
     let document: [String: RPCValue] = ["name": .string("每日管理备份"), "description": .string(""), "action": .string("create_backup"), "payload": .object([:]), "first_run_at": .number(2_000_000_000), "interval_seconds": .int(86400), "timezone": .string("Asia/Shanghai"), "enabled": .bool(true), "grace_seconds": .int(60)]
     try ScheduledDefinition.validateDocument(document)
     expect(true, "预约支持管理员精确空参数备份")
+}
+
+func backupReadbackChecks() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("backup-readback-"+UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]); defer { try? FileManager.default.removeItem(at: directory) }
+    let data = Data(repeating: 97, count: 32*1024*1024), artifact = try BackupArtifact(raw: backupFixture(data))
+    let output = directory.appendingPathComponent("readback.sparkbackup"), changed = DispatchSemaphore(value: 0), ended = DispatchSemaphore(value: 0)
+    var rejected = false
+    do {
+        try await BackupDownload.download(artifact: artifact, to: output, fetch: { offset, length in
+            try backupChunk(data, artifact: artifact, offset: offset, count: length)
+        }, progress: { done, total in
+            guard done == total else { return }
+            let stageName = try! FileManager.default.contentsOfDirectory(atPath: directory.path).first { $0.hasPrefix(".spark-backup-") }!
+            let path = directory.appendingPathComponent(stageName).appendingPathComponent("archive.partial").path
+            var info = stat(); guard lstat(path, &info) == 0 else { return }
+            let descriptor = (3..<1024).first { fd in
+                var candidate = stat()
+                return fstat(Int32(fd), &candidate) == 0 && candidate.st_dev == info.st_dev && candidate.st_ino == info.st_ino && lseek(Int32(fd), 0, SEEK_CUR) == total
+            }
+            guard let descriptor else { return }
+            Thread.detachNewThread {
+                defer { ended.signal() }
+                let writer = open(path, O_WRONLY | O_NOFOLLOW); guard writer >= 0 else { return }; defer { close(writer) }
+                let deadline = ProcessInfo.processInfo.systemUptime+2
+                while ProcessInfo.processInfo.systemUptime < deadline {
+                    let position = lseek(Int32(descriptor), 0, SEEK_CUR)
+                    if position > 0 && position < total {
+                        var byte: UInt8 = 120
+                        if pwrite(writer, &byte, 1, 0) == 1 { _ = fsync(writer); changed.signal() }
+                        return
+                    }
+                    usleep(10)
+                }
+            }
+        })
+    } catch { rejected = true }
+    guard ended.wait(timeout: .now()+3) == .success, changed.wait(timeout: .now()+1) == .success else { throw ValidationError("并发读回夹具没有实际改写已读前缀，不能作为验证证据") }
+    expect(rejected && !FileManager.default.fileExists(atPath: output.path), "读回期间已读前缀被改写不能发布成功")
 }
