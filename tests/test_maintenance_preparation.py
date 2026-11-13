@@ -78,3 +78,9 @@ class PreparedServicesTests(unittest.TestCase):
         self.root_actions=['poweroff']
         with self.assertRaises(ValueError):self.execute()
         self.assertEqual(self.effects,[])
+    def test_root_action_revoked_during_last_preparation_handshake_prevents_prepare(self):
+        def revoke(node,method):
+            if method=='maintenance.describe' and 'maintenance-preparation-intent:head:vector_block' in self.service.tasks.checkpoints(self.task['id']):self.root_actions=['poweroff']
+        self.after=revoke
+        with self.assertRaises(UnconfirmedNodeAction):self.execute()
+        self.assertFalse(any(operation in ('vector_block','auxiliary_stop') for _,operation,_ in self.effects))
