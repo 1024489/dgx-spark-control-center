@@ -193,6 +193,7 @@ def close(node,params):
                     value.update(report_revision=_next_revision(value),state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
                     db.execute("UPDATE download_requests SET command='cancel',result=? WHERE action_id=?",(canonical(value),action))
                     db.execute("UPDATE node_actions SET status='succeeded',result=? WHERE action_id=?",(canonical(dict(ok=True,result=value)),action))
+                elif value['state']=='succeeded':db.execute("UPDATE download_requests SET command='cancel' WHERE action_id=?",(action,))
             else:
                 folder=Path(spec['path'])/('download-'+task)
                 if original is not None or folder.exists() or folder.is_symlink():raise ValueError('关闭下载遇到其他原动作或未知目录')
