@@ -43,6 +43,7 @@ class Response:
         return None
     def read1(self, size):
         self.reads += 1; return self.body.read(size)
+    def isclosed(self):return self.body.closed
     def close(self): pass
 
 

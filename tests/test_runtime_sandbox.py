@@ -318,7 +318,8 @@ class RuntimeProbeOutputTests(unittest.TestCase):
             if name == 'transformers': raise ImportError('token=secret')
             return SimpleNamespace(__version__='2.1.0', __file__='/opt/'+name+'/__init__.py', version=SimpleNamespace(cuda='13.0'))
         output = io.StringIO()
-        with patch('importlib.import_module', side_effect=load) as imported, patch('signal.signal'), patch('signal.alarm'), redirect_stdout(output):
+        import signal
+        with patch('importlib.import_module', side_effect=load) as imported, patch.object(signal,'signal'), patch.object(signal,'alarm'), redirect_stdout(output):
             exec(compile(PROBE, '<fixed-runtime-probe>', 'exec'), {})
         value = decode_probe_output(frame(output.getvalue()))
         self.assertEqual([call.args[0] for call in imported.call_args_list], ['vllm', 'torch', 'transformers', 'ray'])
@@ -328,7 +329,7 @@ class RuntimeProbeOutputTests(unittest.TestCase):
 
 class DockerAPITests(unittest.TestCase):
     def make_api(self, status, raw):
-        response = io.BytesIO(raw); response.status = status
+        response = io.BytesIO(raw); response.status = status;response.isclosed=lambda:response.closed
         socket = SimpleNamespace(settimeout=lambda _: None)
         self.calls = []; self.closed = []
         connection = SimpleNamespace(sock=socket, getresponse=lambda: response, close=lambda: self.closed.append(True),
@@ -381,7 +382,7 @@ class DockerAPITests(unittest.TestCase):
                 self.assertIsNone(getattr(caught.exception,'evidence',None));self.assertEqual(self.closed,[True])
 
     def test_eof_before_content_length_never_yields_complete_error_evidence(self):
-        response=io.BytesIO(b'{"message":"short response"}');response.status=400;response.length=20
+        response=io.BytesIO(b'{"message":"short response"}');response.status=400;response.length=20;response.isclosed=lambda:response.closed
         connection=SimpleNamespace(sock=SimpleNamespace(settimeout=lambda _:None),getresponse=lambda:response,close=lambda:None,request=lambda *args,**kwargs:None)
         api=_DockerAPI(connection_factory=lambda **kwargs:connection)
         with self.assertRaises(ValueError) as caught:api.request('POST','/containers/create?name=spark-manager-runtime-'+ACTION,{})
