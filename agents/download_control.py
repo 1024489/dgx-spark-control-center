@@ -214,7 +214,9 @@ def run(node,params,*,resume=False):
             original=db.execute('SELECT * FROM node_actions WHERE action_id=?',(action,)).fetchone()
             if row is not None:
                 if row['request']!=encoded or original is None or original['request']!=encoded:raise ValueError('下载原任务已绑定不同请求')
-                if not resume or json.loads(row['result'])['state'] in TERMINAL:return _response(row)
+                if not resume or json.loads(row['result'])['state'] in TERMINAL:
+                    if resume and json.loads(row['result'])['state']=='succeeded' and row['command']=='pause':db.execute('UPDATE download_requests SET command=NULL WHERE action_id=?',(action,))
+                    return _response(row)
                 if row['command']=='cancel':
                     value=json.loads(row['result']);value.update(report_revision=_next_revision(value),state='cancelled',reason='cancel_requested',receipt=None,updated_at=time.time())
                     db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),action))
@@ -270,7 +272,7 @@ def reference(node,params,*,signal=False):
     pins=component_pins(node);policy_sha=original['policy_sha256'];authority(node,policy_sha,pins)
     with store.connect(write=True) as db:
         authority(node,policy_sha,pins);latest=db.execute('SELECT * FROM download_requests WHERE action_id=?',(params['action_id'],)).fetchone();value=json.loads(latest['result'])
-        if value['state'] not in TERMINAL:
+        if value['state']!='cancelled':
             command='cancel' if latest['command']=='cancel' else params['command']
             db.execute('UPDATE download_requests SET command=? WHERE action_id=?',(command,params['action_id']))
             if command=='cancel' and value['state'] in ('paused','needs_attention'):
@@ -298,7 +300,10 @@ def verify(node,params):
         store=_store(node);row=_row(store,params['action_id']);original=json.loads(row['request']);pins=component_pins(node)
         result=json.loads(row['result'])
         if row['request_sha256']!=params['request_sha256'] or result['state']!='succeeded' or result['receipt'] is None:raise ValueError('原下载状态在核验取锁期间变化')
-        def guard():return authority(node,original['policy_sha256'],pins,params['expected_boot'])
+        def guard():
+            latest=_row(store,params['action_id'])
+            if latest['request_sha256']!=params['request_sha256'] or latest['command'] is not None:raise ValueError('原下载核验已暂停或取消')
+            return authority(node,original['policy_sha256'],pins,params['expected_boot'])
         guard();require_settled(node.state_dir/'runtime')
         binding={key:original[key] for key in ('node_id','generation','registry_sha256','actor_key_sha256')}
         with DownloadStaging(spec=original['root'],task_id=original['task_id'],manifest=original['manifest'],allowed_hosts=node.policy['downloads']['allowed_hosts'],binding=binding,guard=guard) as stage:
