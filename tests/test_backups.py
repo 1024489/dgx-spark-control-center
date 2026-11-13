@@ -10,6 +10,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from controller.backups import ManagementBackup
+from controller.backups import sync_directory
 from controller.rpc import RPCService
 
 
@@ -94,3 +95,33 @@ class BackupTests(unittest.TestCase):
                 with self.assertRaises(ValueError):self.backups.create('a'*32)
             self.assertFalse((self.root/'backups'/('a'*32+'.sparkbackup')).exists())
         finally:connection.close()
+
+    def test_replay_cannot_report_success_until_publication_directory_is_synced(self):
+        directory=self.backups.directory()
+        def broken(path):
+            if path==directory:raise OSError('目录同步失败')
+            return sync_directory(path)
+        with patch('controller.backups.sync_directory',side_effect=broken):
+            with self.assertRaises(OSError):self.backups.create('a'*32)
+            self.assertTrue((directory/('a'*32+'.sparkbackup')).exists())
+            original=self.backups.inspect('a'*32)
+            with self.assertRaises(OSError):self.backups.create('a'*32)
+        self.assertEqual(self.backups.create('a'*32),original)
+
+    def test_restore_syncs_leaf_then_target_then_parent_before_success(self):
+        paths=[]
+        def traced(path):paths.append(path);return sync_directory(path)
+        with patch('controller.backups.sync_directory',side_effect=traced):
+            receipt=self.backups.create('a'*32)
+            self.assertIn(self.root,paths)
+            target=Path(self.tmp.name)/'synced'
+            self.backups.restore('a'*32,receipt['sha256'],target)
+        self.assertEqual(paths[-3:],[target/'original-configuration',target,target.parent])
+
+    def test_relative_restore_path_is_rejected_before_creating_anything(self):
+        receipt=self.backups.create('a'*32);previous=Path.cwd()
+        try:
+            os.chdir(self.tmp.name)
+            with self.assertRaises(ValueError):self.backups.restore('a'*32,receipt['sha256'],Path('relative'))
+            self.assertFalse(Path('relative').exists())
+        finally:os.chdir(previous)
