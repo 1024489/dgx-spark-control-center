@@ -24,7 +24,7 @@ class PowerHelperPackageTests(unittest.TestCase):
         result = self.run_package(); self.assertEqual(result.returncode, 0, result.stderr); return json.loads(result.stdout)
     def test_package_contains_exact_helper_installer_and_independent_checksums(self):
         result = self.build(); self.assertEqual(set(path.name for path in self.output.iterdir()), {'component.json','install-power-helper.py','README.md','manifest.json'})
-        bundle = json.loads((self.output/'component.json').read_text()); self.assertEqual(bundle['source'], (PROJECT/'agents/power_worker.py').read_text())
+        bundle = json.loads((self.output/'component.json').read_text()); self.assertEqual(bundle['source'], (PROJECT/'agents/power_worker.py').read_text());self.assertEqual(bundle['version'],'0.1.1')
         self.assertEqual(bundle['sha256'], hashlib.sha256((PROJECT/'agents/power_worker.py').read_bytes()).hexdigest())
         self.assertEqual((self.output/'install-power-helper.py').read_bytes(), (PROJECT/'scripts/power_helper_install.py').read_bytes())
         manifest = json.loads((self.output/'manifest.json').read_text())

@@ -29,7 +29,7 @@ class DownloadPackagingTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stdout.strip(),'closed')
 
     def test_new_release_has_all_fixed_dependencies_without_changing_old_layout(self):
-        self.assertEqual(set(setup.control_files('0.9.0')),set(CONTROL_FILES));self.assertEqual(set(provision.CONTROL_FILES),set(CONTROL_FILES))
+        self.assertEqual(set(setup.control_files('0.9.0')),set(CONTROL_FILES));self.assertEqual(set(provision.CONTROL_FILES),set(CONTROL_FILES)|{'agents/power_control.py'})
         self.assertEqual(len(setup.control_files('0.8.0')),17)
 
     def test_download_root_discovery_is_private_nofollow_and_readonly(self):
