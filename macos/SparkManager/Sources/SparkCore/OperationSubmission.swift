@@ -133,7 +133,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
 
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
-        if action == .inspect { return capabilities.inspect && ["admin", "operator"].contains(capabilities.role) }
+        if action == .inspect { return false }
         if action.isAlertOperation { return capabilities.allowsAlertOperation(action) }
         if action == .registrySave { return capabilities.allowsConfiguration(action) }
         if action.isModeConfiguration { return capabilities.allowsModeConfiguration(action) }
@@ -258,7 +258,8 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public func validateForRetry(identity current: String, now: Date = Date()) throws {
         try validate()
         guard current == identity else { throw ValidationError("认证身份已变化，请切回原身份查询此次提交") }
-        guard (0...120).contains(now.timeIntervalSince(createdAt)) else { throw ValidationError("提交确认已过期，请查询原任务或撤销未受理请求") }
+        // 空参数只读采集可继续查原键并重试；其他操作仍需要120秒内确认。
+        guard now.timeIntervalSince(createdAt) >= 0, action == .inspect || now.timeIntervalSince(createdAt) <= 120 else { throw ValidationError("提交确认已过期，请查询原任务或撤销未受理请求") }
     }
 
     public func validateAccepted(_ task: ManagedTask, identity current: String) throws {
