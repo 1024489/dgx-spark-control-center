@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import re
+import struct
 
 SOURCES = {
     'os_id': '/etc/os-release:ID', 'os_version_id': '/etc/os-release:VERSION_ID',
@@ -20,6 +21,17 @@ LIMITATIONS = ('point_in_time_version_metadata', 'firmware_is_reported_bios_vers
 
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def snapshot_digest(value):
+    # 时间按IEEE754 binary64大端编码，避免JSON的100与100.0差异；不量化原始精度。
+    payload = json.loads(canonical(value))
+    def bits(number):
+        return struct.pack('>d', 0.0 if number == 0 else float(number)).hex()
+    payload['received_at'] = bits(payload['received_at'])
+    for key in ('sampled_at', 'completed_at'):
+        payload['inventory'][key] = bits(payload['inventory'][key])
+    return hashlib.sha256(canonical(payload).encode()).hexdigest()
 
 
 def finite(value):
@@ -64,13 +76,13 @@ def make_snapshot(node_id, registry_revision, transport_pin, inventory, received
     validate_inventory(inventory)
     if not finite(received_at) or not -5 <= received_at - inventory['completed_at'] <= 30:
         raise ValueError('系统快照来源时间过期或时钟不符')
-    value = dict(schema_version=1, node_id=node_id, registry_revision=registry_revision, transport_pin=transport_pin,
+    value = dict(schema_version=2, node_id=node_id, registry_revision=registry_revision, transport_pin=transport_pin,
                  received_at=received_at, inventory=json.loads(canonical(inventory)))
-    return dict(value, sha256=hashlib.sha256(canonical(value).encode()).hexdigest())
+    return dict(value, sha256=snapshot_digest(value))
 
 
 def validate_snapshot(value):
-    if not isinstance(value, dict) or set(value) != {'schema_version', 'node_id', 'registry_revision', 'transport_pin', 'received_at', 'inventory', 'sha256'} or type(value['schema_version']) is not int or value['schema_version'] != 1:
+    if not isinstance(value, dict) or set(value) != {'schema_version', 'node_id', 'registry_revision', 'transport_pin', 'received_at', 'inventory', 'sha256'} or type(value['schema_version']) is not int or value['schema_version'] != 2:
         raise ValueError('保存的系统快照字段无效')
     expected = make_snapshot(value['node_id'], value['registry_revision'], value['transport_pin'], value['inventory'], value['received_at'])
     if expected != value:
