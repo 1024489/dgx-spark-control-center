@@ -70,7 +70,7 @@ class DownloadPackagingTests(unittest.TestCase):
             frozen={key:value for key,value in params.items() if key!='expected_boot'};frozen.update(kind='download',policy_sha256=hashlib.sha256(canonical(policy).encode()).hexdigest(),root=spec);sha=hashlib.sha256(canonical(frozen).encode()).hexdigest()
             closed=request('download.close',dict(params,request_sha256=sha));self.assertTrue(closed['ok'],closed);self.assertEqual(closed['result']['state'],'cancelled')
             for method in ('download.run','download.resume'):
-                response=request(method,params);self.assertTrue(response['ok'],response);self.assertEqual(response['result'],closed['result'])
+                response=request(method,dict(params,expected_report_revision=closed['result']['report_revision']) if method=='download.resume' else params);self.assertTrue(response['ok'],response);self.assertEqual(response['result'],closed['result'])
             self.assertFalse(marker.exists());self.assertEqual(list(root.iterdir()),[])
             policy['enabled']=False;policy['downloads']['enabled']=False;(state/'policy.json').write_text(canonical(policy))
             owner=json.loads((state/'writer.json').read_text());owner['owner']='legacy';(state/'writer.json').write_text(canonical(owner))

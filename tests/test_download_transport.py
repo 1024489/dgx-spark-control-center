@@ -18,7 +18,7 @@ class DownloadTransportTests(unittest.TestCase):
     write=fixture.NodeClientTests.write
     def setUp(self):
         fixture.NodeClientTests.setUp(self);self.control.update(enabled=False,downloads=True);self.write('control.json',self.control)
-        self.digest='a'*64;self.policy_sha='b'*64;self.enabled=True;self.bad={};self.features=['catalog','verify','close','ordered_reports']
+        self.digest='a'*64;self.policy_sha='b'*64;self.enabled=True;self.bad={};self.features=['catalog','verify','close','ordered_reports','resume_cas']
         self.manifest=dict(schema_version=1,source_revision='c'*40,files=[dict(path='model.bin',url='https://models.example.org/file',size=8,sha256=hashlib.sha256(b'abcdefgh').hexdigest())])
         self.description=dict(schema_version=1,node_id='worker',generation='owner-one',boot_id=BOOT,policy_sha256=self.policy_sha,component_digest=self.digest,roots={'weights':dict(path='/private/downloads',identity=dict(device=1,inode=2))},allowed_hosts=['models.example.org'],reserve_bytes=1024**3,enabled=True)
         self.transport=DownloadControlTransport(self.root,home=self.home,runner=self.runner)
@@ -84,6 +84,19 @@ class DownloadTransportTests(unittest.TestCase):
 
     def test_catalog_rejects_node_without_persistent_report_order_before_write(self):
         self.features=['catalog','verify','close']
+        with self.assertRaises(ValueError):self.transport.catalog('worker',write=True)
+        self.assertEqual([item[1]['method'] for item in self.calls],['capabilities'])
+
+    def test_resume_uses_only_approved_original_report_revision(self):
+        spec=self.spec();spec['resume_report_revision']=1;request=self.request();request['method']='download.resume';request['params']['expected_report_revision']=1
+        self.assertTrue(self.transport.exchange('worker',request,spec)['ok'])
+        for revision in (0,True,2):
+            changed=copy.deepcopy(request);changed['params']['expected_report_revision']=revision;count=len(self.calls)
+            with self.subTest(revision=revision),self.assertRaises(ValueError):self.transport.exchange('worker',changed,spec)
+            self.assertEqual(len(self.calls),count)
+
+    def test_catalog_requires_resume_compare_and_swap_capability(self):
+        self.features.remove('resume_cas')
         with self.assertRaises(ValueError):self.transport.catalog('worker',write=True)
         self.assertEqual([item[1]['method'] for item in self.calls],['capabilities'])
 
