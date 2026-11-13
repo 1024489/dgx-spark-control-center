@@ -143,8 +143,13 @@ class DownloadStore(TaskStore):
         if type(plan['expires_at']) not in (int,float) or not math.isfinite(plan['expires_at']) or plan['expires_at']!=plan['checked_at']+CONFIRM_SECONDS or not 0<=time.time()-plan['checked_at']<=CONFIRM_SECONDS:raise ValueError('续传确认已过期，请重新预览')
 
     @staticmethod
-    def validate_attempt(db,task,record,authority):
+    def authorize_attempt(task,record,authority):
         authorized(authority,task['actor'],record['spec']['generation'])
+        if record['resume'] is not None:authorized(authority,record['resume']['plan']['actor'],record['spec']['generation'])
+
+    @staticmethod
+    def validate_attempt(db,task,record,authority):
+        DownloadStore.authorize_attempt(task,record,authority)
         payload=json.loads(task['payload']) if isinstance(task['payload'],str) else task['payload']
         DownloadStore.validate_plan(db,task['actor'],payload,record['plan'],fresh=record['resume'] is None)
         if record['resume'] is not None:
@@ -359,12 +364,12 @@ class DownloadStore(TaskStore):
 
     def record_download_verify(self,task_id,authority):
         with self.connect(write=True) as db:
-            record=self._record(db,task_id);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();authorized(authority,task['actor'],record['spec']['generation'])
+            record=self._record(db,task_id);task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();self.authorize_attempt(task,record,authority)
             if task['status']!='verifying' or record['command'] is not None or record['report'] is None or record['report']['state']!='succeeded':raise ValueError('原下载尚不具备新鲜核验条件')
             self.require_locks(db,task_id,record['spec']);params={k:record['spec']['request'][k] for k in ('node_id','generation','task_id','action_id')};params.update(request_sha256=record['spec']['request_sha256'],expected_boot=record['spec']['expected_boot'])
             request=dict(version=1,id=uuid.uuid4().hex,method='download.verify',params=params)
             db.execute('INSERT OR REPLACE INTO task_checkpoints VALUES (?,?,?)',(task_id,'download-verify-intent',canonical(dict(request=request,started_at=time.time()))))
-        authorized(authority,task['actor'],record['spec']['generation'])
+        self.authorize_attempt(task,record,authority)
         return request
 
     def register_download(self,task_id,verification,received_at,authority):
@@ -375,7 +380,7 @@ class DownloadStore(TaskStore):
             if existing is not None:
                 if existing['verification']!=canonical(value):raise ValueError('原下载资产已绑定不同核验')
             else:
-                authorized(authority,task['actor'],record['spec']['generation']);self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'],fresh=False);self.require_locks(db,task_id,record['spec'])
+                self.authorize_attempt(task,record,authority);self.validate_plan(db,task['actor'],json.loads(task['payload']),record['plan'],fresh=False);self.require_locks(db,task_id,record['spec'])
                 intent=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='download-verify-intent'",(task_id,)).fetchone()
                 if task['status']!='verifying' or record['command'] is not None or record['report'] is None or record['report']['state']!='succeeded' or record['report']['report_revision']!=value['report_revision'] or canonical(record['report']['receipt'])!=canonical(value['receipt']) or intent is None or type(received_at) not in (int,float) or not math.isfinite(received_at) or not 0<=time.time()-received_at<=CONFIRM_SECONDS:raise ValueError('新鲜完整核验、取消意图或原下载状态已变化')
                 request=json.loads(intent['payload'])['request']
@@ -469,7 +474,7 @@ class Downloads:
             while not done.wait(poll_interval):
                 if self.store.get(task_id)['status'] in TERMINAL:stop.set();continue
                 interrupted=stopping is not None and stopping.is_set()
-                try:authorized(self.authority,task['actor'],record['spec']['generation'])
+                try:self.store.authorize_attempt(task,record,self.authority)
                 except Exception:interrupted=True
                 if interrupted:self.store.attention_download(task_id,pause=True)
                 if self.store.download(task_id)['command'] is not None:
@@ -526,7 +531,7 @@ class Downloads:
         if not record['dispatched']:return
         try:
             task=self.store.get(task_id)
-            try:authorized(self.authority,task['actor'],record['spec']['generation'])
+            try:self.store.authorize_attempt(task,record,self.authority)
             except Exception:
                 self.store.attention_download(task_id,pause=True);record=self.store.download(task_id)
             if record['command'] is not None:
@@ -567,7 +572,7 @@ class Downloads:
                     stop.set();continue
                 shutting_down=stopping is not None and stopping.is_set()
                 revoked=False
-                try:authorized(self.authority,task['actor'],record['spec']['generation'])
+                try:self.store.authorize_attempt(task,record,self.authority)
                 except Exception:
                     revoked=True;self.store.attention_download(task_id,pause=True)
                 if shutting_down:self.store.attention_download(task_id,pause=True)
