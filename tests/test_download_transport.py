@@ -18,7 +18,7 @@ class DownloadTransportTests(unittest.TestCase):
     write=fixture.NodeClientTests.write
     def setUp(self):
         fixture.NodeClientTests.setUp(self);self.control.update(enabled=False,downloads=True);self.write('control.json',self.control)
-        self.digest='a'*64;self.policy_sha='b'*64;self.enabled=True;self.bad={};self.features=['catalog','verify','close']
+        self.digest='a'*64;self.policy_sha='b'*64;self.enabled=True;self.bad={};self.features=['catalog','verify','close','ordered_reports']
         self.manifest=dict(schema_version=1,source_revision='c'*40,files=[dict(path='model.bin',url='https://models.example.org/file',size=8,sha256=hashlib.sha256(b'abcdefgh').hexdigest())])
         self.description=dict(schema_version=1,node_id='worker',generation='owner-one',boot_id=BOOT,policy_sha256=self.policy_sha,component_digest=self.digest,roots={'weights':dict(path='/private/downloads',identity=dict(device=1,inode=2))},allowed_hosts=['models.example.org'],reserve_bytes=1024**3,enabled=True)
         self.transport=DownloadControlTransport(self.root,home=self.home,runner=self.runner)
@@ -28,7 +28,7 @@ class DownloadTransportTests(unittest.TestCase):
         if method=='capabilities':
             result=dict(node_id='worker',role='worker',generation='owner-one',enabled=self.enabled,component_version='0.9.0',component_digest=self.digest,writer=dict(prepared=True,owner='manager',generation='owner-one'),download_protocol=1,downloads=self.enabled,download_roots=sorted(self.description['roots']),download_features=self.features)
         elif method=='download.describe':result=copy.deepcopy(self.description)
-        elif method=='download.verify':result=dict(schema_version=1,node_id='worker',generation='owner-one',task_id='1'*32,action_id='2'*32,request_sha256=self.sha,manifest_sha256=self.manifest_sha,boot_id=BOOT,verified_at=10,receipt=self.receipt())
+        elif method=='download.verify':result=dict(schema_version=1,report_revision=1,node_id='worker',generation='owner-one',task_id='1'*32,action_id='2'*32,request_sha256=self.sha,manifest_sha256=self.manifest_sha,boot_id=BOOT,verified_at=10,receipt=self.receipt())
         else:result=self.report()
         if method not in ('capabilities','download.describe'):result.update(copy.deepcopy(self.bad))
         return subprocess.CompletedProcess(command,0,canonical(dict(version=1,id=request['id'],ok=True,result=result)),'')
@@ -46,7 +46,7 @@ class DownloadTransportTests(unittest.TestCase):
         return dict(schema_version=1,task_id='1'*32,manifest_sha256=self.manifest_sha,source_revision='c'*40,payload_path='/private/downloads/download-'+('1'*32)+'/payload',total_bytes=8,files=[dict(path='model.bin',size=8,sha256=self.manifest['files'][0]['sha256'],identity=[1,4,8,5,6])],directories={'':[1,3,4096,5,6]},download_verified=True,deployable=False)
 
     def report(self):
-        return dict(schema_version=1,node_id='worker',generation='owner-one',task_id='1'*32,action_id='2'*32,request_sha256=self.sha,manifest_sha256=self.manifest_sha,root_id='weights',state='succeeded',committed_bytes=8,total_bytes=8,initialized=True,reason=None,receipt=self.receipt(),updated_at=10)
+        return dict(schema_version=1,report_revision=1,node_id='worker',generation='owner-one',task_id='1'*32,action_id='2'*32,request_sha256=self.sha,manifest_sha256=self.manifest_sha,root_id='weights',state='succeeded',committed_bytes=8,total_bytes=8,initialized=True,reason=None,receipt=self.receipt(),updated_at=10)
 
     def request(self,method='download.run'):
         params=self.params()
@@ -79,6 +79,11 @@ class DownloadTransportTests(unittest.TestCase):
 
     def test_catalog_rejects_node_without_durable_close_capability(self):
         self.features=['catalog','verify']
+        with self.assertRaises(ValueError):self.transport.catalog('worker',write=True)
+        self.assertEqual([item[1]['method'] for item in self.calls],['capabilities'])
+
+    def test_catalog_rejects_node_without_persistent_report_order_before_write(self):
+        self.features=['catalog','verify','close']
         with self.assertRaises(ValueError):self.transport.catalog('worker',write=True)
         self.assertEqual([item[1]['method'] for item in self.calls],['capabilities'])
 
