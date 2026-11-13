@@ -55,6 +55,18 @@ class DownloadNetworkTests(unittest.TestCase):
         for offset,size in [(4,10),(0,10)]:
             with self.subTest(offset=offset),self.assertRaises(ValueError):self.fetch(self.factory([data]),offset=offset,total_size=size,etag=None if offset==0 else '"v1"')
 
+    def test_completed_response_can_close_transport_before_next_iteration(self):
+        original=self.factory([self.response()]);owner=self
+        class Response(http.client.HTTPResponse):
+            def read1(self,*args):
+                part=super().read1(*args)
+                if self.length==0:
+                    self._close_conn();owner.transports[-1].close()
+                return part
+        def factory(host,timeout):
+            connection=original(host,timeout);connection.response_class=Response;return connection
+        self.assertEqual(self.fetch(factory)['data'],b'4567')
+
     def test_wrong_range_total_lengths_encoding_and_validator_are_rejected(self):
         cases=[{'Content-Range':'bytes 3-6/10'},{'Content-Range':'bytes 4-7/11'},{'Content-Range':'bytes 4-7/*'},{'Content-Length':'5'},{'Content-Encoding':'gzip'},{'ETag':'"v2"'},{'ETag':'W/"v1"'},{'ETag':''}]
         for headers in cases:
