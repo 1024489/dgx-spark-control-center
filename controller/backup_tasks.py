@@ -109,7 +109,7 @@ class BackupJobs:
     def __init__(self,store,component):
         self.store=store;self.root=store.path.parent;self.engine=ManagementBackup(self.root,source_component=component)
 
-    def run(self,task_id,authority):
+    def run(self,task_id,authority,*,before_effect=None):
         task=self.store.get(task_id)
         if task['status']=='cancelled':return
         check_payload(task['action'],task['payload'])
@@ -118,6 +118,7 @@ class BackupJobs:
             if not self.store.start(task_id,authority):return
             current=authority(task['actor'])
             if current['role']!='admin' or current['read_only']:raise ValueError('备份开始前权限已变化')
+            if before_effect is not None:before_effect()
             if task['action']=='create_backup':
                 receipt=self.engine.create(task_id)
                 data,identity=private_read(self.root/'backups'/(task_id+'.sparkbackup'),MAX_DATABASE+8*MAX_CONFIG)

@@ -277,7 +277,7 @@ class RPCService:
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
                     'schedules': True, 'schedule_task_actions': sorted(SCHEDULE_ACTIONS) if principal.role=='admin' and not self.read_only else [],
-                    'scheduled_actions': ([] if self.read_only or principal.role not in ('admin','operator') else ['apply_mode','inspect'] if self.execute_modes else ['inspect']),
+                    'scheduled_actions': ([] if self.read_only or principal.role not in ('admin','operator') else (['create_backup'] if principal.role=='admin' else [])+(['apply_mode','inspect'] if self.execute_modes else ['inspect'])),
                     'schedule_timezones': ['Asia/Shanghai','UTC'], 'schedule_monitor': self.schedule_health(),
                     'alerts': True, 'alert_task_actions': sorted(action for action in ALERT_ACTIONS if not self.read_only and (principal.role == 'admin' or principal.role == 'operator' and action != 'alert_rule_save')),
                     'alert_monitor': self.alert_health(),

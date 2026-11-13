@@ -48,7 +48,7 @@ def check_payload(action, payload):
         if d['interval_seconds'] is not None and (type(d['interval_seconds']) is not int or not 60 <= d['interval_seconds'] <= 2592000): raise ValueError('预约间隔须为60秒至30天')
         if d['timezone'] not in ('Asia/Shanghai', 'UTC'): raise ValueError('预约时区不支持')
         if type(d['grace_seconds']) is not int or not 1 <= d['grace_seconds'] <= 300: raise ValueError('预约执行窗口须为1至300秒')
-        if d['action'] == 'inspect': fields(d['payload'], ())
+        if d['action'] in ('inspect','create_backup'): fields(d['payload'], ())
         elif d['action'] == 'apply_mode':
             fields(d['payload'], ('mode_id', 'revision', 'control_generation'))
             if not identifier(d['payload']['mode_id']): raise ValueError('预约模式身份无效')
@@ -191,6 +191,7 @@ class ScheduleStore(TaskStore):
     def _policy_reason(saved, roles, read_only, execute_modes, generation, mode_reason):
         d=saved['document']
         if roles.get(saved['owner']) not in ('admin','operator'): return 'role_revoked'
+        if d['action']=='create_backup' and roles.get(saved['owner'])!='admin':return 'role_revoked'
         if read_only: return 'read_only'
         if not d['enabled']: return 'schedule_disabled'
         if d['action']=='apply_mode' and not execute_modes: return 'capability_unavailable'
@@ -207,6 +208,8 @@ class ScheduleStore(TaskStore):
     def _overlap(db, schedule_id, d):
         terminal=tuple(sorted(TERMINAL)); marks=','.join('?' for _ in terminal)
         if db.execute('SELECT 1 FROM schedule_runs r JOIN tasks t ON t.id=r.task_id WHERE r.schedule_id=? AND t.status NOT IN ('+marks+') LIMIT 1',(schedule_id,*terminal)).fetchone(): return True
+        if d['action']=='create_backup':
+            return bool(db.execute("SELECT 1 FROM tasks WHERE action IN ('create_backup','verify_backup') AND status NOT IN ("+marks+') LIMIT 1',terminal).fetchone() or db.execute("SELECT 1 FROM resource_locks WHERE resource='controller:backups'").fetchone())
         if d['action']!='apply_mode': return False
         if db.execute("SELECT 1 FROM tasks WHERE action='apply_mode' AND status NOT IN ("+marks+') LIMIT 1',terminal).fetchone(): return True
         raw=db.execute('SELECT payload FROM mode_revisions WHERE mode_id=? AND revision=?',(d['payload']['mode_id'],d['payload']['revision'])).fetchone()

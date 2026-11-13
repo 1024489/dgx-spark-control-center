@@ -203,7 +203,7 @@ class ControllerServer:
                         continue
                     admission=(lambda original=task['id']:self.require_schedule_admission(original)) if self.service.schedules.has_task(task['id']) else None
                     if task['action'] in ('create_backup','verify_backup'):
-                        self.service.backup_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only})
+                        self.service.backup_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only},before_effect=admission)
                     elif task['action'] == 'inspect':
                         if admission is None: self.inspect(task['id'])
                         else: self.inspect(task['id'],before_collection=admission)
