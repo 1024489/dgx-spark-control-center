@@ -144,6 +144,13 @@ class DownloadJobsTests(unittest.TestCase):
         with patch('controller.download_tasks.time.time',side_effect=now):self.jobs.run(self.task_id,poll_interval=.01)
         self.assertEqual(self.store.get(self.task_id)['status'],'needs_attention');self.assertEqual(self.fixture.count('resource_locks'),2);self.assertEqual(self.fixture.count('download_assets'),0)
 
+    def test_acknowledged_pause_is_not_resent_but_new_user_pause_gets_new_fence(self):
+        self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.signal_download(self.task_id,'pause',self.fixture.authority);self.latest=self.fixture.report(self.task_id,'running')
+        self.jobs.reconcile(self.task_id);first=self.store.download(self.task_id);self.assertTrue(first['command_ack']);self.jobs.reconcile(self.task_id)
+        self.assertEqual([r['method'] for r in self.calls],['download.signal','download.status'])
+        self.store.signal_download(self.task_id,'pause',self.fixture.authority);second=self.store.download(self.task_id);self.assertNotEqual(first['command_id'],second['command_id']);self.assertFalse(second['command_ack']);self.jobs.reconcile(self.task_id)
+        self.assertEqual([r['method'] for r in self.calls].count('download.signal'),2)
+
     def test_unconfirmed_close_never_finishes_cancel_or_releases_locks(self):
         self.store.claim_download(self.task_id,self.fixture.authority);self.store.begin_download(self.task_id,self.fixture.authority);self.store.signal_download(self.task_id,'cancel',self.fixture.authority);self.latest=self.fixture.report(self.task_id,'running');original=self.exchange
         def denied(node,request,spec,**kwargs):

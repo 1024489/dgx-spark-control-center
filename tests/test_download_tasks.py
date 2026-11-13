@@ -325,3 +325,7 @@ class DownloadTaskTests(unittest.TestCase):
             db.execute('CREATE TABLE download_assets(seq INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT NOT NULL UNIQUE REFERENCES download_tasks(task_id),verification TEXT NOT NULL,registered_at REAL NOT NULL)')
             db.execute('INSERT INTO download_assets SELECT seq,task_id,verification,registered_at FROM previous_assets');db.execute('DROP TABLE previous_assets')
         reopened=DownloadStore(self.path);self.assertEqual(reopened.asset(task_id),original);self.assertEqual(reopened.assets()[0]['asset_id'],task_id)
+
+    def test_old_signal_ack_cannot_acknowledge_a_newer_pause_intent(self):
+        task_id=self.running();self.store.signal_download(task_id,'pause',self.authority);first=self.store.download(task_id)['command_id'];self.store.signal_download(task_id,'pause',self.authority);second=self.store.download(task_id)['command_id']
+        self.assertNotEqual(first,second);self.store.ack_download_signal(task_id,first);self.assertFalse(self.store.download(task_id)['command_ack']);self.store.ack_download_signal(task_id,second);self.assertTrue(self.store.download(task_id)['command_ack'])
