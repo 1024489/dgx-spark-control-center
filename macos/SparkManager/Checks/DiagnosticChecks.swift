@@ -137,4 +137,16 @@ func diagnosticChecks() throws {
     let separatePayload = separateEnvelope["payload"] as! [String: Any], separateConfiguration = separatePayload["configuration"] as! [String: Any]
     let directoryNodes = separateConfiguration["nodes"] as! [[String: Any]], directoryServices = separateConfiguration["services"] as! [[String: Any]]
     expect(directoryNodes[0]["node"] as? String == "C1" && directoryServices[0]["node"] as? String == "C1", "目录节点使用独立C编号，不能假定与本机连接N编号指向同一台设备")
+    func exportedRole(_ role: String) throws -> String? {
+        var value = catalogRaw, nodes = value["nodes"] as! [String: [String: Any]]
+        nodes["SECRET_NODE"]!["role"] = role; value["nodes"] = nodes
+        let catalog = try decoder.decode(ServiceCatalog.self, from: JSONSerialization.data(withJSONObject: value))
+        let package = try DiagnosticPackage(appVersion: "0.26.0", build: "30", capabilities: admin, catalog: catalog, modes: [], tasks: [], readings: [], inspection: inspection, now: now)
+        let envelope = try JSONSerialization.jsonObject(with: package.encoded()) as! [String: Any]
+        let payload = envelope["payload"] as! [String: Any], configuration = payload["configuration"] as! [String: Any]
+        return (configuration["nodes"] as! [[String: Any]])[0]["role"] as? String
+    }
+    let guardRole = try exportedRole("guard"), unknownRole = try exportedRole("SECRET_ROLE")
+    expect(guardRole == "guard", "合法保护节点guard角色不能丢失为未知")
+    expect(unknownRole == "unknown", "未来未知角色仍保持固定unknown，不复制自由文本")
 }
