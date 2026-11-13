@@ -14,6 +14,7 @@ NAMES=dict(head=('spark-deepseek-v4-flash','spark-vllm-dify-proxy','spark-deepse
 
 class MaintenanceControlTests(unittest.TestCase):
     setUp_power=power.NodePowerTests.setUp
+    runner=power.NodePowerTests.runner
     save_policy=power.NodePowerTests.save_policy
     def setUp(self):
         self.setUp_power();self.effects=[];self.marker=False;self.blocked_probe=True;self.hook=lambda kind:None;self.set_role('head')
