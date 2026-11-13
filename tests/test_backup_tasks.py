@@ -199,3 +199,29 @@ class BackupTaskTests(unittest.TestCase):
         target=self.root/'restore-checks'/verify['id'];path=target/'control.sqlite';data=path.read_bytes();path.write_bytes(b'bad'+data[3:])
         with self.assertRaises(ValueError):self.service.backup_jobs.engine.verify_restore(task['id'],artifact['sha256'],target)
         self.assertTrue((target/'RESTORE_OFFLINE.json').exists())
+
+    def test_scheduled_backup_pins_revision_and_rechecks_admin_role(self):
+        first=time.time()+100
+        document=dict(name='预约备份',description='',action='create_backup',payload={},first_run_at=first,interval_seconds=None,timezone='Asia/Shanghai',enabled=True,grace_seconds=30)
+        reply=self.call('tasks.submit',dict(key='schedule',action='schedule_save',payload=dict(document=document)));self.assertTrue(reply['ok'],reply)
+        self.assertIn('create_backup',self.call('system.capabilities')['result']['scheduled_actions'])
+        self.service.poll_schedules({self.admin.identity:'operator'},now=first)
+        run=self.call('schedules.runs')['result']['items'][0]
+        self.assertEqual(run['status'],'skipped_authorization');self.assertIsNone(run['task_id'])
+
+    def test_scheduled_backup_runs_once_and_second_conflict_is_skipped(self):
+        first=time.time()+100
+        for i in range(2):
+            d=dict(name='备份'+str(i),description='',action='create_backup',payload={},first_run_at=first,interval_seconds=None,timezone='UTC',enabled=True,grace_seconds=30)
+            result=self.call('tasks.submit',dict(key='s'+str(i),action='schedule_save',payload=dict(document=d)));self.assertTrue(result['ok'],result)
+        summary=self.service.poll_schedules({self.admin.identity:'admin'},now=first);self.assertEqual(summary['submitted'],1)
+        runs=self.call('schedules.runs')['result']['items'];self.assertEqual({r['status'] for r in runs},{'submitted','skipped_overlap'})
+        task_id=next(r['task_id'] for r in runs if r['task_id']);task=self.service.tasks.get(task_id)
+        self.assertEqual((task['actor'],task['action']),(self.admin.identity,'create_backup'))
+        self.service.poll_schedules({self.admin.identity:'admin'},now=first);self.assertEqual(len(self.call('schedules.runs')['result']['items']),2)
+
+    def test_late_scheduled_backup_admission_never_creates_archive(self):
+        task=self.submit()
+        def expired():raise ValueError('预约启动窗口已过期')
+        with self.assertRaises(ValueError):self.service.backup_jobs.run(task['id'],lambda _:dict(role='admin',read_only=False),before_effect=expired)
+        self.assertEqual(self.service.tasks.get(task['id'])['status'],'failed');self.assertFalse((self.root/'backups').exists())
