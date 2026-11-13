@@ -85,6 +85,17 @@ class PowerQueue:
             raise ValueError('电源窗口、控制代次或启动身份已变化')
         return now
 
+    def describe(self, params, *, caller_uid):
+        if not isinstance(params, dict) or set(params) != {'node_id','generation'} or not all(identifier(value) for value in params.values()):
+            raise ValueError('授权握手范围无效')
+        policy = self.policy(); now = self.wall(); boot = boot_identity(self.boot_id())
+        if type(caller_uid) is not int or caller_uid != policy['allowed_uid'] or params['node_id'] != policy['node_id'] or not number(now):
+            raise ValueError('授权握手身份或时钟无效')
+        reason = 'closed' if not policy['enabled'] else 'generation_mismatch' if params['generation'] != policy['generation'] else 'window_too_short' if now + 90 > policy['expires_at'] else 'ready'
+        return dict(protocol_version=1, node_id=policy['node_id'], generation=policy['generation'], allowed_uid=caller_uid,
+                    enabled=reason == 'ready', actions=list(policy['actions']) if reason == 'ready' else [], reason=reason,
+                    expires_at=policy['expires_at'], sampled_at=now, boot_id=boot, helper_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+
     @contextmanager
     def journal(self, *, wait=False):
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True); private_object(self.root, os.geteuid(), directory=True)
@@ -255,7 +266,7 @@ def main():
             raw = sys.stdin.buffer.read(8193)
             if len(raw) > 8192: raise ValueError('请求超限')
             request = json.loads(raw)
-            if not isinstance(request, dict) or set(request) != {'version', 'id', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or not identifier(request['id']) or request['method'] not in ('schedule', 'status', 'cancel'):
+            if not isinstance(request, dict) or set(request) != {'version', 'id', 'method', 'params'} or type(request['version']) is not int or request['version'] != 1 or not identifier(request['id']) or request['method'] not in ('describe', 'schedule', 'status', 'cancel'):
                 raise ValueError('辅助程序固定协议无效')
             request_id = request['id']
             value = getattr(queue, request['method'])(request['params'], caller_uid=int(os.environ['SUDO_UID']))
