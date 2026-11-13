@@ -52,6 +52,7 @@ struct DiagnosticConsoleView: View {
                     }
                 }
                 if store.capabilities?.inspect != true { Text("当前身份或管理组件尚未提供诊断采集能力。").font(.caption).foregroundStyle(.secondary) }
+                DiagnosticAccessHistoryView()
             }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
         }
         .onChange(of: store.controlGeneration) { _, _ in clear() }
