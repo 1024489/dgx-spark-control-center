@@ -41,7 +41,7 @@ class RuntimeControlTransport:
         if node not in {client.control['roles']['head'],client.control['roles']['worker']}: raise ValueError('隔离任务只能使用已登记Spark控制节点')
         if write and client.control.get('runtime_probes') is not True: raise ValueError('协调隔离控制开关尚未启用')
         caps=client.capabilities(node)
-        if caps.get('component_version') not in ('0.6.0','0.7.0','0.8.0') or caps.get('runtime_probe_protocol')!=1 or not isinstance(caps.get('component_digest'),str) or not re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']): raise ValueError('隔离节点组件或协议不受支持')
+        if caps.get('component_version') not in ('0.6.0','0.7.0','0.8.0','0.9.0') or caps.get('runtime_probe_protocol')!=1 or not isinstance(caps.get('component_digest'),str) or not re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']): raise ValueError('隔离节点组件或协议不受支持')
         if write and (caps.get('runtime_probes') is not True or caps.get('writer')!={'prepared':True,'owner':'manager','generation':client.control['generation']}): raise ValueError('隔离节点尚未启用或未交接')
         return caps
 
