@@ -22,7 +22,7 @@ class PowerTransportTests(unittest.TestCase):
     def setUp(self):
         fixture.NodeClientTests.setUp(self)
         self.control.update(enabled=False,power_maintenance=True);self.write('control.json',self.control)
-        self.enabled=True;self.digest='a'*64;self.helper='b'*64;self.bad={};self.after=lambda _:None;self.lost=False
+        self.enabled=True;self.version='0.10.2';self.digest='a'*64;self.helper='b'*64;self.bad={};self.after=lambda _:None;self.lost=False
         self.now=time.time();self.expires=self.now+600
         self.description=dict(protocol_version=1,node_id='worker',generation='owner-one',enabled=True,actions=['reboot','poweroff'],reason='ready',root=dict(protocol_version=1,node_id='worker',generation='owner-one',enabled=True,actions=['reboot','poweroff'],reason='ready',allowed_uid=501,expires_at=self.expires,sampled_at=self.now,boot_id=BOOT,helper_sha256=self.helper))
         from controller.power_transport import PowerControlTransport
@@ -37,7 +37,7 @@ class PowerTransportTests(unittest.TestCase):
     def runner(self,command,**kwargs):
         request=json.loads(kwargs['input']);self.calls.append((command,request,kwargs));method=request['method']
         if method=='capabilities':
-            result=dict(node_id='worker',role='worker',generation='owner-one',enabled=self.enabled,component_version='0.10.1',component_digest=self.digest,writer=dict(prepared=True,owner='manager' if self.enabled else 'legacy',generation='owner-one'),power_protocol=1,power_maintenance=self.enabled)
+            result=dict(node_id='worker',role='worker',generation='owner-one',enabled=self.enabled,component_version=self.version,component_digest=self.digest,writer=dict(prepared=True,owner='manager' if self.enabled else 'legacy',generation='owner-one'),power_protocol=1,power_maintenance=self.enabled)
         elif method=='power.describe':result=copy.deepcopy(self.description)
         else:
             if self.lost:raise subprocess.TimeoutExpired(command,kwargs['timeout'])
@@ -52,6 +52,11 @@ class PowerTransportTests(unittest.TestCase):
             if type(value) is bool:self.assertEqual(load_control(self.root)['power_maintenance'],value)
             else:
                 with self.assertRaises(ValueError):load_control(self.root)
+    def test_previous_node_release_can_read_original_but_cannot_start_power(self):
+        self.version='0.10.1';spec=dict(self.transport.catalog('worker'),request=self.params())
+        self.assertTrue(self.transport.exchange('worker',self.request('power.status'),spec)['ok'])
+        with self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
+        self.assertFalse(any(item[1]['method']=='power.schedule' for item in self.calls))
     def test_catalog_binds_node_component_helper_uid_boot_and_window(self):
         value=self.transport.catalog('worker',write=True)
         for key,expected in dict(node_id='worker',generation='owner-one',component_digest=self.digest,helper_sha256=self.helper,allowed_uid=501,expected_boot=BOOT,expires_at=self.expires).items():self.assertEqual(value[key],expected)
