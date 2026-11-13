@@ -119,7 +119,9 @@ public struct DiagnosticLocalAuditLedger: Codable, Equatable {
         }
     }
     fileprivate mutating func append(_ reference: DiagnosticLocalReference, operation: DiagnosticLocalAuditOperation, exportId: String? = nil, at: Double, id: String = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()) throws -> DiagnosticLocalAuditEntry {
-        guard reference.scopeKey == scopeKey, diagnosticAuditTime(at), entries.count < 4096, highWatermark < Int.max else { throw ValidationError("本机诊断审计范围、时间或容量不允许继续写入") }
+        let reserved = unconfirmedExports.count + (operation == .exportIntent ? 1 : operation.terminal ? -1 : 0)
+        guard reference.scopeKey == scopeKey, diagnosticAuditTime(at), reserved >= 0, entries.count + 1 + reserved <= 4096,
+              highWatermark < Int.max else { throw ValidationError("本机诊断审计范围、时间或终态预留容量不允许继续写入") }
         highWatermark += 1
         let entry = DiagnosticLocalAuditEntry(reference: reference, seq: highWatermark, operation: operation, exportId: exportId, at: at, id: id)
         entries.append(entry); try validate(); return entry
@@ -193,7 +195,8 @@ public struct DiagnosticLocalAuditStore {
             guard diagnosticAuditTime(now), var ledger = try read(intent.reference.scopeKey),
                   ledger.entries.contains(where: { $0.id == intent.id && $0.operation == .exportIntent && $0.taskId == intent.reference.taskId && $0.packageSha256 == intent.reference.packageSha256 }) else { throw ValidationError("原本机诊断导出意图缺失，未改写历史") }
             if let previous = ledger.entries.first(where: { $0.exportId == intent.id && $0.operation.terminal }) {
-                guard previous.operation == result.operation else { throw ValidationError("原本机诊断导出结果已确认且不允许改写") }; return previous
+                guard previous.operation == result.operation else { throw ValidationError("原本机诊断导出结果已确认且不允许改写") }
+                try write(ledger); return previous
             }
             let entry = try ledger.append(intent.reference, operation: result.operation, exportId: intent.id, at: now)
             try write(ledger); return entry
