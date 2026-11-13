@@ -109,7 +109,10 @@ public struct AlertNotificationLedger: Codable, Equatable {
     private var known: [String: NoticeObservation] = [:]
     private var highWatermark = 0
     public init(scope: AlertNotificationScope) { self.scope = scope }
-    public var trackedIDs: [String] { known.filter { $0.value.closeReason == nil }.keys.sorted() }
+    public var trackedIDs: [String] {
+        let recovering = notices.filter { $0.kind == .recovered && $0.state == .ready }.map(\.incidentId)
+        return Set(known.filter { $0.value.closeReason == nil }.keys).union(recovering).sorted()
+    }
     public var pending: [AlertNotice] {
         guard enabled, baselineEstablished else { return [] }
         return notices.filter { notice in
