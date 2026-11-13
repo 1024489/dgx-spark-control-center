@@ -109,7 +109,11 @@ class BackupJobs:
     def __init__(self,store,component):
         self.store=store;self.root=store.path.parent;self.engine=ManagementBackup(self.root,source_component=component)
 
-    def run(self,task_id,authority,*,before_effect=None):
+    def published(self,task_id):
+        path=self.root/'backups'/(self.engine.identifier(task_id)+'.sparkbackup')
+        return self.engine.inspect(task_id) if path.exists() or path.is_symlink() else None
+
+    def run(self,task_id,authority,*,before_effect=None,published=None):
         task=self.store.get(task_id)
         if task['status']=='cancelled':return
         check_payload(task['action'],task['payload'])
@@ -120,7 +124,7 @@ class BackupJobs:
             if current['role']!='admin' or current['read_only']:raise ValueError('备份开始前权限已变化')
             if before_effect is not None:before_effect()
             if task['action']=='create_backup':
-                receipt=self.engine.create(task_id)
+                receipt=self.engine.confirm_existing(task_id,published['sha256']) if published is not None else self.engine.create(task_id)
                 data,identity=private_read(self.root/'backups'/(task_id+'.sparkbackup'),MAX_DATABASE+8*MAX_CONFIG)
                 if len(data)!=receipt['bytes'] or hashlib.sha256(data).hexdigest()!=receipt['sha256']:raise ValueError('备份登记前归档发生变化')
                 self.store.transition(task_id,'verifying','归档完整性和文件身份已核对')

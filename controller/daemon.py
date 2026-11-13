@@ -128,8 +128,8 @@ class ControllerServer:
     def schedule_roles(self):
         return {'uid:'+str(uid):role for uid,role in self.roles.items() if type(uid) is int and uid>=0}
 
-    def require_schedule_admission(self, task_id):
-        reason=self.service.scheduled_task_rejection(task_id,self.schedule_roles)
+    def require_schedule_admission(self, task_id, *, completion_only=False):
+        reason=self.service.scheduled_task_rejection(task_id,self.schedule_roles,completion_only=True) if completion_only else self.service.scheduled_task_rejection(task_id,self.schedule_roles)
         if reason: raise ValueError('预约执行检查未通过（'+reason+'），未执行')
 
     def work_schedules(self):
@@ -197,13 +197,20 @@ class ControllerServer:
                     break
                 cursor = (task['created_at'], task['id'])
                 try:
-                    rejection=self.service.scheduled_task_rejection(task['id'],self.schedule_roles)
+                    scheduled=self.service.schedules.has_task(task['id'])
+                    published=None
+                    if scheduled and task['action']=='create_backup':
+                        try:published=self.service.backup_jobs.published(task['id'])
+                        except (ValueError,OSError):
+                            self.service.tasks.fail_if_queued(task['id'],'原预约归档不可核验，未重新复制')
+                            continue
+                    rejection=self.service.scheduled_task_rejection(task['id'],self.schedule_roles,completion_only=True) if published is not None else self.service.scheduled_task_rejection(task['id'],self.schedule_roles)
                     if rejection:
                         self.service.tasks.fail_if_queued(task['id'],'预约执行检查未通过（'+rejection+'），未执行')
                         continue
-                    admission=(lambda original=task['id']:self.require_schedule_admission(original)) if self.service.schedules.has_task(task['id']) else None
+                    admission=(lambda original=task['id'],completion=published is not None:self.require_schedule_admission(original,completion_only=completion)) if scheduled else None
                     if task['action'] in ('create_backup','verify_backup'):
-                        self.service.backup_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only},before_effect=admission)
+                        self.service.backup_jobs.run(task['id'],lambda actor:{'role':self.schedule_roles().get(actor),'read_only':self.service.read_only},before_effect=admission,published=published)
                     elif task['action'] == 'inspect':
                         if admission is None: self.inspect(task['id'])
                         else: self.inspect(task['id'],before_collection=admission)

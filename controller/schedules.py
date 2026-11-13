@@ -255,7 +255,7 @@ class ScheduleStore(TaskStore):
     def has_task(self, task_id):
         with self.connect() as db: return db.execute('SELECT 1 FROM schedule_runs WHERE task_id=?',(task_id,)).fetchone() is not None
 
-    def task_rejection(self, task_id, authority, *, now=None):
+    def task_rejection(self, task_id, authority, *, now=None, completion_only=False):
         if now is not None: timestamp(now)
         with self.connect() as db:
             row=db.execute('SELECT r.scheduled_at,s.payload AS definition,t.actor,t.action,t.payload AS task_payload FROM schedule_runs r JOIN schedule_revisions s ON s.schedule_id=r.schedule_id AND s.revision=r.revision JOIN tasks t ON t.id=r.task_id WHERE r.task_id=?',(task_id,)).fetchone()
@@ -267,6 +267,8 @@ class ScheduleStore(TaskStore):
             state=authority(d['action'])
             reason=self._policy_reason(saved,state['roles'],state['read_only'],state['execute_modes'],state['generation'],mode_reason)
             if reason: return reason
+            # 已发布归档只补记原任务；权限仍须有效，不重新复制过期预约。
+            if completion_only and d['action']=='create_backup': return None
             current=timestamp(time.time() if now is None else now)
             if current<row['scheduled_at']: return 'not_due'
             if current-row['scheduled_at']>d['grace_seconds']: return 'expired'

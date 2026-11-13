@@ -191,6 +191,11 @@ class ManagementBackup:
                 if manifest['files'][name]!={'bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}:raise ValueError('备份成员摘要不符')
         return {'backup_id':backup_id,'sha256':digest,'bytes':len(data),'credentials_included':False,'contains_private_configuration':True,'manifest':manifest}
 
+    def confirm_existing(self,backup_id,expected_sha256):
+        receipt=self.inspect(backup_id,expected_sha256)
+        directory=self.directory();sync_file(directory/(backup_id+'.sparkbackup'));sync_directory(directory)
+        return receipt
+
     def restore(self,backup_id,expected_sha256,target):
         target=Path(target)
         if not target.is_absolute():raise ValueError('恢复目标必须为绝对路径')
@@ -216,6 +221,7 @@ class ManagementBackup:
         target=Path(target)
         if not target.is_absolute():raise ValueError('恢复目标必须为绝对路径')
         private_directory(target);receipt=self.inspect(backup_id,expected_sha256)
+        directories={target:(target.lstat().st_dev,target.lstat().st_ino)}
         marker,marker_identity=private_read(target/'RESTORE_OFFLINE.json',4096)
         identities={target/'RESTORE_OFFLINE.json':marker_identity}
         if json.loads(marker)!={'format_version':1,'backup_id':backup_id,'sha256':expected_sha256,'execution_allowed':False}:raise ValueError('原离线恢复标记不符')
@@ -224,6 +230,7 @@ class ManagementBackup:
         if not {p.name for p in target.iterdir()}<=allowed:raise ValueError('离线恢复目录包含未知文件')
         if configuration:
             folder=target/'original-configuration';private_directory(folder)
+            directories[folder]=(folder.lstat().st_dev,folder.lstat().st_ino)
             if {p.name for p in folder.iterdir()}!=configuration:raise ValueError('离线配置成员不完整')
         for name,expected in receipt['manifest']['files'].items():
             path=target/'control.sqlite' if name=='control.sqlite' else target/'original-configuration'/Path(name).name
@@ -246,6 +253,11 @@ class ManagementBackup:
         sync_file(path)
         if (target/'original-configuration').exists():sync_directory(target/'original-configuration')
         sync_directory(target);sync_directory(target.parent)
+        for folder,identity in directories.items():
+            private_directory(folder);info=folder.lstat()
+            if (info.st_dev,info.st_ino)!=identity:raise ValueError('离线恢复目录在核验期间发生变化')
+        if {p.name for p in target.iterdir()}!=allowed:raise ValueError('离线恢复目录成员在核验期间发生变化')
+        if configuration and {p.name for p in (target/'original-configuration').iterdir()}!=configuration:raise ValueError('离线配置成员在核验期间发生变化')
         for path,identity in identities.items():
             info=path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1 or info.st_mode&0o077 or (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)!=identity:raise ValueError('离线恢复文件在核验期间发生变化')
