@@ -230,3 +230,12 @@ with patch('controller.backups.os.link',publish_link),patch('controller.backups.
             return result
         with patch('controller.backups.table_summary',side_effect=changed):
             with self.assertRaises(ValueError):self.backups.verify_restore('a'*32,receipt['sha256'],target)
+
+    def test_unknown_member_added_during_scan_cannot_verify(self):
+        receipt=self.backups.create('a'*32)
+        for index,relative in enumerate(['control.json','original-configuration/extra.json']):
+            target=Path(self.tmp.name)/('extra-'+str(index));self.backups.restore('a'*32,receipt['sha256'],target)
+            def added(db):
+                result=table_summary(db);(target/relative).write_bytes(b'{}');return result
+            with patch('controller.backups.table_summary',side_effect=added):
+                with self.assertRaises(ValueError):self.backups.verify_restore('a'*32,receipt['sha256'],target)

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import sqlite3
+import sys
 import threading
 import time
 import unittest
@@ -18,7 +19,7 @@ from controller.daemon import ControllerServer, rpc_exchange
 
 class BackupTaskTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory(prefix='backup-tasks-',dir='/private/tmp');self.addCleanup(self.tmp.cleanup)
+        self.tmp=tempfile.TemporaryDirectory(prefix='backup-tasks-',dir='/private/tmp' if sys.platform=='darwin' else '/tmp');self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name);self.service=RPCService(self.root);self.admin=Principal('uid:'+str(os.geteuid()),'admin')
 
     def call(self,method,params=None,principal=None):
@@ -225,3 +226,36 @@ class BackupTaskTests(unittest.TestCase):
         def expired():raise ValueError('预约启动窗口已过期')
         with self.assertRaises(ValueError):self.service.backup_jobs.run(task['id'],lambda _:dict(role='admin',read_only=False),before_effect=expired)
         self.assertEqual(self.service.tasks.get(task['id'])['status'],'failed');self.assertFalse((self.root/'backups').exists())
+
+    def test_real_socket_scheduled_backup_completes_after_client_disconnect(self):
+        server=ControllerServer(self.root,self.service,roles={os.geteuid():'admin'});thread=threading.Thread(target=server.serve_forever);thread.start()
+        try:
+            d=dict(name='独立预约备份',description='',action='create_backup',payload={},first_run_at=time.time()+.5,interval_seconds=None,timezone='UTC',enabled=True,grace_seconds=30)
+            response=rpc_exchange(server.path,dict(version=1,id='schedule-backup',method='tasks.submit',params=dict(key='scheduled',action='schedule_save',payload=dict(document=d))))
+            self.assertTrue(response['ok'],response);deadline=time.monotonic()+8
+            while not self.service.backup_store.listing()['items'] and time.monotonic()<deadline:time.sleep(.02)
+            items=self.service.backup_store.listing()['items'];self.assertEqual(len(items),1)
+            task=self.service.tasks.get(items[0]['backup_id']);self.assertEqual((task['status'],task['actor']),('succeeded',self.admin.identity))
+            runs=self.service.schedules.runs()['items'];self.assertEqual(len(runs),1);self.assertEqual(runs[0]['task_id'],task['id'])
+            self.assertIn('schedule',self.service.tasks.checkpoints(task['id']))
+        finally:server.shutdown();thread.join(timeout=5)
+
+    def test_published_scheduled_archive_is_registered_after_window_without_recopy(self):
+        from controller.backups import ManagementBackup
+        first=time.time()+.1
+        d=dict(name='中断预约备份',description='',action='create_backup',payload={},first_run_at=first,interval_seconds=None,timezone='UTC',enabled=True,grace_seconds=1)
+        result=self.call('tasks.submit',dict(key='scheduled-resume',action='schedule_save',payload=dict(document=d)));self.assertTrue(result['ok'],result)
+        self.service.poll_schedules({self.admin.identity:'admin'},now=first);task_id=self.service.schedules.runs()['items'][0]['task_id']
+        while time.time()<first:time.sleep(.005)
+        self.assertIsNone(self.service.scheduled_task_rejection(task_id,{self.admin.identity:'admin'}))
+        store=self.service.backup_store;store.claim(task_id,['controller:backups']);store.start(task_id,lambda _:dict(role='admin',read_only=False))
+        receipt=self.service.backup_jobs.engine.create(task_id)
+        while time.time()<=first+1.05:time.sleep(.01)
+        self.service=RPCService(self.root);server=ControllerServer(self.root,self.service,roles={os.geteuid():'admin'});thread=threading.Thread(target=server.serve_forever)
+        try:
+            with patch.object(ManagementBackup,'create',side_effect=AssertionError('不允许重新复制')):
+                thread.start();deadline=time.monotonic()+5
+                while self.service.tasks.get(task_id)['status'] not in ('succeeded','failed') and time.monotonic()<deadline:time.sleep(.02)
+                self.assertEqual(self.service.tasks.get(task_id)['status'],'succeeded')
+                self.assertEqual(self.service.backup_store.get_artifact(task_id)[0]['sha256'],receipt['sha256'])
+        finally:server.shutdown();thread.join(timeout=5)
