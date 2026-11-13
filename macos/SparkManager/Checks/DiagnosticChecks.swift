@@ -15,7 +15,11 @@ func diagnosticChecks() throws {
     let now = Date(timeIntervalSince1970: 110)
     let operation = try OperationSubmission(action: .inspect, payload: [:], identity: "uid:secret", controller: node(), now: Date(timeIntervalSince1970: 100))
     let admin = try diagnosticCapabilities(), op = try diagnosticCapabilities(role: "operator"), viewer = try diagnosticCapabilities(role: "viewer")
-    expect(operation.permitsSubmit(admin) && operation.permitsSubmit(op) && operation.permitsWithdrawal(op), "诊断接入统一主记录，admin与operator按明确能力提交")
+    expect(operation.permitsSubmit(admin) && operation.permitsSubmit(op), "诊断接入统一主记录，admin与operator按明确能力提交")
+    expect(!operation.permitsWithdrawal(op), "现有协调协议不支持诊断撤销，不因inspect能力推断可撤销")
+    var lateRetryAllowed = false
+    do { try operation.validateForRetry(identity: operation.identity, now: Date(timeIntervalSince1970: 1000)); lateRetryAllowed = true } catch {}
+    expect(lateRetryAllowed, "只读空参数原诊断可在超时后按同一键重试，不永久占槽")
     let unsupported = try diagnosticCapabilities(inspect: false), changedIdentity = try diagnosticCapabilities(identity: "other")
     expect(!operation.permitsSubmit(viewer) && !operation.permitsSubmit(unsupported), "诊断不能由viewer或缺能力身份提交")
     expect(!operation.permitsSubmit(changedIdentity), "诊断不能沿用已变化身份")
