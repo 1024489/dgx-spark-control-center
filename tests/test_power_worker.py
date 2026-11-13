@@ -6,6 +6,8 @@ import os
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -179,3 +181,26 @@ class PowerWorkerTests(unittest.TestCase):
                 (self.root / ('power.sqlite' if case == 'database' else 'power.lock')).symlink_to(target)
             with self.subTest(case=case), self.assertRaises(ValueError): self.arranged()
         self.assertEqual(self.os.calls, [])
+    def test_timer_waits_for_concurrent_reader_then_revalidates_without_resending(self):
+        self.arranged(); self.wall += 60; self.mono += 60
+        values, failures = [], []; entered = threading.Event()
+        def fire():
+            entered.set()
+            try: values.append(self.queue().fire('action-1'))
+            except Exception as error: failures.append(error)
+        with self.queue().journal():
+            worker = threading.Thread(target=fire); worker.start(); self.assertTrue(entered.wait(2))
+            time.sleep(.06)
+            self.assertTrue(worker.is_alive(), '唯一触发须等待当前读取释放锁')
+        worker.join(3); self.assertFalse(worker.is_alive()); self.assertEqual(failures, [])
+        self.assertEqual(values[0]['phase'], 'sent'); self.assertEqual(len(self.power_calls()), 1)
+    def test_authority_revoked_during_reader_lock_wait_blocks_dispatch(self):
+        self.arranged(); self.wall += 60; self.mono += 60; values, failures = [], []
+        def fire():
+            try: values.append(self.queue().fire('action-1'))
+            except Exception as error: failures.append(error)
+        with self.queue().journal():
+            worker = threading.Thread(target=fire); worker.start(); time.sleep(.06)
+            self.policy['enabled'] = False
+        worker.join(3); self.assertFalse(worker.is_alive()); self.assertEqual(failures, [])
+        self.assertEqual(values[0]['phase'], 'rejected'); self.assertEqual(self.power_calls(), [])
