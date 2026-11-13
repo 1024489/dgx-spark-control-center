@@ -1,6 +1,7 @@
 """维护准备的固定通道和完整来源；查询原状态不依赖新写开关。"""
 import re
 import time
+from pathlib import Path
 
 from core.database import canonical
 from core.modes import identifier
@@ -123,3 +124,10 @@ class MaintenanceControlTransport(RuntimeControlTransport):
                 if value['status']=='succeeded' and (saved['ok'] is not True or saved.get('result',{}).get('phase')!='prepared'):raise ValueError('维护原状态不能冒认为已完成')
             elif value['status']=='succeeded':raise ValueError('维护成功状态没有原回执')
         return response
+
+
+def configure_maintenance_transport(service,root,*,home=None,runner=None):
+    service.preparation_transport=None
+    if service.read_only or not (Path(root)/'control.json').exists():return
+    try:service.preparation_transport=MaintenanceControlTransport(root,home=home,**({} if runner is None else {'runner':runner}))
+    except (OSError,ValueError):return

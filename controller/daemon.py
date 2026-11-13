@@ -22,6 +22,7 @@ from .runtime_transport import configure_runtime_transport
 from .model_transport import configure_model_transport
 from .download_transport import configure_download_transport
 from .power_transport import configure_power_transport
+from .maintenance_transport import configure_maintenance_transport
 
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -348,6 +349,7 @@ def main():
     configure_model_transport(service, args.data_dir)
     configure_download_transport(service,args.data_dir)
     configure_power_transport(service,args.data_dir)
+    configure_maintenance_transport(service,args.data_dir)
     server = ControllerServer(args.data_dir, service)
     stopped = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):

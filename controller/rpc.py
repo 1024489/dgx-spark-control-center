@@ -69,7 +69,7 @@ class RPCService:
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact','maintenance.power.preflight'}
-    READS=READS|{'maintenance.preview.get'}
+    READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight'}
     WRITES=WRITES|{'maintenance.preview'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -100,7 +100,7 @@ class RPCService:
         self.assessment_store = AssessmentStore(root / 'control.sqlite')
         self.runtime_store = RuntimeStore(root / 'control.sqlite')
         self.runtime_transport = None
-        self.power_transport=None
+        self.power_transport=None;self.preparation_transport=None
         self.model_validation_store=ModelValidationStore(root/'control.sqlite');self.model_transport=None
         self.usage_queries = UsageQueries(root=root)
         self.fleet = FleetReader(root)
@@ -365,13 +365,24 @@ class RPCService:
             fields(p);return self.storage_jobs.summary()
         if method=='maintenance.preview':
             if self.power_transport is None:raise NotImplementedError()
-            report=self.dispatch('maintenance.power.preflight',p,principal)
+            report=self.dispatch('maintenance.preparation.preflight' if self.preparation_transport is not None else 'maintenance.power.preflight',p,principal)
             return self.maintenance_store.create_preview(principal.identity,p,report,self.power_transport.topology['roles']['head'],self.maintenance_authority)
         if method=='maintenance.preview.get':
             fields(p,('preview_id',));plan=self.maintenance_store.get_preview(principal.identity,text(p['preview_id'],'维护预览ID',128))
             result=dict(plan=plan,expired=self.maintenance_store.clock()>plan['expires_at'],execution_available=False)
             if self.role_lookup(principal.identity)!='admin':raise ValueError('持久维护确认计划需要当前管理员权限')
             return result
+        if method=='maintenance.preparation.preflight':
+            if self.preparation_transport is None:raise NotImplementedError()
+            report=self.dispatch('maintenance.power.preflight',p,principal);impact=report['impact']
+            preparation=self.preparation_transport.context(impact['node_boot_ids'],impact['power_nodes'])
+            current=self.dispatch('maintenance.impact',p,principal)
+            if any(current[key]!=impact[key] for key in ('registry_sha256','connection_sha256','power_nodes','node_boot_ids')):raise ValueError('维护准备读取期间目录、连接或原boot发生变化')
+            if set(preparation['roles'].values())!=set(current['affected_nodes'])|set(current['guard_nodes']):raise ValueError('固定准备只支持完整原入口角色范围')
+            for node,spec in report['nodes'].items():
+                original=preparation['nodes'][node]
+                if any(spec.get(key)!=original[key] for key in ('component_version','component_digest','transport_pin')) or spec.get('control_sha256')!=preparation['control_sha256'] or spec.get('expected_boot')!=preparation['boot_ids'][node]:raise ValueError('维护准备与原电源来源不一致')
+            report.update(impact=current,preparation=preparation);return report
         if method=='maintenance.power.preflight':
             baseline=self.dispatch('maintenance.impact',p,principal);nodes={};transport=self.power_transport
             for node in baseline['power_order']:
@@ -406,6 +417,7 @@ class RPCService:
             value=maintenance_impact(registry,p,observed,config['local_node'],time.time())
             value['connection_sha256']=hashlib.sha256(canonical(config).encode()).hexdigest()
             value['observed_lock_conflicts']=[row for row in locks if row['resource'] in value['required_locks']]
+            value['node_boot_ids']={node:((observed.get(node,{}) or {}).get('guard',{}) or {}).get('boot_id') if registry['nodes'][node]['role']=='guard' else ((observed.get(node,{}) or {}).get('resources',{}) or {}).get('boot_id') for node in set(value['affected_nodes'])|set(value['guard_nodes'])}
             return value
         if method=='maintenance.node':
             fields(p,('node_id','registry_revision'));node=text(p['node_id'],'节点ID',128);revision=positive(p['registry_revision'],'登记目录修订')
