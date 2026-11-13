@@ -5,10 +5,10 @@ func modeTransferChecks() throws {
     func decode<T: Decodable>(_ raw: [String: Any]) throws -> T {
         try RPCCodec.decode(JSONSerialization.data(withJSONObject: ["version":1,"id":"transfer","ok":true,"result":raw]),requestID:"transfer")
     }
-    func catalog(_ revision: Int? = 7, protected: Bool = true, pairMembers: [String:String] = ["local-a":"engine","local-b":"engine"], driver: String = "legacy_engine", actions: [String] = ["start","stop"]) throws -> ServiceCatalog {
+    func catalog(_ revision: Int? = 7, protected: Bool = true, pairMembers: [String:String] = ["local-a":"engine","local-b":"engine"], driver: String = "legacy_engine", primary: String = "local-a", actions: [String] = ["start","stop"]) throws -> ServiceCatalog {
         var raw: [String:Any] = ["nodes":["local-a":["label":"本地一","role":"spark","online":true],"local-b":["label":"本地二","role":"spark","online":true],"guard":["label":"保护节点","role":"guard","online":true]],"services":[
             "local-vector":["label":"向量","node":"local-a","members":["local-a":"embed"],"allocations":["local-a":8],"state":"running","protected":protected,"driver":"legacy_engine","actions":["start","stop"],"depends_on":[]],
-            "local-pair":["label":"双机","node":"local-a","members":pairMembers,"allocations":["local-a":40,"local-b":40],"state":"stopped","protected":false,"driver":driver,"actions":actions,"depends_on":[]]]]
+            "local-pair":["label":"双机","node":primary,"members":pairMembers,"allocations":["local-a":40,"local-b":40],"state":"stopped","protected":false,"driver":driver,"actions":actions,"depends_on":[]]]]
         if let revision { raw["registry_revision"] = revision }
         return try decode(raw)
     }
@@ -22,6 +22,7 @@ func modeTransferChecks() throws {
     expect(template.deviceCount == 2 && template.targets.count == 2,"匿名模板保留设备槽位及服务数量")
     let vector = template.targets.first(where: { $0.isProtected })!, pair = template.targets.first(where: { !$0.isProtected })!
     expect(vector.devices == [1] && pair.devices == [1,2],"保留受保护和多机服务的参与关系")
+    expect(vector.primaryDevice == 1 && pair.primaryDevice == 1,"匿名模板保留主节点分工")
     let restored = try ModeTransferTemplate(data:data)
     let roundtrip = try restored.encoded()
     expect(roundtrip == data,"匿名模板规范编码往返稳定")
@@ -39,6 +40,7 @@ func modeTransferChecks() throws {
     rejects("服务参与节点必须吻合映射设备") { _ = try restored.mappedDraft(name:"名称",description:"",devices:[1:"local-b",2:"local-a"],services:services,catalog:local) }
     rejects("多机模板不能映射为单机服务") { _ = try restored.mappedDraft(name:"名称",description:"",devices:devices,services:services,catalog:catalog(pairMembers:["local-a":"engine"])) }
     rejects("受保护服务不能映射为不受保护服务") { _ = try restored.mappedDraft(name:"名称",description:"",devices:devices,services:services,catalog:catalog(protected:false)) }
+    rejects("同一多机成员集合不能颠倒主节点分工") { _ = try restored.mappedDraft(name:"名称",description:"",devices:devices,services:services,catalog:catalog(primary:"local-b")) }
     rejects("服务类型不能被映射替换") { _ = try restored.mappedDraft(name:"名称",description:"",devices:devices,services:services,catalog:catalog(driver:"legacy_video")) }
     rejects("服务当前缺少启动能力不能导入目标") { _ = try restored.mappedDraft(name:"名称",description:"",devices:devices,services:services,catalog:catalog(actions:[])) }
     rejects("导入新名称仍须有效") { _ = try restored.mappedDraft(name:" ",description:"",devices:devices,services:services,catalog:local) }
@@ -73,6 +75,7 @@ func modeTransferChecks() throws {
             value["targets"]=targets
         }
     }
+    rejecting("主节点槽位须属于该服务参与者") { value in var targets=value["targets"] as! [[String:Any]];targets[vector.id-1]["primary_device"]=2;value["targets"]=targets }
     rejecting("拒绝重复目标槽位") { value in var targets=value["targets"] as! [[String:Any]];targets[1]["slot"]=1;value["targets"]=targets }
     rejecting("拒绝重复设备参与者") { value in var targets=value["targets"] as! [[String:Any]];targets[0]["devices"]=[1,1];value["targets"]=targets }
     rejecting("拒绝受保护服务停止") { value in var targets=value["targets"] as! [[String:Any]];targets[vector.id-1]["state"]="stopped";value["targets"]=targets }
