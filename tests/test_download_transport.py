@@ -118,3 +118,10 @@ class DownloadTransportTests(unittest.TestCase):
         for bad in [dict(state={}),dict(state=[]),dict(state='paused',receipt=None,reason={}),dict(state='paused',receipt=None,reason=[])]:
             self.bad=bad
             with self.subTest(bad=bad),self.assertRaises(ValueError):self.transport.exchange('worker',self.request(),spec)
+
+    def test_expanded_receipt_budget_is_checked_before_first_control_send(self):
+        from test_download_manifest import expanded_receipt_manifest
+        spec=self.spec();params=self.params();params['manifest']=expanded_receipt_manifest();params['manifest_sha256']=hashlib.sha256(canonical(params['manifest']).encode()).hexdigest()
+        frozen={key:value for key,value in params.items() if key!='expected_boot'};frozen.update(kind='download',policy_sha256=self.policy_sha,root=spec['root']);spec.update(request=params,request_sha256=hashlib.sha256(canonical(frozen).encode()).hexdigest());count=len(self.calls)
+        with self.assertRaises(ValueError):self.transport.exchange('worker',dict(version=1,id='large',method='download.run',params=params),spec)
+        self.assertEqual(len(self.calls),count)

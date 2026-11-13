@@ -11,8 +11,16 @@ def manifest():
     return dict(schema_version=1,source_revision='a'*40,files=[dict(path='config.json',url='https://models.example.org/revision/config.json',size=2,sha256=hashlib.sha256(b'{}').hexdigest()),dict(path='weights/model.safetensors',url='https://models.example.org/revision/model.safetensors',size=100,sha256='b'*64)])
 
 
+def expanded_receipt_manifest():
+    return dict(schema_version=1,source_revision='a'*40,files=[dict(path='/'.join([format(index,'03x')+'-'+'a'*52]+['b'*56]*14+['f']),url='https://models.example.org/f',size=0,sha256=hashlib.sha256(b'').hexdigest()) for index in range(512)])
+
+
 class DownloadManifestTests(unittest.TestCase):
     def validate(self,data=None):return validate_download_manifest(manifest() if data is None else data,allowed_hosts=['models.example.org'])
+
+    def test_expanded_directory_receipt_must_fit_before_download_is_admitted(self):
+        data=expanded_receipt_manifest();self.assertLessEqual(len(canonical(data).encode()),512*1024)
+        with self.assertRaisesRegex(ValueError,'回执'):self.validate(data)
 
     def test_manifest_binds_exact_document_length_and_full_hash(self):
         data=manifest();result=self.validate(data)
