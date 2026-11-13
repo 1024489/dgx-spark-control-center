@@ -412,6 +412,12 @@ try notificationRetryChecks()
 try FileManager.default.removeItem(at: journalDirectory)
 try FileManager.default.removeItem(at: unifiedDirectory)
 print("原生连接与状态合约通过：\(checks) 项")
+if let flag = CommandLine.arguments.first(where: { ["--download-prepare", "--download-resume", "--download-recover"].contains($0) }) {
+    let paths = Array(CommandLine.arguments.suffix(4))
+    guard paths.count == 4, paths[0] == flag else { throw ValidationError("下载联调需要阶段、隔离目录、候选库和Python路径") }
+    do { try downloadFixtureChecks(directory: URL(fileURLWithPath: paths[1]), repository: URL(fileURLWithPath: paths[2]), python: URL(fileURLWithPath: paths[3]), phase: String(flag.dropFirst("--download-".count))); exit(0) }
+    catch { print("原生下载联调未通过：" + error.localizedDescription); exit(1) }
+}
 if CommandLine.arguments.contains("--storage-prepare") || CommandLine.arguments.contains("--storage-resume") {
     let paths = Array(CommandLine.arguments.suffix(4))
     guard paths.count == 4, ["--storage-prepare", "--storage-resume"].contains(paths[0]) else { throw ValidationError("存储验收需要模式、隔离目录、候选库和Python路径") }

@@ -54,6 +54,11 @@ func downloadChecks() throws {
     expect(complete.assetRegistered && complete.committedBytes == 8, "下载成功结果核对原任务和独立资产引用")
     var forged = try dlObject(fixture["succeeded_checkpoints"]), result = try dlObject(forged["download-result"]); result["task_id"] = .string(String(repeating: "f", count: 32)); forged["download-result"] = .object(result)
     rejects("其他下载进度不能冒用当前任务") { _ = try ModelDownloadProgress(task: downloadTask(dlObject(fixture["succeeded_task"])), checkpoints: forged) }
+    var onlyCurrent = try dlObject(fixture["succeeded_checkpoints"]); onlyCurrent.removeValue(forKey: "download-intent")
+    let currentOnlyResult = try ModelDownloadProgress(task: downloadTask(dlObject(fixture["succeeded_task"])), checkpoints: onlyCurrent)
+    expect(currentOnlyResult.assetRegistered, "首次发送前暂停的续传允许仅有当前意图")
+    var conflicting = try dlObject(fixture["succeeded_checkpoints"]), currentIntent = try dlObject(conflicting["download-current-intent"]); currentIntent["request_sha256"] = .string(String(repeating: "f", count: 64)); conflicting["download-current-intent"] = .object(currentIntent)
+    rejects("两份持久意图不能绑定不同请求") { _ = try ModelDownloadProgress(task: downloadTask(dlObject(fixture["succeeded_task"])), checkpoints: conflicting) }
     var wrongActionCheckpoint = try dlObject(fixture["succeeded_checkpoints"]), wrongActionResult = try dlObject(wrongActionCheckpoint["download-result"])
     wrongActionResult["action_id"] = .string(String(repeating: "f", count: 32)); wrongActionCheckpoint["download-result"] = .object(wrongActionResult)
     rejects("原节点动作不能被另一合法ID替换") { _ = try ModelDownloadProgress(task: downloadTask(dlObject(fixture["succeeded_task"])), checkpoints: wrongActionCheckpoint) }
