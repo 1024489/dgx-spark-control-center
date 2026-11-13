@@ -36,7 +36,8 @@ class PowerControlTransport(RuntimeControlTransport):
         if node not in (client.control['roles']['head'],client.control['roles']['worker']):raise ValueError('电源通道只能针对登记Spark控制节点')
         if write and client.control.get('power_maintenance') is not True:raise ValueError('协调电源独立开关未启用')
         caps=client.capabilities(node)
-        if caps.get('component_version')!='0.10.1' or type(caps.get('power_protocol')) is not int or caps['power_protocol']!=1 or type(caps.get('power_maintenance')) is not bool or not isinstance(caps.get('component_digest'),str) or re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']) is None:raise ValueError('电源节点组件或撤销恢复协议不受支持')
+        if caps.get('component_version') not in ('0.10.1','0.10.2') or type(caps.get('power_protocol')) is not int or caps['power_protocol']!=1 or type(caps.get('power_maintenance')) is not bool or not isinstance(caps.get('component_digest'),str) or re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']) is None:raise ValueError('电源节点组件或撤销恢复协议不受支持')
+        if write and caps['component_version']!='0.10.2':raise ValueError('新电源安排需要状态采样后重新核权的修正版Node组件')
         if write and (caps['enabled'] is not True or caps['power_maintenance'] is not True or caps.get('writer')!={'prepared':True,'owner':'manager','generation':client.control['generation']}):raise ValueError('电源节点未独立启用或交接')
         return caps
 
