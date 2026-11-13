@@ -1,5 +1,6 @@
 """节点组件安装范围、独立只读身份与原授权保留合约。"""
 import hashlib
+import contextlib
 import importlib.util
 import json
 import os
@@ -64,8 +65,8 @@ class NodeSetupTests(unittest.TestCase):
         legacy.joinpath('manifest.json').write_text('{"containers":{}}')
         policy={'version':1,'node_id':'head','kind':'spark','legacy_root':str(legacy),'observers':{},
             'files':{path.name:hashlib.sha256(path.read_bytes()).hexdigest() for path in legacy.glob('*.py')}}
-        files={name:(root/name).read_text() for name in ('agents/node_rpc.py','agents/readonly_probe.py','agents/model_inventory.py','agents/weight_files.py','agents/model_runtime.py')}
-        bundle={'version':'0.8.0','files':files,'policy':policy,'digest':hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()}
+        files={name:(root/name).read_text() for name in ('agents/node_rpc.py','agents/readonly_probe.py','agents/model_inventory.py','agents/weight_files.py','agents/model_runtime.py','agents/storage_inventory.py')}
+        bundle={'version':'0.10.0','files':files,'policy':policy,'digest':hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()}
         def run(command,**kwargs): return subprocess.run(command,env=dict(os.environ,HOME=str(self.home)),**kwargs)
         self.assertTrue(setup.install_node(bundle,self.home,run=run)['readonly'])
         entry=self.home/'.local/share/sparkmanager-node/current/spark_node.py'
@@ -81,6 +82,33 @@ class NodeSetupTests(unittest.TestCase):
         files['agents/model_runtime.py']='# 固定运行时元数据\n'
         bundle['digest']=hashlib.sha256(json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
         self.assertTrue(setup.install_node(bundle,self.home,run=self.runner)['readonly'])
+
+    def test_storage_release_requires_its_exact_fixed_module(self):
+        files=dict(self.bundle['files'],**{name:'# 固定节点模块\n' for name in ['agents/model_inventory.py','agents/weight_files.py','agents/model_runtime.py']})
+        bundle=dict(self.bundle,version='0.10.0',files=files,digest=hashlib.sha256(json.dumps(files,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest())
+        with self.assertRaises(ValueError):setup.install_node(bundle,self.home,run=self.runner)
+        files['agents/storage_inventory.py']='# 登记目录容量\n';bundle['digest']=hashlib.sha256(json.dumps(files,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+        self.assertTrue(setup.install_node(bundle,self.home,run=self.runner)['readonly'])
+
+    def test_storage_root_discovery_is_pinned_and_metadata_only(self):
+        root=self.home.resolve()/'models';root.mkdir();(root/'weight').write_bytes(b'private-sentinel')
+        request={'model':dict(category='model_weights',path=str(root))};value=setup.discover_storage_roots(request)
+        self.assertEqual(value['roots']['model']['identity'],dict(device=root.stat().st_dev,inode=root.stat().st_ino));self.assertNotIn('private-sentinel',str(value))
+        for path in ['/','//',str(root/'../other')]:
+            with self.assertRaises(ValueError):setup.discover_storage_roots({'bad':dict(category='node_logs',path=path)})
+        link=self.home.resolve()/'linked';link.symlink_to(root,target_is_directory=True)
+        with self.assertRaises(ValueError):setup.discover_storage_roots({'bad':dict(category='node_caches',path=str(link))})
+
+    def test_discovery_preserves_existing_and_protected_storage_roots(self):
+        legacy=self.home/'spark-mode';legacy.mkdir()
+        for name in ['remote_agent.py','resources.py','production_routes.py','power_control.py']:(legacy/name).write_text('# 原固定源码\n')
+        roots={'logs':dict(category='node_logs',path='/registered-logs',identity=dict(device=1,inode=2))}
+        policy=dict(version=1,node_id='worker',kind='spark',legacy_root=str(legacy),files={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in legacy.glob('*.py')},observers={},storage_roots=roots)
+        state=self.home/'.local/state/sparkmanager-node';state.mkdir(parents=True,mode=0o700);(state/'policy.json').write_text(json.dumps(policy));(state/'policy.json').chmod(0o600);read=Path.read_text
+        def fixed_key(path,*args,**kwargs):return self.public if str(path)=='/etc/ssh/ssh_host_ed25519_key.pub' else read(path,*args,**kwargs)
+        with patch.object(Path,'read_text',fixed_key):
+            self.assertEqual(setup.discover(self.home,'worker','spark',{})['policy']['storage_roots'],roots)
+            with patch.object(setup,'prepared_reader_policy',return_value=contextlib.nullcontext(json.dumps(policy))):self.assertEqual(setup.discover(self.home,'worker','spark',{})['policy'],policy)
 
     def test_foreign_current_symlink_and_arbitrary_bundle_path_are_rejected(self):
         base = self.home / '.local/share/sparkmanager-node'; base.mkdir(parents=True, mode=0o700)

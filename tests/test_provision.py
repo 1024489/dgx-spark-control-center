@@ -32,8 +32,8 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(receipt['nodes'], ['head', 'worker', 'business'])
         installs = [c for c in self.calls if c[1]['action'] == 'install']
         self.assertEqual(len(installs), 3)
-        self.assertTrue(all(set(c[1]['bundle']['files']) == {'agents/node_rpc.py', 'agents/readonly_probe.py', 'agents/model_inventory.py', 'agents/weight_files.py', 'agents/model_runtime.py'} for c in installs))
-        self.assertTrue(all(c[1]['bundle']['version'] == '0.9.0' for c in installs))
+        self.assertTrue(all(set(c[1]['bundle']['files']) == {'agents/node_rpc.py', 'agents/readonly_probe.py', 'agents/model_inventory.py', 'agents/weight_files.py', 'agents/model_runtime.py', 'agents/storage_inventory.py'} for c in installs))
+        self.assertTrue(all(c[1]['bundle']['version'] == '0.10.0' for c in installs))
         authorizations = [c for c in self.calls if c[1]['action'] == 'authorize']
         self.assertEqual([c[0] for c in authorizations], ['worker', 'business'])
         self.assertTrue(all(c[1]['public_key'] == 'ssh-ed25519 public-material-only' for c in authorizations))
@@ -59,6 +59,17 @@ class ProvisionTests(unittest.TestCase):
             return result
         with self.assertRaises(ValueError): provision.provision(self.config, wrong)
         self.assertFalse(any(c[1]['action'] != 'discover' for c in self.calls))
+
+    def test_explicit_roots_are_pinned_during_discovery_before_installation(self):
+        requested={'models':dict(category='model_weights',path='/registered-models')};self.config['nodes'][0]['storage_roots']=requested
+        pinned={'models':dict(requested['models'],identity=dict(device=1,inode=2))}
+        def invoke(node,request):
+            if request['action']=='discover_storage_roots':
+                self.calls.append((node['id'],copy.deepcopy(request)));self.assertEqual(request['roots'],requested);return dict(roots=pinned)
+            return self.invoke(node,request)
+        result=provision.provision(self.config,invoke,discover_only=True)
+        self.assertEqual(result['discoveries']['head']['policy']['storage_roots'],pinned)
+        self.assertFalse(any(c[1]['action']=='install' for c in self.calls))
 
     def test_ssh_uses_existing_identity_and_strict_host_verification(self):
         node = dict(self.config['nodes'][0], ssh_alias='Spark1', identity_file='/tmp/key reference', python='python3')
