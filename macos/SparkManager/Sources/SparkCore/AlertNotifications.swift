@@ -12,6 +12,61 @@ public struct AlertNotificationBatch {
     public let checked: [AlertIncident]
 }
 
+@MainActor
+public final class AlertNotificationWork {
+    private var generation = UUID()
+    private var running = false
+    private var task: Task<Void, Never>?
+    private var taskID = UUID()
+    public init() {}
+    public func start() { guard !running else { return }; generation = UUID(); running = true }
+    public func token() throws -> UUID {
+        guard running else { throw ValidationError("本机通知监控已停止") }
+        return generation
+    }
+    public func check(_ token: UUID) throws {
+        try Task.checkCancellation()
+        guard running, token == generation else { throw ValidationError("原通知工作代际已停止") }
+    }
+    public func perform(_ operation: @escaping @MainActor () async -> Void) async -> Bool {
+        guard running, task == nil else { return false }
+        let id = UUID(); taskID = id
+        let current = Task { @MainActor in await operation() }
+        task = current
+        await current.value
+        if taskID == id { task = nil }
+        return true
+    }
+    @discardableResult
+    public func stop() -> Task<Void, Never>? {
+        running = false; generation = UUID()
+        task?.cancel()
+        return task
+    }
+}
+
+@MainActor
+public enum AlertNotificationDispatcher {
+    public static func deliver(id: String, current: AlertNotificationLedger,
+                               persist: (AlertNotificationLedger, AlertNotificationLedger) async throws -> Void,
+                               publish: (AlertNotificationLedger) -> Void,
+                               send: (AlertNotice) async throws -> Void) async throws {
+        guard let notice = current.pending.first(where: { $0.id == id }) else { throw ValidationError("原通知已不在待发送队列") }
+        var intent = current; try intent.beginDelivery(id: id)
+        try await persist(intent, current)
+        // 系统可能在add返回前回调前台展示；先发布已经持久的发送意图。
+        publish(intent)
+        do { try await send(notice) }
+        catch {
+            var failed = intent; try failed.finishDelivery(id: id, accepted: false)
+            try await persist(failed, intent); publish(failed)
+            throw error
+        }
+        var receipt = intent; try receipt.finishDelivery(id: id, accepted: true)
+        try await persist(receipt, intent); publish(receipt)
+    }
+}
+
 public enum AlertNotificationReader {
     public static func collect(trackedIDs: [String], list: @escaping @Sendable (Int?) async throws -> AlertIncidentPage,
                                get: @escaping @Sendable (String) async throws -> AlertIncident) async throws -> AlertNotificationBatch {
