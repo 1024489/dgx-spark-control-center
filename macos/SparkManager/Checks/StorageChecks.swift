@@ -11,7 +11,7 @@ func storagePlan() -> [String: RPCValue] {
     ["schema_version": .int(1), "backup_id": .string(String(repeating: "a", count: 32)), "sha256": .string(String(repeating: "b", count: 64)), "bytes": .int(100),
      "file_identity": .array([.int(1), .int(2), .int(100), .int(4), .int(5)]), "directory_identity": .array([.int(1), .int(3)]),
      "retained_backup_id": .string(String(repeating: "c", count: 32)), "retained_backup": .object(["backup_id": .string(String(repeating: "c", count: 32)), "sha256": .string(String(repeating: "d", count: 64)), "file_identity": .array([.int(1), .int(8), .int(200), .int(4), .int(5)])]),
-     "references": .array([]), "reasons": .array([]), "eligible": .bool(true), "plan_sha256": .string(String(repeating: "e", count: 64)), "checked_at": .number(100)]
+     "references": .array([]), "reasons": .array([]), "eligible": .bool(true), "plan_sha256": .string("e041d69eba3dfb00546f780250f712526fca3a8ee101e819e1a082d8fe1265a5"), "checked_at": .number(100)]
 }
 func storageChecks() throws {
     let summaryRaw: [String: RPCValue] = ["schema_version": .int(1), "scope": .string("controller_managed_backups"), "filesystem": .object(["total_bytes": .int(1000), "free_bytes": .int(300)]), "registered_backups": .int(2), "available_backup_bytes": .int(200), "complete": .bool(false), "uncovered": .array(["model_weights", "docker_images", "node_logs", "node_caches", "offline_restore_copies"].map(RPCValue.string))]
@@ -42,8 +42,12 @@ func storageChecks() throws {
         rejects("可清理计划拒绝不一致证据："+key) { _ = try StorageCleanupPlan(raw: bad) }
     }
     var blocked = raw; blocked["eligible"] = .bool(false); blocked["reasons"] = .array([.string("referenced")]); blocked["references"] = .array([.object(["kind": .string("recent_download"), "protected_until": .number(220)])])
+    blocked["plan_sha256"] = .string("209d0eef67bb4457ad7110428efa5b5560d902afec55f75c3bd20bd908526b3a")
     let blockedPlan = try StorageCleanupPlan(raw: blocked)
     expect(blockedPlan.eligible == false, "近期下载作为明确阻止原因展示")
+    var fractional = blocked; fractional["references"] = .array([.object(["kind": .string("recent_download"), "protected_until": .number(220.125)])]); fractional["plan_sha256"] = .string("ea5e7fddb76800a01f5daf3095f2404b76a4329668ad361b22cbd6f5ab28372d")
+    let fractionalPlan = try StorageCleanupPlan(raw: fractional)
+    expect(!fractionalPlan.eligible, "指纹按Python规则核对含小数的保护时间")
     let received = Date(timeIntervalSince1970: 1000)
     let operation = try OperationSubmission(cleanup: plan, artifact: item, identity: "uid:501", controller: node(), receivedAt: received, now: received)
     expect(operation.action == .cleanupBackup && operation.payload["checked_at"] == .int(100), "清理提交保留服务端原确认时间并统一数值表示")

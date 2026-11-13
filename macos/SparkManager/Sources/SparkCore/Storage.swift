@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 private func storageObject(_ value: RPCValue?) throws -> [String: RPCValue] {
     guard case let .object(v) = value else { throw ValidationError("存储对象缺失或格式无效") }; return v
@@ -26,6 +27,21 @@ private func storageStrings(_ value: RPCValue?, maximum: Int) throws -> [String]
 private func storageIdentity(_ value: RPCValue?, count: Int) throws -> [Int] {
     guard case let .array(values) = value, values.count == count else { throw ValidationError("清理文件身份不完整") }
     return try values.map { try storageInt($0) }
+}
+
+private func storageCanonical(_ value: RPCValue, key: String? = nil) throws -> String {
+    // Python的此计划只有下载保护时间使用float；即使值为整秒也必须保留.0。
+    if key == "protected_until" { return String(try storageTime(value)) }
+    switch value {
+    case let .object(fields):
+        return "{" + (try fields.keys.sorted().map { try storageCanonical(.string($0)) + ":" + storageCanonical(fields[$0]!, key: $0) }).joined(separator: ",") + "}"
+    case let .array(values): return "[" + (try values.map { try storageCanonical($0) }).joined(separator: ",") + "]"
+    case let .int(n): return String(n)
+    case .number: throw ValidationError("清理指纹出现不支持的浮点字段")
+    default:
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(value), as: UTF8.self)
+    }
 }
 
 public struct StorageSummary: Decodable {
@@ -114,6 +130,9 @@ public struct StorageCleanupPlan: Decodable {
             guard file[2] > 0 else { throw ValidationError("保留归档为空") }
         }
         guard eligible == reasons.isEmpty, references.isEmpty || reasons.contains("referenced"), !eligible || (references.isEmpty && retainedBackupId != nil && retainedBackupId != backupId && raw["file_identity"] != .null && raw["directory_identity"] != .null && raw["retained_backup"] != .null) else { throw ValidationError("清理许可与引用或保留证据矛盾") }
+        let fixed = raw.filter { !["eligible", "plan_sha256", "checked_at"].contains($0.key) }
+        let hash = SHA256.hash(data: Data(try storageCanonical(.object(fixed)).utf8)).map { String(format: "%02x", $0) }.joined()
+        guard hash == planSha256 else { throw ValidationError("清理预览指纹未覆盖当前完整证据") }
     }
     public init(from decoder: Decoder) throws { try self.init(raw: storageObject(RPCValue(from: decoder))) }
     public func validate(artifact: StorageArtifact) throws {
