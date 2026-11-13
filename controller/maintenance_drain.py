@@ -40,7 +40,9 @@ class MaintenanceDrainAdapter(LegacyModeAdapter):
 
     def _call(self,node,operation,target='',guarded=False):
         # 阻塞采样完成后再核权；每一步仍由原任务日志在发送前再次核权。
-        self._state();self._admit()
+        current=self._state()
+        if guarded and not self._queues_idle(current):raise ValueError('最后采样的队列未排空，未执行维护停止')
+        self._admit()
         value=self.client.call(node,operation,target,expected_boot=self.origin[node]['boot_id'],require_blocked=guarded)
         if not isinstance(value,dict) or value.get('ok') is not True or operation=='route' and (value.get('verified') is not True or value.get('mode')!=target):raise ValueError('维护固定步骤回执未确认')
         return value
