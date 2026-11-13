@@ -55,6 +55,7 @@ def docker_response(method, target, deadline, clock, connection_factory):
         connection.request(method, target)
         transport = connection.sock
         response = connection.getresponse()
+        remaining(deadline, clock)
         yield response, transport
     finally:
         if response is not None: response.close()
