@@ -102,6 +102,21 @@ class AlertStoreTests(unittest.TestCase):
         restarted.evaluate(registry(), healthy(310), now=310)
         self.assertEqual(restarted.incident(first['id'])['resolved_at'], 310)
 
+    def test_clock_regression_starts_new_sampling_epoch_and_records_actual_recovery_time(self):
+        self.save(); self.evaluate(1000); self.evaluate(100)
+        self.assertEqual(self.store.states()[0]['reason'], 'clock_regressed')
+        self.evaluate(110); self.evaluate(120)
+        self.assertEqual(len(self.store.incidents(active_only=True)['items']), 1)
+        first = self.incident()
+        self.evaluate(10)
+        for at in (20, 30): self.evaluate(at, samples(at, memory={'total': 100, 'available': 50}))
+        resolved = self.store.incident(first['id'])
+        self.assertEqual(resolved['close_reason'], 'recovered')
+        self.assertEqual(resolved['resolved_at'], 30)
+        events = self.store.alert_events()['items']
+        self.assertTrue(any(e['kind'] == 'unknown' and e['payload'].get('reason') == 'clock_regressed' for e in events))
+        self.assertEqual([e for e in events if e['kind'] == 'recovered'][0]['at'], 30)
+
     def test_hysteresis_and_recovery_event_then_new_incident(self):
         self.save(); self.evaluate(100); self.evaluate(110); first = self.incident()
         self.evaluate(115, samples(115, memory={'total': 100, 'available': 15}))
