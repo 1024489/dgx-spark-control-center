@@ -49,6 +49,14 @@ class NodeStorageRPCTests(unittest.TestCase):
             data=value();data['limitations']=[entry]
             with self.subTest(entry=entry),self.assertRaises(ValueError):validate_storage(data)
 
+    def test_known_nonempty_root_cannot_be_reported_as_complete_zero_totals(self):
+        model=self.root/'model';model.mkdir();(model/'file').write_bytes(b'weights');info=model.stat()
+        actual=collect(dict(kind='spark',storage_roots={'model':dict(category='model_weights',path=str(model),identity=dict(device=info.st_dev,inode=info.st_ino))}),docker_reader=lambda **_:dict(LayersSize=0,Images=[]));validate_storage(actual)
+        for target in ['category','total']:
+            bad=copy.deepcopy(actual);counts=bad['categories']['model_weights'] if target=='category' else bad['unique_registered_files']
+            for key in ['observed_logical_bytes','observed_allocated_bytes','observed_files']:counts[key]=0
+            with self.subTest(target=target),self.assertRaises(ValueError):validate_storage(bad)
+
     def test_registry_change_during_query_rejects_original_result(self):
         def changed(node):
             doc=copy.deepcopy(self.document);doc['nodes']['head']['label']='新修订';self.service.registry.save(doc,1);return value()
