@@ -26,6 +26,18 @@ class CompletionParentFenceTests(unittest.TestCase):
         for store in (self.service.tasks,TaskStore(self.service.tasks.path)):
             with self.assertRaises(ValueError):store.transition(self.task['id'],'verifying','模拟并发修改')
         self.assertEqual(self.service.tasks.get(self.task['id'])['status'],'needs_attention');self.assertTrue(self.locks())
+    def test_uppercase_completion_table_still_fences_parent(self):
+        with self.service.tasks.connect(write=True) as db:
+            db.execute('ALTER TABLE maintenance_completion_intents RENAME TO completion_temp')
+            db.execute('ALTER TABLE completion_temp RENAME TO MAINTENANCE_COMPLETION_INTENTS')
+        with self.assertRaises(ValueError):self.service.tasks.transition(self.task['id'],'verifying','模拟并发修改')
+    def test_invalid_completion_checkpoint_cannot_release_parent_fence(self):
+        import json
+        with self.service.tasks.connect(write=True) as db:
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(self.task['id'],'maintenance-completion:worker',json.dumps(dict(self.marker,recovery_id='f'*32))))
+        with self.assertRaises(ValueError):self.service.tasks.transition(self.task['id'],'verifying','错误回执不能解锁')
+        self.assertTrue(self.locks())
+
     def test_unresolved_sending_blocks_original_cancel_and_abort(self):
         with self.assertRaises(ValueError):self.service.maintenance_store.request_cancel(self.task['id'],'uid:501',self.service.maintenance_authority)
         with self.assertRaises(ValueError):self.service.maintenance_store.abort_arrangements(self.task['id'])
