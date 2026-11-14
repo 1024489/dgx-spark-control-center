@@ -136,8 +136,12 @@ class ModelValidationRPCTests(unittest.TestCase):
         import controller.daemon as daemon
         stopped=threading.Event();stopped.set()
         with patch.object(daemon,'configure_execution'),patch.object(daemon,'configure_runtime_transport'),patch.object(daemon,'configure_model_transport') as configure,\
-             patch.object(daemon,'ControllerServer') as server,patch.object(daemon.signal,'signal'),patch.object(daemon.threading,'Event',return_value=stopped),patch.object(daemon.threading,'Thread'),\
+             patch.object(daemon,'ControllerServer') as server,patch.object(daemon.signal,'signal'),patch.object(daemon.threading,'Event',return_value=stopped),patch.object(daemon.threading,'Thread') as thread,\
              patch('sys.argv',['spark-manager','--data-dir',str(self.root)]),contextlib.redirect_stdout(io.StringIO()):
+            def construct(root,*,service_factory):
+                self.assertEqual(root,self.root);server.return_value.service=service_factory();return server.return_value
+            server.side_effect=construct
+            thread.return_value.start.side_effect=lambda:self.assertEqual(configure.call_count,1)
             daemon.main()
         self.assertEqual(configure.call_count,1);self.assertEqual(configure.call_args.args[1],self.root)
         server.return_value.shutdown.assert_called_once()
