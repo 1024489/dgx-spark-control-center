@@ -38,6 +38,12 @@ class IngressSuccessorCommandTests(unittest.TestCase):
         with self.assertRaises(ValueError):value.prepare('b'*32,self.f.fresh['source_sha256'],self.f.fresh['expected_boot'])
         self.assertFalse(value.plan_path.exists());self.assertEqual(value.command_path.read_bytes(),self.f.before)
 
+    def test_current_successor_cannot_omit_both_command_and_predecessor(self):
+        self.accepted(self.call('rollback',self.command('rollback',4)));saved=self.f.m.command_path.read_bytes()
+        value=ingress_migration.IngressMigration(self.f.m.node,self.f.m.expected_component,self.f.fresh['source_sha256'])
+        with self.assertRaises(ValueError):value.prepare('b'*32,self.f.fresh['source_sha256'],self.f.fresh['expected_boot'])
+        self.assertFalse(value.plan_path.exists());self.assertFalse(value.active.exists());self.assertEqual(value.command_path.read_bytes(),saved)
+
     def test_prepare_atomically_seals_old_head_and_replays_only_exact_command(self):
         command=self.command();value=self.accepted(self.call('prepare',command));saved=self.f.f.m.plan_path.read_bytes()
         self.assertEqual(value['status']['phase'],'prepared')
