@@ -56,6 +56,11 @@ class NodePowerCompletionTests(unittest.TestCase):
         self.assertFalse(self.call('power.cancel',self.params)['ok']);self.assertEqual(len(self.calls),before)
         self.assertEqual(self.completed_rows(),1)
 
+    def test_missing_completion_table_cannot_hide_completed_action_from_cancel(self):
+        self.sent();self.assertTrue(self.complete()['ok'])
+        with self.node.journal().connect(write=True) as db:db.execute('DROP TABLE power_completions')
+        before=len(self.calls);self.assertFalse(self.call('power.cancel',self.params)['ok']);self.assertEqual(len(self.calls),before)
+
     def test_replaced_completion_table_cannot_hide_completed_action_from_cancel(self):
         self.sent();self.assertTrue(self.complete()['ok'])
         with self.node.journal().connect(write=True) as db:
