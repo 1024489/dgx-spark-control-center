@@ -28,10 +28,15 @@ class RecoveryPreflightTests(unittest.TestCase):
         value=self.preflight();self.assertTrue(value['ok'],value);result=value['result']
         self.assertEqual(result['parent_task_id'],self.task['id']);self.assertEqual(result['original_plan_sha256'],self.plan['plan_sha256'])
         self.assertEqual(result['lock_mode'],'parent');self.assertEqual(result['current_impact']['required_locks'],self.plan['impact']['required_locks'])
+        self.assertEqual(result['schema_version'],2);self.assertEqual(result['power_interlocks']['nodes']['worker']['state'],'pending_power')
         self.assertFalse(result['execution_available']);self.assertEqual(result['reason'],'recovery_protocol_unavailable')
         with self.service.tasks.connect() as db:self.assertEqual(before,[db.execute('SELECT count(*) FROM '+name).fetchone()[0] for name in ('tasks','task_events','resource_locks','maintenance_previews')])
     def test_cancelled_parent_reports_reacquire(self):
         self.perform();self.perform('cancel','uid:501');value=self.preflight();self.assertTrue(value['ok'],value);self.assertEqual(value['result']['lock_mode'],'reacquire');self.assertFalse(value['result']['execution_available'])
+        self.assertEqual(value['result']['power_interlocks']['nodes']['worker']['state'],'closed')
+    def test_unconfigured_transport_is_explicitly_unknown(self):
+        self.perform();self.service.tasks.reconcile_interrupted();self.service.power_transport=None
+        value=self.preflight();self.assertTrue(value['ok'],value);self.assertIsNone(value['result']['power_interlocks']);self.assertFalse(value['result']['execution_available'])
     def test_nonadmin_and_unstarted_task_are_rejected(self):
         self.assertFalse(self.preflight()['ok']);self.perform();self.service.tasks.reconcile_interrupted()
         self.assertEqual(self.preflight('viewer')['error']['code'],'forbidden')
