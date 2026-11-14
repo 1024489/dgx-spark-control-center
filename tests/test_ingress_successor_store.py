@@ -90,5 +90,25 @@ class SuccessorStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.submit_successor('admin','successor',payload,bad,self.f.f.authority)
         self.assertIsNone(self.store.find('admin','successor'));self.assertEqual(self.store.origin(self.spec['node_id'],self.spec['generation'])['migration_id'],self.identity)
 
+    def test_reserved_successor_task_is_hidden_from_viewers_and_skipped_by_general_worker(self):
+        import tempfile,threading,time
+        from pathlib import Path
+        from controller.rpc import RPCService,Principal
+        from controller.daemon import ControllerServer
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';fresh=self.f.f.f.spec()
+        plan=self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority);payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        task=self.store.submit_successor('admin','successor',payload,self.fence,self.f.f.authority)
+        with tempfile.TemporaryDirectory(prefix='successor-rpc-',dir='/private/tmp') as folder:
+            service=RPCService(folder);service.tasks=self.store;service.ingress_store=self.store
+            viewer=Principal('other','viewer')
+            listing=service.handle(dict(version=1,id='list',method='tasks.list',params={}),viewer)
+            self.assertTrue(listing['ok']);self.assertNotIn(task['id'],[value['id'] for value in listing['result']])
+            detail=service.handle(dict(version=1,id='get',method='tasks.get',params=dict(task_id=task['id'])),viewer)
+            self.assertFalse(detail['ok'])
+            server=ControllerServer(Path(folder),service=service);thread=threading.Thread(target=server.serve_forever);thread.start()
+            try:
+                time.sleep(.7);self.assertEqual(self.store.get(task['id'])['status'],'queued')
+            finally:server.shutdown();thread.join(4)
+
 
 if __name__=='__main__':unittest.main()
