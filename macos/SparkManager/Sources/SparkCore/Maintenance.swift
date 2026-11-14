@@ -84,7 +84,7 @@ public struct MaintenancePlan: Decodable {
         for (node, value) in nodes {
             let spec = try mpObject(value); try mpFields(spec, ["node_id", "generation", "component_version", "component_digest", "transport_pin", "control_sha256", "helper_sha256", "allowed_uid", "expected_boot", "expires_at", "sampled_at", "enabled", "actions", "reason", "status"])
             try mpRequire(spec["node_id"] == .string(node) && spec["generation"] == .string(controlGeneration) && spec["enabled"] == .bool(true) && spec["status"] == .string("available") && spec["reason"] == .string("ready"))
-            try mpRequire(["0.10.3", "0.11.0", "0.12.0", "0.13.0", "0.14.0"].contains(try mpText(spec["component_version"])) && (try mpStrings(spec["actions"])).contains(action))
+            try mpRequire(["0.10.3", "0.11.0", "0.12.0", "0.13.0", "0.14.0", "0.15.0"].contains(try mpText(spec["component_version"])) && (try mpStrings(spec["actions"])).contains(action))
             for key in ["component_digest", "transport_pin", "control_sha256", "helper_sha256"] { _ = try mpText(spec[key], pattern: maintenanceSHA) }
             _ = try mpText(spec["expected_boot"], pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
             guard case let .int(uid)? = spec["allowed_uid"], (1...Int(Int32.max)).contains(uid) else { throw ValidationError("维护节点原权限身份无效") }
@@ -101,7 +101,7 @@ public struct MaintenancePlan: Decodable {
                 let node = try mpText(nodeValue), spec = try mpObject(specs[node])
                 try mpFields(spec, ["node_id", "role", "generation", "component_version", "component_digest", "transport_pin", "enabled", "writer", "description"])
                 try mpRequire(registry.nodes[node]?.role == (role == "business" ? "guard" : "spark") && spec["node_id"] == nodeValue && spec["role"] == .string(role) && spec["generation"] == .string(controlGeneration) && spec["enabled"] == .bool(true) && spec["writer"] == .object(["prepared": .bool(true), "owner": .string("manager"), "generation": .string(controlGeneration)]))
-                try mpRequire(["0.11.0", "0.12.0", "0.13.0", "0.14.0"].contains(try mpText(spec["component_version"])))
+                try mpRequire(["0.11.0", "0.12.0", "0.13.0", "0.14.0", "0.15.0"].contains(try mpText(spec["component_version"])))
                 for key in ["component_digest", "transport_pin"] { _ = try mpText(spec[key], pattern: maintenanceSHA) }
                 _ = try mpText(boots[node], pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
                 if role == "business" { try mpRequire(spec["description"] == .null) }
