@@ -52,11 +52,15 @@ class IngressStore(TaskStore):
 
     @staticmethod
     def validate_plan(plan):
-        fields(plan,('schema_version','preview_id','actor','spec','direction','migration_id','current_boot','node_plan_sha256','command_revision','origin_spec_sha256','required_locks','control_generation','created_at','expires_at','plan_sha256'))
+        version=plan.get('schema_version') if isinstance(plan,dict) else None
+        fields(plan,('schema_version','preview_id','actor','spec','direction','migration_id','current_boot','node_plan_sha256','command_revision','origin_spec_sha256','required_locks','control_generation','created_at','expires_at','plan_sha256')+(('predecessor','predecessor_spec_sha256') if type(version) is int and version==2 else ()))
         spec=plan['spec'];fields(spec,('node_id','generation','component_version','component_digest','transport_pin','control_sha256','source_sha256','expected_boot','source'));checked_source(spec['source'])
-        if type(plan['schema_version']) is not int or plan['schema_version']!=1 or not migration_id(plan['preview_id']) or not migration_id(plan['migration_id']) or plan['direction'] not in ('apply','rollback') or not boot(plan['current_boot']) or plan['node_plan_sha256'] is not None and not sha(plan['node_plan_sha256']) or type(plan['command_revision']) is not int or not 0<=plan['command_revision']<=2**31-1 or not identifier(spec['node_id']) or not identifier(spec['generation']) or plan['control_generation']!=spec['generation'] or spec['expected_boot']!=spec['source']['boot_id'] or any(spec[k]!=spec['source'][k] for k in ('node_id','generation','component_version','component_digest','source_sha256')) or not sha(spec['transport_pin']) or not sha(spec['control_sha256']):raise ValueError('迁移预览原来源或范围无效')
+        if type(version) is not int or version not in (1,2) or not migration_id(plan['preview_id']) or not migration_id(plan['migration_id']) or plan['direction'] not in ('apply','rollback') or not boot(plan['current_boot']) or plan['node_plan_sha256'] is not None and not sha(plan['node_plan_sha256']) or type(plan['command_revision']) is not int or not 0<=plan['command_revision']<=2**31-1 or not identifier(spec['node_id']) or not identifier(spec['generation']) or plan['control_generation']!=spec['generation'] or spec['expected_boot']!=spec['source']['boot_id'] or any(spec[k]!=spec['source'][k] for k in ('node_id','generation','component_version','component_digest','source_sha256')) or not sha(spec['transport_pin']) or not sha(spec['control_sha256']):raise ValueError('迁移预览原来源或范围无效')
         text(plan['actor'])
         if not sha(plan['origin_spec_sha256']) or plan['direction']=='apply' and plan['node_plan_sha256'] is None and plan['current_boot']!=spec['expected_boot']:raise ValueError('未准备迁移必须明确本次原来源及启动身份')
+        if version==2:
+            checked_predecessor(plan['predecessor'])
+            if plan['direction']!='apply' or plan['node_plan_sha256'] is not None or plan['migration_id']==plan['predecessor']['migration_id'] or plan['command_revision']!=plan['predecessor']['command_revision'] or plan['origin_spec_sha256']!=fingerprint(spec) or not sha(plan['predecessor_spec_sha256']):raise ValueError('继任预览与原屏障或新来源不符')
         if plan['required_locks']!=sorted(['node:'+spec['node_id'],'entry:managed']) or not finite(plan['created_at']) or plan['expires_at']!=plan['created_at']+120 or plan['plan_sha256']!=fingerprint({k:v for k,v in plan.items() if k!='plan_sha256'}):raise ValueError('迁移预览锁、期限或摘要不符')
 
     @staticmethod
@@ -91,6 +95,18 @@ class IngressStore(TaskStore):
         fields(spec,('node_id','generation','component_version','component_digest','transport_pin','control_sha256','source_sha256','expected_boot','source'))
         checked_source(spec['source']);checked_predecessor(predecessor)
         if any(spec[k]!=origin['spec'][k] for k in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256')) or any(spec[k]!=spec['source'][k] for k in ('node_id','generation','component_version','component_digest','source_sha256')) or spec['expected_boot']!=spec['source']['boot_id'] or predecessor['migration_id']!=origin['migration_id'] or predecessor['source_sha256']!=origin['spec']['source_sha256'] or predecessor['command_revision']!=origin['last_revision'] or not finite(now) or not -5<=now-spec['source']['checked_at']<=30:raise ValueError('继任来源、控制身份或新鲜度不符')
+
+    def create_successor_preview(self,actor,spec,fence,authority):
+        text(actor);spec=json.loads(canonical(spec));fence=json.loads(canonical(fence));observed_at=self.clock()
+        with self.connect(write=True,exclusive=True) as db:
+            self.permission(actor,authority,mutate=True);now=self.clock()
+            if not finite(now) or not finite(observed_at) or not -5<=now-observed_at<=30:raise ValueError('前驱屏障观测已过期')
+            origin=self.current_origin(db,spec['node_id'],spec['generation']);predecessor=self.validate_successor_fence(db,origin,fence)
+            self.validate_successor_source(origin,spec,now,predecessor)
+            plan=dict(schema_version=2,preview_id=uuid.uuid4().hex,actor=actor,spec=spec,direction='apply',migration_id=uuid.uuid4().hex,current_boot=spec['expected_boot'],node_plan_sha256=None,command_revision=predecessor['command_revision'],origin_spec_sha256=fingerprint(spec),predecessor=predecessor,predecessor_spec_sha256=fingerprint(origin['spec']),required_locks=sorted(['node:'+spec['node_id'],'entry:managed']),control_generation=spec['generation'],created_at=now,expires_at=now+120)
+            plan['plan_sha256']=fingerprint(plan);self.validate_plan(plan)
+            db.execute('INSERT INTO ingress_previews VALUES (?,?,?,?,?,NULL)',(plan['preview_id'],actor,canonical(plan),plan['plan_sha256'],plan['expires_at']))
+        return plan
 
     def create_preview(self,actor,spec,authority,*,direction='apply',migration_id=None,observed=None,current_boot=None):
         text(actor);checked_source(spec['source']);observed_at=self.clock() if observed is not None else None
@@ -144,6 +160,7 @@ class IngressStore(TaskStore):
             else:
                 if db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('原迁移提交已经撤销')
                 row,plan=self.preview_db(db,actor,payload['preview_id'])
+                if plan['schema_version']==2:raise ValueError('继任任务的持久关系与槽位切换尚未接通')
                 if row['task_id'] is not None or any(plan[k]!=v for k,v in payload.items()):raise ValueError('迁移预览已使用或确认参数改变')
                 self.live(plan,actor,authority);original=plan['migration_id'];origin=self.current_origin(db,plan['spec']['node_id'],plan['control_generation'])
                 if origin is not None and (origin['migration_id']!=original or fingerprint(origin['spec'])!=plan['origin_spec_sha256'] or origin['last_revision']!=plan['command_revision'] or origin['node_plan_sha256']!=plan['node_plan_sha256'] or self.active_origin(db,original)):raise ValueError('原迁移记录已变化或仍有未结束任务')
