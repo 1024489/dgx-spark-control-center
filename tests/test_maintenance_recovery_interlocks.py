@@ -33,7 +33,7 @@ class RecoveryInterlockTests(unittest.TestCase):
     def make_marker(self):
         return dict(protocol_version=1,scope='power_interlock_release',**{key:self.intent[key] for key in ('node_id','generation','task_id','action_id')},recovery_id='c'*32,recovery_boot=NEW_BOOT,original_expected_boot=self.intent['expected_boot'],root_receipt=copy.deepcopy(self.status),interlock_released=True,completed_at=time.time(),power_confirmed=False,services_restored=False,business_verified=False)
     def test_sent_with_no_completion_is_pending_and_never_sends_write(self):
-        value=self.inspect();self.assertEqual(value['nodes']['worker']['state'],'completion_required');self.assertEqual(self.methods,['power.status','power.completion'])
+        value=self.inspect();self.assertEqual(value['nodes']['worker']['state'],'completion_required');self.assertEqual(self.methods,['power.status','power.completion','power.status'])
         self.assertFalse(value['services_restored']);self.assertFalse(value['business_verified']);self.assertTrue(self.locks())
     def test_completion_must_match_original_and_current_boot(self):
         self.marker=self.make_marker();self.assertEqual(self.inspect()['nodes']['worker']['state'],'released')

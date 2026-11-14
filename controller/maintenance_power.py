@@ -7,11 +7,39 @@ import uuid
 from .errors import UnconfirmedNodeAction
 from .maintenance_preparation import MaintenancePreparations
 from .maintenance_tasks import closed
-from .power_transport import REFERENCES
+from .power_transport import REFERENCES, checked_completion, checked_receipt
+from .recipes import fields
 from .maintenance_evidence import power_observation
 
 
 class MaintenancePower(MaintenancePreparations):
+    def inspect_recovery_interlocks(self,task_id,actor):
+        """查询原电源与收尾状态；不发新动作，不授权启动或释放锁。"""
+        context=self.store.recovery_parent(task_id,actor,self.authority);plan=context['plan'];saved=self.store.checkpoints(task_id);nodes={}
+        for node in plan['impact']['power_order']:
+            intent=saved.get('maintenance-intent:'+node)
+            if intent is None:nodes[node]=dict(state='no_intent',current_boot=None);continue
+            original=intent['request']['params']
+            try:
+                status=self.exchange_original(node,'power.status',plan,intent,None);checked_receipt(status,original)
+                state='pending_power';current=status['current_boot']
+                if closed(status):state='closed'
+                elif status['phase'] in ('firing','sent') and current!=original['expected_boot']:
+                    result=self.exchange_original(node,'power.completion',plan,intent,None)
+                    fields(result,('protocol_version','scope',*REFERENCES,'completion'))
+                    if type(result['protocol_version']) is not int or result['protocol_version']!=1 or result['scope']!='power_interlock_status' or any(result[k]!=original[k] for k in REFERENCES):raise ValueError('原电源收尾查询身份不符')
+                    after=self.exchange_original(node,'power.status',plan,intent,None);checked_receipt(after,original)
+                    if after['current_boot']!=current or after['phase'] not in ('firing','sent'):raise ValueError('电源收尾核对期间启动或阶段变化')
+                    marker=result['completion'];state='completion_required'
+                    if marker is not None:
+                        checked_completion(marker,original)
+                        if marker['recovery_boot']!=current:raise ValueError('原收尾不属于当前启动')
+                        state='released'
+                nodes[node]=dict(state=state,current_boot=current)
+            except (ValueError,KeyError,TypeError,OSError,subprocess.SubprocessError,UnconfirmedNodeAction):nodes[node]=dict(state='unknown',current_boot=None)
+        if self.store.recovery_parent(task_id,actor,self.authority)!=context or self.store.checkpoints(task_id)!=saved:raise ValueError('电源联锁核对期间原任务或记录已变化')
+        return dict(schema_version=1,parent_task_id=task_id,plan_sha256=plan['plan_sha256'],checked_at=self.store.clock(),nodes=nodes,services_restored=False,business_verified=False)
+
     def schedule(self,task_id,node,deadline,intents,receipts):
         _,plan=self.plan(task_id);deadline=min(time.monotonic()+10,deadline-20);self.power_sources(plan,deadline=deadline)
         params=dict(node_id=node,generation=plan['control_generation'],task_id=task_id,action_id=uuid.uuid4().hex,action=plan['request']['action'],expected_boot=plan['nodes'][node]['expected_boot'])
