@@ -78,6 +78,7 @@ class SuccessorStoreTests(unittest.TestCase):
             import json
             self.assertEqual(json.loads(link['predecessor']),plan['predecessor'])
             self.assertEqual(self.store.task_plan(db,task['id'])[1],plan)
+            self.assertEqual([tuple(row) for row in db.execute('SELECT * FROM ingress_origin_schema')],[(1,3)])
         with self.assertRaises(ValueError):self.store.claim_migration(task['id'],self.f.f.authority)
         self.assertEqual(self.store.get(task['id'])['status'],'queued')
         self.store.request_cancel(task['id'],'admin',self.f.f.authority)
@@ -113,6 +114,27 @@ class SuccessorStoreTests(unittest.TestCase):
             result=service.handle(dict(version=1,id='cancel',method='tasks.cancel',params=dict(task_id=task['id'])),Principal('admin','admin'))
             self.assertTrue(result['ok'],result);self.assertEqual(result['result']['status'],'cancelled')
             with self.store.connect() as db:self.assertIsNotNone(db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task['id'],)).fetchone())
+
+    def test_format3_rejects_real_old_schema_and_old_install_without_touching_database(self):
+        import importlib.util,os,shutil,subprocess,tempfile
+        from pathlib import Path
+        import test_install as installer_fixture
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';fresh=self.f.f.f.spec()
+        plan=self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority);payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        task=self.store.submit_successor('admin','successor',payload,self.fence,self.f.f.authority)
+        project=Path(__file__).resolve().parents[1]
+        old=subprocess.run(['git','show','4b34155:controller/ingress_schema.py'],cwd=project,check=True,capture_output=True,text=True).stdout
+        with tempfile.TemporaryDirectory(prefix='successor-old-',dir='/private/tmp') as folder:
+            root=Path(folder);module_path=root/'old_schema.py';module_path.write_text(old)
+            module_spec=importlib.util.spec_from_file_location('controller.old_ingress_schema',module_path);module=importlib.util.module_from_spec(module_spec);module_spec.loader.exec_module(module)
+            before=self.store.path.read_bytes()
+            with self.assertRaises(ValueError):module.preflight(self.store.path)
+            self.assertEqual(self.store.path.read_bytes(),before)
+            target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.store.path,target);os.chmod(target,0o600)
+            before=target.read_bytes()
+            with self.assertRaisesRegex(ValueError,'格式|兼容'):installer_fixture.installer.confirm_database_compatible(root,'0.51.0')
+            installer_fixture.installer.confirm_database_compatible(root,'0.52.0')
+            self.assertEqual(target.read_bytes(),before);self.assertEqual(self.store.get(task['id'])['status'],'queued')
 
 
 if __name__=='__main__':unittest.main()
