@@ -290,6 +290,26 @@ func maintenanceChecks() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("maintenance-journal-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]); defer { try? FileManager.default.removeItem(at: root) }
     let journal = SubmissionJournal(directory: root); try journal.saveOperation(op)
+    let completionURL = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-completion.json")
+    let completionData = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: completionURL))
+    guard case let .object(completionOriginalRaw)? = completionData["original"], case let .object(completionRaw)? = completionData["preview"], case let .object(completionIntent)? = completionData["intent"], case let .string(completionTask)? = completionData["task_id"] else { fatalError("原收尾协议夹具缺失") }
+    let completionOriginal = try MaintenancePlan(raw: completionOriginalRaw)
+    let completion = try MaintenanceCompletionPreview(raw: completionRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker")
+    let completionRequest = try MaintenanceCompletionRequest(preview: completion, identity: "uid:501", controller: node(), key: "request-one")
+    let completionReceipt = try MaintenanceCompletionReceipt(raw: completionIntent, request: completionRequest)
+    expect(completionReceipt.state == "accepted" && completionReceipt.requestID != nil, "原收尾受理绑定任务、原候选与编号")
+    var forgedCompletion = completionIntent
+    if case var .object(value)? = forgedCompletion["intent"] { value["node_id"] = .string("head"); forgedCompletion["intent"] = .object(value) }
+    rejects("不同节点的收尾回执不能清除原请求") { _ = try MaintenanceCompletionReceipt(raw: forgedCompletion, request: completionRequest) }
+    try journal.saveCompletion(completionRequest)
+    let reopenedCompletion = try SubmissionJournal(directory: root).loadCompletion()
+    expect(reopenedCompletion == completionRequest, "重开保留原收尾请求与控制来源")
+    let differentCompletion = try MaintenanceCompletionRequest(preview: completion, identity: "uid:501", controller: node(), key: "different")
+    rejects("不能覆盖未确认的原收尾请求") { try journal.saveCompletion(differentCompletion) }
+    rejects("不能清除其他原收尾请求") { try journal.clearCompletion(differentCompletion) }
+    try journal.clearCompletion(completionRequest)
+    let clearedCompletion = try journal.loadCompletion()
+    expect(clearedCompletion == nil, "原收尾记录可按同一请求清除")
     expect(tryLoadMaintenance(journal) == .operation(op), "重开维护保留同一原键，不另建电源任务")
     let draftRequest = try RecoveryDraftRequest(taskID: parentID, originalPlanSHA: recoveryPlan.sha256, identity: "uid:501", controller: node(), choice: ["policy": .string("manual")], createdAt: now)
     try journal.saveRecoveryDraft(draftRequest)
