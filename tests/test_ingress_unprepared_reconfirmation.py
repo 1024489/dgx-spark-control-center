@@ -89,5 +89,40 @@ class IngressUnpreparedReconfirmationTests(unittest.TestCase):
         self.assertEqual([r['params']['command_revision'] for r in self.f.writes()],[2,3])
         self.assertEqual(self.f.store.get(self.f.f.task['id'])['status'],'cancelled');self.assertEqual(self.f.f.locks(),[])
 
+    def test_restart_cannot_ack_old_revoke_without_confirmed_current_source(self):
+        self.f.f.f.m.boot=self.original['expected_boot'];self.request('old-source')
+        runner=self.f.lose('ingress.migration.rollback')
+        with self.assertRaises(subprocess.TimeoutExpired):self.f.jobs.run_recovery(self.f.ticket['id'])
+        self.f.f.f.transport.runner=runner
+        node=self.f.f.f.m.fixture;node.manifest['containers']['spark-vllm-dify-proxy']['image']='sha256:'+'b'*64
+        next(iter(node.items.values()))['Image']='sha256:'+'b'*64;node.sync()
+        self.request('new-source');self.f.store.claim_recovery(self.f.ticket['id'],self.f.f.authority)
+        self.f.store.reconcile_interrupted();before=len(self.f.writes())
+        self.assertEqual(self.f.jobs.reconcile_recovery(self.f.ticket['id'])['status'],'needs_attention')
+        self.assertEqual(len(self.f.writes()),before);self.assertEqual(len(self.f.f.locks()),2)
+
+    def test_node_rechecks_source_after_coordinator_admission(self):
+        self.request();runner=self.f.f.f.transport.runner
+        def drift(command,**kwargs):
+            if json.loads(kwargs['input'])['method']=='ingress.migration.rollback':
+                node=self.f.f.f.m.fixture;node.manifest['containers']['spark-vllm-dify-proxy']['image']='sha256:'+'b'*64
+                next(iter(node.items.values()))['Image']='sha256:'+'b'*64;node.sync()
+            return runner(command,**kwargs)
+        self.f.f.f.transport.runner=drift
+        with self.assertRaises(ValueError):self.f.jobs.run_recovery(self.f.ticket['id'])
+        self.assertFalse(self.f.f.f.m.migration.command_path.exists())
+        self.assertFalse(self.f.f.f.m.plan_path.exists());self.assertEqual(len(self.f.f.locks()),2)
+
+    def test_node_refuses_unknown_stage_after_coordinator_admission(self):
+        self.request();runner=self.f.f.f.transport.runner
+        path=self.f.f.f.m.migration.paths['qwen'];stage=path.with_name(path.name+'.spark-ingress-next')
+        def staged(command,**kwargs):
+            if json.loads(kwargs['input'])['method']=='ingress.migration.rollback':stage.write_bytes(b'')
+            return runner(command,**kwargs)
+        self.f.f.f.transport.runner=staged
+        with self.assertRaises(ValueError):self.f.jobs.run_recovery(self.f.ticket['id'])
+        self.assertTrue(stage.exists());self.assertFalse(self.f.f.f.m.migration.command_path.exists())
+        self.assertEqual(len(self.f.f.locks()),2)
+
 
 if __name__=='__main__':unittest.main()
