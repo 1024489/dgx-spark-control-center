@@ -103,3 +103,46 @@ class RecoveryNodeSummaryTests(unittest.TestCase):
             return value
         with patch.object(self.f.executor,'original_interlocks_snapshot',side_effect=snapped),patch.object(self.f.executor.store,'permission',side_effect=checked):
             with self.assertRaises(ValueError):self.inspect()
+    def test_current_runtime_observation_is_part_of_final_evidence(self):
+        value=self.inspect();self.assertEqual(value['runtime']['blockers'],[])
+        self.assertFalse(value['runtime']['services_restored']);self.assertFalse(value['runtime']['execution_available'])
+    def test_opened_gate_during_sampling_is_reported_as_blocker(self):
+        def change(node):
+            if node=='worker':self.f.f.reader.values['head']['guard']['gates']['qwen']='open'
+        self.after=change
+        self.assertIn('entry_open:head:qwen',self.inspect()['runtime']['blockers'])
+    def test_registry_change_during_sampling_is_rejected(self):
+        def change(node):
+            if node=='worker':
+                import copy
+                data=copy.deepcopy(self.f.f.doc);data['nodes']['head']['label']='changed';self.f.f.service.registry.save(data,1)
+        self.after=change
+        with self.assertRaises(ValueError):self.inspect()
+    def test_runtime_sample_expiring_during_final_authority_is_rejected(self):
+        original=self.f.executor.original_interlocks_snapshot;permission=self.f.executor.store.permission;clock=self.f.executor.store.clock;after_snapshot=[False];advance=[False];count=[0]
+        def snapped(*args,**kwargs):
+            value=original(*args,**kwargs);count[0]+=1
+            if count[0]==2:after_snapshot[0]=True
+            return value
+        def checked(*args,**kwargs):
+            value=permission(*args,**kwargs)
+            if after_snapshot[0]:advance[0]=True
+            return value
+        with patch.object(self.f.executor,'original_interlocks_snapshot',side_effect=snapped),patch.object(self.f.executor.store,'permission',side_effect=checked),patch.object(self.f.executor.store,'clock',side_effect=lambda:clock()+40 if advance[0] else clock()):
+            with self.assertRaises(ValueError):self.inspect()
+    def test_final_pin_wait_cannot_hide_expired_runtime_sample(self):
+        snapshot=self.f.executor.original_interlocks_snapshot;permission=self.f.executor.store.permission;pin=self.f.executor.transport.pin;after_snapshot=[False];last_permission=[False];expired=[False];count=[0]
+        def snapped(*args,**kwargs):
+            value=snapshot(*args,**kwargs);count[0]+=1
+            if count[0]==2:after_snapshot[0]=True
+            return value
+        def checked(*args,**kwargs):
+            value=permission(*args,**kwargs)
+            if after_snapshot[0]:last_permission[0]=True
+            return value
+        def delayed(*args,**kwargs):
+            value=pin(*args,**kwargs)
+            if last_permission[0]:expired[0]=True
+            return value
+        with patch.object(self.f.executor,'original_interlocks_snapshot',side_effect=snapped),patch.object(self.f.executor.store,'permission',side_effect=checked),patch.object(self.f.executor.transport,'pin',side_effect=delayed),patch('controller.maintenance_power.time.monotonic',side_effect=lambda:40.0 if expired[0] else 0.0):
+            with self.assertRaises(ValueError):self.inspect()

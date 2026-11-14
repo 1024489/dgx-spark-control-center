@@ -16,7 +16,7 @@ from core.database import canonical
 from core.modes import identifier
 from core.system_versions import finite
 from .recipes import fields, text
-from .maintenance_evidence import power_observation
+from .maintenance_evidence import power_observation, recovery_runtime_observation
 
 
 def recovery_original_intents(plan,task_id,saved):
@@ -68,6 +68,7 @@ class MaintenancePower(MaintenancePreparations):
         collected={}
         def capture(db):
             _,plan=self.store.task_plan(db,task_id);saved=self.store.checkpoints_db(db,task_id)
+            if self.store.registry(db)!=plan['registry']:raise ValueError('原维护登记目录已变化')
             collected.update(checkpoints=saved,intents=recovery_original_intents(plan,task_id,saved))
             self.store.permission(actor,self.authority)
         context=self.store.recovery_parent(task_id,actor,self.authority,verify=capture)
@@ -87,14 +88,16 @@ class MaintenancePower(MaintenancePreparations):
                 group=item.get('guard') if role=='business' else item.get('resources')
                 if not isinstance(group,dict) or not boot(group.get('boot_id')):raise ValueError('恢复节点启动身份未确认')
                 result[node]=group['boot_id']
-            return result
-        boots=sample();records={}
+            return result,value
+        boots,_=sample();records={}
         for node in nodes:
             if time.monotonic()-started>60:raise ValueError('恢复节点采样已超时')
             records[node]=transport.recovery_interlocks(node,task_id,boots[node],first['intents'][node])
             source=records[node]['source']
             if source['node_id']!=node or source['generation']!=plan['control_generation'] or source['control_sha256']!=control or source['transport_pin']!=pins[node]:raise ValueError('恢复节点证据来源不一致')
-        if sample()!=boots:raise ValueError('恢复节点启动身份在采样期间变化')
+        runtime_started=time.monotonic();final_boots,observed=sample()
+        if final_boots!=boots:raise ValueError('恢复节点启动身份在采样期间变化')
+        runtime=recovery_runtime_observation(plan,observed,boots,self.store.clock())
         for node in nodes:
             current=transport.client();caps=current.capabilities(node);source=records[node]['source']
             if caps.get('component_version')!=source['component_version'] or caps.get('component_digest')!=source['component_digest'] or caps.get('enabled') is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=plan['control_generation']) or type(caps.get('maintenance_recovery_interlock_protocol')) is not int or caps['maintenance_recovery_interlock_protocol']!=1 or caps.get('maintenance_recovery_interlocks') is not True:raise ValueError('恢复节点末次组件或控制权已变化')
@@ -109,8 +112,10 @@ class MaintenancePower(MaintenancePreparations):
         if fingerprint(latest.control)!=control or any(transport.pin(latest,node)!=pins[node] for node in nodes) or time.monotonic()-started>60:raise ValueError('恢复节点汇总来源或采样期限已变化')
         self.store.permission(actor,self.authority)
         latest=transport.client()
-        if fingerprint(latest.control)!=control or any(transport.pin(latest,node)!=pins[node] for node in nodes) or time.monotonic()-started>60:raise ValueError('恢复节点最终授权后来源或采样期限已变化')
-        return dict(scope='maintenance_recovery_node_interlocks',parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],nodes=records,execution_available=False,services_restored=False,business_verified=False)
+        if fingerprint(latest.control)!=control or any(transport.pin(latest,node)!=pins[node] for node in nodes):raise ValueError('恢复节点最终授权后来源已变化')
+        now=self.store.clock();finished=time.monotonic()
+        if not finite(now) or finished<runtime_started or finished-started>60 or finished-runtime_started>30 or any(not -5<=now-stamp<=30 for stamp in runtime['sampled_at'].values()):raise ValueError('恢复节点最终采样期限已变化')
+        return dict(scope='maintenance_recovery_node_interlocks',parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],nodes=records,runtime=runtime,execution_available=False,services_restored=False,business_verified=False)
 
     def preview_power_completion(self,task_id,node,actor,*,daemon_lock,guard=None):
         """按原电源回执和固定节点连接采样；候选不触发节点写入。"""

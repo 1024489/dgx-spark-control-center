@@ -34,3 +34,23 @@ class RecoveryRuntimeObservationTests(unittest.TestCase):
     def test_unknown_entry_and_boolean_counter_are_blockers(self):
         self.samples['worker']['guard']['video']['blocked']=None;self.samples['business']['guard']['db_running']=False
         value=self.check();self.assertIn('entry_unknown:worker:video',value['blockers']);self.assertIn('business_unknown:business',value['blockers'])
+    def test_registered_protected_embedding_queue_cannot_be_silently_ignored(self):
+        import test_legacy
+        self.plan=copy.deepcopy(self.plan);self.plan['registry']['services']['vector']=test_legacy.registry()['services']['vector']
+        item=self.samples['head']['services']['protected.embedding']
+        item.update(state='running',ready=True,num_requests_running=1,num_requests_waiting=0)
+        self.assertIn('queue_active:head:protected.embedding',self.check()['blockers'])
+        item['num_requests_running']=None
+        self.assertIn('queue_unknown:head:protected.embedding',self.check()['blockers'])
+    def test_unrecognized_running_observed_service_has_no_assumed_queue_contract(self):
+        import test_legacy
+        self.plan=copy.deepcopy(self.plan);service=copy.deepcopy(test_legacy.registry()['services']['vector']);service['members']={'head':'other_model'};self.plan['registry']['services']['other']=service
+        self.samples['head']['services']['other_model']=dict(state='running',ready=True,num_requests_running=0,num_requests_waiting=0)
+        self.assertIn('queue_unverified:head:other_model',self.check()['blockers'])
+    def test_registered_fourth_node_is_unknown_when_not_sampled(self):
+        import test_legacy
+        from core.registry import validate_registry
+        self.plan=copy.deepcopy(self.plan);registry=self.plan['registry'];registry['nodes']['extra']={'label':'extra','role':'spark','reserved_memory_gib':4}
+        service=copy.deepcopy(test_legacy.registry()['services']['vector']);service.update(node='extra',members={'extra':'other_model'},allocations={'extra':{'gib':1}});registry['services']['extra_model']=service
+        validate_registry({key:value for key,value in registry.items() if key!='revision'})
+        value=self.check();self.assertIn('registered_service_unknown:extra_model',value['blockers']);self.assertIn('service_unknown:extra:other_model',value['blockers'])
