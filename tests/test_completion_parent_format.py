@@ -61,6 +61,17 @@ class CompletionParentFormatTests(unittest.TestCase):
         with self.service.tasks.connect() as db:self.assertEqual(version(db),9)
         self.assertTrue(self.locks())
 
+    def test_unknown_sending_status_is_rejected_and_keeps_parent_locked(self):
+        from controller.ingress_schema import preflight
+        self.claim()
+        with self.service.tasks.connect(write=True) as db:db.execute("UPDATE maintenance_completion_intents SET status='unknown'")
+        with self.assertRaises(ValueError):preflight(self.service.tasks.path)
+        with self.assertRaises(ValueError):self.service.tasks.transition(self.task['id'],'verifying','未知状态不应解锁')
+        with tempfile.TemporaryDirectory(prefix='parent-unknown-',dir='/private/tmp') as folder:
+            root=Path(folder);target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600)
+            with self.assertRaises(ValueError):installer.installer.confirm_database_compatible(root,'0.65.0')
+        self.assertTrue(self.locks())
+
     def test_failed_parent_format_upgrade_rolls_back_claim_and_schema(self):
         from controller import ingress_schema
         def fail(db):
