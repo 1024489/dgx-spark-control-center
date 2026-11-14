@@ -77,7 +77,9 @@ class IngressMigration:
 
     def reconfirm_unprepared(self,expected_boot,expected_source):
         first=sources(self.node,self.home);deadline=time.monotonic()+10;observed=containers(first[1],self.home,deadline,reader=read_docker_json);last=sources(self.node,self.home)
-        if read_boot_id()!=expected_boot or first[0]!=last[0] or observed!=containers(first[1],self.home,deadline,reader=read_docker_json) or last[6] or last[3]!=dict(prepared=True,owner='handoff',generation=self.node.policy['generation']) or any(value['running'] for value in observed.values()):raise ValueError('无计划撤销的当前完整来源、启动或停止状态变化')
+        repeated=containers(first[1],self.home,deadline,reader=read_docker_json);final=sources(self.node,self.home)
+        if read_boot_id()!=expected_boot or first[0]!=last[0] or last[0]!=final[0] or observed!=repeated or final[6] or final[3]!=dict(prepared=True,owner='handoff',generation=self.node.policy['generation']) or any(value['running'] for value in observed.values()):raise ValueError('无计划撤销的当前完整来源、启动或停止状态变化')
+        last=final
         raw,_,_,writer,component,_,_=last
         scope=dict(node_id=self.node.policy['node_id'],generation=self.node.policy['generation'],boot_id=expected_boot,protected_sha256=digest(canonical({name:digest(value) for name,value in raw.items()}).encode()),containers=observed,writer=writer,component_version=component['version'],component_digest=component['digest'])
         if digest(canonical(scope).encode())!=expected_source or read_boot_id()!=expected_boot or any(os.path.lexists(path.with_name(path.name+'.spark-ingress-next')) for path in self.paths.values()):raise ValueError('本次重新确认的完整来源不符或有未知暂存，未撤销')
