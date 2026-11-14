@@ -28,7 +28,7 @@ class NodeRecoveryInterlockTests(unittest.TestCase):
         from agents.maintenance_recovery import verify_original_interlocks
         return verify_original_interlocks(self.db,node_id=self.node,generation=self.generation,role='worker',task_id=self.task,current_boot=boot or self.boot,expected=self.expected if expected is None else expected)
     def test_closed_original_actions_are_evidence_only(self):
-        result=self.check();self.assertEqual(result['power_state'],'cancelled');self.assertFalse(result['services_restored']);self.assertFalse(result['business_verified'])
+        result=self.check();self.assertEqual(result['power_state'],'cancelled');self.assertFalse(result['runtime_driver_verified']);self.assertFalse(result['current_services_verified']);self.assertFalse(result['execution_available']);self.assertFalse(result['services_restored']);self.assertFalse(result['business_verified'])
         self.assertEqual(self.db.execute('SELECT count(*) FROM node_actions').fetchone()[0],2)
     def test_missing_or_changed_original_intent_is_rejected(self):
         with self.assertRaises(ValueError):self.check(self.expected[:1])
@@ -88,6 +88,9 @@ class NodeRecoveryInterlockTests(unittest.TestCase):
             response=case.call(params=params);self.assertTrue(response['ok'],response)
             with case.node.journal().connect() as db:
                 value=verify_original_interlocks(db,node_id='head',generation=self.generation,role='head',task_id=self.task,current_boot=self.boot,expected=[dict(kind='action',params=params)])
+                for operation,target in (('route','production'),('start','qwen'),('open','all')):
+                    changed=dict(params,operation=operation,target=target)
+                    with self.subTest(operation=operation),self.assertRaises(ValueError):verify_original_interlocks(db,node_id='head',generation=self.generation,role='head',task_id=self.task,current_boot=self.boot,expected=[dict(kind='action',params=changed)])
             self.assertEqual(value['action_states'][params['action_id']],'confirmed')
         finally:case.doCleanups()
     def test_real_original_head_route_drain_is_recognized(self):
@@ -140,3 +143,18 @@ class NodeRecoveryInterlockTests(unittest.TestCase):
                         value=verify_original_interlocks(db,node_id=node,generation=self.generation,role=role,task_id=self.task,current_boot=self.boot,expected=[])
                     self.assertEqual(value['power_state'],'no_intent')
                 finally:case.doCleanups()
+    def test_cancelled_download_requires_complete_matching_report(self):
+        import test_download_control as fixture
+        from agents.maintenance_recovery import verify_original_interlocks
+        case=fixture.DownloadControlTests('test_close_preserves_paused_files_and_completed_download_evidence');case.setUp()
+        try:
+            case.enable();case.fetch_hook=lambda params:(_ for _ in ()).throw(ValueError('断网'));case.call();case.fetch_hook=None
+            response=case.call('download.close',case.close_params());self.assertTrue(response['ok'],response);self.assertEqual(response['result']['state'],'cancelled')
+            with case.node.journal().connect(write=True) as db:
+                args=dict(node_id='worker',generation=self.generation,role='worker',task_id=self.task,current_boot=self.boot,expected=[])
+                self.assertEqual(verify_original_interlocks(db,**args)['power_state'],'no_intent')
+                value=dict(response['result']);value.pop('report_revision');action=value['action_id']
+                db.execute('UPDATE download_requests SET result=? WHERE action_id=?',(canonical(value),action))
+                db.execute('UPDATE node_actions SET result=? WHERE action_id=?',(canonical(dict(ok=True,result=value)),action))
+                with self.assertRaises(ValueError):verify_original_interlocks(db,**args)
+        finally:case.doCleanups()
