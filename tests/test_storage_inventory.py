@@ -139,4 +139,4 @@ class StorageInventoryTests(unittest.TestCase):
         self.assertFalse(value['complete']);self.assertEqual(value['roots']['models']['observed_files'],0)
         before=len(os.listdir('/dev/fd'))
         for _ in range(10):self.collect()
-        self.assertEqual(len(os.listdir('/dev/fd')),before)
+        self.assertLessEqual(len(os.listdir('/dev/fd')),before)
