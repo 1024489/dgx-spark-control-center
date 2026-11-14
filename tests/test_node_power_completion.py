@@ -61,6 +61,21 @@ class NodePowerCompletionTests(unittest.TestCase):
         with self.node.journal().connect(write=True) as db:db.execute('DROP TABLE power_completions')
         before=len(self.calls);self.assertFalse(self.call('power.cancel',self.params)['ok']);self.assertEqual(len(self.calls),before)
 
+    def test_missing_completion_cannot_be_hidden_by_status_read_before_cancel(self):
+        self.sent();self.assertTrue(self.complete()['ok'])
+        with self.node.journal().connect(write=True) as db:db.execute('DROP TABLE power_completions')
+        self.assertFalse(self.call('power.status',self.ref())['ok'])
+        before=len(self.calls);self.assertFalse(self.call('power.cancel',self.params)['ok']);self.assertEqual(len(self.calls),before)
+    def test_lost_cancellation_table_cannot_erase_unconfirmed_cancel_intent(self):
+        self.sent();original=power_control.root_call
+        def fail_cancel(node,method,params):
+            if method=='cancel':raise OSError('模拟原取消回执丢失')
+            return original(node,method,params)
+        with patch.object(power_control,'root_call',side_effect=fail_cancel):self.assertFalse(self.call('power.cancel',self.params)['ok'])
+        with self.node.journal().connect(write=True) as db:db.execute('DROP TABLE power_cancellations')
+        self.call('power.status',self.ref())
+        self.assertFalse(self.complete()['ok']);self.assertEqual(self.completed_rows(),0)
+
     def test_replaced_completion_table_cannot_hide_completed_action_from_cancel(self):
         self.sent();self.assertTrue(self.complete()['ok'])
         with self.node.journal().connect(write=True) as db:
