@@ -48,3 +48,13 @@ class CompletionWithdrawalTests(unittest.TestCase):
         result=case.rpc('maintenance.completion.withdraw',params);self.assertFalse(result['ok'],result)
         with case.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM submission_withdrawals').fetchone()[0],0)
         self.assertTrue(case.locks())
+    def test_missing_intent_table_after_send_cannot_prove_withdrawal(self):
+        import time
+        case=self.case;case.lose_reply=True;params=case.params();self.assertTrue(case.rpc('maintenance.completion.accept',params)['ok'])
+        case.wait_state(params['key'],{'sending'});deadline=time.monotonic()+4
+        while time.monotonic()<deadline and not case.calls_for('power.complete'):time.sleep(.02)
+        self.assertEqual(len(case.calls_for('power.complete')),1)
+        with case.service.tasks.connect(write=True) as db:db.execute('DROP TABLE maintenance_completion_intents')
+        result=case.rpc('maintenance.completion.withdraw',params);self.assertFalse(result['ok'],result)
+        with case.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM submission_withdrawals').fetchone()[0],0)
+        self.assertTrue(case.locks())
