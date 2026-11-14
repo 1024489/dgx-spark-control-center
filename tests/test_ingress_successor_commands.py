@@ -54,6 +54,14 @@ class IngressSuccessorCommandTests(unittest.TestCase):
         old=self.accepted(self.query(self.f.old,self.f.a['migration_id']))
         self.assertFalse(old['found']);self.assertEqual(old['command'],self.f.a)
 
+    def test_successor_apply_keeps_old_lookup_separate_from_current_backup(self):
+        prepared=self.accepted(self.call('prepare',self.command()));saved=self.f.f.m.plan_path.read_bytes()
+        apply=self.command('rollback',4);apply.pop('predecessor');apply.pop('unprepared_source_sha256');apply['plan_sha256']=prepared['status']['plan_sha256']
+        result=self.accepted(self.call('apply',apply));self.assertEqual(result['status']['phase'],'installed_closed')
+        old=self.accepted(self.query(self.f.old,self.f.a['migration_id']));self.assertFalse(old['found']);self.assertEqual(old['command'],self.f.a)
+        current=self.accepted(self.query(self.f.fresh,'b'*32));self.assertEqual(current['status']['plan_sha256'],prepared['status']['plan_sha256'])
+        self.assertEqual(self.f.f.m.plan_path.read_bytes(),saved);self.assertEqual(len(json.loads(self.f.m.command_path.read_text())['predecessors']),1)
+
     def test_first_successor_rollback_fences_late_prepare_and_old_higher_revision(self):
         self.accepted(self.call('rollback',self.command('rollback',4)))
         saved=self.f.m.command_path.read_bytes();self.assertFalse(self.f.f.m.plan_path.exists())
