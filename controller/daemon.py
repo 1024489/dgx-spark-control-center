@@ -25,7 +25,7 @@ from .power_transport import configure_power_transport
 from .maintenance_transport import configure_maintenance_transport
 from .maintenance_tasks import ACTION as MAINTENANCE_ACTION
 from .ingress_transport import configure_ingress_transport
-from .rpc import INGRESS_ACTIONS
+from .rpc import INGRESS_ACTIONS, INGRESS_RESERVED_ACTIONS
 from .ingress_schema import upgrade_locked
 
 MAX_REQUEST = 1024 * 1024
@@ -320,7 +320,7 @@ class ControllerServer:
                     elif task['status'] not in ('failed', 'cancelled', 'succeeded'):
                         self.service.tasks.fail_inspection(task_id)
                     self.pending_inspection_cleanup.discard(task_id)
-                batch = self.service.tasks.list(status='queued', after=cursor,exclude_actions=(MAINTENANCE_ACTION,*INGRESS_ACTIONS))
+                batch = self.service.tasks.list(status='queued', after=cursor,exclude_actions=(MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS))
                 if not batch:
                     cursor = None
                 self.worker_state = {'status': 'ready', 'at': time.time()}

@@ -32,9 +32,10 @@ from .storage import ACTION as STORAGE_ACTION, StorageStore, StorageJobs, check_
 from .backup_tasks import ACTIONS as BACKUP_ACTIONS, BackupStore, BackupJobs, CHUNK_BYTES, check_payload as backup_payload
 from .download_tasks import ACTION as DOWNLOAD_ACTION, CONTROL_ACTIONS as DOWNLOAD_CONTROLS,DownloadStore,Downloads,check_payload as download_payload,check_control_payload,check_resume_payload
 from .maintenance_tasks import MaintenanceStore, ACTION as MAINTENANCE_ACTION, check_payload as maintenance_payload
-from .ingress_tasks import ACTION as INGRESS_ACTION, IngressRecoveryStore, IngressRecoveryJobs, check_payload as ingress_payload
+from .ingress_tasks import ACTION as INGRESS_ACTION, SUCCESSOR_ACTION, IngressRecoveryStore, IngressRecoveryJobs, check_payload as ingress_payload
 
 INGRESS_ACTIONS=(INGRESS_ACTION,'recover_ingress')
+INGRESS_RESERVED_ACTIONS=(*INGRESS_ACTIONS,SUCCESSOR_ACTION)
 
 
 @dataclass(frozen=True)
@@ -266,13 +267,13 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
             download_admin=principal.role=='admin' and self.role_lookup(principal.identity)=='admin'
             if method.startswith('ingress.') and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复需要当前管理员权限')
-            if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in INGRESS_ACTIONS and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复任务需要当前管理员权限')
+            if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in INGRESS_RESERVED_ACTIONS and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复任务需要当前管理员权限')
             if method in ('maintenance.preview','maintenance.preview.get') and not download_admin:return self.error(request_id,'forbidden','持久维护确认计划需要当前管理员权限')
             if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action')==MAINTENANCE_ACTION and not download_admin:return self.error(request_id,'forbidden','维护任务需要当前管理员权限')
             if (method.startswith('downloads.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS))) and not download_admin:return self.error(request_id,'forbidden','模型下载及控制申请需要管理员权限')
             if not download_admin and method in ('tasks.get','tasks.result','tasks.events','tasks.cancel','tasks.find'):
                 target=self.tasks.find(principal.identity,request['params'].get('key')) if method=='tasks.find' else self.tasks.get(request['params'].get('task_id'))
-                if target is not None and target['action'] in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION,*INGRESS_ACTIONS):return self.error(request_id,'forbidden','下载及维护任务详情需要当前管理员权限')
+                if target is not None and target['action'] in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS):return self.error(request_id,'forbidden','下载及维护任务详情需要当前管理员权限')
             if (method.startswith(('backups.','storage.')) or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (*BACKUP_ACTIONS,STORAGE_ACTION))) and principal.role!='admin':
                 return self.error(request_id,'forbidden','备份配置和下载需要管理员权限')
             if method=='tasks.result' and principal.role!='admin':
@@ -294,13 +295,13 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
             # 读取可能等库；维护详情与缓存回执交付前重新核当前身份。
-            sensitive=method.startswith('ingress.') or method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (MAINTENANCE_ACTION,*INGRESS_ACTIONS)
+            sensitive=method.startswith('ingress.') or method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
             if method in ('tasks.get','tasks.result','tasks.events','tasks.cancel'):
-                sensitive=self.tasks.get(request['params']['task_id'])['action'] in (MAINTENANCE_ACTION,*INGRESS_ACTIONS)
-            elif method=='tasks.find':sensitive=result['task'] is not None and result['task']['action'] in (MAINTENANCE_ACTION,*INGRESS_ACTIONS)
+                sensitive=self.tasks.get(request['params']['task_id'])['action'] in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
+            elif method=='tasks.find':sensitive=result['task'] is not None and result['task']['action'] in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
             if sensitive and (principal.role!='admin' or self.role_lookup(principal.identity)!='admin' or method in self.WRITES and self.read_only):return self.error(request_id,'forbidden','维护任务交付需要当前管理员及相应服务权限')
             if method=='system.capabilities' and (principal.role!='admin' or self.role_lookup(principal.identity)!='admin'):result['ingress_actions']=[]
-            if method=='tasks.list' and (principal.role!='admin' or self.role_lookup(principal.identity)!='admin'):result=[task for task in result if task['action'] not in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION,*INGRESS_ACTIONS)]
+            if method=='tasks.list' and (principal.role!='admin' or self.role_lookup(principal.identity)!='admin'):result=[task for task in result if task['action'] not in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)]
             return {'version': 1, 'id': request_id, 'ok': True, 'result': result}
         except NotImplementedError:
             return self.error(request_id, 'unsupported', '该能力尚未接管或未配置，服务器拒绝执行')
@@ -763,7 +764,7 @@ class RPCService:
             return {'task': self.tasks.find(principal.identity, text(p['key'], '幂等键'))}
         if method == 'tasks.list':
             fields(p, (), ('limit',))
-            excluded=() if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' else (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION,*INGRESS_ACTIONS)
+            excluded=() if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' else (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
             return self.tasks.list(p.get('limit',100),summary=True,exclude_actions=excluded)
         if method in ('tasks.get', 'tasks.result', 'tasks.cancel', 'tasks.events'):
             fields(p, ('task_id',), ('after',) if method == 'tasks.events' else ())
