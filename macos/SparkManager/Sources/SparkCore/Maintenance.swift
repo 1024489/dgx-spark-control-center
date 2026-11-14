@@ -141,6 +141,37 @@ public struct MaintenancePreviewStatus: Decodable {
     }
 }
 
+public struct MaintenanceRecoveryPreflight {
+    public struct Node: Identifiable { public let id: String, status: String, boot: String? }
+    public let lockMode: String, checkedAt: Double, nodes: [Node], conflicts: [String]
+    public var executionAvailable: Bool { false }
+    public init(raw: [String: RPCValue], original: MaintenancePlan, taskID: String) throws {
+        try mpFields(raw, ["schema_version", "scope", "parent_task_id", "original_plan_sha256", "lock_mode", "lock_conflicts", "current_impact", "execution_available", "reason", "services_restored", "business_verified"])
+        _ = try mpText(.string(taskID), pattern: "^[0-9a-f]{32}$")
+        try mpRequire(raw["schema_version"] == .int(1) && raw["scope"] == .string("maintenance_recovery_preflight") && raw["parent_task_id"] == .string(taskID) && raw["original_plan_sha256"] == .string(original.sha256) && raw["execution_available"] == .bool(false) && raw["reason"] == .string("recovery_protocol_unavailable") && raw["services_restored"] == .bool(false) && raw["business_verified"] == .bool(false))
+        lockMode = try mpText(raw["lock_mode"]); try mpRequire(["parent", "reacquire"].contains(lockMode))
+        let conflictValues = try mpObject(raw["lock_conflicts"]); try mpRequire(Set(conflictValues.keys).isSubset(of: Set(original.requiredLocks)))
+        for value in conflictValues.values { _ = try mpText(value, pattern: "^[0-9a-f]{32}$") }; conflicts = conflictValues.keys.sorted()
+        let impact = try mpObject(raw["current_impact"]), before = try mpObject(original.raw["impact"])
+        for key in ["schema_version", "scope", "action", "registry_revision", "registry_sha256", "connection_sha256", "power_nodes", "power_order", "coordinator_targeted", "affected_nodes", "guard_nodes", "required_locks", "dependency_stop_order", "protected_services"] { try mpRequire(impact[key] == before[key]) }
+        try mpRequire(["execution_available", "drain_verified", "power_confirmed", "business_verified"].allSatisfy { impact[$0] == .bool(false) })
+        checkedAt = try mpTime(impact["checked_at"])
+        let observations = try mpObject(impact["node_observations"]), boots = try mpObject(impact["node_boot_ids"]), nodeIDs = Set(original.affectedNodes + original.guardNodes)
+        try mpRequire(Set(observations.keys) == nodeIDs && Set(boots.keys) == nodeIDs)
+        var parsed: [Node] = []
+        for id in nodeIDs.sorted() {
+            let value = try mpObject(observations[id]); try mpFields(value, ["status", "sampled_at"])
+            let status = try mpText(value["status"]); try mpRequire(["fresh", "stale", "unknown"].contains(status))
+            if value["sampled_at"] != .null { let sampled = try mpTime(value["sampled_at"]); if status == "fresh" { try mpRequire((-5...30).contains(checkedAt - sampled)) } }
+            else { try mpRequire(status != "fresh") }
+            let boot = boots[id] == .null ? nil : try mpText(boots[id], pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+            parsed.append(Node(id: id, status: status, boot: boot))
+        }
+        nodes = parsed
+    }
+    public func isFresh(at now: Date) -> Bool { now.timeIntervalSince1970.isFinite && (-5...30).contains(now.timeIntervalSince1970 - checkedAt) }
+}
+
 extension ControllerCapabilities {
     public var allowsMaintenancePreview: Bool { role == "admin" && maintenancePreviews == true && maintenancePlanVersions?.contains(2) == true }
     public var allowsMaintenanceSubmit: Bool { allowsMaintenancePreview && maintenanceTasks == true && maintenanceActions?.contains("maintain_power") == true }
