@@ -1,5 +1,6 @@
 """原电源联锁收尾预览绑定双读、新boot与当前来源，不发节点动作。"""
 import copy
+import fcntl
 import importlib.util
 import os
 import shutil
@@ -27,8 +28,9 @@ class CompletionPreviewTests(unittest.TestCase):
     def setUp(self):
         fixture.MaintenanceBootTests.setUp(self);self.new_boot();self.report=self.observe();self.save(self.report)
         self.source=dict(control_sha256='a'*64,transport_pin=self.plan['nodes']['worker']['transport_pin'],current_boot=fixture.NEW_BOOT)
+        lock_path=self.root/'daemon.lock';lock_path.touch(mode=0o600);self.daemon_lock=lock_path.open('r+');fcntl.flock(self.daemon_lock,fcntl.LOCK_EX|fcntl.LOCK_NB);self.addCleanup(self.daemon_lock.close)
     def preview(self,report=None):
-        return self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report if report is None else report,self.authority,lambda plan,node:copy.deepcopy(self.source))
+        return self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report if report is None else report,self.authority,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock)
     def preview_count(self):
         with self.service.tasks.connect() as db:
             exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_completion_previews'").fetchone()
@@ -52,7 +54,7 @@ class CompletionPreviewTests(unittest.TestCase):
         self.actor_role='viewer'
         with self.assertRaises(ValueError):self.preview()
         self.actor_role='admin'
-        with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'head','uid:501',self.report,self.authority,lambda plan,node:self.source)
+        with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'head','uid:501',self.report,self.authority,lambda plan,node:self.source,daemon_lock=self.daemon_lock)
         with self.service.tasks.connect(write=True) as db:db.execute('DELETE FROM resource_locks WHERE task_id=? AND resource=?',(self.task['id'],self.plan['impact']['required_locks'][0]))
         with self.assertRaises(ValueError):self.preview()
     def test_authority_revoked_during_last_source_check_does_not_persist(self):
@@ -61,7 +63,7 @@ class CompletionPreviewTests(unittest.TestCase):
             calls.append(node)
             if len(calls)==2:self.actor_role='viewer'
             return copy.deepcopy(self.source)
-        with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,source)
+        with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,source,daemon_lock=self.daemon_lock)
         self.assertEqual(self.preview_count(),0)
     def test_mutated_shared_source_object_cannot_preserve_old_boot(self):
         calls=[];shared=copy.deepcopy(self.source)
@@ -69,7 +71,7 @@ class CompletionPreviewTests(unittest.TestCase):
             calls.append(node)
             if len(calls)==2:shared['current_boot']='bbbbbbbb-1111-4111-8111-111111111111'
             return shared
-        with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,source)
+        with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,source,daemon_lock=self.daemon_lock)
         self.assertEqual(self.preview_count(),0)
     def test_candidate_atomically_requires_new_format_and_rejects_real_old_component(self):
         from controller.ingress_schema import version
@@ -100,6 +102,15 @@ class CompletionPreviewTests(unittest.TestCase):
         with self.service.tasks.connect(write=True) as db:db.execute('CREATE TRIGGER fixture_unknown BEFORE INSERT ON maintenance_completion_previews BEGIN SELECT 1; END')
         with self.service.tasks.connect() as db:
             with self.assertRaises(ValueError):version(db)
+    def test_schema_upgrade_requires_the_exact_daemon_lock(self):
+        with self.service.tasks.connect() as db:self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='maintenance_completion_previews'").fetchone())
+        with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,lambda plan,node:self.source)
+        self.assertEqual(self.preview_count(),0)
+        wrong=self.root/'wrong.lock';wrong.touch(mode=0o600)
+        with wrong.open('r+') as stream:
+            fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,lambda plan,node:self.source,daemon_lock=stream)
+        self.assertEqual(self.preview_count(),0)
 
 
 if __name__=='__main__':unittest.main()
