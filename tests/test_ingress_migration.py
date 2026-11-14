@@ -1,0 +1,154 @@
+"""固定五配置及旧实现交接基线的持久迁移；仅私有本机文件与Docker读取夹具。"""
+import copy
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from core.database import canonical
+from agents.control_rpc import ControlNode, SCHEMA
+from agents.writer_guard import render_wrapper, writer_access
+from test_ingress_precheck import IngressPrecheckTests, BOOT
+from test_ingress_legacy import SOURCE
+
+PROJECT=Path(__file__).resolve().parents[1]
+ID='1234567890abcdef1234567890abcdef'
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+def text(value):return json.dumps(value,ensure_ascii=False,sort_keys=True)
+
+
+class IngressMigrationTests(unittest.TestCase):
+    def setUp(self):
+        from agents.ingress_migration import IngressMigration, COMPONENT_FILES
+        self.cls=IngressMigration;self.fixture=IngressPrecheckTests();self.fixture.setUp();self.addCleanup(self.fixture.doCleanups);f=self.fixture
+        for name in COMPONENT_FILES:
+            path=f.node.component_root/name;path.parent.mkdir(parents=True,exist_ok=True,mode=0o700);path.write_bytes((PROJECT/name).read_bytes());path.chmod(0o600)
+        self.component_digest=sha(canonical({name:(PROJECT/name).read_text() for name in COMPONENT_FILES}).encode())
+        (f.node.component_root/'release.json').write_text(text(dict(version='0.14.0',digest=self.component_digest)))
+        (f.root/'spark_legacy_remote.py').write_bytes(SOURCE)
+        guard=(f.node.component_root/'agents/writer_guard.py').read_bytes();(f.root/'remote_agent.py').write_text(render_wrapper('head','head',sha(SOURCE),sha(guard)))
+        f.policy['files'].update({name:sha((f.root/name).read_bytes()) for name in ('spark_legacy_remote.py','remote_agent.py')});f.owner='handoff';f.sync()
+        record=json.loads((f.state/'takeover.json').read_text());before=dict(record['after'],writer=None,implementation=None,entry=SOURCE.decode())
+        manifest=json.loads(before['manifest']);manifest['files'].pop(str(f.root/'spark_legacy_remote.py'));manifest['files'][str(f.root/'remote_agent.py')]=sha(SOURCE);before['manifest']=text(manifest)
+        policy=json.loads(before['control_policy']);policy['files'].pop('spark_legacy_remote.py');policy['files']['remote_agent.py']=sha(SOURCE);policy['manifest_sha256']=sha(before['manifest'].encode());before['control_policy']=text(policy)
+        reader=json.loads(before['readonly_policy']);reader['files']=dict(policy['files']);before['readonly_policy']=text(reader);record['before']=before
+        (f.state/'takeover.json').write_text(text(record));self.original_takeover=(f.state/'takeover.json').read_bytes()
+        for item in f.items.values():item['State']['Running']=False
+        self.migration=self.cls(f.node,self.component_digest);self.boot=BOOT
+        from agents import ingress_control, ingress_migration
+        for module in (ingress_control,ingress_migration):
+            for name,value in [('read_boot_id',lambda:self.boot),('read_docker_json',f.docker)]:
+                p=patch.object(module,name,side_effect=value);p.start();self.addCleanup(p.stop)
+        self.plan_path=f.state/'ingress-migration.plan.json';self.active=f.state/'ingress-migration.active.json'
+    def preview(self):
+        value=self.fixture.node.handle(dict(version=1,id='pre-migration',method='ingress.describe',params={}));self.assertTrue(value['ok'],value);return value['result']
+    def prepare(self):
+        self.precheck=self.preview();self.prepared=self.migration.prepare(ID,self.precheck['source_sha256'],self.boot);return self.prepared
+    def saved(self):return json.loads(self.plan_path.read_text())
+    def targets(self):
+        f=self.fixture;return dict(f.paths,implementation=f.root/'spark_legacy_remote.py',entry=f.root/'remote_agent.py',manifest=f.root/'manifest.json',readonly_policy=f.reader,control_policy=f.state/'policy.json',takeover=f.state/'takeover.json',writer=f.state/'writer.json')
+    def contents(self):return {key:path.read_bytes() for key,path in self.targets().items()}
+    def apply(self):return self.migration.apply(ID,self.prepared['plan_sha256'],self.boot)
+
+    def test_prepare_durably_saves_original_whole_group_and_fences_without_file_migration(self):
+        before=self.contents();value=self.prepare();self.assertEqual(self.contents(),before);self.assertTrue(self.active.is_file());self.assertEqual(self.plan_path.stat().st_mode&0o777,0o600)
+        plan=self.saved();self.assertEqual(plan['before'],{k:v.decode() for k,v in before.items()});self.assertEqual(plan['migration_id'],ID);self.assertEqual(plan['node_id'],'head');self.assertEqual(plan['original_boot'],BOOT)
+        self.assertEqual(value['phase'],'prepared');self.assertFalse(value['installed']);self.assertFalse(value['mutations_available']);self.assertFalse((self.fixture.state/'actions.sqlite').exists())
+    def test_apply_changes_all_five_configs_and_both_takeover_baselines(self):
+        before=self.contents();self.prepare();plan=self.saved();backup=self.plan_path.read_bytes();value=self.apply()
+        self.assertEqual(value['phase'],'installed_closed');self.assertTrue(value['installed']);self.assertFalse(self.active.exists());self.assertEqual(self.plan_path.read_bytes(),backup)
+        after=self.contents();self.assertEqual(after,{k:v.encode() for k,v in plan['after'].items()})
+        for mode in self.fixture.paths:self.assertIn(b'spark-manager-ingress-allow-v1',after[mode]);self.assertNotEqual(after[mode],before[mode])
+        takeover=json.loads(after['takeover']);self.assertIn('_spark_ingress_start',takeover['before']['entry']);self.assertIsNone(takeover['before']['implementation']);self.assertEqual(takeover['after']['implementation'],after['implementation'].decode())
+        for phase in ('before','after'):
+            manifest=json.loads(takeover[phase]['manifest']);policy=json.loads(takeover[phase]['control_policy']);reader=json.loads(takeover[phase]['readonly_policy'])
+            self.assertEqual(policy['manifest_sha256'],sha(takeover[phase]['manifest'].encode()));self.assertEqual(policy['files'],reader['files'])
+            for mode in ('head','production'):self.assertEqual(manifest['production']['routes'][mode],sha(after['embedding-'+mode]))
+        self.assertEqual(json.loads(after['writer'])['owner'],'handoff');self.assertIs(json.loads(after['control_policy'])['enabled'],False)
+        for key in ('services_restored','business_verified','runtime_config_confirmed','mutations_available'):self.assertIs(value[key],False)
+    def test_same_original_apply_is_idempotent_without_rewriting_files(self):
+        self.prepare();self.apply();before={k:(p.stat().st_ino,p.stat().st_mtime_ns) for k,p in self.targets().items()};self.apply();self.assertEqual(before,{k:(p.stat().st_ino,p.stat().st_mtime_ns) for k,p in self.targets().items()})
+    def test_each_file_boundary_resumes_original_after_independent_object_reopen(self):
+        self.prepare();labels=list(self.saved()['after'])
+        for label in labels:
+            with self.subTest(label=label):
+                self.migration.rollback(ID,self.prepared['plan_sha256'],self.boot)
+                self.migration.fault=lambda stage:(_ for _ in ()).throw(InterruptedError(label)) if stage=='after:'+label else None
+                with self.assertRaises(InterruptedError):self.apply()
+                self.assertTrue(self.active.exists());self.migration=self.cls(self.fixture.node,self.component_digest);self.assertTrue(self.apply()['installed'])
+        self.assertEqual(self.plan_path.read_bytes(),canonical(self.saved()).encode())
+    def test_explicit_rollback_restores_original_full_group_not_only_current_configs(self):
+        before=self.contents();self.prepare();backup=self.plan_path.read_bytes();self.apply();value=self.migration.rollback(ID,self.prepared['plan_sha256'],self.boot)
+        self.assertEqual(value['phase'],'rolled_back');self.assertEqual(self.contents(),before);self.assertEqual(self.plan_path.read_bytes(),backup);self.assertFalse(self.active.exists())
+    def test_known_staged_file_after_fsync_is_recoverable_but_unknown_file_is_not_overwritten(self):
+        self.prepare();self.migration.fault=lambda stage:(_ for _ in ()).throw(InterruptedError()) if stage=='before_replace:qwen' else None
+        with self.assertRaises(InterruptedError):self.apply()
+        stage=self.fixture.paths['qwen'].with_name('dify-nginx.conf.spark-ingress-next');self.assertTrue(stage.exists());self.migration=self.cls(self.fixture.node,self.component_digest);self.apply();self.assertFalse(stage.exists())
+        self.migration.rollback(ID,self.prepared['plan_sha256'],self.boot);stage.write_text('外部未知内容');stage.chmod(0o600)
+        with self.assertRaises(ValueError):self.apply()
+        self.assertEqual(stage.read_text(),'外部未知内容')
+    def test_partial_migration_keeps_legacy_and_manager_and_setup_writers_fenced(self):
+        self.prepare()
+        for owner in ('manager','legacy'):
+            f=self.fixture;original=(f.state/'writer.json').read_bytes();value=json.loads(original);value['owner']=owner;(f.state/'writer.json').write_text(text(value))
+            with self.subTest(owner=owner),self.assertRaises(ValueError):
+                with writer_access(f.state,'head',f.policy['generation'] if owner=='manager' else None):self.fail('不应取得旧入口写权')
+            (f.state/'writer.json').write_bytes(original)
+        spec=importlib.util.spec_from_file_location('migration_setup',PROJECT/'scripts/node_setup_remote.py');setup=importlib.util.module_from_spec(spec);spec.loader.exec_module(setup)
+        with self.assertRaises(ValueError):setup.restore_writer(self.fixture.home,'head',self.fixture.policy['generation'])
+    def test_normal_manager_requires_no_active_migration_even_with_original_pins(self):
+        f=self.fixture;f.owner='manager';f.sync();self.active.write_text('{}');self.active.chmod(0o600)
+        with self.assertRaises(ValueError):f.node.require_writer()
+    def test_stopped_bindings_original_boot_component_and_source_are_required_before_intent(self):
+        preview=self.preview();identity=next(iter(self.fixture.items));self.fixture.items[identity]['State']['Running']=True
+        with self.assertRaises(ValueError):self.migration.prepare(ID,preview['source_sha256'],self.boot)
+        self.assertFalse(self.plan_path.exists());self.fixture.items[identity]['State']['Running']=False
+        for proposed,boot in [('f'*64,self.boot),(preview['source_sha256'],'22222222-2222-4222-8222-222222222222')]:
+            with self.subTest(boot=boot),self.assertRaises(ValueError):self.migration.prepare(ID,proposed,boot)
+        self.assertFalse(self.plan_path.exists())
+    def test_group_write_is_reported_but_cannot_be_migrated_or_silently_fixed(self):
+        path=self.fixture.paths['qwen'];path.chmod(0o664);preview=self.preview();self.assertTrue(preview['permission_review_required'])
+        with self.assertRaises(ValueError):self.migration.prepare(ID,preview['source_sha256'],self.boot)
+        self.assertEqual(path.stat().st_mode&0o777,0o664);self.assertFalse(self.plan_path.exists())
+    def test_outstanding_original_node_actions_prevent_new_migration(self):
+        f=self.fixture
+        with f.node.journal().connect(write=True) as db:db.execute('INSERT INTO node_actions VALUES (?,?,?,?)',('original',canonical(dict(kind='power.schedule')),'running',None))
+        with self.assertRaises(ValueError):self.prepare()
+        self.assertFalse(self.plan_path.exists())
+    def test_unknown_external_file_or_permission_change_prevents_resume_and_rollback(self):
+        self.prepare();self.apply();path=self.fixture.paths['embedding-head'];path.write_text('foreign')
+        for method in (self.migration.apply,self.migration.rollback):
+            with self.assertRaises(ValueError):method(ID,self.prepared['plan_sha256'],self.boot)
+        self.assertEqual(path.read_text(),'foreign')
+    def test_current_boot_must_be_explicit_for_resume_after_host_restart(self):
+        self.prepare();old=self.boot;self.boot='22222222-2222-4222-8222-222222222222'
+        with self.assertRaises(ValueError):self.migration.apply(ID,self.prepared['plan_sha256'],old)
+        self.assertTrue(self.migration.apply(ID,self.prepared['plan_sha256'],self.boot)['installed'])
+    def test_container_restart_during_write_leaves_intent_fenced_and_never_claims_installed(self):
+        self.prepare();identity=next(iter(self.fixture.items));self.migration.fault=lambda stage:self.fixture.items[identity]['State'].update(Running=True) if stage=='after:qwen' else None
+        with self.assertRaises(ValueError):self.apply()
+        self.assertTrue(self.active.exists());self.assertFalse(self.migration.status(ID,self.prepared['plan_sha256'])['installed'])
+    def test_wrong_id_digest_tampered_backup_or_different_component_never_resumes(self):
+        self.prepare();before=self.contents()
+        for migration_id,digest in [('a'*32,self.prepared['plan_sha256']),(ID,'f'*64)]:
+            with self.subTest(id=migration_id),self.assertRaises(ValueError):self.migration.apply(migration_id,digest,self.boot)
+        damaged=self.saved();damaged['after']['qwen']='arbitrary';self.plan_path.write_text(canonical(damaged))
+        with self.assertRaises(ValueError):self.apply()
+        self.assertEqual(self.contents(),before)
+    def test_completed_rebased_takeover_can_unprepare_without_restoring_incompatible_old_code(self):
+        self.prepare();self.apply();spec=importlib.util.spec_from_file_location('migration_handback',PROJECT/'scripts/node_setup_remote.py');setup=importlib.util.module_from_spec(spec);spec.loader.exec_module(setup)
+        value=setup.restore_writer(self.fixture.home,'head',self.fixture.policy['generation']);self.assertTrue(value['restored']);self.assertIn('_spark_ingress_start',(self.fixture.root/'remote_agent.py').read_text());self.assertFalse((self.fixture.root/'spark_legacy_remote.py').exists())
+        manifest=json.loads((self.fixture.root/'manifest.json').read_text())
+        for name,digest in manifest['files'].items():self.assertEqual(sha(Path(name).read_bytes()),digest)
+        self.assertIn(b'spark-manager-ingress-allow-v1',self.fixture.paths['embedding-production'].read_bytes())
+    def test_busy_original_locks_cannot_prepare_or_write_any_source(self):
+        preview=self.preview();before=self.contents()
+        for name in ('operation.lock','writer.lock'):
+            with (self.fixture.state/name).open('r') as stream:
+                fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                with self.assertRaises(ValueError):self.migration.prepare(ID,preview['source_sha256'],self.boot)
+        self.assertEqual(self.contents(),before);self.assertFalse(self.plan_path.exists())
