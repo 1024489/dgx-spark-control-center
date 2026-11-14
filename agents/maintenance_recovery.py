@@ -1,14 +1,25 @@
 """恢复前核对节点原意图；此模块不执行、启动或开放任何动作。"""
 import hashlib
 import json
+import os
 import re
+import sqlite3
+import stat
+import time
+from contextlib import closing
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from core.database import canonical
 from core.downloads import validate_download_manifest, validate_download_report
 
 from .maintenance_control import AUX, PARAMS
-from .power_control import SCHEDULE, boot, checked_receipt, checked_stored_completion
+from .power_control import SCHEDULE, boot, checked_receipt, checked_stored_completion, read_policy
+from .model_runtime import read_boot_id
+from .runtime_control import operation_lock
+from .runtime_sandbox import require_settled
+from .ingress_control import read_bound
+from .writer_guard import ingress_migration_pending, render_wrapper
 
 ACTION={'node_id','generation','task_id','action_id','operation','target','expected_boot','require_blocked'}
 
@@ -19,6 +30,20 @@ def _id(value):
 
 def _hex(value,length):
     return isinstance(value,str) and re.fullmatch(r'[0-9a-f]{'+str(length)+r'}',value) is not None
+
+
+def _source_guard(node):
+    policy=read_policy(node)
+    if policy['enabled'] is not True or ingress_migration_pending(node.state_dir):raise ValueError('节点控制或入口交接未就绪')
+    for name,digest in dict(policy['files'],**{'manifest.json':policy['manifest_sha256']}).items():
+        raw=read_bound(node.root,node.root/name)
+        if hashlib.sha256(raw).hexdigest()!=digest:raise ValueError('既有源码或清单身份变化')
+    owner=json.loads(read_bound(node.state_dir,node.state_dir/'writer.json',private=True))
+    if not isinstance(owner,dict) or set(owner)!={'version','node_id','generation','owner'} or type(owner['version']) is not int or owner['version']!=1 or owner['node_id']!=policy['node_id'] or owner['generation']!=policy['generation'] or owner['owner']!='manager':raise ValueError('原节点写入身份未就绪')
+    script,implementation=('dify_agent.py','spark_legacy_dify.py') if policy['role']=='business' else ('remote_agent.py','spark_legacy_remote.py')
+    helper=read_bound(node.component_root,node.component_root/'agents/writer_guard.py')
+    wrapper=render_wrapper(policy['role'],policy['node_id'],policy['files'][implementation],hashlib.sha256(helper).hexdigest())
+    if hashlib.sha256(wrapper.encode()).hexdigest()!=policy['files'][script]:raise ValueError('固定入口未绑定当前写入保护')
 
 
 def _prepared(value,params,role):
@@ -141,3 +166,26 @@ def verify_original_interlocks(db,*,node_id,generation,role,task_id,current_boot
     powers=[found[action] for action,item in indexed.items() if item['kind']=='power.schedule']
     if len(powers)>1:raise ValueError('同一节点存在多个原电源意图')
     return dict(node_id=node_id,generation=generation,task_id=task_id,current_boot=current_boot,power_state=powers[0] if powers else 'no_intent',action_states=found,runtime_driver_verified=False,current_services_verified=False,execution_available=False,services_restored=False,business_verified=False)
+
+
+def inspect_original_interlocks(node,params):
+    """持节点动作锁读取有界原账本和隔离驱动终态；不授予执行许可。"""
+    if not isinstance(params,dict) or set(params)!={'task_id','expected_boot','actions'} or not _hex(params['task_id'],32) or not boot(params['expected_boot']) or not isinstance(params['actions'],list):raise ValueError('恢复节点核对范围无效')
+    path=node.state_dir/'actions.sqlite';lock=node.state_dir/'operation.lock'
+    try:
+        info=path.lstat();lock_info=lock.lstat()
+    except FileNotFoundError as error:raise ValueError('原节点账本或动作锁缺失') from error
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1 or not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid!=os.geteuid() or lock_info.st_mode&0o077 or lock_info.st_nlink!=1:raise ValueError('原节点账本或动作锁身份无效')
+    with operation_lock(node,closing_power=True):
+        _source_guard(node)
+        if read_boot_id()!=params['expected_boot']:raise ValueError('恢复节点启动身份已变化')
+        require_settled(node.state_dir/'runtime')
+        with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            db.row_factory=sqlite3.Row;db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+            value=verify_original_interlocks(db,node_id=node.policy['node_id'],generation=node.policy['generation'],role=node.policy['role'],task_id=params['task_id'],current_boot=params['expected_boot'],expected=params['actions'])
+        require_settled(node.state_dir/'runtime');_source_guard(node)
+        current=path.lstat()
+        if (info.st_dev,info.st_ino)!=(current.st_dev,current.st_ino) or read_boot_id()!=params['expected_boot']:raise ValueError('恢复核对期间节点账本或启动身份已变化')
+        now=time.time()
+        if type(now) not in (int,float) or not 0<=now<=253402300799:raise ValueError('恢复节点核对时间无效')
+        return dict(value,scope='maintenance_recovery_interlocks',checked_at=now,runtime_ledger_checked=True)

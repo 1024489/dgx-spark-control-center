@@ -136,6 +136,8 @@ def require_settled(root):
     if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1: raise ValueError('隔离动作主记录身份无效')
     try:
         with sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1) as db:
+            table=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='runtime_probes'").fetchone()
+            if table is None or table[0]!='table':raise ValueError('隔离动作主记录表缺失或类型无效')
             for row in db.execute('SELECT result FROM runtime_probes'):
                 value=json.loads(row[0]) if row[0] else None
                 if not isinstance(value,dict) or value.get('status') not in ('succeeded','failed') or value.get('cleanup_confirmed') is not True:
