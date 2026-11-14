@@ -90,6 +90,19 @@ class NodeRecoveryInterlockTests(unittest.TestCase):
                 value=verify_original_interlocks(db,node_id='head',generation=self.generation,role='head',task_id=self.task,current_boot=self.boot,expected=[dict(kind='action',params=params)])
             self.assertEqual(value['action_states'][params['action_id']],'confirmed')
         finally:case.doCleanups()
+    def test_real_original_head_route_drain_is_recognized(self):
+        import test_control_node as fixture
+        from agents.maintenance_recovery import verify_original_interlocks
+        case=fixture.ControlNodeTests('test_enabled_policy_without_writer_handoff_does_not_run_a_command');case.setUp()
+        try:
+            case.enable();case.state.update(boot_id=self.boot,route=dict(verified=True,mode='head'))
+            case.node.invoke=lambda operation,target:dict(ok=True,mode='head',old_connections_drained=True)
+            params=dict(case.params(),task_id=self.task,action_id='7'*32,expected_boot=self.boot,operation='route',target='head')
+            response=case.call(params=params);self.assertTrue(response['ok'],response)
+            with case.node.journal().connect() as db:
+                value=verify_original_interlocks(db,node_id='head',generation=self.generation,role='head',task_id=self.task,current_boot=self.boot,expected=[dict(kind='action',params=params)])
+            self.assertEqual(value['action_states'][params['action_id']],'confirmed')
+        finally:case.doCleanups()
     def test_completed_release_can_prove_outcome_when_original_ack_missing(self):
         new_boot='aaaaaaaa-1111-4111-8111-111111111111'
         receipt=dict(self.power,protocol_version=1,phase='sent',unit='spark-maint-'+hashlib.sha256((self.node+':'+self.action).encode()).hexdigest(),created_at=100,not_before=160,cancel_before=155,current_boot=new_boot,execution_revoked=False,timer_stop_confirmed=False,power_confirmed=False,business_verified=False)
@@ -98,3 +111,32 @@ class NodeRecoveryInterlockTests(unittest.TestCase):
         self.db.execute('UPDATE node_actions SET result=NULL WHERE action_id=?',(self.action,))
         self.db.execute('INSERT INTO power_completions VALUES (?,?,?)',(self.action,canonical(params),canonical(completed)))
         self.assertEqual(self.check(boot=new_boot)['power_state'],'released')
+    def test_other_task_power_must_have_valid_closed_evidence(self):
+        other=dict(self.power,task_id='f'*32,action_id='9'*32)
+        receipt=dict(other,protocol_version=1,phase='cancelled',unit='spark-maint-'+hashlib.sha256((self.node+':'+other['action_id']).encode()).hexdigest(),created_at=100,not_before=160,cancel_before=155,current_boot=self.boot,execution_revoked=True,timer_stop_confirmed=True,power_confirmed=False,business_verified=False)
+        request=dict(kind='power.schedule',params=other,helper_pin=dict(sha256='f'*64,device=1,inode=2),policy_sha256='e'*64)
+        self.db.execute('INSERT INTO node_actions VALUES (?,?,?,?)',(other['action_id'],canonical(request),'succeeded',canonical(dict(ok=True,result=receipt))))
+        self.assertEqual(self.check()['power_state'],'cancelled')
+        receipt['timer_stop_confirmed']=False
+        self.db.execute('UPDATE node_actions SET result=? WHERE action_id=?',(canonical(dict(ok=True,result=receipt)),other['action_id']))
+        with self.assertRaises(ValueError):self.check()
+    def test_unrelated_isolated_action_requires_identity_and_cleanup_evidence(self):
+        action='9'*32;request=dict(kind='runtime.probe',node_id=self.node,generation=self.generation,task_id='f'*32,action_id=action)
+        result=dict(node_id=self.node,generation=self.generation,task_id='f'*32,action_id=action,status='failed',cleanup_confirmed=True)
+        self.db.execute('INSERT INTO node_actions VALUES (?,?,?,?)',(action,canonical(request),'succeeded',canonical(dict(ok=True,result=result))))
+        with self.assertRaises(ValueError):self.check()
+    def test_real_isolated_runtime_model_and_download_history_are_accepted(self):
+        import test_runtime_control as runtime
+        import test_model_control as model
+        import test_download_control as download
+        from agents.maintenance_recovery import verify_original_interlocks
+        cases=[(runtime.RuntimeControlTests,'test_success_binds_node_generation_task_and_original_source','head','head'),(model.ModelControlTests,'test_success_is_bound_to_original_source_profile_manifest_and_node_intent','worker','worker'),(download.DownloadControlTests,'test_success_is_idempotent_and_bound_to_original_actor_root_and_manifest','worker','worker')]
+        for cls,name,node,role in cases:
+            with self.subTest(kind=cls.__name__):
+                case=cls(name);case.setUp()
+                try:
+                    case.enable();response=case.call();self.assertTrue(response['ok'],response)
+                    with case.node.journal().connect() as db:
+                        value=verify_original_interlocks(db,node_id=node,generation=self.generation,role=role,task_id=self.task,current_boot=self.boot,expected=[])
+                    self.assertEqual(value['power_state'],'no_intent')
+                finally:case.doCleanups()
