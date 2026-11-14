@@ -267,6 +267,9 @@ class ControlNode:
             elif request['method']=='power.describe' and request['params']=={}:
                 from .power_control import describe
                 result=describe(self)
+            elif request['method']=='ingress.describe' and request['params']=={}:
+                from .ingress_control import describe
+                result=describe(self)
             elif request['method']=='maintenance.describe' and request['params']=={}:
                 from .maintenance_control import describe
                 result=describe(self)
