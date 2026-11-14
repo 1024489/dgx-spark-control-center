@@ -784,8 +784,8 @@ class RPCService:
             if method == 'tasks.cancel':
                 if task['actor'] != principal.identity and principal.role != 'admin':
                     return self._forbidden_cancel()
-                if task['action'] in INGRESS_ACTIONS:
-                    operation=self.ingress_store.request_cancel if task['action']==INGRESS_ACTION else self.ingress_store.cancel_recovery
+                if task['action'] in INGRESS_RESERVED_ACTIONS:
+                    operation=self.ingress_store.cancel_recovery if task['action']=='recover_ingress' else self.ingress_store.request_cancel
                     operation(task_id,principal.identity,self.ingress_authority);self.ingress_wakeup.set();return self.tasks.get(task_id)
                 if task['action']==MAINTENANCE_ACTION:
                     self.maintenance_store.request_cancel(task_id,principal.identity,self.maintenance_authority);self.maintenance_wakeup.set();return self.tasks.get(task_id)
