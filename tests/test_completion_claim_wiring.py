@@ -41,6 +41,22 @@ class CompletionClaimWiringTests(unittest.TestCase):
         self.control['completion_recovery']=True;self.write('control.json',self.control);self.service.recovery_control_guard=None
         with self.assertRaises(ValueError):self.claim()
         self.assertEqual(self.state(),'accepted');self.assertTrue(self.locks())
+    def test_role_or_trust_change_during_node_sampling_rejects(self):
+        def revoke(node,method):
+            if method=='power.status':self.server.roles={501:'viewer'}
+        self.after=revoke
+        with self.assertRaises(ValueError):self.claim()
+        self.assertEqual(self.state(),'accepted');self.server.roles={501:'admin'}
+        def distrust(node,method):
+            if method=='power.status':(self.root/'ssh/known_hosts').write_text('changed trust')
+        self.after=distrust
+        with self.assertRaises(ValueError):self.claim()
+        self.assertEqual(self.state(),'accepted');self.assertTrue(self.locks())
+    def test_repeated_claim_does_not_requery_node(self):
+        self.claim();self.calls.clear()
+        with self.assertRaises(ValueError):self.claim()
+        self.assertFalse(any(request['method']=='power.status' for _,request,_ in self.calls))
+
     def test_concurrent_claim_only_one_success(self):
         barrier=threading.Barrier(2);results=[];exchange=self.service.power_transport.exchange
         def sample(node,request,spec,**kwargs):
@@ -48,9 +64,9 @@ class CompletionClaimWiringTests(unittest.TestCase):
                 threading.current_thread().sampled=True;barrier.wait(timeout=5)
             return exchange(node,request,spec,**kwargs)
         def run():
-            try:results.append(self.claim())
+            try:results.append(self.executor.claim_power_completion('uid:501','request-one'))
             except Exception as error:results.append(error)
-        with patch.object(self.service.power_transport,'exchange',side_effect=sample):
+        with patch('time.time',side_effect=lambda:self.now),patch.object(self.service.power_transport,'exchange',side_effect=sample):
             threads=[threading.Thread(target=run) for _ in range(2)]
             for t in threads:t.start()
             for t in threads:t.join(8)
