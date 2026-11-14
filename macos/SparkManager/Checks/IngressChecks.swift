@@ -61,6 +61,9 @@ func ingressChecks() throws {
     let successorTaskDecoder = JSONDecoder(); successorTaskDecoder.keyDecodingStrategy = .convertFromSnakeCase
     let successorTask = try successorTaskDecoder.decode(ManagedTask.self, from: JSONEncoder().encode(successorTaskRaw))
     try successor.validateTask(successorTask)
+    var foreignSuccessorTask = successorTaskRaw; foreignSuccessorTask["id"] = .string(String(repeating: "f", count: 32))
+    let foreignTask = try successorTaskDecoder.decode(ManagedTask.self, from: JSONEncoder().encode(foreignSuccessorTask))
+    rejects("继任计划不能绑定另一条任务") { try successor.validateTask(foreignTask) }
     expect(successorTask.canRequestCancel, "继任任务沿原任务请求停止")
     expect(operation.permitsSubmit(allowed) && resume.permitsSubmit(allowed), "管理员的独立迁移能力不依赖模式写开关")
     expect(!operation.permitsSubmit(closed) && operation.permitsWithdrawal(closed) && resume.permitsWithdrawal(closed), "关闭后只可沿原键撤销或查询")
