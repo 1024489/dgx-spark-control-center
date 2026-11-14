@@ -59,7 +59,7 @@ struct ContentView: View {
                     else if page == "设备资源" { overview; ResourceHistoryView() }
                     else if page == "告警与诊断" { AlertConsoleView().environmentObject(store).id(store.controlGeneration) }
                     else if page == "存储与备份" { StorageConsoleView().environmentObject(store).id(store.controlGeneration) }
-                    else if page == "维护与更新" { MaintenanceView() }
+                    else if page == "维护与更新" { MaintenanceView().id(store.controlGeneration) }
                     else { overview }
                 }.padding(28)
             }

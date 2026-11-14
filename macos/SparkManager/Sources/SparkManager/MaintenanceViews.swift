@@ -9,6 +9,7 @@ struct MaintenanceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
+            SystemSnapshotConsoleView()
             GroupBox("官方系统更新") {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("通过NVIDIA Sync选择实际设备，再打开DGX Dashboard检查更新。更新权限和可用版本以该设备的官方工作台为准。")
@@ -29,7 +30,7 @@ struct MaintenanceView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
             }
             GroupBox("本应用维护状态") {
-                Text("尚未接管系统更新、重启或关机；尚未读取设备系统版本与可用更新。维护后仍需核对系统版本、启动身份和业务入口；设备不可达不能作为已关机或恢复成功的证据。")
+                Text("尚未接管系统更新、重启或关机。系统版本记录见上方快照，可用更新以设备官方工作台为准。维护后仍需核对启动身份和业务入口；设备不可达不能作为已关机或恢复成功的证据。")
                     .frame(maxWidth: .infinity, alignment: .leading).padding(8)
             }
         }
