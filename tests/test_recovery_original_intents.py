@@ -37,3 +37,20 @@ class RecoveryOriginalIntentsTests(unittest.TestCase):
             elif mutation=='method':v[name]['request']['method']='shell'
             else:del v[name]['request']
             with self.subTest(mutation=mutation),self.assertRaises(ValueError):self.extract(v)
+    def test_rejects_action_outside_original_plan_and_duplicate_operation(self):
+        name=next(k for k in self.saved if k.startswith('node-intent:') and self.saved[k]['params']['operation']=='stop')
+        changed=copy.deepcopy(self.saved);changed[name]['params']['target']='unregistered'
+        with self.assertRaises(ValueError):self.extract(changed)
+        changed=copy.deepcopy(self.saved);duplicate=copy.deepcopy(changed[name]);duplicate['params']['action_id']='f'*32;duplicate['id']='f'*32;changed['node-intent:'+'f'*32]=duplicate
+        with self.assertRaises(ValueError):self.extract(changed)
+    def test_power_intent_is_extracted_from_real_parent_without_replay(self):
+        import test_maintenance_power
+        f=test_maintenance_power.MaintenancePowerTests();f.setUp();self.addCleanup(f.doCleanups)
+        f.perform();saved=f.service.maintenance_store.checkpoints(f.task['id'])
+        from controller.maintenance_power import recovery_original_intents
+        result=recovery_original_intents(f.plan,f.task['id'],saved)
+        original=saved['maintenance-intent:worker']['request']['params']
+        self.assertIn(dict(kind='power.schedule',params=original),result['worker'])
+        self.assertEqual(f.power_effects,[('worker','power.schedule')])
+        changed=copy.deepcopy(saved);changed['maintenance-intent:worker']['request']['params']['action']='poweroff'
+        with self.assertRaises(ValueError):recovery_original_intents(f.plan,f.task['id'],changed)

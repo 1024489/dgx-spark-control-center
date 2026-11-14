@@ -1,5 +1,6 @@
 """完整原计划的内部电源执行；受理不是重启成功，失败只取消原安排。"""
 import json
+import re
 import sqlite3
 import subprocess
 import time
@@ -9,12 +10,69 @@ from .errors import UnconfirmedNodeAction
 from .maintenance_preparation import MaintenancePreparations
 from .maintenance_tasks import closed
 from .ingress_schema import require_daemon_lock
-from .power_transport import REFERENCES, checked_completion, checked_receipt, fingerprint
+from .power_transport import REFERENCES, SCHEDULE, checked_completion, checked_receipt, fingerprint
+from .maintenance_transport import PARAMS as PREPARATION_PARAMS
+from core.database import canonical
+from core.modes import identifier
+from core.system_versions import finite
 from .recipes import fields, text
 from .maintenance_evidence import power_observation
 
 
+def recovery_original_intents(plan,task_id,saved):
+    """从同一父任务快照提取固定原意图；不读取节点，也不授权恢复。"""
+    if not isinstance(plan,dict) or plan.get('schema_version')!=2 or not isinstance(task_id,str) or re.fullmatch(r'[0-9a-f]{32}',task_id) is None or not isinstance(saved,dict):raise ValueError('原维护计划或检查点无效')
+    context=plan['preparation'];roles=context['roles'];nodes=set(roles.values());baseline=saved.get('maintenance-drain-intent',{}).get('entries')
+    if not isinstance(baseline,dict) or set(baseline)!=nodes:raise ValueError('原维护排空基线不完整')
+    result={node:[] for node in nodes};seen=set();steps=set();generation=plan['control_generation']
+    allowed={(node,'block','' if node in plan['impact']['guard_nodes'] else 'all') for node in nodes}
+    for key in plan['impact']['dependency_stop_order']:
+        spec=plan['registry']['services'][key]
+        if 'stop' not in spec['actions']:continue
+        if spec['driver']=='legacy_engine':allowed.update((node,'stop','deepseek' if binding=='container.spark-deepseek-v4-flash' else binding) for node,binding in spec['members'].items() if binding in ('qwen','deepseek','embedding','container.spark-deepseek-v4-flash'))
+        elif spec['driver']=='legacy_video':allowed.add((spec['node'],'stop','video'))
+        elif spec['driver']=='legacy_route':allowed.add((spec['node'],'route','head'))
+    action_fields=REFERENCES|{'operation','target','expected_boot','require_blocked'}
+    for name,value in saved.items():
+        if name.startswith('node-intent:'):
+            kind='action';request=value
+        elif name.startswith('maintenance-preparation-intent:'):
+            kind='maintenance.prepare';fields(value,('request','recorded_at'))
+            if not finite(value['recorded_at']):raise ValueError('维护原准备记录时间无效')
+            request=value['request']
+        elif name.startswith('maintenance-intent:'):
+            kind='power.schedule';fields(value,('request','recorded_at'))
+            if not finite(value['recorded_at']):raise ValueError('维护原电源记录时间无效')
+            request=value['request']
+        else:continue
+        fields(request,('version','id','method','params'));params=request['params'];keys=action_fields if kind=='action' else PREPARATION_PARAMS if kind=='maintenance.prepare' else SCHEDULE
+        fields(params,keys);node=params['node_id'];action=params['action_id']
+        if type(request['version']) is not int or request['version']!=1 or request['method']!=kind or not identifier(request['id']) or node not in nodes or params['generation']!=generation or params['task_id']!=task_id or not isinstance(action,str) or re.fullmatch(r'[0-9a-f]{32}',action) is None or action in seen or params['expected_boot']!=baseline[node].get('boot_id') or params['expected_boot']!=context['boot_ids'][node]:raise ValueError('维护原意图身份、范围或启动来源不符')
+        if kind=='action':
+            step=(node,params['operation'],params['target'])
+            if name!='node-intent:'+action or type(params['require_blocked']) is not bool or not all(isinstance(v,str) for v in step) or step not in allowed or step in steps or params['require_blocked']!=(params['operation']!='block'):raise ValueError('维护原排空动作无效')
+            steps.add(step)
+        elif kind=='maintenance.prepare':
+            operation=params['operation']
+            if name!='maintenance-preparation-intent:'+node+':'+str(operation) or dict(node_id=node,operation=operation) not in context['operations'] or params['manifest_sha256']!=context['nodes'][node]['description']['manifest_sha256']:raise ValueError('维护原准备步骤不符')
+        elif name!='maintenance-intent:'+node or node not in plan['nodes'] or params['action']!=plan['request']['action'] or params['expected_boot']!=plan['nodes'][node]['expected_boot']:raise ValueError('维护原电源步骤不符')
+        seen.add(action);result[node].append(dict(kind=kind,params=params))
+        if len(result[node])>64:raise ValueError('维护原意图超出节点范围')
+    for values in result.values():values.sort(key=lambda value:value['params']['action_id'])
+    return json.loads(canonical(result))
+
+
 class MaintenancePower(MaintenancePreparations):
+    def original_interlocks_snapshot(self,task_id,actor):
+        """在父任务同一读取事务中冻结计划、全部原检查点和节点意图。"""
+        collected={}
+        def capture(db):
+            _,plan=self.store.task_plan(db,task_id);saved=self.store.checkpoints_db(db,task_id)
+            collected.update(checkpoints=saved,intents=recovery_original_intents(plan,task_id,saved))
+            self.store.permission(actor,self.authority)
+        context=self.store.recovery_parent(task_id,actor,self.authority,verify=capture)
+        return json.loads(canonical(dict(context=context,**collected,execution_available=False)))
+
     def preview_power_completion(self,task_id,node,actor,*,daemon_lock,guard=None):
         """按原电源回执和固定节点连接采样；候选不触发节点写入。"""
         context=self.store.recovery_parent(task_id,actor,self.authority);plan=context['plan'];saved=self.store.checkpoints(task_id)
