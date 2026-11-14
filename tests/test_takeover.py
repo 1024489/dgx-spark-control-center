@@ -196,8 +196,8 @@ class TakeoverTests(unittest.TestCase):
 
     def test_interrupted_manager_enable_remains_handoff_and_same_transition_resumes(self):
         self.prepare(); self.transition('legacy', 'handoff'); original = setup.write_durable_private
-        def after_write(path, content):
-            original(path, content)
+        def after_write(path, content, **metadata):
+            original(path, content, **metadata)
             raise OSError('模拟第一份交接文件落盘后中断')
         with patch.object(setup, 'write_durable_private', side_effect=after_write):
             with self.assertRaises(OSError): self.transition('handoff', 'manager')
@@ -212,8 +212,8 @@ class TakeoverTests(unittest.TestCase):
             return subprocess.run(command, **kwargs)
         cached = ControlNode(policy, self.state, runner=device_runner, state_reader=lambda: {'boot_id': 'boot-one', 'blocked': True})
         original = setup.write_durable_private
-        def after_first_write(path, content):
-            original(path, content); raise OSError('模拟撤回第一份文件落盘后中断')
+        def after_first_write(path, content, **metadata):
+            original(path, content, **metadata); raise OSError('模拟撤回第一份文件落盘后中断')
         with patch.object(setup, 'write_durable_private', side_effect=after_first_write):
             with self.assertRaises(OSError): self.transition('manager', 'handoff')
         response = cached.handle({'version': 1, 'id': 'cached-check', 'method': 'action', 'params': {
