@@ -44,6 +44,22 @@ class CompletionPreviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'head','uid:501',self.report,self.authority,lambda plan,node:self.source)
         with self.service.tasks.connect(write=True) as db:db.execute('DELETE FROM resource_locks WHERE task_id=? AND resource=?',(self.task['id'],self.plan['impact']['required_locks'][0]))
         with self.assertRaises(ValueError):self.preview()
+    def test_authority_revoked_during_last_source_check_does_not_persist(self):
+        calls=[]
+        def source(plan,node):
+            calls.append(node)
+            if len(calls)==2:self.actor_role='viewer'
+            return copy.deepcopy(self.source)
+        with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,source)
+        with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM maintenance_completion_previews').fetchone()[0],0)
+    def test_mutated_shared_source_object_cannot_preserve_old_boot(self):
+        calls=[];shared=copy.deepcopy(self.source)
+        def source(plan,node):
+            calls.append(node)
+            if len(calls)==2:shared['current_boot']='bbbbbbbb-1111-4111-8111-111111111111'
+            return shared
+        with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,source)
+        with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM maintenance_completion_previews').fetchone()[0],0)
 
 
 if __name__=='__main__':unittest.main()
