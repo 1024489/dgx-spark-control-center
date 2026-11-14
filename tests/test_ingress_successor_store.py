@@ -184,5 +184,25 @@ class SuccessorStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):fixture.installer.confirm_database_compatible(root,'0.51.0')
         self.assertEqual(self.store.path.read_bytes(),before);self.assertEqual(self.store.get(task['id'])['status'],'queued')
 
+    def test_uppercase_successor_tables_do_not_bypass_format2_corruption_check(self):
+        import os,shutil,tempfile
+        from pathlib import Path
+        from controller.ingress_schema import MARKER,version
+        import test_install as fixture
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';fresh=self.f.f.f.spec()
+        plan=self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority);payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        self.store.submit_successor('admin','successor',payload,self.fence,self.f.f.authority)
+        with self.store.connect(write=True,exclusive=True) as db:
+            for name in ('tasks','ingress_successor_links'):
+                db.execute('ALTER TABLE '+name+' RENAME TO case_temporary');db.execute('ALTER TABLE case_temporary RENAME TO '+name.upper())
+            db.execute('DROP TABLE ingress_origin_schema');db.execute(MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,2)')
+        before=self.store.path.read_bytes()
+        with self.store.connect() as db:
+            with self.assertRaises(ValueError):version(db)
+        with tempfile.TemporaryDirectory(prefix='successor-case-',dir='/private/tmp') as folder:
+            root=Path(folder);target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.store.path,target);os.chmod(target,0o600)
+            with self.assertRaises(ValueError):fixture.installer.confirm_database_compatible(root,'0.51.0')
+        self.assertEqual(self.store.path.read_bytes(),before)
+
 
 if __name__=='__main__':unittest.main()
