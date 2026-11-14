@@ -160,5 +160,14 @@ class InstallIngressSchemaTests(unittest.TestCase):
         self.assertNotEqual(self.current.readlink(),previous);self.assertEqual(self.database.read_bytes(),self.committed)
         self.assertEqual(TaskStore(self.database).find('admin','新受理任务'),self.accepted)
 
+    def test_child_history_without_origin_domain_refuses_before_any_installation_write(self):
+        from controller.store import TaskStore
+        TaskStore(self.database)
+        with sqlite3.connect(self.database) as db:db.execute('CREATE TABLE ingress_tasks(task_id TEXT)')
+        before=self.database.read_bytes()
+        for version in ('0.50.0','0.51.0'):
+            with self.subTest(version=version),self.assertRaisesRegex(ValueError,'缺损|残缺'):fixture.installer.install_bundle(self.bundle(version),self.home,self.f.run_command)
+            self.assertEqual(self.database.read_bytes(),before);self.assertEqual(self.f.calls,[]);self.assertFalse(self.current.exists())
+
 
 if __name__=='__main__':unittest.main()

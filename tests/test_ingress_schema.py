@@ -163,5 +163,22 @@ class IngressSchemaTests(unittest.TestCase):
                 except subprocess.TimeoutExpired:child.kill();child.communicate(timeout=5);self.fail('相对目录服务未退出')
             self.assertEqual(child.returncode,0,err.decode());self.assertFalse(socket.exists())
 
+    def test_missing_origins_with_old_history_references_is_not_a_fresh_database(self):
+        self.legacy()
+        with sqlite3.connect(self.path) as db:db.execute('DROP TABLE ingress_origins')
+        before=self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError,'缺损|残缺'):self.upgrade()
+        from controller.ingress_tasks import IngressStore
+        with self.assertRaises(ValueError):IngressStore(self.path)
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_even_empty_or_view_child_object_cannot_initialize_missing_origin_domain(self):
+        TaskStore(self.path)
+        for sql in ('CREATE TABLE ingress_tasks(task_id TEXT)','CREATE VIEW ingress_recovery_previews AS SELECT 1 AS id'):
+            with sqlite3.connect(self.path) as db:db.execute(sql)
+            before=self.path.read_bytes()
+            with self.subTest(sql=sql),self.assertRaisesRegex(ValueError,'缺损|残缺'):self.upgrade()
+            self.assertEqual(self.path.read_bytes(),before)
+
 
 if __name__=='__main__':unittest.main()
