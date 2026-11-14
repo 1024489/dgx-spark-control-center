@@ -1,0 +1,71 @@
+import Foundation
+import SparkCore
+
+func maintenanceChecks() throws {
+    let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/maintenance-plan-v2.json")
+    let raw = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: fixture))
+    let plan = try MaintenancePlan(raw: raw), now = Date(timeIntervalSince1970: 1001)
+    let catalogData = Data(#"{"nodes":{"head":{"label":"Spark-1","role":"spark","online":true},"worker":{"label":"Spark-2","role":"spark","online":true},"business":{"label":"业务保护","role":"guard","online":true}},"services":{},"registry_revision":1}"#.utf8)
+    let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let catalog = try decoder.decode(ServiceCatalog.self, from: catalogData)
+    func caps(_ role: String = "admin", extra: [String: RPCValue] = [:]) throws -> ControllerCapabilities {
+        var value: [String: RPCValue] = ["protocol_version": .int(1), "server_version": .string("0.41.0"), "identity": .string("admin"), "role": .string(role), "author_modes": .bool(false), "execute_modes": .bool(false), "inspect": .bool(false), "maintenance_tasks": .bool(true), "maintenance_previews": .bool(true), "maintenance_plan_versions": .array([.int(1), .int(2)]), "maintenance_actions": .array([.string("maintain_power")])]
+        value.merge(extra) { _, new in new }; return try decoder.decode(ControllerCapabilities.self, from: JSONEncoder().encode(value))
+    }
+    let allowed = try caps(), closed = try caps(extra: ["maintenance_actions": .array([])])
+    let selection = try MaintenanceSelection(action: "reboot", nodes: ["worker"], catalog: catalog)
+    expect(selection.parameters == ["action": .string("reboot"), "nodes": .array([.string("worker")]), "registry_revision": .int(1)], "维护只提交登记设备和确切目录修订")
+    try plan.validate(selection: selection, identity: "admin", now: now)
+    expect(plan.powerNodes == ["worker"] && plan.powerOrder == ["worker"] && plan.guardNodes == ["business"], "单节点电源与跨节点业务影响分开")
+    expect(plan.affectedNodes.contains("head") && !plan.coordinatorTargeted && !plan.services.isEmpty, "单节点维护仍显示分布式服务影响")
+    expect(plan.recoveryPolicy == "manual" && !plan.businessVerified && !plan.powerConfirmed, "预览不宣称执行或业务成功")
+    expect(allowed.allowsMaintenanceSubmit && !closed.allowsMaintenanceSubmit, "维护能力独立于模式开关")
+    let viewer = try caps("viewer"), operatorCaps = try caps("operator")
+    expect(!viewer.allowsMaintenancePreview && !operatorCaps.allowsMaintenanceSubmit, "维护须明确管理员身份")
+    rejects("guard不能成为电源目标") { _ = try MaintenanceSelection(action: "poweroff", nodes: ["business"], catalog: catalog) }
+    rejects("设备范围不能为空或重复") { _ = try MaintenanceSelection(action: "reboot", nodes: ["worker", "worker"], catalog: catalog) }
+    rejects("不接受任意动作") { _ = try MaintenanceSelection(action: "shutdown now", nodes: ["worker"], catalog: catalog) }
+    rejects("确认计划绑定原动作") { try plan.validate(selection: MaintenanceSelection(action: "poweroff", nodes: ["worker"], catalog: catalog), identity: "admin", now: now) }
+    rejects("确认计划绑定原身份") { try plan.validate(selection: selection, identity: "other", now: now) }
+    rejects("确认计划不能过期") { try plan.validate(selection: selection, identity: "admin", now: Date(timeIntervalSince1970: 1121)) }
+    rejects("未来计划不能发送") { try plan.validate(selection: selection, identity: "admin", now: Date(timeIntervalSince1970: 990)) }
+    let op = try OperationSubmission(maintenance: plan, selection: selection, identity: "admin", controller: node(), receivedAt: now, now: now)
+    expect(op.action == .maintainPower && op.payload == plan.payload && op.catalogRevision == 1, "维护绑定持久预览ID摘要代次")
+    expect(op.permitsSubmit(allowed) && !op.permitsSubmit(closed) && op.permitsWithdrawal(closed), "关闭后可撤原未受理请求，不能新增维护")
+    rejects("任意正文不能构造电源提交") { _ = try OperationSubmission(action: .maintainPower, payload: plan.payload, identity: "admin", controller: node(), now: now) }
+    func current(_ changes: [String: RPCValue] = [:]) throws -> MaintenancePreviewStatus {
+        var raw: [String: RPCValue] = ["plan": .object(plan.raw), "expired": .bool(false), "execution_available": .bool(true), "task_id": .null]
+        raw.merge(changes) { _, new in new }; return try MaintenancePreviewStatus(raw: raw)
+    }
+    try op.validateMaintenancePreview(current(), now: now)
+    for changes in [["expired": RPCValue.bool(true)], ["execution_available": .bool(false)], ["task_id": .string("accepted")]] {
+        rejects("当前预览过期/关闭/已消费不能补发") { try op.validateMaintenancePreview(current(changes), now: now) }
+    }
+    var changed = raw; changed["plan_sha256"] = .string(String(repeating: "f", count: 64))
+    rejects("不能更换原计划摘要") { try op.validateMaintenancePreview(current(["plan": .object(changed)]), now: now) }
+    for (key,value) in [("schema_version", RPCValue.bool(true)), ("schema_version", .int(3)), ("preview_id", .string("x")), ("actor", .string("bad\n")), ("expires_at", .int(1000)), ("extra", .int(1))] {
+        var bad = raw; bad[key] = value
+        rejects("拒绝损坏或未知维护字段：" + key) { _ = try MaintenancePlan(raw: bad) }
+    }
+    for key in ["power_nodes", "affected_nodes", "guard_nodes", "power_order", "required_locks", "services"] {
+        var bad = raw
+        if case var .object(impact)? = bad["impact"] { impact[key] = .array([]); bad["impact"] = .object(impact) }
+        rejects("不能省略原维护影响：" + key) { _ = try MaintenancePlan(raw: bad) }
+    }
+    var old = raw; old["schema_version"] = .int(1); old.removeValue(forKey: "preparation")
+    let legacy = try MaintenancePlan(raw: old)
+    rejects("v1仅可读，不能作为完整维护确认") { _ = try OperationSubmission(maintenance: legacy, selection: selection, identity: "admin", controller: node(), receivedAt: now, now: now) }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("maintenance-journal-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]); defer { try? FileManager.default.removeItem(at: root) }
+    let journal = SubmissionJournal(directory: root); try journal.saveOperation(op)
+    expect(tryLoadMaintenance(journal) == .operation(op), "重开维护保留同一原键，不另建电源任务")
+    rejects("目录漂移禁止原确认补发") { try op.validateCatalogRevision(2) }
+    try op.validateCatalogRevision(1)
+    var taskRaw: [String: RPCValue] = ["id": .string("maintenance-task"), "actor": .string("admin"), "idem_key": .string(op.key), "action": .string("maintain_power"), "payload": .object(op.payload), "created_at": .int(1001), "status": .string("needs_attention")]
+    let task = try decoder.decode(ManagedTask.self, from: JSONEncoder().encode(taskRaw)); try op.validateAccepted(task, identity: "admin")
+    expect(task.canRequestCancel && task.actionName == "计划维护", "维护待核查提供原取消且任务名称准确")
+    taskRaw["payload"] = .object([:])
+    rejects("错误维护回执不能清本地原记录") { try op.validateAccepted(decoder.decode(ManagedTask.self, from: JSONEncoder().encode(taskRaw)), identity: "admin") }
+}
+
+private func tryLoadMaintenance(_ journal: SubmissionJournal) -> PendingSubmission? { try? journal.loadPending() }
