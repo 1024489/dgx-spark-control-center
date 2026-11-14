@@ -1,0 +1,321 @@
+"""Spark 本机固定操作入口；仅通过现有 SSH 会话调用。"""
+
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+import production_routes
+import resources
+import power_control
+
+ROOT = Path('/home/sj/spark-mode')
+MANIFEST = ROOT / 'manifest.json'
+QWEN = 'spark-qwen38-daily'
+DEEP = 'spark-deepseek-v4-flash'
+EMBED = 'spark-production-embedding'
+ADAPTER = 'spark-production-adapter'
+PROXIES = {'qwen': 'spark-vllm-dify-proxy', 'deepseek': 'spark-deepseek-dify-proxy'}
+URLS = {'qwen': 'http://127.0.0.1:8003', 'deepseek': 'http://127.0.0.1:8010',
+        'embedding': 'http://127.0.0.1:8005'}
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def run(args, timeout=70):
+    """不使用 Shell，也不接收浏览器提交的任意命令。"""
+    return subprocess.check_output(args, timeout=timeout, text=True, stderr=subprocess.STDOUT)
+
+
+def request(url, body=None, timeout=5):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
+    with OPENER.open(req, timeout=timeout) as response:
+        return json.load(response)
+
+
+def inspect(name):
+    result = subprocess.run(['docker', 'inspect', name], capture_output=True, text=True, timeout=10)
+    if result.returncode:
+        return None
+    return json.loads(result.stdout)[0]
+
+
+def identity(d):
+    return {'id': d['Id'], 'image': d['Image'], 'config_sha256': hashlib.sha256(
+        json.dumps([d['Config'], d['HostConfig']], sort_keys=True).encode()).hexdigest()}
+
+
+def identity_matches(d, expected):
+    """只兼容 Docker 空 DNS 和默认 OOM 字段的等价表示，其余配置严格核对。"""
+    actual = identity(d)
+    if actual == expected:
+        return True
+    if actual['id'] != expected['id'] or actual['image'] != expected['image']:
+        return False
+    hosts = [d['HostConfig']]
+    for key, empty in [('OomKillDisable', False), ('Dns', []), ('DnsOptions', []), ('DnsSearch', [])]:
+        value = d['HostConfig'].get(key)
+        is_empty = value is None or (value is False if key == 'OomKillDisable'
+                                    else isinstance(value, list) and not value)
+        if key in d['HostConfig'] and is_empty:
+            hosts = [dict(host, **{key: alternative}) for host in hosts for alternative in (None, empty)]
+    return any(hashlib.sha256(json.dumps([d['Config'], host], sort_keys=True).encode()).hexdigest()
+               == expected['config_sha256'] for host in hosts)
+
+
+def checked(name):
+    manifest = json.loads(MANIFEST.read_text())
+    if any(hashlib.sha256(Path(f).read_bytes()).hexdigest() != digest
+           for f, digest in manifest.get('files', {}).items()):
+        raise RuntimeError('部署文件发生变化，拒绝自动停启')
+    d = inspect(name)
+    if d is None or not identity_matches(d, manifest['containers'][name]):
+        raise RuntimeError('容器身份或配置发生变化，已停止自动操作：' + name)
+    return d
+
+
+def metrics(base):
+    with OPENER.open(base + '/metrics', timeout=5) as response:
+        text = response.read(4 * 1024 * 1024).decode()
+    values = {}
+    for key in ['num_requests_running', 'num_requests_waiting']:
+        matches = re.findall(r'^vllm:' + key + r'(?:\{[^\n]*\})?\s+([0-9.eE+\-]+)', text, re.M)
+        if not matches:
+            raise RuntimeError('引擎没有返回请求计数')
+        values[key] = sum(float(v) for v in matches)
+    return values
+
+
+def status():
+    """失败明确标注为未知，不能将不可连接当成队列为空。"""
+    manifest = json.loads(MANIFEST.read_text())
+    result = {'role': manifest['role'], 'containers': {}, 'engines': {}}
+    result['files_match'] = all(Path(f).is_file() and hashlib.sha256(Path(f).read_bytes()).hexdigest() == digest
+                               for f, digest in manifest.get('files', {}).items())
+    memory = {line.split(':')[0]: int(line.split()[1]) * 1024
+              for line in Path('/proc/meminfo').read_text().splitlines() if len(line.split()) >= 2}
+    result['memory'] = {'total': memory['MemTotal'], 'available': memory['MemAvailable'],
+                        'used': memory['MemTotal'] - memory['MemAvailable'],
+                        'swap_used': memory['SwapTotal'] - memory['SwapFree']}
+    for name in manifest['containers']:
+        d = inspect(name)
+        result['containers'][name] = {'running': bool(d and d['State']['Running']),
+            'identity_matches': bool(d and identity_matches(d, manifest['containers'][name]))}
+    engines = [('qwen', QWEN), ('deepseek', DEEP)] if manifest['role'] == 'head' else [('qwen', QWEN), ('embedding', EMBED)]
+    for mode, name in engines:
+        if name in manifest['containers']:
+            running = result['containers'].get(name, {}).get('running', False)
+            item = {'running': running, 'ready': False}
+            if running:
+                try:
+                    item['models'] = request(URLS[mode] + '/v1/models')['data']
+                    item.update(metrics(URLS[mode])); item['ready'] = True
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    item['error'] = '引擎未就绪或请求计数不可读'
+            result['engines'][mode] = item
+    if manifest['role'] == 'head':
+        result['route'] = production_routes.route_state(manifest)
+        result['gates'] = {}
+        for mode, name in PROXIES.items():
+            p = subprocess.run(['docker', 'exec', name, 'test', '-f', '/var/run/spark-maintenance'],
+                               capture_output=True, timeout=10)
+            result['gates'][mode] = {0: 'blocked', 1: 'open'}.get(p.returncode, 'unknown')
+    else:
+        active = subprocess.run(['systemctl', '--user', 'is-active', 'spark-comfyui.service'],
+                                capture_output=True, text=True, timeout=10).stdout.strip()
+        video = {'active': active == 'active', 'service_state': active,
+                 'blocked': (ROOT / 'video.blocked').exists()}
+        if active not in ['active', 'inactive']:
+            video['error'] = '视频服务状态不能确认安全：' + active
+        if video['active']:
+            try:
+                q = request('http://127.0.0.1:8188/queue')
+                video.update(running=len(q['queue_running']), waiting=len(q['queue_pending']))
+                video['gate_loaded'] = request('http://127.0.0.1:8188/spark-mode')['gate_loaded']
+            except (OSError, ValueError, KeyError):
+                video['error'] = '视频队列或接入保护不可读'
+        result['video'] = video
+    result['resources'] = resources.collect()
+    result['online'] = True
+    result['power'] = power_control.capabilities()
+    try:
+        result['resources']['embedding_queue'] = metrics(URLS['embedding'])
+    except (OSError, ValueError, RuntimeError):
+        result['resources']['embedding_queue'] = None
+    return result
+
+
+
+def start_tracked(name, before):
+    """即使CLI超时，也只认领同一容器本次新启动的进程。"""
+    try:
+        run(['docker', 'start', name], timeout=80)
+    finally:
+        if not before['State']['Running']:
+            now = checked(name)
+            if (now['Id'] == before['Id'] and now['State']['Running']
+                    and now['State']['StartedAt'] != before['State']['StartedAt']):
+                (ROOT / (name + '.loading.json')).write_text(json.dumps(
+                    {'id': now['Id'], 'started_at': now['State']['StartedAt']}))
+
+
+def main():
+    manifest = json.loads(MANIFEST.read_text())
+    op = sys.argv[1]
+    arg = sys.argv[2] if len(sys.argv) > 2 else ''
+    if op == 'status':
+        return status()
+    if op == 'power-check':
+        return power_control.preflight(arg)
+    if op == 'start-ingress' and manifest['role'] == 'head':
+        d = checked(production_routes.ROUTER)
+        if not d['State']['Running']:
+            run(['docker', 'start', production_routes.ROUTER])
+        run(['docker', 'exec', production_routes.ROUTER, 'rm', '-f', '/tmp/spark-usage-embedding-maintenance'])
+        return {'ok': True}
+    if op == 'prepare-power' and manifest['role'] == 'head':
+        s = status()
+        if any(e['running'] for e in s['engines'].values()) or any(v != 'blocked' for v in s['gates'].values()):
+            raise RuntimeError('问答引擎未停止或入口未暂停，拒绝关闭入口')
+        d = checked(production_routes.ROUTER)
+        if d['State']['Running']:
+            # 先拒绝新向量请求，重载排空旧worker，保留内部18012供已接收的图片请求完成。
+            route = production_routes.route_state(manifest)
+            if not route['verified']:
+                raise RuntimeError('向量路由未核验，拒绝电源操作')
+            run(['docker', 'exec', production_routes.ROUTER, 'touch', '/tmp/spark-usage-embedding-maintenance'])
+            try:
+                production_routes.set_route(route['mode'], manifest, checked, drain_timeout=105)
+            except Exception:
+                run(['docker', 'exec', production_routes.ROUTER, 'rm', '-f', '/tmp/spark-usage-embedding-maintenance'])
+                raise
+            # Docker 手动停止抑制自动重启；QUIT 排空连接，-1 禁止超时强杀。
+            run(['docker', 'stop', '--signal', 'SIGQUIT', '--timeout', '-1', production_routes.ROUTER], timeout=120)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if not checked(production_routes.ROUTER)['State']['Running']:
+                for _ in range(3):
+                    if any(metrics(URLS['embedding']).values()):
+                        raise RuntimeError('常驻向量仍在处理请求，拒绝电源操作')
+                    time.sleep(1)
+                return {'ingress_drained': True}
+            time.sleep(1)
+        raise RuntimeError('向量入口尚未排空，不执行电源操作')
+    if op == 'power':
+        s = status()
+        if not s['files_match'] or not all(c['identity_matches'] for c in s['containers'].values()):
+            raise RuntimeError('部署配置有变化，拒绝电源操作')
+        if any(e['running'] for e in s['engines'].values()):
+            raise RuntimeError('模型尚未停止，拒绝电源操作')
+        if manifest['role'] == 'head':
+            if (checked(production_routes.ROUTER)['State']['Running']
+                    or any(v != 'blocked' for v in s['gates'].values())
+                    or any(metrics(URLS['embedding']).values())):
+                raise RuntimeError('入口或向量任务未排空，拒绝电源操作')
+        elif (s['containers'][DEEP]['running'] or s['video']['active'] or s['video'].get('error')):
+            raise RuntimeError('工作节点仍有模型或视频服务，拒绝电源操作')
+        return power_control.schedule(arg)
+    if op == 'cancel-power':
+        return power_control.cancel()
+    if op == 'route':
+        return production_routes.set_route(arg, manifest, checked)
+    if op in ['block', 'open']:
+        if manifest['role'] == 'head':
+            modes = list(PROXIES) if arg == 'all' else [arg]
+            for mode in modes:
+                name = PROXIES[mode]; checked(name)
+                run(['docker', 'exec', name, 'touch' if op == 'block' else 'rm',
+                     *([] if op == 'block' else ['-f']), '/var/run/spark-maintenance'])
+        else:
+            if op == 'block':
+                (ROOT / 'video.blocked').touch()
+            else:
+                (ROOT / 'video.blocked').unlink(missing_ok=True)
+        return {'ok': True}
+    if op in ['start', 'stop'] and arg in ['qwen', 'deepseek', 'embedding']:
+        name = {'qwen': QWEN, 'deepseek': DEEP, 'embedding': EMBED}[arg]
+        if arg == 'embedding' and manifest['role'] != 'worker':
+            raise ValueError('第一台常驻向量不参与停启')
+        d = checked(name)
+        if op == 'stop' and d['State']['Running'] and (manifest['role'] == 'head' or arg != 'deepseek'):
+            counts = metrics(URLS[arg])
+            if any(counts.values()):
+                raise RuntimeError('仍有问答请求，拒绝停止')
+        if arg == 'embedding' and op == 'stop':
+            checked(ADAPTER)
+            run(['docker', 'stop', '--time', '60', ADAPTER], timeout=80)
+        if op == 'start':
+            start_tracked(name, d)
+        else:
+            run(['docker', 'stop', '--time', '60', name], timeout=80)
+        if arg == 'embedding' and op == 'start':
+            checked(ADAPTER); run(['docker', 'start', ADAPTER])
+        return {'ok': True}
+    if op == 'abort-loading' and arg in URLS and not (manifest['role'] == 'worker' and arg == 'deepseek'):
+        name = {'qwen': QWEN, 'deepseek': DEEP, 'embedding': EMBED}[arg]
+        d = checked(name)
+        marker = ROOT / (name + '.loading.json')
+        if not marker.exists() or json.loads(marker.read_text()) != {
+                'id': d['Id'], 'started_at': d['State']['StartedAt']}:
+            raise RuntimeError('不是本工具启动的加载进程，拒绝自动终止')
+        try:
+            request(URLS[arg] + '/v1/models')
+        except (OSError, ValueError):
+            pass
+        else:
+            raise RuntimeError('模型接口已上线，应按正常排空流程停止')
+        blocked = (status()['gates'][arg] == 'blocked' if manifest['role'] == 'head'
+                   else (ROOT / 'video.blocked').exists())
+        if not blocked:
+            raise RuntimeError('接入未暂停，拒绝终止加载')
+        run(['docker', 'stop', '--time', '60', name], timeout=80)
+        if arg == 'embedding':
+            checked(ADAPTER); run(['docker', 'stop', '--time', '60', ADAPTER], timeout=80)
+        return {'ok': True}
+    if op in ['start', 'stop'] and arg == 'video' and manifest['role'] == 'worker':
+        for f, digest in manifest['video_config'].items():
+            if hashlib.sha256(Path(f).read_bytes()).hexdigest() != digest:
+                raise RuntimeError('原视频配置变化，拒绝自动停启')
+        if op == 'stop':
+            v = status()['video']
+            if v.get('error') or (v['active'] and (v.get('running') or v.get('waiting'))):
+                raise RuntimeError('视频仍忙碌或状态未知，拒绝停止')
+        run(['systemctl', '--user', op, 'spark-comfyui.service'])
+        return {'ok': True}
+    if op == 'probe' and arg == 'embedding' and manifest['role'] == 'worker':
+        response = request('http://127.0.0.1:8006/v1/embeddings', {
+            'model': 'Qwen/Qwen3-VL-Embedding-2B', 'input': '生产模式向量校验'}, timeout=60)
+        vector = response['data'][0]['embedding']
+        if len(vector) != 2048 or any(not isinstance(v, (int, float)) or not (-1.01 < v < 1.01) for v in vector):
+            raise RuntimeError('向量格式或维数不符')
+        if not 0.99 < sum(v*v for v in vector) < 1.01:
+            raise RuntimeError('向量未归一化')
+        (ROOT / (EMBED + '.loading.json')).unlink(missing_ok=True)
+        return {'ok': True, 'dimension': len(vector)}
+    if op == 'probe' and arg in ('qwen', 'deepseek') and (manifest['role'] == 'head' or arg == 'qwen'):
+        base = URLS[arg]; model = request(base + '/v1/models')['data'][0]
+        body = {'model': model['id'], 'messages': [{'role': 'user',
+            'content': '请计算19乘以17，只输出最后的数值。'}], 'temperature': 0, 'max_tokens': 2048}
+        response = request(base + '/v1/chat/completions', body, timeout=120)
+        answer = response['choices'][0]['message']['content'].strip().rstrip('。')
+        if answer != '323':
+            raise RuntimeError('实际推理检查没有通过')
+        expected = ('spark-qwen3.8-27b', 65536) if arg == 'qwen' else ('deepseek-v4-flash-0731', 204800)
+        if (model['id'], model['max_model_len']) != expected:
+            raise RuntimeError('模型身份或上下文不符')
+        (ROOT / ((QWEN if arg == 'qwen' else DEEP) + '.loading.json')).unlink(missing_ok=True)
+        return {'ok': True, 'model': model['id'], 'context': model['max_model_len'], 'answer': answer}
+    raise ValueError('不支持的固定操作')
+
+
+if __name__ == '__main__':
+    try:
+        print(json.dumps(main(), ensure_ascii=False))
+    except Exception as exc:
+        print(json.dumps({'error': str(exc) if isinstance(exc, (RuntimeError, ValueError))
+                          else type(exc).__name__}, ensure_ascii=False))
+        sys.exit(1)
