@@ -1,5 +1,7 @@
 """收尾候选使用固定通道双读及当前来源，不发送节点写入。"""
 import fcntl
+import sqlite3
+import threading
 import unittest
 from unittest.mock import patch
 from controller.power_transport import fingerprint
@@ -49,6 +51,26 @@ class CompletionSourceTests(unittest.TestCase):
         self.after=change
         with self.assertRaises(ValueError):self.preview()
         self.assertTrue(self.locks())
+    def test_slow_node_read_does_not_hold_database_exclusive_lock(self):
+        entered=threading.Event();release=threading.Event();seen=[];errors=[]
+        def wait(node,method):
+            if method=='power.status':
+                seen.append(True)
+                if len(seen)==3:
+                    entered.set()
+                    if not release.wait(5):raise RuntimeError('测试挂闸超时')
+        self.after=wait
+        def run():
+            try:self.preview()
+            except Exception as error:errors.append(error)
+        thread=threading.Thread(target=run);thread.start();blocked=False
+        try:
+            self.assertTrue(entered.wait(3))
+            try:
+                with sqlite3.connect(self.service.tasks.path,timeout=.2) as db:db.execute('SELECT count(*) FROM tasks').fetchone()
+            except sqlite3.OperationalError:blocked=True
+        finally:release.set();thread.join(6)
+        self.assertFalse(thread.is_alive());self.assertFalse(blocked,'节点读取期间不应独占协调数据库');self.assertFalse(errors)
 
 
 if __name__=='__main__':unittest.main()
