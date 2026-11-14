@@ -193,6 +193,28 @@ class MaintenanceStore(TaskStore):
             if verify is not None:verify(db)
             return dict(task_id=task_id,plan=plan,lock_mode=mode,required_locks=required,lock_conflicts=conflicts)
 
+    def recovery_modes(self,task_id,actor,authority):
+        """列出已批准且仍有效的当前模式；只说明范围，不授权恢复。"""
+        from core.modes import ModeRecoveryApprovals
+        candidates=[]
+        def collect(db):
+            task,plan=self.task_plan(db,task_id)
+            if self.registry(db)!=plan['registry']:raise ValueError('原维护登记目录已变化')
+            if ModeRecoveryApprovals.schema(db):
+                affected={item['id'] for item in plan['impact']['services']};nodes=set(plan['impact']['affected_nodes'])
+                modes=db.execute('SELECT r.payload FROM modes m JOIN mode_revisions r ON r.mode_id=m.id AND r.revision=m.latest WHERE m.archived=0 ORDER BY m.id').fetchall()
+                for row in modes:
+                    mode=json.loads(row['payload'])
+                    records=db.execute("SELECT id FROM mode_recovery_approvals WHERE mode_id=? AND revision=? AND status='approved'",(mode['id'],mode['revision'])).fetchall()
+                    if not records:continue
+                    if mode.get('catalog_revision')!=plan['registry']['revision']:continue
+                    approval=ModeRecoveryApprovals.active_db(db,mode['id'],mode['revision'])
+                    desired=set(mode['desired'])
+                    candidates.append(dict(mode=mode,approval=approval,affected_services_not_specified=sorted(affected-desired),additional_services=sorted(desired-affected),additional_nodes=sorted(set(mode['scope'])-nodes)))
+            self.permission(actor,authority)
+        context=self.recovery_parent(task_id,actor,authority,verify=collect)
+        return dict(schema_version=1,parent_task_id=task_id,original_plan_sha256=context['plan']['plan_sha256'],lock_mode=context['lock_mode'],modes=candidates,execution_available=False,services_restored=False,business_verified=False)
+
     def create_completion_preview(self,task_id,node,actor,report,authority,source,*,daemon_lock=None):
         """保存只读核对的收尾候选；此记录不允许发命令或释放维护锁。"""
         text(actor,200)
