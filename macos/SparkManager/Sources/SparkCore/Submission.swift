@@ -91,6 +91,7 @@ public struct SubmissionJournal {
         try submission.validate(); return submission
     }
 
+    private var recoveryDraftURL: URL { directory.appendingPathComponent("pending-recovery-draft.local.json") }
     private var connectionURL: URL { directory.appendingPathComponent("connections.local.json") }
 
     private func loadConnectionsUnlocked() throws -> ConnectionConfig? {
@@ -112,6 +113,7 @@ public struct SubmissionJournal {
         try withLock {
             let pending = try loadUnlocked()
             try proposed.validate(preserving: pending?.controller)
+            try proposed.validate(preserving: loadRecoveryDraftUnlocked()?.controller)
             let actual = try loadConnectionsUnlocked()
             if actual == proposed {
                 try syncFile(connectionURL); try syncDirectory()
@@ -138,6 +140,54 @@ public struct SubmissionJournal {
     private func syncFile(_ url: URL) throws {
         let handle = try FileHandle(forWritingTo: url)
         do { try handle.synchronize(); try handle.close() } catch { try? handle.close(); throw error }
+    }
+
+    private func loadRecoveryDraftUnlocked() throws -> RecoveryDraftRequest? {
+        var info = stat()
+        if lstat(recoveryDraftURL.path, &info) != 0 {
+            if errno == ENOENT { return nil }
+            throw ValidationError("恢复草案待确认记录无法读取")
+        }
+        guard (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+              info.st_nlink == 1, info.st_size > 0, info.st_size <= Self.maximumRecordBytes else { throw ValidationError("恢复草案记录身份、权限或大小无效") }
+        let value = try JSONDecoder().decode(RecoveryDraftRequest.self, from: Data(contentsOf: recoveryDraftURL))
+        try value.validate(); return value
+    }
+
+    public func loadRecoveryDraft() throws -> RecoveryDraftRequest? { try withLock { try loadRecoveryDraftUnlocked() } }
+
+    public func saveRecoveryDraft(_ request: RecoveryDraftRequest) throws {
+        try request.validate(); let encoded = try JSONEncoder().encode(request)
+        guard encoded.count <= Self.maximumRecordBytes else { throw ValidationError("恢复草案请求超过可保存大小") }
+        try withLock {
+            if let existing = try loadRecoveryDraftUnlocked() {
+                guard existing == request else { throw ValidationError("已有恢复草案待确认，请先查询原请求") }
+                try syncFile(recoveryDraftURL); try syncDirectory(); return
+            }
+            if let config = try loadConnectionsUnlocked() { try config.validate(preserving: request.controller) }
+            let temporary = directory.appendingPathComponent("pending-recovery-draft-" + UUID().uuidString + ".tmp")
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try encoded.write(to: temporary, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+            try syncFile(temporary)
+            guard rename(temporary.path, recoveryDraftURL.path) == 0 else { throw ValidationError("恢复草案请求保存未确认") }
+            try syncDirectory()
+        }
+    }
+
+    public func confirmRecoveryDraftDurable(_ expected: RecoveryDraftRequest) throws {
+        try withLock {
+            guard try loadRecoveryDraftUnlocked() == expected else { throw ValidationError("原恢复草案请求已变化") }
+            try syncFile(recoveryDraftURL); try syncDirectory()
+        }
+    }
+
+    public func clearRecoveryDraft(_ expected: RecoveryDraftRequest) throws {
+        try withLock {
+            guard let current = try loadRecoveryDraftUnlocked() else { try syncDirectory(); return }
+            guard current == expected else { throw ValidationError("不能清除其他恢复草案请求") }
+            try FileManager.default.removeItem(at: recoveryDraftURL); try syncDirectory()
+        }
     }
 
     public func loadPending() throws -> PendingSubmission? { try withLock { try loadUnlocked() } }

@@ -180,6 +180,12 @@ func maintenanceChecks() throws {
     try journal.clearRecoveryDraft(draftRequest)
     let clearedDraft = try journal.loadRecoveryDraft()
     expect(clearedDraft == nil, "确认草案后可清除原请求")
+    try journal.saveRecoveryDraft(otherDraft)
+    var syncAttempts = 0
+    let failingJournal = SubmissionJournal(directory: root, syncDirectoryDescriptor: { _ in syncAttempts += 1; return -1 })
+    rejects("目录同步失败不能确认草案清除") { try failingJournal.clearRecoveryDraft(otherDraft) }
+    rejects("文件已删但目录仍未同步时不能确认清除") { try failingJournal.clearRecoveryDraft(otherDraft) }
+    expect(syncAttempts == 2, "清除重试必须再次同步目录")
     rejects("目录漂移禁止原确认补发") { try op.validateCatalogRevision(2) }
     try op.validateCatalogRevision(1)
     var taskRaw: [String: RPCValue] = ["id": .string("maintenance-task"), "actor": .string("admin"), "idem_key": .string(op.key), "action": .string("maintain_power"), "payload": .object(op.payload), "created_at": .int(1001), "status": .string("needs_attention")]
