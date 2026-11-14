@@ -141,6 +141,7 @@ class ControllerServer:
             self.ingress_worker_state=dict(status='starting')
             self.service.ingress_health=lambda:dict(self.ingress_worker_state,alive=self.ingress_worker.is_alive() and not self.stopping.is_set())
             self.service.role_lookup=lambda actor:self.schedule_roles().get(actor)
+            self.service.recovery_mode_approvals.daemon_lock=self.lock
         except BaseException:
             self.lock.close()
             raise

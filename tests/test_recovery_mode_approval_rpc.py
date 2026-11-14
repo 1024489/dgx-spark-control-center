@@ -1,5 +1,7 @@
 """审批接口由认证身份产生记录，不执行模式切换。"""
 import tempfile
+import fcntl
+from pathlib import Path
 import unittest
 from controller.rpc import RPCService, Principal
 from test_recovery_mode_approval import mode
@@ -10,6 +12,7 @@ class RecoveryModeApprovalRPCTests(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.service=RPCService(self.tmp.name);self.role='admin';self.service.role_lookup=lambda actor:self.role
         with self.service.modes.connect(write=True) as db:db.execute('INSERT INTO registry_revisions VALUES (?,?)',(4,'{"revision":4}'))
         self.mode=self.service.modes.save({k:mode()[k] for k in ('name','description','scope','desired')},catalog_revision=4)
+        lock=Path(self.tmp.name)/'daemon.lock';lock.touch(mode=0o600);self.daemon_lock=lock.open('r+');fcntl.flock(self.daemon_lock,fcntl.LOCK_EX|fcntl.LOCK_NB);self.addCleanup(self.daemon_lock.close);self.service.recovery_mode_approvals.daemon_lock=self.daemon_lock
         self.principal=Principal('uid:501','admin')
     def call(self,method,params,principal=None):return self.service.handle(dict(version=1,id='test',method=method,params=params),principal or self.principal)
     def preview(self):return self.call('modes.recovery.approval.preview',dict(mode_id=self.mode['id'],revision=1))

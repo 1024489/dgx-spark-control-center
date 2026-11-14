@@ -1,5 +1,6 @@
 """可信服务端审批记录：独立批准、撤销与修订绑定。"""
 import tempfile
+import fcntl
 import unittest
 from pathlib import Path
 from core.modes import ModeStore, ModeRecoveryApprovals, require_recovery_mode_approval, recovery_mode_fingerprint
@@ -14,7 +15,8 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
             db.execute('CREATE TABLE registry_revisions(revision INTEGER PRIMARY KEY,payload TEXT NOT NULL)')
             db.execute('INSERT INTO registry_revisions VALUES (?,?)',(4,'{"revision":4}'))
         self.mode=self.modes.save({k:mode()[k] for k in ('name','description','scope','desired')},catalog_revision=4)
-        self.store=ModeRecoveryApprovals(path);self.role='admin'
+        lock=(Path(self.tmp.name)/'daemon.lock');lock.touch(mode=0o600);self.daemon_lock=lock.open('r+');fcntl.flock(self.daemon_lock,fcntl.LOCK_EX|fcntl.LOCK_NB);self.addCleanup(self.daemon_lock.close)
+        self.store=ModeRecoveryApprovals(path,daemon_lock=self.daemon_lock);self.role='admin'
     def authority(self,actor):return dict(role=self.role,read_only=False)
     def approve(self,key='approval-key',version=0):
         return self.store.approve('uid:501',key,self.mode['id'],1,self.authority,expected_sha256=recovery_mode_fingerprint(self.mode),expected_catalog_revision=4,expected_approval_version=version)
@@ -70,7 +72,59 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):previous.preflight(self.store.path)
             target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.store.path,target);os.chmod(target,0o600)
             with self.assertRaises(ValueError):install.installer.confirm_database_compatible(root,'0.57.0')
+            old_installer=subprocess.run(['git','show','9f8779a:scripts/install_remote.py'],check=True,capture_output=True,text=True).stdout
+            installer_file=root/'old_installer.py';installer_file.write_text(old_installer)
+            installer_spec=importlib.util.spec_from_file_location('old_approval_installer',installer_file);old_module=importlib.util.module_from_spec(installer_spec);installer_spec.loader.exec_module(old_module)
+            with self.assertRaises(ValueError):old_module.confirm_database_compatible(root,'0.57.0')
             install.installer.confirm_database_compatible(root,'0.58.0')
+
+    def test_approval_history_disguised_as_old_format_is_rejected(self):
+        import os
+        import shutil
+        import test_install as install
+        from controller.ingress_schema import SENDING_MARKER,version
+        self.approve()
+        with self.store.connect(write=True,exclusive=True) as db:
+            db.execute('DROP TABLE ingress_origin_schema');db.execute(SENDING_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,6)')
+            with self.assertRaises(ValueError):version(db)
+        with tempfile.TemporaryDirectory(prefix='approval-disguise-',dir='/private/tmp') as folder:
+            root=Path(folder);target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.store.path,target);os.chmod(target,0o600)
+            with self.assertRaises(ValueError):install.installer.confirm_database_compatible(root,'0.58.0')
+
+    def test_revocation_during_final_format_guard_cannot_create_approval(self):
+        from unittest.mock import patch
+        original=self.store.guard;calls=[]
+        def guard(db):
+            original(db);calls.append(True)
+            if len(calls)==2:self.role='viewer'
+        with patch.object(self.store,'guard',side_effect=guard):
+            with self.assertRaises(ValueError):self.approve()
+        with self.store.connect() as db:self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='mode_recovery_approvals'").fetchone())
+
+    def test_format_upgrade_and_approval_are_atomic(self):
+        from unittest.mock import patch
+        from controller.ingress_schema import version
+        original=self.store.guard
+        def fail(db):
+            original(db)
+            raise RuntimeError('注入格式升级后故障')
+        with patch.object(self.store,'guard',side_effect=fail):
+            with self.assertRaises(RuntimeError):self.approve()
+        with self.store.connect() as db:
+            self.assertEqual(version(db),0)
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='mode_recovery_approvals'").fetchone())
+    def test_missing_daemon_lock_cannot_create_approval_format(self):
+        from controller.ingress_schema import version
+        self.store.daemon_lock=None
+        with self.assertRaises(ValueError):self.approve()
+        with self.store.connect() as db:self.assertEqual(version(db),0)
+    def test_future_maintenance_operations_preserve_approval_format(self):
+        from controller.ingress_schema import version,require_successor_format,require_maintenance_format,require_completion_intent_format,require_completion_sending_format
+        self.approve()
+        with self.store.connect(write=True,exclusive=True) as db:
+            for step in (require_successor_format,require_maintenance_format,require_completion_intent_format,require_completion_sending_format):
+                step(db);self.assertEqual(version(db),7)
+        self.assertEqual(self.store.active(self.mode['id'],1)['status'],'approved')
 
     def test_fence_rejects_unknown_late_approval_even_without_prior_change(self):
         fence=self.store.fence('uid:501','fence-key',self.mode['id'],1,self.authority,expected_approval_version=0)

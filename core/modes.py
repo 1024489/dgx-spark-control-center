@@ -127,6 +127,14 @@ class ModeStore(Database):
 
 class ModeRecoveryApprovals(ModeStore):
     """内部可信审批账本；调用方负责认证身份，不直接接收客户端审批对象。"""
+    def __init__(self,path,*,daemon_lock=None):
+        super().__init__(path);self.daemon_lock=daemon_lock
+
+    def guard(self,db):
+        from controller.ingress_schema import require_approval_format, require_daemon_lock
+        require_daemon_lock(self.path.parent,self.daemon_lock);require_approval_format(db)
+        require_daemon_lock(self.path.parent,self.daemon_lock)
+
     APPROVALS="CREATE TABLE mode_recovery_approvals(id TEXT PRIMARY KEY,mode_id TEXT NOT NULL,revision INTEGER NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,approved_at REAL NOT NULL,FOREIGN KEY(mode_id,revision) REFERENCES mode_revisions(mode_id,revision))"
     REQUESTS="CREATE TABLE mode_recovery_approval_requests(actor TEXT NOT NULL,request_key TEXT NOT NULL,operation TEXT NOT NULL,body TEXT NOT NULL,result TEXT NOT NULL,created_at REAL NOT NULL,PRIMARY KEY(actor,request_key))"
 
@@ -139,7 +147,7 @@ class ModeRecoveryApprovals(ModeStore):
             objects=db.execute("SELECT name,type,sql FROM sqlite_master WHERE lower(name) IN ('mode_recovery_approvals','mode_recovery_approval_requests')").fetchall()
         if not objects:return False
         normalize=lambda sql:re.sub(r'[\s"`\[\];]','',sql.lower())
-        if len(objects)!=2 or any(row['name'] not in names or row['type']!='table' or normalize(row['sql'])!=normalize(names[row['name']]) for row in objects) or db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND lower(tbl_name) IN ('mode_recovery_approvals','mode_recovery_approval_requests')").fetchone():raise ValueError('恢复审批账本结构未知')
+        if len(objects)!=2 or any(row[0] not in names or row[1]!='table' or normalize(row[2])!=normalize(names[row[0]]) for row in objects) or db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND lower(tbl_name) IN ('mode_recovery_approvals','mode_recovery_approval_requests')").fetchone():raise ValueError('恢复审批账本结构未知')
         return True
 
     @staticmethod
@@ -180,12 +188,13 @@ class ModeRecoveryApprovals(ModeStore):
         if type(expected_approval_version) is not int or expected_approval_version<0:raise ValueError('审批状态版本无效')
         body=dict(mode_id=mode_id,revision=revision,approval_version=expected_approval_version)
         with self.connect(write=True,exclusive=True) as db:
-            self.authorize(actor,authority);self.schema(db,create=True);prior=self.request(db,actor,key,'fence',body)
+            self.authorize(actor,authority);self.guard(db);prior=self.request(db,actor,key,'fence',body)
             if prior is not None:self.authorize(actor,authority);return prior
             self.current(db,mode_id,revision)
             if self.approval_version(db,mode_id)!=expected_approval_version:raise ValueError('审批状态已变化，请重新预览')
             result=dict(mode_id=mode_id,revision=revision,approval_version=expected_approval_version+1)
             self.authorize(actor,authority)
+            self.guard(db);self.authorize(actor,authority)
             db.execute('INSERT INTO mode_recovery_approval_requests VALUES (?,?,?,?,?,?)',(actor,key,'fence',canonical(body),canonical(result),time.time()))
         return result
 
@@ -194,7 +203,7 @@ class ModeRecoveryApprovals(ModeStore):
         if type(expected_approval_version) is not int or expected_approval_version<0:raise ValueError('审批状态版本无效')
         body=dict(mode_id=mode_id,revision=revision,mode_sha256=expected_sha256,catalog_revision=expected_catalog_revision,approval_version=expected_approval_version)
         with self.connect(write=True,exclusive=True) as db:
-            self.authorize(actor,authority);self.schema(db,create=True);prior=self.request(db,actor,key,'approve',body)
+            self.authorize(actor,authority);self.guard(db);prior=self.request(db,actor,key,'approve',body)
             if prior is not None:self.authorize(actor,authority);return prior
             mode,digest,catalog=self.current(db,mode_id,revision)
             if self.approval_version(db,mode_id)!=expected_approval_version:raise ValueError('审批状态已变化，请重新预览')
@@ -202,6 +211,7 @@ class ModeRecoveryApprovals(ModeStore):
             if db.execute("SELECT 1 FROM mode_recovery_approvals WHERE mode_id=? AND revision=? AND status='approved'",(mode_id,revision)).fetchone():raise ValueError('该模式修订已有有效批准')
             result=dict(approval_id=uuid.uuid4().hex,purpose='maintenance_recovery',mode_id=mode_id,revision=revision,mode_sha256=digest,catalog_revision=catalog,approved_by=actor,status='approved')
             self.authorize(actor,authority);now=time.time()
+            self.guard(db);self.authorize(actor,authority)
             db.execute('INSERT INTO mode_recovery_approvals VALUES (?,?,?,?,?,?)',(result['approval_id'],mode_id,revision,canonical(result),'approved',now))
             db.execute('INSERT INTO mode_recovery_approval_requests VALUES (?,?,?,?,?,?)',(actor,key,'approve',canonical(body),canonical(result),now))
             db.execute('INSERT OR IGNORE INTO mode_refs VALUES (?,?,?,?)',(mode_id,revision,'recovery-approval',result['approval_id']))
@@ -213,13 +223,14 @@ class ModeRecoveryApprovals(ModeStore):
         body=dict(approval_id=approval_id,approval_version=expected_approval_version)
         with self.connect(write=True,exclusive=True) as db:
             self.authorize(actor,authority)
-            if not self.schema(db):raise ValueError('恢复审批记录不存在')
+            self.guard(db)
             prior=self.request(db,actor,key,'revoke',body)
             if prior is not None:self.authorize(actor,authority);return prior
             row=db.execute('SELECT * FROM mode_recovery_approvals WHERE id=?',(approval_id,)).fetchone()
             if row is None or row['status']!='approved':raise ValueError('恢复批准不存在或已撤销')
             if self.approval_version(db,row['mode_id'])!=expected_approval_version:raise ValueError('审批状态已变化，请重新预览')
             result=json.loads(row['payload']);result['status']='revoked';self.authorize(actor,authority);now=time.time()
+            self.guard(db);self.authorize(actor,authority)
             db.execute("UPDATE mode_recovery_approvals SET status='revoked',payload=? WHERE id=?",(canonical(result),approval_id))
             db.execute('INSERT INTO mode_recovery_approval_requests VALUES (?,?,?,?,?,?)',(actor,key,'revoke',canonical(body),canonical(result),now))
         return result
