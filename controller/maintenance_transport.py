@@ -1,4 +1,5 @@
 """维护准备的固定通道和完整来源；查询原状态不依赖新写开关。"""
+import json
 import re
 import time
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 from core.database import canonical
 from core.modes import identifier
 from core.system_versions import finite
-from .power_transport import boot, fingerprint, REFERENCES
+from .power_transport import boot, fingerprint, REFERENCES, SCHEDULE
 from .recipes import fields
 from .runtime_transport import RuntimeControlTransport
 from .node_client import NodeController
@@ -112,6 +113,40 @@ class MaintenanceControlTransport(RuntimeControlTransport):
         current=self.context(context['boot_ids'],context['power_nodes'],write=True)
         if canonical({k:v for k,v in current.items() if k!='checked_at'})!=canonical({k:v for k,v in context.items() if k!='checked_at'}):raise ValueError('维护准备原来源或清单发生变化')
         return self._source(context,True)
+
+    def recovery_interlocks(self,node,task_id,current_boot,actions,*,clock=time.time,monotonic=time.monotonic):
+        """按当前固定通道只读原意图；返回证据，不授予恢复动作权限。"""
+        client=self.client();generation=client.control['generation']
+        if node not in client.control['roles'].values() or not isinstance(task_id,str) or re.fullmatch(r'[0-9a-f]{32}',task_id) is None or not boot(current_boot) or not isinstance(actions,list) or len(actions)>64:raise ValueError('恢复联锁节点或原任务范围无效')
+        actions=json.loads(canonical(actions));states={};power=[]
+        action_fields=REFERENCES|{'operation','target','expected_boot','require_blocked'}
+        for item in actions:
+            if not isinstance(item,dict) or set(item)!={'kind','params'} or item['kind'] not in ('action','maintenance.prepare','power.schedule') or not isinstance(item['params'],dict):raise ValueError('恢复原意图格式无效')
+            params=item['params'];kind=item['kind'];expected=action_fields if kind=='action' else PARAMS if kind=='maintenance.prepare' else SCHEDULE
+            if set(params)!=expected or params.get('node_id')!=node or params.get('generation')!=generation or params.get('task_id')!=task_id or not isinstance(params.get('action_id'),str) or re.fullmatch(r'[0-9a-f]{32}',params['action_id']) is None or params['action_id'] in states:raise ValueError('恢复原意图身份或编号无效')
+            states[params['action_id']]='confirmed' if kind=='action' else 'prepared' if kind=='maintenance.prepare' else None
+            if kind=='power.schedule':power.append(params['action_id'])
+        if len(power)>1:raise ValueError('恢复节点电源意图重复')
+        def source():
+            current=self.client();control_sha=fingerprint(current.control);pin=self.pin(current,node);caps=current.capabilities(node)
+            if caps.get('component_version')!='0.16.0' or not sha(caps.get('component_digest')) or caps.get('enabled') is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=generation) or type(caps.get('maintenance_recovery_interlock_protocol')) is not int or caps['maintenance_recovery_interlock_protocol']!=1 or caps.get('maintenance_recovery_interlocks') is not True:raise ValueError('节点恢复联锁来源或协议不可用')
+            latest=self.client()
+            if fingerprint(latest.control)!=control_sha or self.pin(latest,node)!=pin:raise ValueError('节点恢复联锁本地来源已变化')
+            return latest,dict(node_id=node,generation=generation,component_version=caps['component_version'],component_digest=caps['component_digest'],transport_pin=pin,control_sha256=control_sha)
+        before=clock();started=monotonic()
+        if not finite(before) or not finite(started):raise ValueError('恢复联锁采样时间无效')
+        client,origin=source();sampled=monotonic()
+        if not finite(sampled) or sampled<started or sampled-started>=45:raise ValueError('恢复联锁采样已超时')
+        request=client.request('maintenance.recovery.interlocks',dict(task_id=task_id,expected_boot=current_boot,actions=actions))
+        response=client.exchange(node,request,45-(sampled-started));_,after_source=source();after=clock();ended=monotonic()
+        if origin!=after_source or not finite(after) or after<before or after-before>45 or not finite(ended) or ended<sampled or ended-started>45:raise ValueError('恢复联锁采样期间来源或时间改变')
+        if response['ok'] is not True:raise ValueError('节点恢复联锁未确认')
+        value=response['result'];fields(value,('node_id','generation','task_id','current_boot','power_state','action_states','runtime_driver_verified','current_services_verified','execution_available','services_restored','business_verified','scope','checked_at','runtime_ledger_checked'))
+        if any(value[k]!=v for k,v in (('node_id',node),('generation',generation),('task_id',task_id),('current_boot',current_boot),('scope','maintenance_recovery_interlocks'))) or not finite(value['checked_at']) or not before-30<=value['checked_at']<=after+30 or value['runtime_ledger_checked'] is not True or any(value[k] is not False for k in ('runtime_driver_verified','current_services_verified','execution_available','services_restored','business_verified')):raise ValueError('恢复联锁回执来源、时间或结果边界无效')
+        found=value['action_states'];power_state=value['power_state']
+        if not isinstance(found,dict) or set(found)!=set(states) or (power_state not in ('cancelled','rejected','released') if power else power_state!='no_intent'):raise ValueError('恢复联锁动作或电源范围不符')
+        if any(found[k]!=(power_state if k in power else expected) for k,expected in states.items()):raise ValueError('恢复联锁动作状态不符')
+        return dict(source=origin,evidence=value)
 
     def action_client(self,store,task_id,context,admit):
         return _MaintenanceActionClient(self,store,task_id,context,admit)
