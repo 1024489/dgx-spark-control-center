@@ -86,6 +86,12 @@ class IngressStore(TaskStore):
         if row is None or row[0]!=canonical(command):raise ValueError('节点前驱命令不是协调端持久记录，不能收养')
         return dict(predecessor)
 
+    @staticmethod
+    def validate_successor_source(origin,spec,now,predecessor):
+        fields(spec,('node_id','generation','component_version','component_digest','transport_pin','control_sha256','source_sha256','expected_boot','source'))
+        checked_source(spec['source']);checked_predecessor(predecessor)
+        if any(spec[k]!=origin['spec'][k] for k in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256')) or any(spec[k]!=spec['source'][k] for k in ('node_id','generation','component_version','component_digest','source_sha256')) or spec['expected_boot']!=spec['source']['boot_id'] or predecessor['migration_id']!=origin['migration_id'] or predecessor['source_sha256']!=origin['spec']['source_sha256'] or predecessor['command_revision']!=origin['last_revision'] or not finite(now) or not -5<=now-spec['source']['checked_at']<=30:raise ValueError('继任来源、控制身份或新鲜度不符')
+
     def create_preview(self,actor,spec,authority,*,direction='apply',migration_id=None,observed=None,current_boot=None):
         text(actor);checked_source(spec['source']);observed_at=self.clock() if observed is not None else None
         with self.connect(write=True,exclusive=True) as db:
