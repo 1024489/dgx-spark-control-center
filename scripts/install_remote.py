@@ -287,6 +287,7 @@ WantedBy=default.target
             run(['systemctl', '--user', 'stop', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.SubprocessError):
             recovery_errors.append('未确认新管理服务已停止')
+        rollback_state=None
         try:
             if recovery_errors:raise ValueError('新管理服务未确认停止')
             with replacement_guard(home):
@@ -294,8 +295,11 @@ WantedBy=default.target
                 metadata=json.loads((base/previous/'release.json').read_text()) if previous is not None else {}
                 if not isinstance(metadata,dict):raise ValueError('原组件版本元数据无效')
                 confirm_database_compatible(home,metadata.get('version'))
-                if previous is None:current.unlink(missing_ok=True)
-                else:switch_current(base,previous)
+                rollback_state='原组件入口恢复尚未确认'
+                if previous is None:
+                    current.unlink(missing_ok=True);rollback_state='已移除本次组件入口'
+                else:
+                    switch_current(base,previous);rollback_state='已切回原组件入口'
                 if previous_unit is None:
                     try:run(['systemctl','--user','disable','spark-manager.service'],check=True,capture_output=True,text=True,timeout=10)
                     except (OSError,subprocess.SubprocessError):recovery_errors.append('未确认新服务自启动已禁用')
@@ -307,6 +311,7 @@ WantedBy=default.target
             try:
                 run(['systemctl','--user','disable','spark-manager.service'],check=True,capture_output=True,text=True,timeout=10)
             except (OSError,subprocess.SubprocessError):recovery_errors.append('未确认新服务自启动已禁用')
+            if rollback_state is not None:raise RuntimeError('安装未完成；回退未完整完成；'+rollback_state+'，服务文件恢复未确认；数据库保持原样；'+str(compatibility_error)+'；'+'；'.join(recovery_errors)) from exc
             raise RuntimeError('安装未完成；保留新组件入口、服务文件与数据库，未切回旧组件；'+str(compatibility_error)+'；'+'；'.join(recovery_errors)) from exc
         raise RuntimeError('安装未完成，已恢复原组件入口与服务文件；' + '；'.join(recovery_errors)) from exc
     return {'version': bundle['version'], 'digest': bundle['digest'], 'production_execution': False}
