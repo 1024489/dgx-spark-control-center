@@ -42,4 +42,60 @@ class CompletionReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.reconcile()
         self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
 
+
+    def test_changed_receipt_is_not_overwritten(self):
+        self.reconcile();original=copy.deepcopy(self.marker);self.marker['completed_at']+=1
+        with self.assertRaises(ValueError):self.reconcile()
+        self.assertEqual(self.service.tasks.checkpoints(self.task['id'])['maintenance-completion:worker'],original)
+        self.assertTrue(self.locks())
+
+    def test_lost_lock_between_query_and_commit_rejects_receipt(self):
+        original=self.executor.store.recovery_parent;calls=[]
+        def recovery(*args,**kwargs):
+            value=original(*args,**kwargs);calls.append(True)
+            if len(calls)==2:
+                with self.service.tasks.connect(write=True) as db:db.execute('DELETE FROM resource_locks WHERE task_id=? AND resource=?',(self.task['id'],self.plan['impact']['required_locks'][0]))
+            return value
+        with patch.object(self.executor.store,'recovery_parent',side_effect=recovery):
+            with self.assertRaises(ValueError):self.reconcile()
+        self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
+
+    def test_failure_after_insert_rolls_back_receipt(self):
+        from controller.ingress_schema import require_daemon_lock
+        calls=[]
+        def check(root,lock):
+            calls.append(True)
+            if len(calls)==3:raise RuntimeError('注入写入后故障')
+            return require_daemon_lock(root,lock)
+        with patch('controller.maintenance_power.require_daemon_lock',side_effect=check):
+            with self.assertRaises(RuntimeError):self.reconcile()
+        self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
+        self.assertTrue(self.locks())
+
+    def test_revocation_during_commit_source_check_rejects_receipt(self):
+        recovery=self.executor.store.recovery_parent;pin=self.executor.power.pin;calls=[];writing=[]
+        def after_read(*args,**kwargs):
+            value=recovery(*args,**kwargs);calls.append(True)
+            if len(calls)==2:writing.append(True)
+            return value
+        def pin_with_revoke(client,node):
+            value=pin(client,node)
+            if writing:self.actor_role='viewer'
+            return value
+        with patch.object(self.executor.store,'recovery_parent',side_effect=after_read),patch.object(self.executor.power,'pin',side_effect=pin_with_revoke):
+            with self.assertRaises(ValueError):self.reconcile()
+        self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
+        self.assertTrue(self.locks())
+
+    def test_source_changed_between_query_and_commit_rejects_receipt(self):
+        original=self.executor.store.recovery_parent;calls=[]
+        def recovery(*args,**kwargs):
+            value=original(*args,**kwargs);calls.append(True)
+            if len(calls)==2:(self.root/'ssh/known_hosts').write_text('changed trust')
+            return value
+        with patch.object(self.executor.store,'recovery_parent',side_effect=recovery):
+            with self.assertRaises(ValueError):self.reconcile()
+        self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
+
+
 if __name__=='__main__':unittest.main()
