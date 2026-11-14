@@ -28,7 +28,7 @@ func ingressChecks() throws {
     var prepare: [String: RPCValue] = [:]
     for key in ["node_id", "generation", "component_digest", "source_sha256"] { prepare[key] = successor.spec[key] }
     prepare["migration_id"] = .string(successor.migrationID); prepare["command_revision"] = .int(successor.commandRevision + 1)
-    prepare["command_key"] = .string("test-command"); prepare["operation"] = .string("prepare"); prepare["expected_boot"] = .string(successor.expectedBoot); prepare["predecessor"] = .object(predecessor)
+    prepare["command_key"] = .string(String(repeating: "a", count: 32)); prepare["operation"] = .string("prepare"); prepare["expected_boot"] = .string(successor.expectedBoot); prepare["predecessor"] = .object(predecessor)
     pendingObservation["command"] = .object(prepare)
     _ = try IngressMigrationObservation(raw: pendingObservation, original: successor)
     prepare.removeValue(forKey: "predecessor"); pendingObservation["command"] = .object(prepare)

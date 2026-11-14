@@ -91,6 +91,7 @@ public struct IngressMigrationObservation {
                 fields.insert("predecessor")
                 try imRequire(original.schemaVersion == 2 && value["predecessor"] == original.raw["predecessor"] && (operation == "prepare" || operation == "rollback" && value["plan_sha256"] == .null))
             }
+            if original.schemaVersion == 2 && (operation == "prepare" || operation == "rollback" && value["plan_sha256"] == .null) { try imRequire(value["predecessor"] == original.raw["predecessor"]) }
             if operation != "prepare" { fields.insert("plan_sha256") }; try imFields(value, fields)
             for key in ["node_id", "generation", "component_digest", "source_sha256"] { try imRequire(value[key] == original.spec[key]) }
             try imRequire(value["migration_id"] == .string(original.migrationID)); _ = try imText(value["command_key"], ingressID); _ = try imText(value["expected_boot"], ingressBoot)
@@ -133,6 +134,7 @@ public struct IngressRecoveryPlan {
         createdAt = try imTime(raw["created_at"]); expiresAt = try imTime(raw["expires_at"])
         let observation = try IngressMigrationObservation(raw: imObject(raw["observation"]), original: original)
         try imRequire(parentTaskID == taskID && migrationID == original.migrationID && controlGeneration == original.controlGeneration && ["apply", "rollback"].contains(direction) && commandRevision >= original.commandRevision && observedRevision <= commandRevision && observedRevision == observation.commandRevision && nodePlanSHA256 == observation.planSHA256 && expiresAt == createdAt + 120)
+        if schemaVersion == 3 { try imRequire(commandRevision > original.commandRevision) }
         if schemaVersion == 2 || schemaVersion == 3 && raw["unprepared_spec"] != .null {
             try imRequire(direction == "rollback" && !observation.found && nodePlanSHA256 == nil && original.nodePlanSHA256 == nil)
             let spec = try imObject(raw["unprepared_spec"])
