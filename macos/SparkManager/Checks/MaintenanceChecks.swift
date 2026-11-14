@@ -332,7 +332,8 @@ func maintenanceChecks() throws {
     expect(reopenedCompletion == completionRequest, "重开保留原收尾请求与控制来源")
     let differentCompletion = try MaintenanceCompletionRequest(preview: completion, identity: "uid:501", controller: node(), key: "different", createdAt: Date(timeIntervalSince1970: completion.createdAt))
     rejects("不能覆盖未确认的原收尾请求") { try journal.saveCompletion(differentCompletion) }
-    rejects("不能清除其他原收尾请求") { try journal.clearCompletion(differentCompletion) }
+    rejects("不能清除其他原收尾请求") { try journal.clearCompletion(differentCompletion, receipt: completionReceipt) }
+    rejects("受理状态尚未核对完成，不能清除原请求") { try journal.clearCompletion(completionRequest, receipt: completionReceipt) }
     let nilCompletion = try MaintenanceCompletionReceipt(raw: ["intent": .null], request: completionRequest)
     expect(nilCompletion.state == nil && nilCompletion.requestID == nil, "未找到原请求时不能推断已执行")
     let replacementPreview = try MaintenanceCompletionPreview(raw: replacementRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": originalPowerIntent])
@@ -349,10 +350,18 @@ func maintenanceChecks() throws {
     try journal.replaceCompletion(replacementRequest, replacing: completionRequest, receipt: completionReceipt, now: Date(timeIntervalSince1970: replacementPreview.createdAt))
     let reloadedReplacement = try SubmissionJournal(directory: root).loadCompletion()
     expect(reloadedReplacement == replacementRequest && reloadedReplacement?.replacedPreviewID == completion.previewID && reloadedReplacement?.replacedPlanSHA == completion.sha256, "替换后重开仍保留原请求候选和摘要")
-    rejects("旧请求不能清除新的替换记录") { try journal.clearCompletion(completionRequest) }
-    try journal.clearCompletion(replacementRequest)
+    rejects("旧请求不能清除新的替换记录") { try journal.clearCompletion(completionRequest, receipt: completionReceipt) }
+    var replacementConfirmed = completionIntent
+    if case var .object(value)? = replacementConfirmed["intent"] {
+        value["request_key"] = .string(replacementRequest.key); value["request_id"] = .string(String(repeating: "c", count: 32)); value["preview_id"] = .string(replacementRequest.previewID); value["plan_sha256"] = .string(replacementRequest.planSHA); value["created_at"] = .number(replacementRequest.createdAt.timeIntervalSince1970); value["state"] = .string("confirmed"); replacementConfirmed["intent"] = .object(value)
+    }
+    let replacementReceipt = try MaintenanceCompletionReceipt(raw: replacementConfirmed, request: replacementRequest)
+    try journal.clearCompletion(replacementRequest, receipt: replacementReceipt)
     try journal.saveCompletion(completionRequest)
-    try journal.clearCompletion(completionRequest)
+    var confirmedIntent = completionIntent
+    if case var .object(value)? = confirmedIntent["intent"] { value["state"] = .string("confirmed"); confirmedIntent["intent"] = .object(value) }
+    let confirmedReceipt = try MaintenanceCompletionReceipt(raw: confirmedIntent, request: completionRequest)
+    try journal.clearCompletion(completionRequest, receipt: confirmedReceipt)
     let clearedCompletion = try journal.loadCompletion()
     expect(clearedCompletion == nil, "原收尾记录可按同一请求清除")
     expect(tryLoadMaintenance(journal) == .operation(op), "重开维护保留同一原键，不另建电源任务")
