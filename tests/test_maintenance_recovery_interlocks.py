@@ -47,6 +47,15 @@ class RecoveryInterlockTests(unittest.TestCase):
         self.actor_role='admin'
         with self.service.tasks.connect(write=True) as db:db.execute('DELETE FROM resource_locks WHERE task_id=? AND resource=?',(self.task['id'],self.plan['impact']['required_locks'][0]))
         with self.assertRaises(ValueError):self.inspect()
+    def test_no_separate_checkpoint_read_after_final_authority(self):
+        store=self.service.maintenance_store;original=store.checkpoints;calls=[]
+        def tracked(task_id):
+            result=original(task_id);calls.append(task_id)
+            if len(calls)>1:self.actor_role='viewer'
+            return result
+        with patch.object(store,'checkpoints',side_effect=tracked):
+            value=self.inspect()
+        self.assertEqual(len(calls),1);self.assertEqual(value['nodes']['worker']['state'],'completion_required')
 
 
 if __name__=='__main__':unittest.main()
