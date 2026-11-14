@@ -24,6 +24,11 @@ class NodePowerCompletionTests(unittest.TestCase):
     def complete(self,params=None):return self.call('power.complete',self.completion if params is None else params)
     def completed_rows(self):
         with self.node.journal().connect() as db:return db.execute('SELECT COUNT(*) FROM power_completions').fetchone()[0]
+    def test_node_capabilities_advertise_cancel_completion_fence_protocol(self):
+        caps=self.call('capabilities',{})['result']
+        self.assertIs(type(caps['power_completion_cancel_fence']),int)
+        self.assertEqual(caps['power_completion_cancel_fence'],1)
+
     def test_new_boot_completion_closes_only_original_interlock_and_late_status_keeps_it_closed(self):
         self.sent()
         with self.assertRaises(ValueError):

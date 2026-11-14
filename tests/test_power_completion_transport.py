@@ -66,6 +66,18 @@ class PowerCompletionTransportTests(unittest.TestCase):
         self.control.update(enabled=True,downloads=True);self.write('control.json',self.control)
         with self.assertRaises(ValueError):self.exchange()
         self.assertFalse(any(r['method']=='power.complete' for _,r,_ in self.calls))
+    def test_completion_send_requires_exact_node_cancel_fence_capability(self):
+        original=self.runner
+        for value in (None,False,True,0,2,'1'):
+            def runner(command,**kwargs):
+                result=original(command,**kwargs);body=json.loads(result.stdout)
+                if json.loads(kwargs['input'])['method']=='capabilities':body['result']['power_completion_cancel_fence']=value
+                return subprocess.CompletedProcess(command,0,json.dumps(body),'')
+            self.transport.runner=runner;self.calls.clear()
+            with self.subTest(value=value),self.assertRaises(ValueError):self.exchange()
+            self.assertFalse(any(request['method']=='power.complete' for _,request,_ in self.calls))
+            self.assertTrue(self.exchange('power.completion')['ok'])
+
     def test_old_component_missing_protocol_or_closed_node_cannot_complete(self):
         for version,protocol,enabled in [('0.11.0',1,True),('0.12.0',None,True),('0.12.0',1,False)]:
             self.version,self.completion_protocol,self.completion_enabled=version,protocol,enabled
