@@ -98,3 +98,28 @@ class IngressTransportTests(unittest.TestCase):
                 def bad(body,label=label):body['result']['status']['target_hashes'][label]='f'*64;return body
                 self.bad=bad
                 with self.subTest(installed=installed,label=label),self.assertRaises(ValueError):self.send('find',spec)
+
+    def test_missing_command_identity_is_rejected_before_network(self):
+        spec=self.spec();before=len(self.remote_calls)
+        with self.assertRaises(ValueError):self.transport.exchange('prepare',spec,migration.ID,current_boot=migration.BOOT)
+        self.assertEqual(len(self.remote_calls),before)
+
+    def test_unprepared_rollback_fences_late_prepare_through_transport(self):
+        spec=self.spec();before=self.m.contents()
+        value=self.transport.exchange('rollback',spec,migration.ID,plan_sha256=None,current_boot=migration.BOOT,command_revision=2,command_key='2'*32)
+        self.assertTrue(value['revoked_without_plan']);self.assertFalse(value['found'])
+        with self.assertRaises(ValueError):self.transport.exchange('prepare',spec,migration.ID,current_boot=migration.BOOT,command_revision=1,command_key='1'*32)
+        self.assertEqual(self.m.contents(),before);self.assertFalse(self.m.plan_path.exists())
+
+    def test_write_response_must_echo_the_exact_persistent_command(self):
+        spec,sha=self.prepare()
+        def bad(body):body['result']['command']['command_revision']=999;return body
+        self.bad=bad
+        with self.assertRaises(ValueError):self.send('apply',spec,plan_sha256=sha,current_boot=migration.BOOT)
+
+    def test_query_command_metadata_cannot_change_original_scope_or_argument_types(self):
+        spec,sha=self.prepare();self.send('apply',spec,plan_sha256=sha,current_boot=migration.BOOT)
+        for field,value in [('source_sha256','f'*64),('command_revision',True),('command_key','bad'),('operation','shell'),('expected_boot','bad'),('plan_sha256',None)]:
+            def bad(body,field=field,value=value):body['result']['command'][field]=value;return body
+            self.bad=bad
+            with self.subTest(field=field),self.assertRaises(ValueError):self.send('find',spec)
