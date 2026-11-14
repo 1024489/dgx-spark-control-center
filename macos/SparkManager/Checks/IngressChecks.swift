@@ -22,6 +22,17 @@ func ingressChecks() throws {
     var wrongPredecessor = predecessor; wrongPredecessor["ledger_sha256"] = .string(String(repeating: "f", count: 64))
     var wrongRecovery = successorRecoveryRaw; wrongRecovery["predecessor"] = .object(wrongPredecessor)
     rejects("恢复确认不能切换到另一前驱屏障") { _ = try IngressRecoveryPlan(raw: wrongRecovery, original: successor, taskID: successor.migrationID) }
+    var equalRecovery = successorRecoveryRaw; equalRecovery["command_revision"] = .int(successor.commandRevision)
+    rejects("继任恢复命令序号必须越过前驱屏障") { _ = try IngressRecoveryPlan(raw: equalRecovery, original: successor, taskID: successor.migrationID) }
+    guard case var .object(pendingObservation)? = successorRecoveryRaw["observation"] else { fatalError("继任观察夹具缺失") }
+    var prepare: [String: RPCValue] = [:]
+    for key in ["node_id", "generation", "component_digest", "source_sha256"] { prepare[key] = successor.spec[key] }
+    prepare["migration_id"] = .string(successor.migrationID); prepare["command_revision"] = .int(successor.commandRevision + 1)
+    prepare["command_key"] = .string("test-command"); prepare["operation"] = .string("prepare"); prepare["expected_boot"] = .string(successor.expectedBoot); prepare["predecessor"] = .object(predecessor)
+    pendingObservation["command"] = .object(prepare)
+    _ = try IngressMigrationObservation(raw: pendingObservation, original: successor)
+    prepare.removeValue(forKey: "predecessor"); pendingObservation["command"] = .object(prepare)
+    rejects("继任准备命令必须携带前驱屏障") { _ = try IngressMigrationObservation(raw: pendingObservation, original: successor) }
     expect(plan.direction == "apply" && plan.requiredLocks == ["entry:managed", "node:head"], "迁移范围为固定入口和原Node锁")
     expect(plan.nodeID == "head" && plan.configurationNames.count == 5 && plan.commandRevision == 0, "完整五配置和未发出原意图分开")
     expect(recovery.parentTaskID == plan.migrationID && recovery.nodePlanSHA256 != nil && recovery.commandRevision == 1, "恢复保留原任务和原备份计划")
