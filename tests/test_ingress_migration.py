@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import stat
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -215,3 +216,24 @@ class IngressMigrationTests(unittest.TestCase):
         with patch('os.fchown',wraps=original) as chown:
             self.apply();self.assertEqual(path.stat().st_gid,gid);self.assertEqual(path.stat().st_mode&0o777,0o640)
             self.migration.rollback(ID,self.prepared['plan_sha256'],self.boot);self.assertEqual(path.stat().st_gid,gid);self.assertTrue(any(call.args[1:]==(-1,gid) for call in chown.call_args_list))
+    def test_two_consecutive_sync_failures_leave_metadata_stage_fenced_not_installed(self):
+        self.prepare();original=os.fsync;state=self.fixture.state.stat();failed=[];stage=self.active.with_name(self.active.name+'.spark-ingress-next')
+        def fail(descriptor):
+            info=os.fstat(descriptor)
+            if (info.st_dev,info.st_ino)==(state.st_dev,state.st_ino) and not self.active.exists():failed.append(True);raise OSError('隔离清标记同步失败')
+            if failed and stat.S_ISREG(info.st_mode) and stage.exists() and (info.st_dev,info.st_ino)==(stage.stat().st_dev,stage.stat().st_ino):raise OSError('隔离重留标记文件同步失败')
+            return original(descriptor)
+        with patch('os.fsync',side_effect=fail):
+            with self.assertRaises(OSError):self.apply()
+        self.assertFalse(self.active.exists());self.assertTrue(stage.exists());self.assertFalse(self.migration.status(ID,self.prepared['plan_sha256'])['installed'])
+        self.migration=self.cls(self.fixture.node,self.component_digest);self.assertTrue(self.apply()['installed']);self.assertFalse(stage.exists())
+    def test_metadata_only_stage_fences_manager_legacy_and_setup_without_opening_it(self):
+        f=self.fixture;f.owner='manager';f.sync();spec=importlib.util.spec_from_file_location('metadata_fence_setup',PROJECT/'scripts/node_setup_remote.py');setup=importlib.util.module_from_spec(spec);spec.loader.exec_module(setup)
+        for name in ('ingress-migration.active.json.spark-ingress-next','ingress-migration.plan.json.spark-ingress-next'):
+            path=f.state/name;path.write_text('{}');path.chmod(0o600)
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):f.node.require_writer()
+                with self.assertRaises(ValueError):
+                    with writer_access(f.state,'head',f.policy['generation']):self.fail('元数据暂存不能放行写入')
+                with self.assertRaises(ValueError):setup.writer_context(f.home,'head',f.policy['generation'],allow_enabled=True)
+            path.unlink()
