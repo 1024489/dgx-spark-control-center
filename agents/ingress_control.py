@@ -27,7 +27,7 @@ SNAPSHOTS={'writer','implementation','entry','manifest','readonly_policy','contr
 def digest(raw):return hashlib.sha256(raw).hexdigest()
 
 
-def read_bound(home,path):
+def read_bound(home,path,*,private=False):
     relative=path.relative_to(home)
     if not relative.parts or any(part in ('.','..') for part in relative.parts):raise ValueError('入口来源超出固定账号目录')
     descriptor=os.open(home,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
@@ -47,7 +47,7 @@ def read_bound(home,path):
         source=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=descriptor)
         try:
             before=os.fstat(source)
-            if not stat.S_ISREG(before.st_mode) or before.st_uid!=os.geteuid() or before.st_mode&0o022 or before.st_nlink!=1 or not 0<before.st_size<=1024*1024:raise ValueError('入口来源必须是有界且不可被其它账号写入的普通文件')
+            if not stat.S_ISREG(before.st_mode) or before.st_uid!=os.geteuid() or before.st_mode&(0o077 if private else 0o022) or before.st_nlink!=1 or not 0<before.st_size<=1024*1024:raise ValueError('入口来源必须是有界且满足权限约束的普通文件')
             raw=bytearray()
             while len(raw)<=1024*1024:
                 part=os.read(source,min(65536,1024*1024+1-len(raw)))
@@ -76,6 +76,8 @@ def read_locks(node):
 
 
 def sources(node,home):
+    state=node.state_dir.lstat()
+    if not stat.S_ISDIR(state.st_mode) or state.st_uid!=os.geteuid() or state.st_mode&0o077:raise ValueError('原入口归属状态目录必须私有')
     read_policy(node)
     paths={'writer':node.state_dir/'writer.json','takeover':node.state_dir/'takeover.json',
            'implementation':node.root/'spark_legacy_remote.py','entry':node.root/'remote_agent.py',
@@ -83,7 +85,7 @@ def sources(node,home):
            'control_policy':node.state_dir/'policy.json','main':home/MAIN,'component':node.component_root/'release.json',
            'writer_guard':node.component_root/'agents/writer_guard.py'}
     paths.update({'config:'+key:home/value for key,value in CONFIGS.items()})
-    raw={name:read_bound(home,path) for name,path in paths.items()}
+    raw={name:read_bound(home,path,private=name in ('writer','takeover','readonly_policy','control_policy')) for name,path in paths.items()}
     if digest(raw['manifest'])!=node.policy['manifest_sha256']:raise ValueError('原清单来源发生变化')
     manifest=json.loads(raw['manifest']);registered=manifest.get('files')
     if manifest.get('role')!='head' or not isinstance(registered,dict) or not 1<=len(registered)<=64:raise ValueError('入口原清单保护范围无效')
@@ -111,6 +113,8 @@ def sources(node,home):
     record=json.loads(raw['takeover']);after=record.get('after');before=record.get('before')
     if type(record.get('version')) is not int or record['version']!=1 or record.get('phase')!='prepared' or any(record.get(key)!=node.policy[key] for key in ('node_id','generation','role')) or not isinstance(after,dict) or set(after)!=SNAPSHOTS or not isinstance(before,dict) or set(before)!=SNAPSHOTS or not all(value is None or isinstance(value,str) for snapshot in (before,after) for value in snapshot.values()):raise ValueError('原入口保护交接基线不完整')
     base=json.loads(after['control_policy']);owner=json.loads(after['writer']);actual_owner=json.loads(raw['writer'])
+    for value in (owner,actual_owner):
+        if not isinstance(value,dict) or set(value)!={'version','node_id','generation','owner'} or type(value['version']) is not int or value['version']!=1 or value['node_id']!=node.policy['node_id'] or value['generation']!=node.policy['generation'] or value['owner'] not in ('legacy','manager','handoff'):raise ValueError('原入口归属记录字段或版本无效')
     if base.get('enabled') is not False or owner!=dict(version=1,node_id=node.policy['node_id'],generation=node.policy['generation'],owner='legacy') or actual_owner.get('owner') not in ('manager','legacy','handoff'):raise ValueError('原入口保护归属基线无效')
     expected=dict(after,writer=json.dumps(dict(owner,owner=actual_owner['owner']),sort_keys=True),control_policy=json.dumps(dict(base,enabled=actual_owner['owner']=='manager'),ensure_ascii=False,sort_keys=True))
     if any(raw[name].decode()!=expected[name] for name in SNAPSHOTS):raise ValueError('入口保护、策略或归属不是同一完整基线')
