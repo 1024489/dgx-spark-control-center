@@ -20,6 +20,13 @@ func maintenanceChecks() throws {
         interlocks["parent_task_id"] = .string(String(repeating: "f", count: 32)); var bad = interlockRaw; bad["power_interlocks"] = .object(interlocks)
         rejects("联锁查询不能换原维护任务") { _ = try MaintenanceRecoveryPreflight(raw: bad, original: interlockPlan, taskID: interlockTask) }
     }
+    for state in ["completion_required", "released"] {
+        var bad = interlockRaw
+        if case var .object(interlocks)? = bad["power_interlocks"], case var .object(nodes)? = interlocks["nodes"], case var .object(worker)? = nodes["worker"] {
+            worker["state"] = .string(state); nodes["worker"] = .object(worker); interlocks["nodes"] = .object(nodes); bad["power_interlocks"] = .object(interlocks)
+        }
+        rejects("原启动不能显示联锁已准备收尾或已解除：" + state) { _ = try MaintenanceRecoveryPreflight(raw: bad, original: interlockPlan, taskID: interlockTask) }
+    }
     expect(recoveryPreflight.lockMode == "parent" && recoveryPreflight.executionAvailable == false, "恢复预检查绑定原任务且不授权执行")
     var oldSample = preflightRaw
     if case var .object(impact)? = oldSample["current_impact"], case var .object(observations)? = impact["node_observations"], case var .object(node)? = observations["head"] {
