@@ -456,7 +456,10 @@ final class AppStore: ObservableObject {
     }
 
     func submitIngressRecovery(_ plan: IngressRecoveryPlan, direction: String, taskID: String, controller: NodeConnection, identity: String, generation: UUID, receivedAt: Date) async -> Bool {
-        do { return await persistIngress(try OperationSubmission(ingressRecovery: plan, direction: direction, identity: identity, taskID: taskID, controller: controller, receivedAt: receivedAt), generation: generation) }
+        do {
+            guard let capabilities, capabilities.allowsIngressRecovery(plan) else { throw ValidationError("当前组件未声明支持本次恢复确认版本") }
+            return await persistIngress(try OperationSubmission(ingressRecovery: plan, direction: direction, identity: identity, taskID: taskID, controller: controller, receivedAt: receivedAt), generation: generation)
+        }
         catch { submissionNotice = "尚未发送恢复申请：" + error.localizedDescription; return false }
     }
 
@@ -487,6 +490,7 @@ final class AppStore: ObservableObject {
         let current: ControllerCapabilities = try await client.call("system.capabilities")
         try Task.checkCancellation()
         guard generation == controlGeneration, client.node == (try? management().node), operation.permitsSubmit(current) else { throw ValidationError("入口复核期间连接、身份或授权已变化") }
+        if let recovery { guard current.allowsIngressRecovery(recovery.plan) else { throw ValidationError("恢复确认版本能力已变化，尚未发送") } }
         if let migration { try operation.validateIngressPreview(migration) }; if let recovery { try operation.validateIngressRecoveryPreview(recovery) }
         try operation.validateForRetry(identity: current.identity); _ = try submissionJournal.loadPending(expected: .operation(operation))
     }

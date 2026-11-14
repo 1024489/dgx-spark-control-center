@@ -131,9 +131,14 @@ struct IngressMigrationTaskDetailsView: View {
                             HStack { Button("预览继续原迁移") { Task { await previewRecovery("apply") } }.disabled(busy); Button("预览回退原迁移") { Task { await previewRecovery("rollback") } }.disabled(busy) }.accessibilityIdentifier("ingress.recovery-actions")
                         }
                         if let review {
-                            Text((review.direction == "apply" ? "明确继续" : "明确回退") + " · 原任务 " + review.parentTaskID).font(.headline)
+                            Text((review.unpreparedSourceSHA256 != nil ? "仅撤销未准备的旧意图" : review.direction == "apply" ? "明确继续" : "明确回退") + " · 原任务 " + review.parentTaskID).font(.headline)
                             Text("当前启动：" + review.currentBoot + " · 已分配命令序号\(review.commandRevision)").font(.caption.monospaced()).textSelection(.enabled)
                             Text("原备份：" + (review.nodePlanSHA256 ?? (review.direction == "apply" ? "尚无Node计划，本次继续将先保存原备份并准备" : "尚无Node计划，回退将保存阻止迟到准备的撤销记录"))).font(.caption)
+                            if let currentSource = review.unpreparedSourceSHA256 {
+                                if case let .string(hash)? = original.spec["source_sha256"] { Text("原来源：" + hash).font(.caption.monospaced()).textSelection(.enabled) }
+                                Text("本次核对来源：" + currentSource).font(.caption.monospaced()).textSelection(.enabled)
+                                Text("本次核对三个入口均停止，写入者处于交接保护状态。只保存阻止迟到准备的撤销记录，文件保持当前内容；新来源迁移和服务恢复须另外确认。").font(.caption)
+                            }
                             TimelineView(.periodic(from: .now, by: 1)) { clock in
                                 let fresh = (review.createdAt - 5...review.expiresAt).contains(clock.date.timeIntervalSince1970) && uptime.map { (0...120).contains(ProcessInfo.processInfo.systemUptime - $0) } == true
                                 Toggle("已核对原任务、当前状态和恢复方向", isOn: $confirmed).disabled(busy || !fresh).accessibilityIdentifier("ingress.recovery-confirm")
@@ -205,6 +210,8 @@ struct IngressMigrationTaskDetailsView: View {
             let raw: [String: RPCValue] = try await ManagementClient(node: source.controller).call("ingress.recovery.preview", ["task_id": .string(parent.id), "direction": .string(direction)])
             try Task.checkCancellation(); guard source.matches(store) else { return }
             let value = try IngressRecoveryPlan(raw: raw, original: original, taskID: parent.id); try value.validate(direction: direction, identity: source.identity, taskID: parent.id)
+            let caps: ControllerCapabilities = try await ManagementClient(node: source.controller).call("system.capabilities")
+            try Task.checkCancellation(); guard source.matches(store), caps.identity == source.identity, caps.allowsIngressRecovery(value) else { throw ValidationError("当前身份或组件未声明支持本次恢复确认版本") }
             review = value; receivedAt = Date(); uptime = ProcessInfo.processInfo.systemUptime
         } catch is CancellationError { }
         catch { if source.matches(store) { self.error = "明确恢复计划未生成：" + error.localizedDescription } }
