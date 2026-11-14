@@ -225,10 +225,10 @@ class MaintenanceStore(TaskStore):
         context=self.recovery_parent(task_id,actor,authority,verify=collect)
         return dict(schema_version=1,parent_task_id=task_id,original_plan_sha256=context['plan']['plan_sha256'],lock_mode=context['lock_mode'],modes=candidates,execution_available=False,services_restored=False,business_verified=False)
 
-    def create_recovery_draft(self,task_id,actor,choice,preflight,authority,source,*,guard):
+    def create_recovery_draft(self,task_id,actor,choice,preflight,authority,source,*,guard,key):
         """只保存原维护恢复选择和当时证据；不能作为执行授权。"""
         from core.modes import ModeRecoveryApprovals
-        text(actor,200)
+        text(actor,200);text(key,200)
         if not isinstance(choice,dict) or choice.get('policy') not in ('manual','approved_mode') or not callable(source):raise ValueError('恢复方式或来源无效')
         choice=json.loads(canonical(choice));preflight=json.loads(canonical(preflight))
         fields(choice,('policy',) if choice['policy']=='manual' else ('policy','mode_id','revision','approval_id','mode_sha256'))
@@ -241,6 +241,10 @@ class MaintenanceStore(TaskStore):
                 if guard_check is not None:guard_check()
                 source(plan,checked)
                 if guard_check is not None:guard_check()
+            prior=self._find_recovery_draft_db(db,task_id,key,actor)
+            if prior is not None:
+                if canonical(prior['choice'])!=canonical(choice):raise ValueError('恢复草案编号已绑定不同选择')
+                self.permission(actor,authority);saved.append(prior);return
             task,plan=self.task_plan(db,task_id);impact=preflight['current_impact']
             if not isinstance(impact,dict) or self.registry(db)!=plan['registry'] or preflight['original_plan_sha256']!=plan['plan_sha256'] or any(impact.get(k)!=plan['impact'][k] for k in ('registry_sha256','connection_sha256','power_nodes','affected_nodes','guard_nodes','required_locks')):raise ValueError('原维护登记、来源或影响已变化')
             lock_mode='parent' if task['status']=='needs_attention' else 'reacquire' if task['status']=='cancelled' else None
@@ -258,7 +262,7 @@ class MaintenanceStore(TaskStore):
             if not isinstance(observations,dict):raise ValueError('恢复节点观察无效')
             times.extend(value.get('sampled_at') for value in observations.values() if isinstance(value,dict) and value.get('status')=='fresh')
             if not finite(now) or any(not finite(stamp) or not -5<=now-stamp<=30 for stamp in times):raise ValueError('恢复预检查采样已过期')
-            draft=dict(schema_version=1,draft_id=uuid.uuid4().hex,parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],actor=actor,choice=choice,mode=mode,approval=approval,preflight=preflight,created_at=now,expires_at=min(now+30,*(stamp+30 for stamp in times)),complete=False,execution_available=False,services_restored=False,business_verified=False)
+            draft=dict(schema_version=1,draft_id=fingerprint(dict(actor=actor,key=key))[:32],parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],actor=actor,request_key=key,choice=choice,mode=mode,approval=approval,preflight=preflight,created_at=now,expires_at=min(now+30,*(stamp+30 for stamp in times)),complete=False,execution_available=False,services_restored=False,business_verified=False)
             draft['draft_sha256']=fingerprint(draft)
             self.permission(actor,authority);check_source(plan,preflight);self.permission(actor,authority);check_source(plan,preflight);self.permission(actor,authority)
             current=time.time()
@@ -270,11 +274,29 @@ class MaintenanceStore(TaskStore):
         self.recovery_parent(task_id,actor,authority,verify=persist,write=True,guard=guard)
         return saved[0]
 
+    @staticmethod
+    def _history_permission(actor,authority):
+        value=authority(actor)
+        if not isinstance(value,dict) or value.get('role')!='admin' or type(value.get('read_only')) is not bool:raise ValueError('恢复草案需要当前管理员')
+
+    def _find_recovery_draft_db(self,db,task_id,key,actor):
+        text(key,200);text(actor,200);draft_id=fingerprint(dict(actor=actor,key=key))[:32]
+        rows=db.execute('SELECT task_id,payload FROM task_checkpoints WHERE name=?',('maintenance-recovery-draft:'+draft_id,)).fetchall()
+        if not rows:return None
+        if len(rows)!=1 or rows[0]['task_id']!=task_id:raise ValueError('恢复草案编号已绑定其他原任务')
+        draft=json.loads(rows[0]['payload']);task,plan=self.task_plan(db,task_id)
+        if draft.get('draft_id')!=draft_id or draft.get('parent_task_id')!=task_id or draft.get('actor')!=actor or draft.get('request_key')!=key or draft.get('original_plan_sha256')!=plan['plan_sha256'] or draft.get('complete') is not False or any(draft.get(k) is not False for k in ('execution_available','services_restored','business_verified')) or draft.get('draft_sha256')!=fingerprint({k:v for k,v in draft.items() if k!='draft_sha256'}):raise ValueError('恢复草案编号或原记录不一致')
+        return draft
+
+    def find_recovery_draft(self,task_id,key,actor,authority):
+        with self.connect() as db:
+            self._history_permission(actor,authority);self.task_plan(db,task_id)
+            draft=self._find_recovery_draft_db(db,task_id,key,actor)
+            self._history_permission(actor,authority);return dict(draft=draft)
+
     def get_recovery_draft(self,task_id,draft_id,actor,authority):
         if not isinstance(draft_id,str) or re.fullmatch(r'[0-9a-f]{32}',draft_id) is None:raise ValueError('恢复草案编号无效')
-        def permission():
-            value=authority(actor)
-            if not isinstance(value,dict) or value.get('role')!='admin' or type(value.get('read_only')) is not bool:raise ValueError('恢复草案需要当前管理员')
+        def permission():self._history_permission(actor,authority)
         with self.connect() as db:
             permission();task,plan=self.task_plan(db,task_id)
             row=db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(task_id,'maintenance-recovery-draft:'+draft_id)).fetchone()

@@ -33,6 +33,73 @@ class RecoveryDraftTests(unittest.TestCase):
         records=self.service.tasks.checkpoints(self.task['id'])
         self.assertEqual(sum(name.startswith('maintenance-recovery-draft:') for name in records),1)
 
+    def test_same_key_rejects_boolean_and_float_revision_replays(self):
+        mode=self.add_mode('类型核对',approved=True);approval=self.service.recovery_mode_approvals.active(mode['id'],1)
+        choice=dict(policy='approved_mode',mode_id=mode['id'],revision=1,approval_id=approval['approval_id'],mode_sha256=approval['mode_sha256'])
+        first=self.draft(choice,key='type-bound');self.assertTrue(first['ok'],first)
+        for revision in (True,1.0):
+            self.assertFalse(self.draft(dict(choice,revision=revision),key='type-bound')['ok'])
+        self.assertEqual(self.call('maintenance.recovery.draft.find',dict(task_id=self.task['id'],key='type-bound'))['result']['draft'],first['result'])
+
+    def test_same_actor_key_cannot_be_reused_for_another_parent(self):
+        self.draft(dict(policy='manual'),key='bound');other='f'*32
+        with self.service.tasks.connect(write=True) as db:
+            row=dict(db.execute('SELECT * FROM tasks WHERE id=?',(self.task['id'],)).fetchone());row['id']=other;row['idem_key']='other-parent'
+            db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',tuple(row[k] for k in ('id','actor','idem_key','action','payload','status','created_at')))
+            plan=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='maintenance-plan'",(self.task['id'],)).fetchone()[0]
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(other,'maintenance-plan',plan))
+        value=self.call('maintenance.recovery.draft.find',dict(task_id=other,key='bound'))
+        self.assertFalse(value['ok'])
+    def test_forced_digest_collision_never_adopts_different_key(self):
+        from unittest.mock import patch
+        from controller.power_transport import fingerprint
+        first=self.draft(dict(policy='manual'),key='real')['result']
+        def collide(value):
+            if isinstance(value,dict) and set(value)=={'actor','key'}:return first['draft_id']+'0'*32
+            return fingerprint(value)
+        with patch('controller.maintenance_tasks.fingerprint',side_effect=collide):
+            self.assertFalse(self.call('maintenance.recovery.draft.find',dict(task_id=self.task['id'],key='different'))['ok'])
+    def test_legacy_draft_without_request_key_stays_readable_by_id(self):
+        import copy
+        from core.database import canonical
+        from controller.power_transport import fingerprint
+        old=copy.deepcopy(self.draft(dict(policy='manual'),key='new')['result']);old['draft_id']='e'*32;old.pop('request_key');old.pop('draft_sha256');old['draft_sha256']=fingerprint(old)
+        with self.service.tasks.connect(write=True) as db:db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(self.task['id'],'maintenance-recovery-draft:'+old['draft_id'],canonical(old)))
+        read=self.call('maintenance.recovery.draft.get',dict(task_id=self.task['id'],draft_id=old['draft_id']))
+        self.assertTrue(read['ok'],read);self.assertEqual(read['result'],old)
+        self.assertIsNone(self.call('maintenance.recovery.draft.find',dict(task_id=self.task['id'],key='unknown'))['result']['draft'])
+
+    def test_retry_recovers_concurrent_commit_when_preflight_fails(self):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        original=self.service.dispatch;created=[]
+        def dispatch(method,params,principal):
+            if method=='maintenance.recovery.preflight':
+                preflight=original(method,params,principal)
+                created.append(self.service.maintenance_store.create_recovery_draft(self.task['id'],'uid:501',dict(policy='manual'),preflight,self.service.maintenance_authority,lambda plan,checked:None,guard=nullcontext,key='race'))
+                raise ValueError('模拟并发请求在采样后失效')
+            return original(method,params,principal)
+        with patch.object(self.service,'dispatch',side_effect=dispatch):value=self.draft(dict(policy='manual'),key='race')
+        self.assertTrue(value['ok'],value);self.assertEqual(value['result'],created[0])
+        self.assertEqual(sum(name.startswith('maintenance-recovery-draft:') for name in self.service.tasks.checkpoints(self.task['id'])),1)
+
+    def test_parallel_same_key_saves_one_original_draft(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import nullcontext
+        preflight=self.call('maintenance.recovery.preflight',dict(task_id=self.task['id'],version=2))['result']
+        def create(_):
+            return self.service.maintenance_store.create_recovery_draft(self.task['id'],'uid:501',dict(policy='manual'),preflight,self.service.maintenance_authority,lambda plan,checked:None,guard=nullcontext,key='parallel-key')
+        with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(create,range(2)))
+        self.assertEqual(results[0],results[1])
+        self.assertEqual(sum(name.startswith('maintenance-recovery-draft:') for name in self.service.tasks.checkpoints(self.task['id'])),1)
+    def test_find_is_identity_scoped_and_available_readonly(self):
+        from controller.rpc import Principal
+        first=self.draft(dict(policy='manual'),key='lookup')['result'];self.service.read_only=True
+        found=self.call('maintenance.recovery.draft.find',dict(task_id=self.task['id'],key='lookup'))
+        self.assertTrue(found['ok'],found);self.assertEqual(found['result']['draft'],first)
+        request=dict(version=1,id='other',method='maintenance.recovery.draft.find',params=dict(task_id=self.task['id'],key='lookup'))
+        other=self.service.handle(request,Principal('uid:other','admin'));self.assertTrue(other['ok']);self.assertIsNone(other['result']['draft'])
+
     def test_manual_draft_is_bound_and_read_back_without_device_action(self):
         locks=list(self.locks());effects=list(self.power_effects)
         result=self.draft(dict(policy='manual'));self.assertTrue(result['ok'],result);value=result['result']
@@ -145,7 +212,7 @@ class RecoveryDraftTests(unittest.TestCase):
         self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_drafts'])
         from contextlib import nullcontext
         self.service.recovery_draft_guard=nullcontext
-        self.assertTrue(self.call('system.capabilities',{})['result']['maintenance_recovery_drafts'])
+        caps=self.call('system.capabilities',{})['result'];self.assertTrue(caps['maintenance_recovery_drafts']);self.assertEqual(caps['maintenance_recovery_draft_protocol'],2)
         self.service.read_only=True
         self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_drafts'])
 
