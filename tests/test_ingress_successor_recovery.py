@@ -61,6 +61,17 @@ class SuccessorRecoveryTests(unittest.TestCase):
         writes=self.f.writes();self.assertEqual([r['params']['command_revision'] for r in writes],[original_command['command_revision']+1,original_command['command_revision']+2])
         with self.assertRaises(ValueError):self.f.wire.transport.exchange('prepare',self.f.f.spec,self.f.f.task['id'],current_boot=original_command['expected_boot'],command_revision=original_command['command_revision'],command_key=original_command['command_key'],predecessor=original_command['predecessor'])
 
+    def test_stale_initial_observation_cannot_overtake_accepted_recovery(self):
+        original=self.f.lose('ingress.migration.prepare')
+        with self.assertRaises(subprocess.TimeoutExpired):self.f.jobs.run_successor(self.f.f.task['id'])
+        self.f.wire.transport.runner=original
+        stale=self.f.wire.transport.exchange('find',self.f.f.spec,self.f.f.task['id'],predecessor=self.f.f.plan['predecessor'])
+        plan=self.jobs.successor_recovery_preview('admin',self.f.f.task['id'],direction='apply');payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        self.f.store.submit_successor_recovery('admin','protect-recovery',payload,self.f.f.authority)
+        before=self.f.store.checkpoints(self.f.f.task['id'])['ingress-observation']
+        with self.assertRaises(ValueError):self.f.store.observe(self.f.f.task['id'],stale,self.f.f.authority)
+        self.assertEqual(self.f.store.checkpoints(self.f.f.task['id'])['ingress-observation'],before)
+
     def test_revoke_reply_loss_reconciles_same_request_after_write_gate_closes(self):
         original=self.f.store.new_successor_command
         def stop(*args,**kwargs):result=original(*args,**kwargs);self.f.stopped=True;return result
