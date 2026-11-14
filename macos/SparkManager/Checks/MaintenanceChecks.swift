@@ -5,6 +5,17 @@ func maintenanceChecks() throws {
     let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/maintenance-plan-v2.json")
     let raw = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: fixture))
     let plan = try MaintenancePlan(raw: raw), now = Date(timeIntervalSince1970: 1001)
+    var node015 = raw
+    if case var .object(nodes)? = node015["nodes"], case var .object(preparation)? = node015["preparation"], case var .object(preparedNodes)? = preparation["nodes"] {
+        for key in nodes.keys {
+            if case var .object(value)? = nodes[key] { value["component_version"] = .string("0.15.0"); nodes[key] = .object(value) }
+        }
+        for key in preparedNodes.keys {
+            if case var .object(value)? = preparedNodes[key] { value["component_version"] = .string("0.15.0"); preparedNodes[key] = .object(value) }
+        }
+        preparation["nodes"] = .object(preparedNodes); node015["nodes"] = .object(nodes); node015["preparation"] = .object(preparation)
+        _ = try MaintenancePlan(raw: node015)
+    } else { fatalError("维护节点夹具缺失") }
     let recoveryFixture = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-recovery-preflight.json")
     let recoveryDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: recoveryFixture))
     guard case let .object(recoveryPlanRaw)? = recoveryDocument["plan"], case let .object(preflightRaw)? = recoveryDocument["preflight"], case let .string(parentID)? = recoveryDocument["task_id"] else { fatalError("维护恢复真实协议夹具缺失") }
