@@ -81,5 +81,33 @@ class SuccessorCASTests(unittest.TestCase):
         self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention')
         with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM resource_locks WHERE task_id=?',(self.task['id'],)).fetchone()[0],2)
 
+    def test_lost_apply_reply_is_only_queried_after_gate_closure(self):
+        import json,subprocess
+        self.claim();prepare=self.issue();wire=self.f.f.f.f
+        observed=wire.transport.exchange('prepare',self.spec,self.task['id'],current_boot=prepare['expected_boot'],command_revision=prepare['command_revision'],command_key=prepare['command_key'],predecessor=prepare['predecessor'],admit=lambda:self.store.admit_successor(self.task['id'],prepare,self.authority))
+        self.store.observe(self.task['id'],observed,self.authority);command=self.store.new_successor_apply(self.task['id'],self.authority);original=wire.transport.runner
+        def lose(args,**kwargs):
+            response=original(args,**kwargs)
+            if json.loads(kwargs['input'])['method']=='ingress.migration.apply':raise subprocess.TimeoutExpired(args,kwargs['timeout'])
+            return response
+        wire.transport.runner=lose
+        with self.assertRaises(subprocess.TimeoutExpired):wire.transport.exchange('apply',self.spec,self.task['id'],plan_sha256=command['plan_sha256'],current_boot=command['expected_boot'],command_revision=command['command_revision'],command_key=command['command_key'],admit=lambda:self.store.admit_successor(self.task['id'],command,self.authority))
+        self.store.attention(self.task['id']);wire.transport.runner=original;wire.control['ingress_migration']=False;wire.write('control.json',wire.control);self.f.f.f.permissions['ingress_migration']=False
+        before=len([r for r in wire.remote_calls if r['method']=='ingress.migration.apply'])
+        result=wire.transport.exchange('find',self.spec,self.task['id'],predecessor=self.plan['predecessor']);self.store.finish(self.task['id'],result,self.authority)
+        self.assertEqual(self.store.get(self.task['id'])['status'],'succeeded')
+        self.assertEqual(len([r for r in wire.remote_calls if r['method']=='ingress.migration.apply']),before)
+
+    def test_lost_prepare_reply_does_not_authorize_apply(self):
+        import subprocess
+        self.claim();prepare=self.issue();wire=self.f.f.f.f;original=wire.transport.runner
+        def lose(args,**kwargs):original(args,**kwargs);raise subprocess.TimeoutExpired(args,kwargs['timeout'])
+        wire.transport.runner=lose
+        with self.assertRaises(subprocess.TimeoutExpired):wire.transport.exchange('prepare',self.spec,self.task['id'],current_boot=prepare['expected_boot'],command_revision=prepare['command_revision'],command_key=prepare['command_key'],predecessor=prepare['predecessor'],admit=lambda:self.store.admit_successor(self.task['id'],prepare,self.authority))
+        self.store.attention(self.task['id']);wire.transport.runner=original
+        observed=wire.transport.exchange('find',self.spec,self.task['id'],predecessor=self.plan['predecessor']);self.store.observe(self.task['id'],observed,self.authority)
+        with self.assertRaises(ValueError):self.store.new_successor_apply(self.task['id'],self.authority)
+        self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention')
+
 
 if __name__=='__main__':unittest.main()
