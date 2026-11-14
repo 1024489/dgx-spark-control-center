@@ -582,6 +582,27 @@ final class AppStore: ObservableObject {
         catch { recoveryDraftNotice = "草案结果尚未确认，原请求保留：" + error.localizedDescription }
     }
 
+    func withdrawRecoveryDraft(plan: MaintenancePlan, request: RecoveryDraftRequest) async {
+        guard !recoveryDraftInFlight else { return }
+        recoveryDraftNotice = nil; recoveryDraftNoticeTask = request.taskID; recoveryDraftNoticeController = request.controller; recoveryDraftNoticeIdentity = request.identity
+        recoveryDraftInFlight = true; defer { recoveryDraftInFlight = false }
+        let generation = controlGeneration
+        do {
+            guard pendingRecoveryDraft == request, plan.sha256 == request.originalPlanSHA, request.matchesController(try management().node), capabilities?.identity == request.identity, capabilities?.role == "admin", capabilities?.maintenanceRecoveryDraftWithdraw == true else { throw ValidationError("原连接、管理员身份或封存能力已变化") }
+            try submissionJournal.saveRecoveryDraft(request); try submissionJournal.confirmRecoveryDraftDurable(request)
+            let client = ManagementClient(node: request.controller)
+            let caps: ControllerCapabilities = try await client.call("system.capabilities")
+            guard caps.identity == request.identity, caps.role == "admin", caps.maintenanceRecoveryDraftProtocol == 3, caps.maintenanceRecoveryDraftWithdraw == true, generation == controlGeneration, request.matchesController(try management().node), pendingRecoveryDraft == request else { throw ValidationError("远端身份或封存能力已变化") }
+            let raw: [String: RPCValue] = try await client.call("maintenance.recovery.draft.withdraw", request.withdrawParameters)
+            try Task.checkCancellation()
+            guard generation == controlGeneration, request.matchesController(try management().node), capabilities?.identity == request.identity, capabilities?.role == "admin", pendingRecoveryDraft == request else { throw ValidationError("封存回执到达时原连接或身份已变化") }
+            let result = try MaintenanceRecoveryDraftWithdrawal(raw: raw, original: plan, request: request)
+            try submissionJournal.clearRecoveryDraft(request); pendingRecoveryDraft = nil; recoveryDraftStorageError = nil
+            recoveryDraftNotice = result.withdrawn ? "原草案编号已封存，迟到的原请求不能再保存。" : "原草案已保存：" + (result.receipt?.draftID ?? "") + "。尚未执行服务恢复或完成业务验证。"
+        } catch is CancellationError { recoveryDraftNotice = "封存结果尚未确认，原请求仍保留。" }
+        catch { recoveryDraftNotice = "封存结果尚未确认，原请求仍保留：" + error.localizedDescription }
+    }
+
     func applyMode(_ mode: ModeRevision, plan: ModePlan, controller: NodeConnection, receivedAt: Date, connectionGeneration: UUID) async -> Bool {
         guard !submissionInFlight else { return false }
         reloadPendingSubmission()

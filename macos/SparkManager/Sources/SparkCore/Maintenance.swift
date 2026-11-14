@@ -268,6 +268,20 @@ public struct MaintenanceRecoveryDraftReceipt {
     }
 }
 
+public struct MaintenanceRecoveryDraftWithdrawal {
+    public let withdrawn: Bool
+    public let receipt: MaintenanceRecoveryDraftReceipt?
+    public init(raw: [String: RPCValue], original: MaintenancePlan, request: RecoveryDraftRequest) throws {
+        try request.validate()
+        try mpFields(raw, ["task_id", "key", "actor", "withdrawn", "draft"])
+        try mpRequire(raw["task_id"] == .string(request.taskID) && raw["key"] == .string(request.key) && raw["actor"] == .string(request.identity) && original.sha256 == request.originalPlanSHA)
+        guard case let .bool(value)? = raw["withdrawn"] else { throw ValidationError("封存回执状态无效") }
+        withdrawn = value
+        if value { try mpRequire(raw["draft"] == .null); receipt = nil }
+        else { receipt = try MaintenanceRecoveryDraftReceipt(raw: mpObject(raw["draft"]), original: original, request: request) }
+    }
+}
+
 extension ControllerCapabilities {
     public var allowsMaintenancePreview: Bool { role == "admin" && maintenancePreviews == true && maintenancePlanVersions?.contains(2) == true }
     public var allowsMaintenanceSubmit: Bool { allowsMaintenancePreview && maintenanceTasks == true && maintenanceActions?.contains("maintain_power") == true }

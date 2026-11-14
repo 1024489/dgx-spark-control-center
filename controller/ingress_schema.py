@@ -20,6 +20,7 @@ MAINTENANCE_MARKER=MARKER.replace('version=2','version=4')
 COMPLETION_MARKER=MARKER.replace('version=2','version=5')
 SENDING_MARKER=MARKER.replace('version=2','version=6')
 APPROVAL_MARKER=MARKER.replace('version=2','version=7')
+RECOVERY_FENCE_MARKER=MARKER.replace('version=2','version=8')
 RECOVERY_MARKER='''CREATE TABLE maintenance_recovery_schema(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL CHECK(version=1))'''
 RECOVERY_INTENT_MARKER=RECOVERY_MARKER.replace('version=1','version=2')
 RECOVERY_SENDING_MARKER=RECOVERY_MARKER.replace('version=1','version=3')
@@ -37,6 +38,9 @@ def normalized(sql):
 
 
 def version(db):
+    checkpoint=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='task_checkpoints'").fetchone()
+    if checkpoint is not None and checkpoint[0]!='table':raise ValueError('任务检查点名称被未知对象占用')
+    has_fences=checkpoint is not None and db.execute("SELECT 1 FROM task_checkpoints WHERE substr(name,1,33)='maintenance-recovery-draft:fence:' LIMIT 1").fetchone() is not None
     expected={'ingress_origins':ORIGINS,'ingress_origin_slots':SLOTS,'ingress_origin_schema':MARKER}
     objects=db.execute("SELECT lower(name),type,sql FROM sqlite_master WHERE lower(name) IN ('ingress_origins','ingress_origins_next','ingress_origin_slots','ingress_origin_schema')").fetchall()
     recovery=db.execute("SELECT lower(name),type,sql FROM sqlite_master WHERE lower(name) IN ('maintenance_recovery_schema','maintenance_completion_previews','maintenance_completion_intents')").fetchall()
@@ -46,20 +50,23 @@ def version(db):
     if any(row[1]!='table' for row in objects):raise ValueError('入口数据库保留名称被未知对象占用')
     definitions={row[0]:row[2] for row in objects}
     if not definitions:
+        if has_fences:raise ValueError('旧格式包含恢复草案封存记录')
         if recovery or approval_objects or db.execute("SELECT 1 FROM sqlite_master WHERE substr(lower(name),1,8)='ingress_'").fetchone():raise ValueError('入口或维护恢复子对象仍在而主记录缺损，禁止初始化空库')
         return 0
     if 'ingress_origins_next' in definitions:raise ValueError('入口升级存在未知临时表，保持原现场')
     if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND lower(tbl_name) IN ('ingress_origins','ingress_origin_slots','ingress_origin_schema','maintenance_recovery_schema','maintenance_completion_previews','maintenance_completion_intents')").fetchone():raise ValueError('入口或维护恢复表存在未知索引或触发器')
     if set(definitions)=={'ingress_origins'} and normalized(definitions['ingress_origins'])==normalized(LEGACY):
+        if has_fences:raise ValueError('旧格式包含恢复草案封存记录')
         if recovery or approval_objects:raise ValueError('旧入口格式包含维护恢复对象')
         return 1
     if set(definitions)!=set(expected):raise ValueError('入口数据库结构未知，禁止自动修复或降级')
-    marker=normalized(definitions['ingress_origin_schema']);format_version=2 if marker==normalized(MARKER) else 3 if marker==normalized(SUCCESSOR_MARKER) else 4 if marker==normalized(MAINTENANCE_MARKER) else 5 if marker==normalized(COMPLETION_MARKER) else 6 if marker==normalized(SENDING_MARKER) else 7 if marker==normalized(APPROVAL_MARKER) else None
+    marker=normalized(definitions['ingress_origin_schema']);format_version=2 if marker==normalized(MARKER) else 3 if marker==normalized(SUCCESSOR_MARKER) else 4 if marker==normalized(MAINTENANCE_MARKER) else 5 if marker==normalized(COMPLETION_MARKER) else 6 if marker==normalized(SENDING_MARKER) else 7 if marker==normalized(APPROVAL_MARKER) else 8 if marker==normalized(RECOVERY_FENCE_MARKER) else None
     if format_version is None or any(normalized(definitions[name])!=normalized(expected[name]) for name in ('ingress_origins','ingress_origin_slots')):raise ValueError('入口数据库结构未知，禁止自动修复或降级')
+    if format_version<8 and has_fences:raise ValueError('旧格式包含恢复草案封存记录')
     if [tuple(row) for row in db.execute('SELECT * FROM ingress_origin_schema')]!=[(1,format_version)]:raise ValueError('入口数据库格式标记不符')
-    if format_version!=7 and approval_objects:raise ValueError('旧格式包含恢复审批账本')
+    if format_version not in (7,8) and approval_objects:raise ValueError('旧格式包含恢复审批账本')
     effective=format_version
-    if format_version==7:
+    if format_version in (7,8):
         from core.modes import ModeRecoveryApprovals
         if not ModeRecoveryApprovals.schema(db):raise ValueError('恢复审批账本缺失')
         effective=6
@@ -84,7 +91,7 @@ def require_successor_format(db):
         db.execute('DROP TABLE ingress_origin_schema')
         db.execute(SUCCESSOR_MARKER)
         db.execute('INSERT INTO ingress_origin_schema VALUES (1,3)')
-    elif current not in (3,4,5,6,7):raise ValueError('继任任务需要已完成的入口格式升级')
+    elif current not in (3,4,5,6,7,8):raise ValueError('继任任务需要已完成的入口格式升级')
 
 
 def require_maintenance_format(db):
@@ -97,8 +104,8 @@ def require_maintenance_format(db):
         else:db.execute(COMPLETION_PREVIEWS)
         db.execute(RECOVERY_MARKER);db.execute('INSERT INTO maintenance_recovery_schema VALUES (1,1)')
         db.execute('DROP TABLE ingress_origin_schema');db.execute(MAINTENANCE_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,4)')
-    elif current not in (4,5,6,7):raise ValueError('维护恢复需要已完成的数据库升级')
-    if version(db) not in (4,5,6,7):raise ValueError('维护恢复数据库格式校验失败')
+    elif current not in (4,5,6,7,8):raise ValueError('维护恢复需要已完成的数据库升级')
+    if version(db) not in (4,5,6,7,8):raise ValueError('维护恢复数据库格式校验失败')
 
 
 def require_completion_intent_format(db):
@@ -107,8 +114,8 @@ def require_completion_intent_format(db):
         db.execute(COMPLETION_INTENTS)
         db.execute('DROP TABLE maintenance_recovery_schema');db.execute(RECOVERY_INTENT_MARKER);db.execute('INSERT INTO maintenance_recovery_schema VALUES (1,2)')
         db.execute('DROP TABLE ingress_origin_schema');db.execute(COMPLETION_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,5)')
-    elif current not in (5,6,7):raise ValueError('原收尾候选格式未就绪')
-    if version(db) not in (5,6,7):raise ValueError('维护收尾意图格式校验失败')
+    elif current not in (5,6,7,8):raise ValueError('原收尾候选格式未就绪')
+    if version(db) not in (5,6,7,8):raise ValueError('维护收尾意图格式校验失败')
 
 
 def require_completion_sending_format(db):
@@ -116,8 +123,8 @@ def require_completion_sending_format(db):
     if current==5:
         db.execute('DROP TABLE maintenance_recovery_schema');db.execute(RECOVERY_SENDING_MARKER);db.execute('INSERT INTO maintenance_recovery_schema VALUES (1,3)')
         db.execute('DROP TABLE ingress_origin_schema');db.execute(SENDING_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,6)')
-    elif current not in (6,7):raise ValueError('原收尾意图格式未就绪')
-    if version(db) not in (6,7):raise ValueError('维护收尾发送格式校验失败')
+    elif current not in (6,7,8):raise ValueError('原收尾意图格式未就绪')
+    if version(db) not in (6,7,8):raise ValueError('维护收尾发送格式校验失败')
 
 
 def require_approval_format(db):
@@ -129,8 +136,15 @@ def require_approval_format(db):
         require_maintenance_format(db);require_completion_intent_format(db);require_completion_sending_format(db)
         ModeRecoveryApprovals.schema(db,create=True)
         db.execute('DROP TABLE ingress_origin_schema');db.execute(APPROVAL_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,7)')
-    elif current!=7:raise ValueError('恢复审批数据库格式未就绪')
-    if version(db)!=7:raise ValueError('恢复审批格式校验失败')
+    elif current not in (7,8):raise ValueError('恢复审批数据库格式未就绪')
+    if version(db) not in (7,8):raise ValueError('恢复审批格式校验失败')
+
+
+def require_recovery_fence_format(db):
+    require_approval_format(db)
+    if version(db)==7:
+        db.execute('DROP TABLE ingress_origin_schema');db.execute(RECOVERY_FENCE_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,8)')
+    if version(db)!=8:raise ValueError('恢复草案封存格式校验失败')
 
 
 def private_database(path):
@@ -187,7 +201,7 @@ def upgrade_locked(root,lock):
                 db.execute('INSERT INTO ingress_origin_schema VALUES (1,2)')
                 after=table_summary(db)
                 if {name:after.get(name) for name in before}!=before or version(db)!=2:raise ValueError('入口升级未保持原行及历史引用')
-            elif current in (2,3,4,5,6,7):table_summary(db)
+            elif current in (2,3,4,5,6,7,8):table_summary(db)
             db.commit()
         except BaseException:
             if db.in_transaction:db.rollback()

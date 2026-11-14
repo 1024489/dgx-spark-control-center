@@ -162,6 +162,7 @@ class ControllerServer:
             self.service.ingress_health=lambda:dict(self.ingress_worker_state,alive=self.ingress_worker.is_alive() and not self.stopping.is_set())
             self.service.role_lookup=lambda actor:self.schedule_roles().get(actor)
             self.service.recovery_mode_approvals.daemon_lock=self.lock
+            self.service.maintenance_store.daemon_lock=self.lock
             self.service.recovery_draft_guard=self.recovery_draft_guard
         except BaseException:
             self.lock.close()

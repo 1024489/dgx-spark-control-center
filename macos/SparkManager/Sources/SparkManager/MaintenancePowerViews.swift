@@ -142,6 +142,8 @@ struct MaintenanceTaskDetailsView: View {
     @PowerState private var busy = false
     @PowerState private var error: String?
     @PowerState private var confirmingCancel = false
+    @PowerState private var confirmingWithdrawDraft = false
+    @PowerState private var confirmedWithdrawRequest: RecoveryDraftRequest?
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -161,6 +163,7 @@ struct MaintenanceTaskDetailsView: View {
                                 HStack {
                                     Button("查询原草案") { Task { await store.resolveRecoveryDraft(plan: plan, request: pending, allowSubmit: false) } }
                                     Button("按原编号重试") { Task { await store.resolveRecoveryDraft(plan: plan, request: pending, allowSubmit: true) } }
+                                    Button("封存原请求") { confirmedWithdrawRequest = pending; confirmingWithdrawDraft = true }.disabled(store.capabilities?.maintenanceRecoveryDraftWithdraw != true)
                                 }.disabled(busy || store.recoveryDraftInFlight)
                             }.foregroundStyle(.orange)
                         }
@@ -231,6 +234,12 @@ struct MaintenanceTaskDetailsView: View {
             .confirmationDialog("申请取消原电源安排？", isPresented: $confirmingCancel, titleVisibility: .visible) {
                 Button("申请取消", role: .destructive) { Task { await cancel() } }; Button("返回", role: .cancel) { }
             } message: { Text("安排可能已进入发送阶段，取消不保证及时阻止重启或关机。应用将查询原动作；已停服务不会自动恢复。") }
+            .confirmationDialog("封存原草案请求？", isPresented: $confirmingWithdrawDraft, titleVisibility: .visible) {
+                Button("封存原请求", role: .destructive) {
+                    if let plan, let pending = confirmedWithdrawRequest, store.pendingRecoveryDraft == pending, pending.taskID == reference.id, plan.sha256 == pending.originalPlanSHA { Task { await store.withdrawRecoveryDraft(plan: plan, request: pending) } }
+                }
+                Button("返回", role: .cancel) { }
+            } message: { Text("如果草案已经保存，会显示原草案；否则封存原编号，阻止迟到请求保存。不会执行服务恢复。") }
     }
     private func load() async {
         guard !busy else { return }; busy = true; defer { busy = false }; let session = store.controlGeneration

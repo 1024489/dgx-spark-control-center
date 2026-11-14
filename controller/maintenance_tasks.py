@@ -15,11 +15,12 @@ from .maintenance_transport import validate_context, checked_preparation, PARAMS
 from .recipes import fields, text
 from .store import TaskStore, TERMINAL
 from .maintenance_evidence import validate_observation
-from .ingress_schema import require_maintenance_format, require_completion_intent_format, require_completion_sending_format, require_daemon_lock
+from .ingress_schema import require_maintenance_format, require_completion_intent_format, require_completion_sending_format, require_recovery_fence_format, require_daemon_lock
 
 ACTION='maintain_power'
 MAX_RECOVERY_DRAFT_COUNT=32
 MAX_RECOVERY_DRAFT_BYTES=512*1024
+MAX_RECOVERY_FENCE_COUNT=128
 SCHEMA='''CREATE TABLE IF NOT EXISTS maintenance_previews(
 id TEXT PRIMARY KEY,actor TEXT NOT NULL,plan TEXT NOT NULL,sha256 TEXT NOT NULL,
 expires_at REAL NOT NULL,task_id TEXT UNIQUE REFERENCES tasks(id));'''
@@ -268,7 +269,7 @@ class MaintenanceStore(TaskStore):
             current=time.time()
             if not finite(current) or not now-5<=current<=draft['expires_at']:raise ValueError('恢复草案采样在保存前过期')
             encoded=canonical(draft);size=len(encoded.encode('utf-8'))
-            existing=db.execute("SELECT count(*),COALESCE(sum(length(CAST(payload AS BLOB))),0) FROM task_checkpoints WHERE task_id=? AND substr(name,1,27)='maintenance-recovery-draft:'",(task_id,)).fetchone()
+            existing=db.execute("SELECT count(*),COALESCE(sum(length(CAST(payload AS BLOB))),0) FROM task_checkpoints WHERE task_id=? AND substr(name,1,27)='maintenance-recovery-draft:' AND name NOT LIKE 'maintenance-recovery-draft:fence:%'",(task_id,)).fetchone()
             if existing[0]>=MAX_RECOVERY_DRAFT_COUNT or size>MAX_RECOVERY_DRAFT_BYTES or existing[1]+size>MAX_RECOVERY_DRAFT_BYTES:raise ValueError('原任务恢复草案已达保存上限')
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'maintenance-recovery-draft:'+draft['draft_id'],encoded));saved.append(draft)
         self.recovery_parent(task_id,actor,authority,verify=persist,write=True,guard=guard)
@@ -281,12 +282,44 @@ class MaintenanceStore(TaskStore):
 
     def _find_recovery_draft_db(self,db,task_id,key,actor):
         text(key,200);text(actor,200);draft_id=fingerprint(dict(actor=actor,key=key))[:32]
+        if self._recovery_fence_db(db,task_id,key,actor):raise ValueError('原恢复草案请求已封存')
         rows=db.execute('SELECT task_id,payload FROM task_checkpoints WHERE name=?',('maintenance-recovery-draft:'+draft_id,)).fetchall()
         if not rows:return None
         if len(rows)!=1 or rows[0]['task_id']!=task_id:raise ValueError('恢复草案编号已绑定其他原任务')
         draft=json.loads(rows[0]['payload']);task,plan=self.task_plan(db,task_id)
         if draft.get('draft_id')!=draft_id or draft.get('parent_task_id')!=task_id or draft.get('actor')!=actor or draft.get('request_key')!=key or draft.get('original_plan_sha256')!=plan['plan_sha256'] or draft.get('complete') is not False or any(draft.get(k) is not False for k in ('execution_available','services_restored','business_verified')) or draft.get('draft_sha256')!=fingerprint({k:v for k,v in draft.items() if k!='draft_sha256'}):raise ValueError('恢复草案编号或原记录不一致')
         return draft
+
+    def _recovery_fence_db(self,db,task_id,key,actor):
+        marker=fingerprint(dict(actor=actor,key=key))[:32]
+        rows=db.execute('SELECT task_id,payload FROM task_checkpoints WHERE name=?',('maintenance-recovery-draft:fence:'+marker,)).fetchall()
+        if not rows:return False
+        expected=dict(schema_version=1,parent_task_id=task_id,actor=actor,request_key=key,withdrawn=True)
+        if len(rows)!=1 or rows[0]['task_id']!=task_id or canonical(json.loads(rows[0]['payload']))!=canonical(expected):raise ValueError('恢复草案封存编号不一致')
+        return True
+
+    def withdraw_recovery_draft(self,task_id,key,actor,authority,*,guard):
+        text(key,200);text(actor,200)
+        if not callable(guard):raise ValueError('恢复草案缺少受控来源保护')
+        with self.connect(write=True,exclusive=True) as db:
+            with guard() as guard_check:
+                self.permission(actor,authority);self.task_plan(db,task_id)
+                if self._recovery_fence_db(db,task_id,key,actor):result=dict(task_id=task_id,key=key,actor=actor,withdrawn=True,draft=None)
+                else:
+                    draft=self._find_recovery_draft_db(db,task_id,key,actor)
+                    if draft is not None:result=dict(task_id=task_id,key=key,actor=actor,withdrawn=False,draft=draft)
+                    else:
+                        require_daemon_lock(self.path.parent,getattr(self,'daemon_lock',None));require_recovery_fence_format(db)
+                        count=db.execute("SELECT count(*) FROM task_checkpoints WHERE task_id=? AND name LIKE 'maintenance-recovery-draft:fence:%'",(task_id,)).fetchone()[0]
+                        if count>=MAX_RECOVERY_FENCE_COUNT:raise ValueError('原任务恢复草案封存记录已达上限')
+                        marker=fingerprint(dict(actor=actor,key=key))[:32]
+                        payload=dict(schema_version=1,parent_task_id=task_id,actor=actor,request_key=key,withdrawn=True)
+                        db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'maintenance-recovery-draft:fence:'+marker,canonical(payload)))
+                        result=dict(task_id=task_id,key=key,actor=actor,withdrawn=True,draft=None)
+                self.permission(actor,authority)
+                if guard_check is not None:guard_check()
+                db.commit()
+                return result
 
     def find_recovery_draft(self,task_id,key,actor,authority):
         with self.connect() as db:

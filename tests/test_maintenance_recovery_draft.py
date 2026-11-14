@@ -17,6 +17,7 @@ class RecoveryDraftTests(unittest.TestCase):
     def setUp(self):
         from contextlib import nullcontext
         fixture.RecoveryModeCandidatesTests.setUp(self);self.service.recovery_draft_guard=nullcontext
+        self.service.maintenance_store.daemon_lock=self.daemon_lock
     def draft(self,choice,role='admin',key=None):
         import uuid
         return self.call('maintenance.recovery.draft',dict(task_id=self.task['id'],choice=choice,key=key or uuid.uuid4().hex),role=role)
@@ -45,12 +46,14 @@ class RecoveryDraftTests(unittest.TestCase):
     def test_withdraw_fences_late_draft_without_erasing_existing_history(self):
         params=dict(task_id=self.task['id'],key='withdrawn',expected_actor='uid:501')
         result=self.call('maintenance.recovery.draft.withdraw',params)
-        self.assertTrue(result['ok'],result);self.assertEqual(result['result'],dict(withdrawn=True,draft=None))
+        self.assertTrue(result['ok'],result);self.assertEqual(result['result'],dict(task_id=self.task['id'],key='withdrawn',actor='uid:501',withdrawn=True,draft=None))
+        from controller.ingress_schema import version
+        with self.service.tasks.connect() as db:self.assertEqual(version(db),8)
         self.assertEqual(self.call('maintenance.recovery.draft.withdraw',params)['result'],result['result'])
         self.assertFalse(self.draft(dict(policy='manual'),key='withdrawn')['ok'])
         first=self.draft(dict(policy='manual'),key='already-saved')['result']
         params['key']='already-saved';existing=self.call('maintenance.recovery.draft.withdraw',params)
-        self.assertTrue(existing['ok'],existing);self.assertEqual(existing['result'],dict(withdrawn=False,draft=first))
+        self.assertTrue(existing['ok'],existing);self.assertEqual(existing['result'],dict(task_id=self.task['id'],key='already-saved',actor='uid:501',withdrawn=False,draft=first))
 
     def test_withdraw_rejects_other_identity_and_read_only(self):
         from controller.rpc import Principal
@@ -58,6 +61,60 @@ class RecoveryDraftTests(unittest.TestCase):
         request=dict(version=1,id='withdraw',method='maintenance.recovery.draft.withdraw',params=params)
         self.assertFalse(self.service.handle(request,Principal('uid:other','admin'))['ok'])
         self.service.read_only=True;self.assertFalse(self.call('maintenance.recovery.draft.withdraw',params)['ok'])
+
+    def test_withdraw_and_draft_race_has_only_one_outcome(self):
+        from concurrent.futures import ThreadPoolExecutor
+        params=dict(task_id=self.task['id'],key='racing-withdraw',expected_actor='uid:501')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a=pool.submit(self.draft,dict(policy='manual'),key='racing-withdraw')
+            b=pool.submit(self.call,'maintenance.recovery.draft.withdraw',params)
+            draft,withdraw=a.result(),b.result()
+        self.assertTrue(withdraw['ok'],withdraw)
+        if withdraw['result']['withdrawn']:
+            self.assertFalse(draft['ok']);self.assertFalse(self.draft(dict(policy='manual'),key='racing-withdraw')['ok'])
+        else:
+            self.assertTrue(draft['ok'],draft);self.assertEqual(withdraw['result']['draft'],draft['result'])
+
+    def test_withdraw_guard_failure_rolls_back_fence(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def guard():
+            def check():raise ValueError('模拟保护锁失效')
+            yield check
+        self.service.recovery_draft_guard=guard
+        params=dict(task_id=self.task['id'],key='failed-fence',expected_actor='uid:501')
+        self.assertFalse(self.call('maintenance.recovery.draft.withdraw',params)['ok'])
+        self.assertFalse(any(name.startswith('maintenance-recovery-draft:fence:') for name in self.service.tasks.checkpoints(self.task['id'])))
+
+    def test_withdraw_cannot_upgrade_without_daemon_lock(self):
+        self.service.maintenance_store.daemon_lock=None
+        result=self.call('maintenance.recovery.draft.withdraw',dict(task_id=self.task['id'],key='no-lock',expected_actor='uid:501'))
+        self.assertFalse(result['ok'])
+        self.assertFalse(any(name.startswith('maintenance-recovery-draft:fence:') for name in self.service.tasks.checkpoints(self.task['id'])))
+
+    def test_fence_format_blocks_previous_component_and_old_install(self):
+        import importlib.util, os, shutil, subprocess, tempfile
+        from pathlib import Path
+        import test_install as install
+        result=self.call('maintenance.recovery.draft.withdraw',dict(task_id=self.task['id'],key='downgrade',expected_actor='uid:501'))
+        self.assertTrue(result['ok'],result)
+        with tempfile.TemporaryDirectory(prefix='draft-fence-old-',dir='/private/tmp') as folder:
+            root=Path(folder);old=subprocess.run(['git','show','4486f35:controller/ingress_schema.py'],check=True,capture_output=True,text=True).stdout
+            module=root/'old_schema.py';module.write_text(old)
+            spec=importlib.util.spec_from_file_location('controller.old_draft_schema',module);previous=importlib.util.module_from_spec(spec);spec.loader.exec_module(previous)
+            with self.assertRaises(ValueError):previous.preflight(self.service.tasks.path)
+            target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600)
+            with self.assertRaises(ValueError):install.installer.confirm_database_compatible(root,'0.62.0')
+            install.installer.confirm_database_compatible(root,'0.63.0')
+            from controller.ingress_schema import APPROVAL_MARKER, preflight
+            import sqlite3
+            with sqlite3.connect(target) as db:
+                db.execute('DROP TABLE ingress_origin_schema');db.execute(APPROVAL_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,7)')
+            with self.assertRaises(ValueError):preflight(target)
+            with self.assertRaises(ValueError):install.installer.confirm_database_compatible(root,'0.62.0')
+            with sqlite3.connect(target) as db:db.execute('ALTER TABLE task_checkpoints RENAME TO TASK_CHECKPOINTS_UPPER');db.execute('ALTER TABLE TASK_CHECKPOINTS_UPPER RENAME TO TASK_CHECKPOINTS')
+            with self.assertRaises(ValueError):preflight(target)
+            with self.assertRaises(ValueError):install.installer.confirm_database_compatible(root,'0.62.0')
 
     def test_same_key_rejects_boolean_and_float_revision_replays(self):
         mode=self.add_mode('类型核对',approved=True);approval=self.service.recovery_mode_approvals.active(mode['id'],1)
@@ -236,11 +293,14 @@ class RecoveryDraftTests(unittest.TestCase):
     def test_capability_does_not_advertise_draft_without_guard(self):
         self.service.recovery_draft_guard=None
         self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_drafts'])
+        self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_draft_withdraw'])
         from contextlib import nullcontext
         self.service.recovery_draft_guard=nullcontext
         caps=self.call('system.capabilities',{})['result'];self.assertTrue(caps['maintenance_recovery_drafts']);self.assertEqual(caps['maintenance_recovery_draft_protocol'],3)
+        self.assertTrue(caps['maintenance_recovery_draft_withdraw'])
         self.service.read_only=True
         self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_drafts'])
+        self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_draft_withdraw'])
 
     def test_missing_guard_rejects_draft_without_writes(self):
         self.service.recovery_draft_guard=None
