@@ -155,7 +155,7 @@ struct MaintenanceTaskDetailsView: View {
                                         Text(fresh ? "恢复影响 · 已核对" : "恢复影响 · 采样已过期，请重新核对").font(.headline).foregroundStyle(fresh ? Color.primary : Color.orange)
                                         Text(recoveryPreflight.lockMode == "parent" ? "原维护仍持影响锁。" : "原任务已取消，恢复前须重新取得影响锁。")
                                         if !recoveryPreflight.conflicts.isEmpty { Text("资源已占用：" + recoveryPreflight.conflicts.joined(separator: "、")).foregroundStyle(.orange) }
-                                        ForEach(recoveryPreflight.nodes) { node in Text(node.id + " · " + (fresh ? (["fresh": "采样新鲜", "stale": "采样过期", "unknown": "状态未知"][node.status] ?? "状态未知") : "采样已过期") + " · 启动：" + (node.boot ?? "未知")).font(.caption.monospaced()).textSelection(.enabled) }
+                                        ForEach(recoveryPreflight.nodes) { node in Text(node.id + " · " + (["fresh": "采样新鲜", "stale": "采样过期", "unknown": "状态未知"][node.status(at: tick.date)] ?? "状态未知") + " · 启动：" + (node.boot ?? "未知")).font(.caption.monospaced()).textSelection(.enabled) }
                                         Text("恢复执行尚未接通；此检查没有启动服务或开放入口。").font(.caption).foregroundStyle(.secondary)
                                     }
                                 }

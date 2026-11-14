@@ -142,7 +142,10 @@ public struct MaintenancePreviewStatus: Decodable {
 }
 
 public struct MaintenanceRecoveryPreflight {
-    public struct Node: Identifiable { public let id: String, status: String, boot: String?, sampledAt: Double? }
+    public struct Node: Identifiable {
+        public let id: String, status: String, boot: String?, sampledAt: Double?
+        public func status(at now: Date) -> String { status == "fresh" && sampledAt.map { now.timeIntervalSince1970.isFinite && (-5...30).contains(now.timeIntervalSince1970 - $0) } != true ? "stale" : status }
+    }
     public let lockMode: String, checkedAt: Double, nodes: [Node], conflicts: [String]
     public var executionAvailable: Bool { false }
     public init(raw: [String: RPCValue], original: MaintenancePlan, taskID: String) throws {
