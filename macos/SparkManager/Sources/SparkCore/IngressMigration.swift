@@ -216,6 +216,7 @@ public struct IngressMigrationResult {
         try imRequire(command["operation"] == .string(direction))
         if direction == "apply" { try imRequire(observation.phase == "installed_closed") }
         else { try imRequire(observation.phase == "rolled_back" || observation.raw["revoked_without_plan"] == .bool(true)) }
+        if !observation.found { try imRequire(original.nodePlanSHA256 == nil) }
         if let recovery { try imRequire(command["expected_boot"] == .string(recovery.currentBoot) && (observation.currentBoot == recovery.currentBoot || !observation.found && recovery.direction == "rollback")) }
         if let hash = recovery?.unpreparedSourceSHA256 { try imRequire(command["unprepared_source_sha256"] == .string(hash)) }
         else if recoveryRequestID == nil { try imRequire(command["expected_boot"] == .string(original.currentBoot)) }
