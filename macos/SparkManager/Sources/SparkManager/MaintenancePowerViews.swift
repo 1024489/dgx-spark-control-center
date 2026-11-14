@@ -129,6 +129,7 @@ struct MaintenanceTaskDetailsView: View {
     @PowerState private var recoveryPreflight: MaintenanceRecoveryPreflight?
     @PowerState private var recoveryUptime: Double?
     @PowerState private var recoverySupported = false
+    @PowerState private var recoveryVersion = 1
     @PowerState private var busy = false
     @PowerState private var error: String?
     @PowerState private var confirmingCancel = false
@@ -156,6 +157,12 @@ struct MaintenanceTaskDetailsView: View {
                                         Text(recoveryPreflight.lockMode == "parent" ? "原维护仍持影响锁。" : "原任务已取消，恢复前须重新取得影响锁。")
                                         if !recoveryPreflight.conflicts.isEmpty { Text("资源已占用：" + recoveryPreflight.conflicts.joined(separator: "、")).foregroundStyle(.orange) }
                                         ForEach(recoveryPreflight.nodes) { node in Text(node.id + " · " + (["fresh": "采样新鲜", "stale": "采样过期", "unknown": "状态未知"][node.status(at: tick.date)] ?? "状态未知") + " · 启动：" + (node.boot ?? "未知")).font(.caption.monospaced()).textSelection(.enabled) }
+                                        if let interlocks = recoveryPreflight.interlocks {
+                                            ForEach(interlocks) { item in
+                                                let label = ["no_intent": "无原电源意图", "pending_power": "原电源仍待处理", "closed": "原电源已关闭", "completion_required": "等待电源联锁收尾", "released": "电源联锁已收尾", "unknown": "电源联锁未知"][item.state] ?? "电源联锁未知"
+                                                Text(item.id + " · " + (fresh ? label : "上次核对：" + label + "（已过期）")).font(.caption).textSelection(.enabled)
+                                            }
+                                        } else { Text("当前未取得电源联锁核对，状态未知。").font(.caption).foregroundStyle(.secondary) }
                                         Text("恢复执行尚未接通；此检查没有启动服务或开放入口。").font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
@@ -186,17 +193,20 @@ struct MaintenanceTaskDetailsView: View {
             let context = MaintenanceContext(controller: client.node, identity: caps.identity, generation: session, revision: original.registryRevision)
             guard context.matchesIdentity(store) else { throw ValidationError("原维护连接或认证身份已变化") }
             if latest?.status != task.status || plan?.sha256 != original.sha256 || source?.matchesIdentity(store) != true { recoveryPreflight = nil; recoveryUptime = nil }
-            recoverySupported = caps.maintenanceRecoveryPreflight == true
+            recoverySupported = caps.maintenanceRecoveryPreflight == true && (caps.maintenanceRecoveryPreflightVersions == nil || caps.maintenanceRecoveryPreflightVersions?.contains(1) == true || caps.maintenanceRecoveryPreflightVersions?.contains(2) == true)
+            recoveryVersion = caps.maintenanceRecoveryPreflightVersions?.contains(2) == true ? 2 : 1
             source = context; plan = original; latest = task; events = history; error = nil
         } catch is CancellationError { }
         catch { if session == store.controlGeneration { self.error = "原维护读取未完成：" + error.localizedDescription } }
     }
     private func inspectRecovery() async {
         guard !busy, recoverySupported, let source, source.matchesIdentity(store), let plan, let latest, ["needs_attention", "cancelled"].contains(latest.status) else { return }
-        busy = true; recoveryPreflight = nil; recoveryUptime = nil; error = nil; defer { busy = false }
+        busy = true; recoveryPreflight = nil; recoveryUptime = nil; error = nil; defer { busy = false }; let version = recoveryVersion
         do {
-            let raw: [String: RPCValue] = try await ManagementClient(node: source.controller).call("maintenance.recovery.preflight", ["task_id": .string(latest.id)])
-            try Task.checkCancellation(); guard source.matchesIdentity(store), self.latest?.id == latest.id, self.latest?.status == latest.status, self.plan?.sha256 == plan.sha256 else { return }
+            var parameters: [String: RPCValue] = ["task_id": .string(latest.id)]; if version == 2 { parameters["version"] = .int(2) }
+            let raw: [String: RPCValue] = try await ManagementClient(node: source.controller).call("maintenance.recovery.preflight", parameters)
+            try Task.checkCancellation(); guard source.matchesIdentity(store), self.latest?.id == latest.id, self.latest?.status == latest.status, self.plan?.sha256 == plan.sha256, recoveryVersion == version else { return }
+            guard raw["schema_version"] == .int(version) else { throw ValidationError("恢复预检查返回版本与协商版本不一致") }
             let result = try MaintenanceRecoveryPreflight(raw: raw, original: plan, taskID: latest.id)
             guard result.isFresh(at: Date()) else { throw ValidationError("恢复影响采样已过期，请重新核对") }
             recoveryPreflight = result; recoveryUptime = ProcessInfo.processInfo.systemUptime
