@@ -233,6 +233,39 @@ class IngressStore(TaskStore):
             if any(db.execute('SELECT 1 FROM resource_locks WHERE resource=?',(resource,)).fetchone() for resource in plan['required_locks']):raise MigrationBusy('原迁移影响资源正在使用')
             db.executemany('INSERT INTO resource_locks VALUES (?,?)',[(resource,task_id) for resource in plan['required_locks']]);db.execute("UPDATE tasks SET status='checking' WHERE id=?",(task_id,));self._event(db,task_id,'checking','原影响锁已取得，尚未发送迁移命令')
 
+    def claim_successor(self,task_id,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan,origin=self.task_plan(db,task_id)
+            if task['action']!=SUCCESSOR_ACTION or task['status']!='queued' or origin['last_revision']!=plan['command_revision'] or origin['node_plan_sha256'] is not None:raise ValueError('继任任务不能重复领取或原序号已改变')
+            self.live(plan,task['actor'],authority)
+            previous=self.current_origin(db,plan['spec']['node_id'],plan['control_generation'])
+            if previous is None or previous['migration_id']!=plan['predecessor']['migration_id'] or previous['last_revision']!=plan['command_revision'] or fingerprint(previous['spec'])!=plan['predecessor_spec_sha256'] or self.active_origin(db,previous['migration_id']):raise ValueError('原槽位或前驱状态已变化')
+            if any(db.execute('SELECT 1 FROM resource_locks WHERE resource=?',(resource,)).fetchone() for resource in plan['required_locks']):raise MigrationBusy('继任影响资源正在使用')
+            db.executemany('INSERT INTO resource_locks VALUES (?,?)',[(resource,task_id) for resource in plan['required_locks']]);db.execute("UPDATE tasks SET status='checking' WHERE id=?",(task_id,));self._event(db,task_id,'checking','继任影响锁已取得，原槽位尚未切换')
+
+    def new_successor_command(self,task_id,fence,authority):
+        fence=json.loads(canonical(fence));observed_at=self.clock()
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan,origin=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.live(plan,task['actor'],authority);now=self.clock()
+            if task['action']!=SUCCESSOR_ACTION or task['status']!='checking' or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone() or origin['last_revision']!=plan['command_revision'] or origin['node_plan_sha256'] is not None or not finite(observed_at) or not finite(now) or not -5<=now-observed_at<=30:raise ValueError('继任任务、原序号或屏障观测无效')
+            previous=self.current_origin(db,plan['spec']['node_id'],plan['control_generation']);predecessor=self.validate_successor_fence(db,previous,fence)
+            if predecessor!=plan['predecessor'] or fingerprint(previous['spec'])!=plan['predecessor_spec_sha256'] or predecessor['command_revision']>=2**31-1:raise ValueError('继任原屏障或来源已改变')
+            self.validate_successor_source(previous,plan['spec'],now,predecessor)
+            command={k:plan['spec'][k] for k in ('node_id','generation','component_digest','source_sha256')};command.update(migration_id=task_id,operation='prepare',expected_boot=plan['current_boot'],command_revision=predecessor['command_revision']+1,command_key=uuid.uuid4().hex,predecessor=predecessor)
+            checked_command(command,plan['spec'],task_id)
+            changed=db.execute('UPDATE ingress_origin_slots SET migration_id=? WHERE node_id=? AND generation=? AND migration_id=?',(task_id,plan['spec']['node_id'],plan['control_generation'],previous['migration_id'])).rowcount
+            if changed!=1:raise ValueError('继任当前槽位已经改变')
+            db.execute('UPDATE ingress_origins SET last_revision=? WHERE migration_id=?',(command['command_revision'],task_id));db.execute('INSERT INTO ingress_commands VALUES (?,?,?,?,?,?)',(task_id,command['command_revision'],task_id,'initial','prepare',canonical(command)))
+            db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','继任首命令和当前槽位已原子保存，尚未确认节点受理')
+        return command
+
+    def admit_successor(self,task_id,command,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan,origin=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.live(plan,task['actor'],authority);checked_command(command,plan['spec'],task_id)
+            if task['action']!=SUCCESSOR_ACTION or task['status']!='running' or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone() or self.current_origin(db,origin['node_id'],origin['generation'])!=origin or command.get('predecessor')!=plan['predecessor']:raise ValueError('继任准入的原任务、槽位或屏障已变化')
+            row=db.execute('SELECT task_id,attempt,command FROM ingress_commands WHERE migration_id=? AND revision=?',(task_id,command['command_revision'])).fetchone()
+            if row is None or row['task_id']!=task_id or row['attempt']!='initial' or row['command']!=canonical(command) or command['command_revision']!=origin['last_revision']:raise ValueError('继任命令不是原持久意图')
+
     @staticmethod
     def initial_only(db,task_id):
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingress_recoveries'").fetchone() and db.execute('SELECT 1 FROM ingress_recoveries WHERE task_id=?',(task_id,)).fetchone():raise ValueError('原任务已进入明确恢复流程，初始尝试不能再发出或完成')
@@ -240,7 +273,7 @@ class IngressStore(TaskStore):
     def admit_db(self,db,task_id,authority):
         self.initial_only(db,task_id)
         task,plan,origin=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.live(plan,task['actor'],authority)
-        if task['status'] not in ('checking','running','verifying') or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone():raise ValueError('原迁移已取消或不在初始执行阶段')
+        if task['action']!=ACTION or task['status'] not in ('checking','running','verifying') or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone():raise ValueError('原迁移已取消或不在初始执行阶段')
         return task,plan,origin
 
     def new_command(self,task_id,operation,current_boot,authority):
