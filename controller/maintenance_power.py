@@ -10,7 +10,7 @@ from .errors import UnconfirmedNodeAction
 from .maintenance_preparation import MaintenancePreparations
 from .maintenance_tasks import closed
 from .ingress_schema import require_daemon_lock
-from .power_transport import REFERENCES, SCHEDULE, checked_completion, checked_receipt, fingerprint
+from .power_transport import REFERENCES, SCHEDULE, boot, checked_completion, checked_receipt, fingerprint
 from .maintenance_transport import PARAMS as PREPARATION_PARAMS
 from core.database import canonical
 from core.modes import identifier
@@ -72,6 +72,45 @@ class MaintenancePower(MaintenancePreparations):
             self.store.permission(actor,self.authority)
         context=self.store.recovery_parent(task_id,actor,self.authority,verify=capture)
         return json.loads(canonical(dict(context=context,**collected,execution_available=False)))
+
+    def inspect_original_node_interlocks(self,task_id,actor):
+        """汇总原父任务与当前三节点联锁，仅生成不可执行证据。"""
+        started=time.monotonic();first=self.original_interlocks_snapshot(task_id,actor);plan=first['context']['plan'];roles=plan['preparation']['roles'];nodes=sorted(roles.values());transport=self.transport
+        client=transport.client();control=fingerprint(client.control);pins={node:transport.pin(client,node) for node in nodes}
+        def sample():
+            before=self.store.clock();value=self.service.fleet.collect(nodes,config=transport.topology['fleet']);after=self.store.clock()
+            if not finite(before) or not finite(after) or after<before or after-before>30 or not isinstance(value,dict) or set(value)!=set(nodes):raise ValueError('恢复节点采样时间或范围无效')
+            result={}
+            for role,node in roles.items():
+                item=value[node]
+                if not isinstance(item,dict) or item.get('online') is not True or not finite(item.get('observed_at')) or not before-30<=item['observed_at']<=after+30:raise ValueError('恢复节点采样不可用或已过期')
+                group=item.get('guard') if role=='business' else item.get('resources')
+                if not isinstance(group,dict) or not boot(group.get('boot_id')):raise ValueError('恢复节点启动身份未确认')
+                result[node]=group['boot_id']
+            return result
+        boots=sample();records={}
+        for node in nodes:
+            if time.monotonic()-started>60:raise ValueError('恢复节点采样已超时')
+            records[node]=transport.recovery_interlocks(node,task_id,boots[node],first['intents'][node])
+            source=records[node]['source']
+            if source['node_id']!=node or source['generation']!=plan['control_generation'] or source['control_sha256']!=control or source['transport_pin']!=pins[node]:raise ValueError('恢复节点证据来源不一致')
+        if sample()!=boots:raise ValueError('恢复节点启动身份在采样期间变化')
+        for node in nodes:
+            current=transport.client();caps=current.capabilities(node);source=records[node]['source']
+            if caps.get('component_version')!=source['component_version'] or caps.get('component_digest')!=source['component_digest'] or caps.get('enabled') is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=plan['control_generation']) or type(caps.get('maintenance_recovery_interlock_protocol')) is not int or caps['maintenance_recovery_interlock_protocol']!=1 or caps.get('maintenance_recovery_interlocks') is not True:raise ValueError('恢复节点末次组件或控制权已变化')
+            latest=transport.client()
+            if fingerprint(latest.control)!=control or transport.pin(latest,node)!=pins[node]:raise ValueError('恢复节点末次连接来源已变化')
+        def relevant(snapshot):
+            copy=json.loads(canonical(snapshot));mode=copy['context']['lock_mode'];saved=copy['checkpoints']
+            copy['checkpoints']={key:value for key,value in saved.items() if key not in ('maintenance-observation','maintenance-reboot-evidence') and not (mode=='parent' and key.startswith('maintenance-node:'))}
+            return copy
+        if relevant(self.original_interlocks_snapshot(task_id,actor))!=relevant(first):raise ValueError('恢复节点核对期间原任务或锁已变化')
+        latest=transport.client()
+        if fingerprint(latest.control)!=control or any(transport.pin(latest,node)!=pins[node] for node in nodes) or time.monotonic()-started>60:raise ValueError('恢复节点汇总来源或采样期限已变化')
+        self.store.permission(actor,self.authority)
+        latest=transport.client()
+        if fingerprint(latest.control)!=control or any(transport.pin(latest,node)!=pins[node] for node in nodes) or time.monotonic()-started>60:raise ValueError('恢复节点最终授权后来源或采样期限已变化')
+        return dict(scope='maintenance_recovery_node_interlocks',parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],nodes=records,execution_available=False,services_restored=False,business_verified=False)
 
     def preview_power_completion(self,task_id,node,actor,*,daemon_lock,guard=None):
         """按原电源回执和固定节点连接采样；候选不触发节点写入。"""

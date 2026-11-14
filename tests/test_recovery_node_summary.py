@@ -8,9 +8,12 @@ class RecoveryNodeSummaryTests(unittest.TestCase):
     def setUp(self):
         self.f=fixture.RecoveryOriginalSnapshotTests();self.f.setUp();self.addCleanup(self.f.doCleanups)
         self.calls=[];self.after=lambda node:None
+        for node in ('head','worker','business'):self.f.f.bad[node]=dict(component_version='0.16.0',maintenance_recovery_interlock_protocol=1,maintenance_recovery_interlocks=True)
     def interlocks(self,node,task,boot,actions):
         self.calls.append((node,task,boot,copy.deepcopy(actions)));self.after(node)
-        return dict(source=dict(node_id=node,transport_pin='f'*64,component_version='0.16.0',component_digest='e'*64,control_sha256='d'*64,generation='owner-one'),evidence=dict(node_id=node,current_boot=boot,execution_available=False,services_restored=False,business_verified=False))
+        from controller.power_transport import fingerprint
+        client=self.f.executor.transport.client();caps=client.capabilities(node)
+        return dict(source=dict(node_id=node,transport_pin=self.f.executor.transport.pin(client,node),component_version=caps['component_version'],component_digest=caps['component_digest'],control_sha256=fingerprint(client.control),generation='owner-one'),evidence=dict(node_id=node,current_boot=boot,execution_available=False,services_restored=False,business_verified=False))
     def inspect(self):
         with patch.object(self.f.f.service.fleet,'collect',side_effect=lambda nodes,**kwargs:self.f.f.reader.collect(nodes)),patch.object(self.f.executor.transport,'recovery_interlocks',side_effect=self.interlocks):
             return self.f.executor.inspect_original_node_interlocks(self.f.task,'uid:501')
@@ -34,3 +37,69 @@ class RecoveryNodeSummaryTests(unittest.TestCase):
     def test_revoked_admin_during_sampling_is_rejected(self):
         self.after=lambda node:setattr(self.f.f,'actor_role','viewer') if node=='worker' else None
         with self.assertRaises(ValueError):self.inspect()
+    def test_offline_or_stale_node_is_rejected_before_queries(self):
+        for state in ('offline','invalid_boot'):
+            self.f.f.reader.values['head']['online']=state!='offline'
+            self.f.f.reader.values['head']['resources']['boot_id']=None if state=='invalid_boot' else '00000001-1111-4111-8111-111111111111'
+            with self.subTest(state=state),self.assertRaises(ValueError):self.inspect()
+        self.assertEqual(self.calls,[])
+    def test_control_change_during_remote_reads_is_rejected(self):
+        def change(node):
+            if node=='worker':
+                self.f.f.control['power_maintenance']=False;self.f.f.write('control.json',self.f.f.control)
+        self.after=change
+        with self.assertRaises(ValueError):self.inspect()
+    def test_component_change_during_final_recheck_is_rejected(self):
+        seen=[0]
+        def change(node,method):
+            if node=='worker' and method=='capabilities':
+                seen[0]+=1
+                if seen[0]>=1:self.f.f.bad[node]['component_digest']='f'*64
+        self.f.f.after=change
+        with self.assertRaises(ValueError):self.inspect()
+    def test_background_observation_refresh_does_not_change_original_intents(self):
+        def change(node):
+            if node=='worker':
+                with self.f.f.service.tasks.connect(write=True) as db:
+                    db.execute('INSERT OR REPLACE INTO task_checkpoints VALUES (?,?,?)',(self.f.task,'maintenance-observation','{}'))
+        self.after=change
+        self.assertEqual(self.inspect()['parent_task_id'],self.f.task)
+    def test_unknown_checkpoint_change_is_rejected(self):
+        def change(node):
+            if node=='worker':
+                with self.f.f.service.tasks.connect(write=True) as db:db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(self.f.task,'unexpected-change','{}'))
+        self.after=change
+        with self.assertRaises(ValueError):self.inspect()
+    def test_revocation_during_final_local_source_cannot_return_evidence(self):
+        original=self.f.executor.original_interlocks_snapshot;done=[False]
+        def snapshot(*args,**kwargs):
+            value=original(*args,**kwargs)
+            if done[0]:self.f.f.actor_role='viewer'
+            done[0]=True
+            return value
+        with patch.object(self.f.executor,'original_interlocks_snapshot',side_effect=snapshot):
+            with self.assertRaises(ValueError):self.inspect()
+    def test_final_authority_wait_cannot_return_expired_summary(self):
+        snapshot=self.f.executor.original_interlocks_snapshot;permission=self.f.executor.store.permission;after_snapshot=[False];expired=[False];count=[0]
+        def snapped(*args,**kwargs):
+            value=snapshot(*args,**kwargs);count[0]+=1
+            if count[0]==2:after_snapshot[0]=True
+            return value
+        def checked(*args,**kwargs):
+            value=permission(*args,**kwargs)
+            if after_snapshot[0]:expired[0]=True
+            return value
+        with patch.object(self.f.executor,'original_interlocks_snapshot',side_effect=snapped),patch.object(self.f.executor.store,'permission',side_effect=checked),patch('controller.maintenance_power.time.monotonic',side_effect=lambda:61.0 if expired[0] else 0.0):
+            with self.assertRaises(ValueError):self.inspect()
+    def test_final_authority_change_of_control_source_is_rejected(self):
+        snapshot=self.f.executor.original_interlocks_snapshot;permission=self.f.executor.store.permission;after_snapshot=[False];count=[0]
+        def snapped(*args,**kwargs):
+            value=snapshot(*args,**kwargs);count[0]+=1
+            if count[0]==2:after_snapshot[0]=True
+            return value
+        def checked(*args,**kwargs):
+            value=permission(*args,**kwargs)
+            if after_snapshot[0]:self.f.f.control['power_maintenance']=False;self.f.f.write('control.json',self.f.f.control)
+            return value
+        with patch.object(self.f.executor,'original_interlocks_snapshot',side_effect=snapped),patch.object(self.f.executor.store,'permission',side_effect=checked):
+            with self.assertRaises(ValueError):self.inspect()
