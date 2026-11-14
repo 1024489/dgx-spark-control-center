@@ -16,6 +16,22 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def single_line_strings(original):
+    quote=None;escaped=False;comment=False
+    for char in original:
+        if char=='\n':
+            if quote is not None or escaped:raise ValueError('固定入口配置不支持跨行字符串或转义续行')
+            comment=False;continue
+        if comment:continue
+        if escaped:escaped=False;continue
+        if char=='\\':escaped=True;continue
+        if char in ('"',"'"):
+            if quote==char:quote=None
+            elif quote is None:quote=char
+        elif char=='#' and quote is None:comment=True
+    if quote is not None or escaped:raise ValueError('固定入口配置字符串或转义未闭合')
+
+
 def prepare_gate_config(service,source,expected_sha256):
     if not isinstance(service,str) or service not in SERVICES or not isinstance(source,bytes) or not 0<len(source)<=LIMIT:
         raise ValueError('只接受固定入口及有界原配置字节')
@@ -24,7 +40,9 @@ def prepare_gate_config(service,source,expected_sha256):
     original=source.decode('utf-8')
     if any(ord(c)<32 and c not in '\n\t' for c in original) or 'spark-manager-ingress-allow' in original:
         raise ValueError('原入口配置含控制字符或已有新门禁')
-    if re.search(r'^\s*(?:open_file_cache|disable_symlinks|error_page|include)\b',original,re.M):
+    single_line_strings(original)
+    # 固定候选保守拒绝这些词，包括注释或引号内的写法；不是通用Nginx配置解析器。
+    if re.search(r'\b(?:open_file_cache|disable_symlinks|error_page|include)\b',original.replace('\\','')):
         raise ValueError('原配置含未支持的缓存、链接、错误转交或外部包含规则')
     prefix,name=SERVICES[service];block=prefix+'/'+name;permit=prefix+'/spark-manager-ingress-allow-v1'
     old='if (-f '+block+') { return 503; }'
@@ -32,8 +50,8 @@ def prepare_gate_config(service,source,expected_sha256):
     if original.count(old)!=1 or len(found)!=1:
         raise ValueError('原固定维护规则不是唯一独立活动行')
     match=found[0];indent=match[1]
-    # 信任已冻结的目录前缀，拒绝叶子链接；关闭文件缓存以立即观察许可撤销。
-    lines=('open_file_cache off;','disable_symlinks on from='+prefix+';',old,
+    # 保留旧标记的文件判断语义；文件存在只表示门禁条件，不代表身份或开放授权。
+    lines=('open_file_cache off;',old,
            'if (!-f '+permit+') { return 503; }')
     replacement='\n'.join(indent+line for line in lines)+match[2]
     after=original[:match.start()]+replacement+original[match.end():]
