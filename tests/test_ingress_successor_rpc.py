@@ -49,6 +49,25 @@ class SuccessorRPCTests(unittest.TestCase):
         params=dict(action='migrate_ingress_successor',key='withdrawn',payload=payload)
         self.assertTrue(self.call('tasks.withdraw',params)['result']['withdrawn']);self.assertFalse(self.call('tasks.submit',params)['ok'])
 
+    def test_concurrent_same_key_returns_original_if_fence_fails_after_other_acceptance(self):
+        import subprocess,threading
+        from unittest.mock import patch
+        plan=self.call('ingress.successor.preview')['result'];payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        params=dict(action='migrate_ingress_successor',key='concurrent',payload=payload);entered=threading.Event();release=threading.Event();results=[]
+        original=self.f.f.f.f.transport.fence
+        def fence(*args,**kwargs):
+            if threading.current_thread().name=='late-retry':
+                entered.set();self.assertTrue(release.wait(4));raise subprocess.TimeoutExpired('fixture',1)
+            return original(*args,**kwargs)
+        def retry():results.append(self.call('tasks.submit',params))
+        thread=threading.Thread(target=retry,name='late-retry')
+        try:
+            with patch.object(self.f.f.f.f.transport,'fence',side_effect=fence):
+                thread.start();self.assertTrue(entered.wait(4));first=self.call('tasks.submit',params);self.assertTrue(first['ok'],first)
+                self.f.f.f.f.control['ingress_migration']=False;self.f.f.f.f.write('control.json',self.f.f.f.f.control);release.set();thread.join(4)
+            self.assertFalse(thread.is_alive());self.assertEqual(results[0],first)
+        finally:release.set();thread.join(4)
+
     def test_nonadmin_cannot_generate_or_read_successor_preview(self):
         self.assertEqual(self.call('ingress.successor.preview',actor='viewer',role='viewer')['error']['code'],'forbidden')
 
