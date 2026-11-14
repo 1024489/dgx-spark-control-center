@@ -1,0 +1,44 @@
+"""恢复预检查只读原任务及实时影响，不提供执行授权。"""
+import unittest
+from unittest.mock import patch
+from controller.rpc import Principal
+import test_maintenance_power as fixture
+
+
+class RecoveryPreflightTests(unittest.TestCase):
+    write=fixture.MaintenancePowerTests.write
+    description=fixture.MaintenancePowerTests.description
+    call=fixture.MaintenancePowerTests.call
+    receipt=fixture.MaintenancePowerTests.receipt
+    runner=fixture.MaintenancePowerTests.runner
+    authority=fixture.MaintenancePowerTests.authority
+    perform=fixture.MaintenancePowerTests.perform
+    both=fixture.MaintenancePowerTests.both
+    locks=fixture.MaintenancePowerTests.locks
+    def setUp(self):fixture.MaintenancePowerTests.setUp(self)
+    def preflight(self,role='admin'):
+        return self.call('maintenance.recovery.preflight',dict(task_id=self.task['id']),role=role)
+    def test_interrupted_parent_reports_current_scope_without_authorizing(self):
+        self.perform();self.service.tasks.reconcile_interrupted()
+        with self.service.tasks.connect() as db:before=[db.execute('SELECT count(*) FROM '+name).fetchone()[0] for name in ('tasks','task_events','resource_locks','maintenance_previews')]
+        value=self.preflight();self.assertTrue(value['ok'],value);result=value['result']
+        self.assertEqual(result['parent_task_id'],self.task['id']);self.assertEqual(result['original_plan_sha256'],self.plan['plan_sha256'])
+        self.assertEqual(result['lock_mode'],'parent');self.assertEqual(result['current_impact']['required_locks'],self.plan['impact']['required_locks'])
+        self.assertFalse(result['execution_available']);self.assertEqual(result['reason'],'recovery_protocol_unavailable')
+        with self.service.tasks.connect() as db:self.assertEqual(before,[db.execute('SELECT count(*) FROM '+name).fetchone()[0] for name in ('tasks','task_events','resource_locks','maintenance_previews')])
+    def test_cancelled_parent_reports_reacquire(self):
+        self.perform();self.perform('cancel','uid:501');value=self.preflight();self.assertTrue(value['ok'],value);self.assertEqual(value['result']['lock_mode'],'reacquire');self.assertFalse(value['result']['execution_available'])
+    def test_nonadmin_and_unstarted_task_are_rejected(self):
+        self.assertFalse(self.preflight()['ok']);self.perform();self.service.tasks.reconcile_interrupted()
+        self.assertEqual(self.preflight('viewer')['error']['code'],'forbidden')
+        self.service.role_lookup=lambda actor:'viewer';self.assertEqual(self.preflight()['error']['code'],'forbidden')
+    def test_parent_state_changed_during_sampling_cannot_return_old_context(self):
+        self.perform();self.service.tasks.reconcile_interrupted();original=self.reader.collect
+        def changed(nodes):
+            value=original(nodes)
+            with self.service.tasks.connect(write=True) as db:db.execute('DELETE FROM resource_locks WHERE task_id=? AND resource=?',(self.task['id'],self.plan['impact']['required_locks'][0]))
+            return value
+        with patch.object(self.reader,'collect',side_effect=changed):self.assertFalse(self.preflight()['ok'])
+
+
+if __name__=='__main__':unittest.main()
