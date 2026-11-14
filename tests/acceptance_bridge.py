@@ -13,6 +13,7 @@ import time
 control_command = 'python3 -B .local/share/sparkmanager/current/spark_rpc.py'
 READS = frozenset(('system.capabilities', 'catalog.get', 'modes.list', 'recipes.list',
                   'tasks.list', 'tasks.get', 'tasks.find', 'tasks.events', 'tasks.result',
+                  'maintenance.recovery.preflight',
                   'schedules.list', 'schedules.get', 'schedules.runs',
                   'backups.list','backups.get','backups.chunk','backups.access',
                   'storage.summary','storage.list','storage.cleanup.preview'))
