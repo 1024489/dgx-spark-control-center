@@ -1,0 +1,236 @@
+"""固定入口文件组的内部迁移事务；不启动容器，不开放入口，不接公开写RPC。"""
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import time
+
+from core.database import canonical
+from core.ingress_gates import prepare_gate_config
+from core.ingress_legacy import prepare_legacy_gate_source
+from .download_control import CONTROL_FILES
+from .ingress_control import CONFIGS, MAIN, sources, containers
+from .model_runtime import read_boot_id, read_docker_json
+from .power_control import boot
+from .runtime_sandbox import require_settled
+from .writer_guard import render_wrapper
+
+COMPONENT_FILES=CONTROL_FILES+('agents/power_control.py','agents/maintenance_control.py','agents/ingress_control.py','core/ingress_gates.py','core/ingress_legacy.py','agents/ingress_migration.py')
+LIMIT=1024*1024
+def digest(raw):return hashlib.sha256(raw).hexdigest()
+def text(value):return json.dumps(value,ensure_ascii=False,sort_keys=True)
+def sha(value):return isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',value) is not None
+
+
+class IngressMigration:
+    def __init__(self,node,component_digest):
+        self.node=node;self.home=node.root.parent;self.expected_component=component_digest;self.fault=lambda stage:None
+        if not sha(component_digest) or node.policy['role']!='head' or node.root!=self.home/'spark-mode' or node.state_dir!=self.home/'.local/state/sparkmanager-control' or self.home.resolve()!=self.home or node.component_root.resolve()!=node.component_root:raise ValueError('迁移只支持固定head布局和确切组件')
+        self.paths=dict({label:self.home/path for label,path in CONFIGS.items()},implementation=node.root/'spark_legacy_remote.py',entry=node.root/'remote_agent.py',manifest=node.root/'manifest.json',readonly_policy=self.home/'.local/state/sparkmanager-node/policy.json',control_policy=node.state_dir/'policy.json',takeover=node.state_dir/'takeover.json',writer=node.state_dir/'writer.json')
+        self.plan_path=node.state_dir/'ingress-migration.plan.json';self.active=node.state_dir/'ingress-migration.active.json'
+
+    @contextmanager
+    def directory(self,path):
+        relative=path.relative_to(self.home)
+        descriptor=os.open(self.home,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for part in (None,*relative.parts):
+                if part is not None:
+                    child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=descriptor);os.close(descriptor);descriptor=child
+                info=os.fstat(descriptor)
+                if info.st_uid!=os.geteuid() or info.st_mode&0o022:raise ValueError('迁移目录必须归当前账号且不可被组或其他账号写入')
+            yield descriptor
+        finally:os.close(descriptor)
+
+    def named(self,directory,name,*,private=False,empty=False):
+        try:descriptor=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
+        except FileNotFoundError:return None,None
+        try:
+            before=os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode) or before.st_uid!=os.geteuid() or before.st_mode&(0o077 if private else 0o022) or before.st_nlink!=1 or not (0 if empty else 1)<=before.st_size<=LIMIT:raise ValueError('迁移来源文件身份、权限或大小无效')
+            raw=bytearray()
+            while len(raw)<=LIMIT:
+                part=os.read(descriptor,min(65536,LIMIT+1-len(raw)))
+                if not part:break
+                raw.extend(part)
+            after=os.fstat(descriptor);current=os.stat(name,dir_fd=directory,follow_symlinks=False)
+            identity=lambda value:(value.st_dev,value.st_ino,value.st_mode,value.st_uid,value.st_gid,value.st_nlink,value.st_size,value.st_mtime_ns,value.st_ctime_ns)
+            if identity(before)!=identity(after) or identity(after)!=identity(current) or len(raw)!=before.st_size:raise ValueError('迁移来源读取期间变化')
+            return bytes(raw),stat.S_IMODE(before.st_mode)
+        finally:os.close(descriptor)
+
+    def read(self,path,**kwargs):
+        with self.directory(path.parent) as directory:return self.named(directory,path.name,**kwargs)
+
+    @contextmanager
+    def locks(self,exclusive=True):
+        descriptors=[]
+        try:
+            with self.directory(self.node.state_dir) as directory:
+                for name in ('operation.lock','writer.lock'):
+                    descriptor=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory);descriptors.append(descriptor);info=os.fstat(descriptor)
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise ValueError('迁移原锁身份无效')
+                    try:fcntl.flock(descriptor,(fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)|fcntl.LOCK_NB)
+                    except BlockingIOError as error:raise ValueError('节点正在执行或交接，不能迁移') from error
+            yield
+        finally:
+            for descriptor in reversed(descriptors):os.close(descriptor)
+
+    def component(self):
+        root=self.node.component_root;meta_raw,_=self.read(root/'release.json',private=True)
+        meta=json.loads(meta_raw)
+        if not isinstance(meta,dict) or set(meta)!={'version','digest'} or meta['version']!='0.14.0' or meta['digest']!=self.expected_component:raise ValueError('入口迁移需要完整且确切的0.14组件')
+        values={name:self.read(root/name,private=True)[0].decode() for name in COMPONENT_FILES}
+        if digest(canonical(values).encode())!=self.expected_component:raise ValueError('入口迁移完整组件摘要已变化')
+        return values
+
+    def settled(self):
+        database=self.node.state_dir/'actions.sqlite';raw,_=self.read(database,private=True)
+        if raw is not None:
+            try:
+                with sqlite3.connect(database.as_uri()+'?mode=ro',uri=True) as connection:
+                    if connection.execute("SELECT 1 FROM node_actions WHERE status IS NOT 'succeeded' LIMIT 1").fetchone():raise ValueError('原节点动作尚未收尾，不能迁移入口')
+            except sqlite3.Error as error:raise ValueError('不能核对原节点动作库') from error
+        runtime=self.node.state_dir/'runtime'
+        if runtime.exists() or runtime.is_symlink():require_settled(runtime)
+
+    def after(self,before):
+        configs={label:prepare_gate_config('embedding' if label.startswith('embedding') else label,before[label].encode(),digest(before[label].encode()))['after'] for label in CONFIGS}
+        implementation=prepare_legacy_gate_source(before['implementation'].encode(),digest(before['implementation'].encode()))['after']
+        record=json.loads(before['takeover']);base=record['after'];original=record['before']
+        if record.get('phase')!='prepared' or original.get('writer') is not None or original.get('implementation') is not None or original.get('entry')!=before['implementation'] or base.get('implementation')!=before['implementation']:raise ValueError('迁移原交接基线不是完整且受支持的旧实现')
+        expected_original=json.loads(base['manifest'])
+        expected_original['files'].pop(str(self.paths['implementation']));expected_original['files'][str(self.paths['entry'])]=digest(before['implementation'].encode())
+        old_policy=json.loads(base['control_policy']);expected_policy=dict(old_policy,files=dict(old_policy['files']),manifest_sha256=digest(original['manifest'].encode()))
+        expected_policy['files'].pop(self.paths['implementation'].name);expected_policy['files'][self.paths['entry'].name]=digest(before['implementation'].encode())
+        expected_reader=dict(json.loads(base['readonly_policy']),files=expected_policy['files'])
+        if json.loads(original['manifest'])!=expected_original or json.loads(original['control_policy'])!=expected_policy or json.loads(original['readonly_policy'])!=expected_reader or old_policy.get('enabled') is not False:raise ValueError('迁移不能重写不一致的历史交接基线')
+        guard=digest(self.read(self.node.component_root/'agents/writer_guard.py',private=True)[0])
+        def rebase(snapshot,wrapped):
+            updated=dict(snapshot,entry=render_wrapper('head',self.node.policy['node_id'],digest(implementation.encode()),guard) if wrapped else implementation,implementation=implementation if wrapped else None)
+            manifest=json.loads(snapshot['manifest']);policy=json.loads(snapshot['control_policy']);reader=json.loads(snapshot['readonly_policy'])
+            for label,content in configs.items():
+                path=str(self.paths[label])
+                if path in manifest['files']:manifest['files'][path]=digest(content.encode())
+            manifest['production']['routes']={mode:digest(configs['embedding-'+mode].encode()) for mode in ('head','production')}
+            for label in ('entry','implementation') if wrapped else ('entry',):manifest['files'][str(self.paths[label])]=digest(updated[label].encode());policy['files'][self.paths[label].name]=digest(updated[label].encode())
+            updated['manifest']=text(manifest);updated['control_policy']=text(dict(policy,enabled=False,manifest_sha256=digest(updated['manifest'].encode())));updated['readonly_policy']=text(dict(reader,files=policy['files']))
+            return updated
+        rebased=dict(record,before=rebase(original,False),after=rebase(base,True))
+        current=dict(configs,**{label:rebased['after'][label] for label in ('implementation','entry','manifest','readonly_policy','control_policy')},takeover=text(rebased),writer=text(dict(json.loads(base['writer']),owner='handoff')))
+        return current
+
+    def put(self,path,data,mode,allowed,label):
+        with self.directory(path.parent) as directory:
+            actual,actual_mode=self.named(directory,path.name,empty=True)
+            if actual not in allowed or actual is not None and actual_mode!=mode:raise ValueError('迁移目标不是原事务已知内容或权限')
+            if actual==data:return
+            temporary=path.name+'.spark-ingress-next';pending,pending_mode=self.named(directory,temporary,empty=True)
+            if pending is not None:
+                if pending_mode!=mode or not data.startswith(pending):raise ValueError('迁移暂存内容不属于本次明确目标')
+                os.unlink(temporary,dir_fd=directory)
+            descriptor=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=directory)
+            with os.fdopen(descriptor,'wb') as stream:stream.write(data);stream.flush();os.fchmod(stream.fileno(),mode);os.fsync(stream.fileno())
+            current,current_mode=self.named(directory,path.name,empty=True)
+            if (current,current_mode)!=(actual,actual_mode):raise ValueError('迁移目标在替换前变化')
+            self.fault('before_replace:'+label)
+            os.replace(temporary,path.name,src_dir_fd=directory,dst_dir_fd=directory);os.fsync(directory)
+
+    def reference(self,migration_id,plan_sha256=None):
+        if not isinstance(migration_id,str) or re.fullmatch(r'[0-9a-f]{32}',migration_id) is None or plan_sha256 is not None and not sha(plan_sha256):raise ValueError('迁移原编号或摘要无效')
+        raw,_=self.read(self.plan_path,private=True)
+        if raw is None:return None,None
+        value=json.loads(raw)
+        if not isinstance(value,dict) or set(value)!={'protocol_version','migration_id','node_id','generation','component_digest','original_boot','source_sha256','before','after','modes','guards'} or type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['migration_id']!=migration_id or value['node_id']!=self.node.policy['node_id'] or value['generation']!=self.node.policy['generation'] or value['component_digest']!=self.expected_component or not boot(value['original_boot']) or not sha(value['source_sha256']) or canonical(value).encode()!=raw or plan_sha256 is not None and digest(raw)!=plan_sha256:raise ValueError('原迁移备份身份或完整摘要不匹配')
+        if any(not isinstance(value[key],dict) or set(value[key])!=set(self.paths) for key in ('before','after','modes')) or any(not isinstance(content,str) or not 0<len(content.encode())<=LIMIT for key in ('before','after') for content in value[key].values()) or any(type(mode) is not int or not 0<=mode<=0o777 or mode&0o022 for mode in value['modes'].values()) or value['after']!=self.after(value['before']):raise ValueError('原迁移文件组或确定性目标不一致')
+        if not isinstance(value['guards'],dict) or not all(isinstance(name,str) and not Path(name).is_absolute() and '..' not in Path(name).parts and isinstance(spec,dict) and set(spec)=={'sha256','mode'} and sha(spec['sha256']) and type(spec['mode']) is int and not spec['mode']&0o022 for name,spec in value['guards'].items()):raise ValueError('迁移原保护来源无效')
+        return value,digest(raw)
+
+    def ensure_active(self,plan,plan_sha256):
+        expected=canonical(dict(migration_id=plan['migration_id'],plan_sha256=plan_sha256)).encode();actual,_=self.read(self.active,private=True,empty=True)
+        if actual is not None and not expected.startswith(actual):raise ValueError('存在其他入口迁移保护，不能覆盖')
+        self.put(self.active,expected,0o600,(None,actual),'active')
+
+    def verify(self,plan):
+        self.component();self.settled()
+        actual={}
+        for name,path in self.paths.items():
+            raw,mode=self.read(path,private=name in ('writer','takeover','readonly_policy','control_policy'))
+            if mode!=plan['modes'][name] or raw is None or raw.decode() not in (plan['before'][name],plan['after'][name]):raise ValueError('迁移文件或权限出现事务外变化，保持关闭等待核对')
+            actual[name]=raw.decode()
+        for name,spec in plan['guards'].items():
+            raw,mode=self.read(self.home/name)
+            if raw is None or digest(raw)!=spec['sha256'] or mode!=spec['mode']:raise ValueError('迁移期间原保护来源发生变化')
+        manifest=json.loads(plan['before']['manifest']);deadline=time.monotonic()+10
+        observed=containers(manifest,self.home,deadline,reader=read_docker_json)
+        if any(value['running'] for value in observed.values()):raise ValueError('迁移必须保持全部固定入口容器停止，不会自动停启')
+        return actual
+
+    def summary(self,plan,plan_sha256,actual):
+        raw,_=self.read(self.active,private=True,empty=True);active=raw is not None
+        before=actual==plan['before'];after=actual==plan['after'];phase='prepared' if active and before else 'needs_attention' if active else 'installed_closed' if after else 'rolled_back' if before else 'needs_attention'
+        return dict(migration_id=plan['migration_id'],plan_sha256=plan_sha256,phase=phase,installed=after and not active,original_boot=plan['original_boot'],current_boot=read_boot_id(),target_hashes={name:digest(content.encode()) for name,content in plan['after'].items()},mutations_available=False,runtime_config_confirmed=False,services_restored=False,business_verified=False)
+
+    def prepare(self,migration_id,source_sha256,expected_boot):
+        if not sha(source_sha256) or not boot(expected_boot):raise ValueError('迁移需要原完整来源摘要与当前启动身份')
+        with self.locks():
+            self.component();self.settled();old,old_sha=self.reference(migration_id)
+            if old is not None:
+                if old['source_sha256']!=source_sha256:raise ValueError('迁移原编号已绑定其他来源')
+                return self.summary(old,old_sha,self.verify(old))
+            if self.read(self.active,private=True,empty=True)[0] is not None:raise ValueError('其他入口迁移仍未核对')
+            first=sources(self.node,self.home);deadline=time.monotonic()+10;observed=containers(first[1],self.home,deadline,reader=read_docker_json);last=sources(self.node,self.home)
+            if read_boot_id()!=expected_boot or first[0]!=last[0] or observed!=containers(first[1],self.home,deadline,reader=read_docker_json) or last[6] or last[3]!=dict(prepared=True,owner='handoff',generation=self.node.policy['generation']) or self.node.policy['enabled'] is not False or any(self.node.policy.get(key,{}).get('enabled',False) is not False for key in ('downloads','power')) or any(value['running'] for value in observed.values()):raise ValueError('完整来源、停止状态、关闭策略或交接归属未满足迁移条件')
+            raw,manifest,mode,writer,component,plans,findings=last
+            scope=dict(node_id=self.node.policy['node_id'],generation=self.node.policy['generation'],boot_id=expected_boot,protected_sha256=digest(canonical({name:digest(value) for name,value in raw.items()}).encode()),containers=observed,writer=writer,component_version=component['version'],component_digest=component['digest'])
+            if digest(canonical(scope).encode())!=source_sha256:raise ValueError('迁移完整来源已变化，须重新核对')
+            before={name:self.read(path,private=name in ('writer','takeover','readonly_policy','control_policy'))[0].decode() for name,path in self.paths.items()};modes={name:self.read(path)[1] for name,path in self.paths.items()}
+            guards={}
+            for path,expected in {**manifest['files'],**{str(self.node.root/name):value for name,value in self.node.policy['files'].items()}}.items():
+                path=Path(path)
+                if path in self.paths.values():continue
+                value,file_mode=self.read(path)
+                if value is None or digest(value)!=expected:raise ValueError('迁移原保护来源不一致')
+                guards[str(path.relative_to(self.home))]=dict(sha256=expected,mode=file_mode)
+            plan=dict(protocol_version=1,migration_id=migration_id,node_id=self.node.policy['node_id'],generation=self.node.policy['generation'],component_digest=self.expected_component,original_boot=expected_boot,source_sha256=source_sha256,before=before,after=self.after(before),modes=modes,guards=guards)
+            encoded=canonical(plan).encode()
+            if len(encoded)>LIMIT:raise ValueError('迁移整组备份超过固定上限')
+            self.verify(plan);self.put(self.plan_path,encoded,0o600,(None,),'plan');plan_sha=digest(encoded);self.ensure_active(plan,plan_sha)
+            return self.summary(plan,plan_sha,before)
+
+    def execute(self,migration_id,plan_sha256,expected_boot,direction):
+        if not boot(expected_boot):raise ValueError('继续原迁移需要明确当前boot')
+        with self.locks():
+            self.component();plan,plan_sha=self.reference(migration_id,plan_sha256)
+            if plan is None:raise ValueError('原迁移备份不存在，不能补造')
+            actual=self.verify(plan)
+            if read_boot_id()!=expected_boot:raise ValueError('当前启动身份与本次明确确认不符')
+            target=plan[direction]
+            if actual!=target or self.read(self.active,private=True,empty=True)[0] is not None:
+                self.ensure_active(plan,plan_sha)
+                for name,path in self.paths.items():
+                    actual=self.verify(plan)
+                    if read_boot_id()!=expected_boot:raise ValueError('迁移期间启动身份变化')
+                    self.put(path,target[name].encode(),plan['modes'][name],(plan['before'][name].encode(),plan['after'][name].encode()),name);self.fault('after:'+name)
+                actual=self.verify(plan)
+                if actual!=target or read_boot_id()!=expected_boot:raise ValueError('原迁移完整文件组未确认')
+                expected=canonical(dict(migration_id=migration_id,plan_sha256=plan_sha)).encode()
+                with self.directory(self.active.parent) as directory:
+                    if self.named(directory,self.active.name,private=True)[0]!=expected:raise ValueError('原迁移保护发生变化')
+                    os.unlink(self.active.name,dir_fd=directory);os.fsync(directory)
+            return self.summary(plan,plan_sha,actual)
+
+    def apply(self,migration_id,plan_sha256,expected_boot):return self.execute(migration_id,plan_sha256,expected_boot,'after')
+    def rollback(self,migration_id,plan_sha256,expected_boot):return self.execute(migration_id,plan_sha256,expected_boot,'before')
+    def status(self,migration_id,plan_sha256):
+        with self.locks(False):
+            self.component();plan,plan_sha=self.reference(migration_id,plan_sha256)
+            if plan is None:raise ValueError('原迁移不存在')
+            # 状态不要求容器仍停止，来源漂移只关闭确认，不执行修复。
+            actual={name:(self.read(path)[0] or b'').decode() for name,path in self.paths.items()}
+            return self.summary(plan,plan_sha,actual)

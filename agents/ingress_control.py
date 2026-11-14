@@ -141,12 +141,12 @@ def sources(node,home):
     return raw,manifest,active[0],writer,component,plans,findings
 
 
-def containers(manifest,home,deadline):
+def containers(manifest,home,deadline,reader=None):
     values={}
     for label,name in CONTAINERS.items():
         expected=manifest.get('containers',{}).get(name)
         if not isinstance(expected,dict) or set(expected)!={'id','image','config_sha256'} or any(not isinstance(expected[key],str) or re.fullmatch(pattern,expected[key]) is None for key,pattern in (('id',r'[0-9a-f]{64}'),('image',r'sha256:[0-9a-f]{64}'),('config_sha256',r'[0-9a-f]{64}'))):raise ValueError('固定入口容器身份未登记')
-        value=read_docker_json('container',expected['id'],deadline=deadline)
+        value=(reader or read_docker_json)('container',expected['id'],deadline=deadline)
         if not isinstance(value,dict) or value.get('Name')!='/'+name or not all(isinstance(value.get(key),dict) for key in ('Config','HostConfig','State')) or not matches(value,expected):raise ValueError('固定入口容器实际来源不匹配')
         state=value['State'];host=value['HostConfig'];mounts=value.get('Mounts');source=home/CONFIGS[label] if label!='embedding' else home/'spark-mode/production/nginx';destination='/etc/nginx/conf.d/default.conf' if label!='embedding' else '/config'
         if type(state.get('Running')) is not bool or state.get('Paused') is not False or state.get('Restarting') is not False or host.get('RestartPolicy')!=dict(Name='unless-stopped',MaximumRetryCount=0) or not isinstance(mounts,list) or len(mounts)!=1 or not isinstance(mounts[0],dict) or any(mounts[0].get(key)!=item for key,item in dict(Type='bind',Source=str(source),Destination=destination,RW=False).items()):raise ValueError('入口容器状态、停止策略或只读绑定布局未确认')

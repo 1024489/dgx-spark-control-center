@@ -87,6 +87,7 @@ class ControlNode:
             return {'prepared': False, 'owner': None, 'generation': None}
 
     def require_writer(self):
+        if (self.state_dir/'ingress-migration.active.json').exists() or (self.state_dir/'ingress-migration.active.json').is_symlink():raise ValueError('入口迁移尚未确认，普通写操作保持关闭')
         state = self.writer_state()
         if state['prepared'] is not True or state['owner'] != 'manager':
             raise ValueError('固定入口尚未准备或未交接给管理服务')

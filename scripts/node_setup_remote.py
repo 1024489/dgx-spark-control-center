@@ -107,6 +107,7 @@ def control_files(version):
     if tuple(map(int,version.split('.'))) >= (0,10,0):names+=('agents/power_control.py',)
     if tuple(map(int,version.split('.'))) >= (0,11,0):names+=('agents/maintenance_control.py',)
     if tuple(map(int,version.split('.'))) >= (0,13,0):names+=('agents/ingress_control.py','core/ingress_gates.py')
+    if tuple(map(int,version.split('.'))) >= (0,14,0):names+=('core/ingress_legacy.py','agents/ingress_migration.py')
     return names
 
 
@@ -418,6 +419,7 @@ def ownership_preflight(home, control, run=subprocess.run):
 
 def writer_context(home, node_id, generation, *, allow_enabled=False):
     state = home / '.local/state/sparkmanager-control'; path = state / 'policy.json'
+    if (state/'ingress-migration.active.json').exists() or (state/'ingress-migration.active.json').is_symlink():raise ValueError('入口迁移未确认，不能变更控制权保护')
     info = path.stat()
     if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('控制策略身份或权限无效')
     policy = json.loads(path.read_text())
@@ -509,7 +511,7 @@ def control_caps(home, node_id, generation, digest, run, *, enabled=False):
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager-control/current/spark_control.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('保护准备的控制入口未返回能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0','0.12.0','0.13.0'):
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('node_id') != node_id or caps.get('generation') != generation or caps.get('enabled') is not enabled or caps.get('component_digest') != digest or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0','0.12.0','0.13.0','0.14.0'):
         raise ValueError('保护准备的节点、版本或关闭状态未通过')
     return caps
 
