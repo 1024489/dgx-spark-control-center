@@ -1,0 +1,52 @@
+"""继任首命令与当前槽位切换必须同事务，禁止绕过原屏障。"""
+import copy
+import sqlite3
+import unittest
+import test_ingress_successor_store as fixture
+
+
+class SuccessorCASTests(unittest.TestCase):
+    def setUp(self):
+        self.f=fixture.SuccessorStoreTests();self.f.setUp();self.addCleanup(self.f.doCleanups)
+        self.f.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';self.spec=self.f.f.f.f.spec()
+        self.store=self.f.store;self.authority=self.f.f.f.authority
+        self.plan=self.store.create_successor_preview('admin',self.spec,self.f.fence,self.authority)
+        payload={k:self.plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        self.task=self.store.submit_successor('admin','successor-cas',payload,self.f.fence,self.authority)
+        self.old=self.f.identity
+
+    def current(self):return self.store.origin(self.spec['node_id'],self.spec['generation'])
+    def claim(self):return self.store.claim_successor(self.task['id'],self.authority)
+    def issue(self,fence=None):return self.store.new_successor_command(self.task['id'],self.f.fence if fence is None else fence,self.authority)
+
+    def test_first_command_and_slot_commit_together_under_original_fence(self):
+        self.claim();self.assertEqual(self.current()['migration_id'],self.old)
+        command=self.issue();self.assertEqual(self.current()['migration_id'],self.task['id'])
+        self.assertEqual(command['predecessor'],self.plan['predecessor']);self.assertEqual(command['command_revision'],self.plan['command_revision']+1)
+        self.assertEqual(self.store.command(self.task['id'],command['command_revision']),command)
+        self.store.admit_successor(self.task['id'],command,self.authority)
+        with self.assertRaises(ValueError):self.issue()
+
+    def test_stale_fence_and_revoked_authority_do_not_switch_or_allocate(self):
+        self.claim();bad=copy.deepcopy(self.f.fence);bad['predecessor']['ledger_sha256']='f'*64
+        with self.assertRaises(ValueError):self.issue(bad)
+        self.f.f.f.permissions['ingress_migration']=False
+        with self.assertRaises(ValueError):self.issue()
+        self.assertEqual(self.current()['migration_id'],self.old)
+        with self.store.connect() as db:self.assertIsNone(db.execute('SELECT 1 FROM ingress_commands WHERE task_id=?',(self.task['id'],)).fetchone())
+
+    def test_insert_failure_rolls_back_slot_and_revision(self):
+        self.claim()
+        with self.store.connect(write=True) as db:db.execute("CREATE TRIGGER fixture_command_failure BEFORE INSERT ON ingress_commands BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        with self.assertRaises(sqlite3.IntegrityError):self.issue()
+        self.assertEqual(self.current()['migration_id'],self.old)
+        with self.store.connect() as db:self.assertEqual(db.execute('SELECT last_revision FROM ingress_origins WHERE migration_id=?',(self.task['id'],)).fetchone()[0],self.plan['command_revision'])
+
+    def test_cancel_before_first_intent_keeps_old_slot_and_releases_locks(self):
+        self.claim();self.store.request_cancel(self.task['id'],'admin',self.authority)
+        with self.assertRaises(ValueError):self.issue()
+        self.assertEqual(self.current()['migration_id'],self.old)
+        with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM resource_locks WHERE task_id=?',(self.task['id'],)).fetchone()[0],0)
+
+
+if __name__=='__main__':unittest.main()
