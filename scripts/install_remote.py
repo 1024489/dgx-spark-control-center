@@ -159,7 +159,7 @@ def confirm_database_compatible(home,version):
         marker=normalized(definitions['ingress_origin_schema']);format_version=2 if marker==normalized(expected['ingress_origin_schema']) else 3 if marker==normalized(expected['ingress_origin_schema'].replace('version=2','version=3')) else None
         if format_version is None or any(normalized(definitions[name])!=normalized(expected[name]) for name in ('ingress_origins','ingress_origin_slots')) or db.execute('SELECT * FROM ingress_origin_schema').fetchall()!=[(1,format_version)]:raise ValueError('数据库格式未知或不完整，禁止切换组件')
         if format_version==2:
-            tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            tables={row[0] for row in db.execute("SELECT lower(name) FROM sqlite_master WHERE type='table'")}
             if 'ingress_successor_links' in tables and db.execute('SELECT 1 FROM ingress_successor_links LIMIT 1').fetchone() or 'tasks' in tables and db.execute("SELECT 1 FROM tasks WHERE action='migrate_ingress_successor' LIMIT 1").fetchone():raise ValueError('格式2包含继任数据，禁止降级或自动修复')
         groups=set(db.execute('SELECT DISTINCT node_id,generation FROM ingress_origins'))
         slots=db.execute('SELECT s.node_id,s.generation,o.node_id,o.generation FROM ingress_origin_slots s LEFT JOIN ingress_origins o ON o.migration_id=s.migration_id').fetchall()
