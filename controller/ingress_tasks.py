@@ -10,11 +10,10 @@ from .ingress_transport import checked_source, checked_observation, checked_comm
 from .power_transport import boot, fingerprint
 from .recipes import fields
 from .store import TaskStore, TERMINAL
+from .ingress_schema import initialize, preflight
 
 ACTION='migrate_ingress'
 SCHEMA='''
-CREATE TABLE IF NOT EXISTS ingress_origins(migration_id TEXT PRIMARY KEY,node_id TEXT NOT NULL,generation TEXT NOT NULL,
- spec TEXT NOT NULL,last_revision INTEGER NOT NULL,node_plan_sha256 TEXT,UNIQUE(node_id,generation));
 CREATE TABLE IF NOT EXISTS ingress_previews(id TEXT PRIMARY KEY,actor TEXT NOT NULL,plan TEXT NOT NULL,sha256 TEXT NOT NULL,
  expires_at REAL NOT NULL,task_id TEXT UNIQUE REFERENCES tasks(id));
 CREATE TABLE IF NOT EXISTS ingress_tasks(task_id TEXT PRIMARY KEY REFERENCES tasks(id),migration_id TEXT NOT NULL REFERENCES ingress_origins(migration_id));
@@ -38,8 +37,12 @@ class MigrationBusy(ValueError):pass
 
 class IngressStore(TaskStore):
     def __init__(self,path,*,clock=time.time):
+        preflight(path)
         super().__init__(path);self.clock=clock
-        with self.connect() as db:db.executescript(SCHEMA)
+        with self.connect(write=True,exclusive=True) as db:
+            initialize(db)
+            for sql in SCHEMA.split(';'):
+                if sql.strip():db.execute(sql)
 
     @staticmethod
     def permission(actor,authority,*,generation=None,execute=False,mutate=False):
@@ -62,7 +65,11 @@ class IngressStore(TaskStore):
         value=dict(row);value['spec']=json.loads(value['spec']);return value
 
     def origin(self,node_id,generation):
-        with self.connect() as db:return self.origin_row(db.execute('SELECT * FROM ingress_origins WHERE node_id=? AND generation=?',(node_id,generation)).fetchone())
+        with self.connect() as db:return self.current_origin(db,node_id,generation)
+
+    @classmethod
+    def current_origin(cls,db,node_id,generation):
+        return cls.origin_row(db.execute('SELECT o.* FROM ingress_origin_slots s JOIN ingress_origins o ON o.migration_id=s.migration_id AND o.node_id=s.node_id AND o.generation=s.generation WHERE s.node_id=? AND s.generation=?',(node_id,generation)).fetchone())
 
     @staticmethod
     def active_origin(db,original):
@@ -71,7 +78,7 @@ class IngressStore(TaskStore):
     def create_preview(self,actor,spec,authority,*,direction='apply',migration_id=None,observed=None,current_boot=None):
         text(actor);checked_source(spec['source']);observed_at=self.clock() if observed is not None else None
         with self.connect(write=True,exclusive=True) as db:
-            self.permission(actor,authority,mutate=True);origin=self.origin_row(db.execute('SELECT * FROM ingress_origins WHERE node_id=? AND generation=?',(spec['node_id'],spec['generation'])).fetchone())
+            self.permission(actor,authority,mutate=True);origin=self.current_origin(db,spec['node_id'],spec['generation'])
             now=self.clock()
             if observed is not None and (not finite(observed_at) or not finite(now) or not -5<=now-observed_at<=30):raise ValueError('原迁移节点观测在等锁或权限核对期间过期')
             origin_spec_sha=fingerprint(origin['spec'] if origin is not None else spec)
@@ -121,13 +128,15 @@ class IngressStore(TaskStore):
                 if db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('原迁移提交已经撤销')
                 row,plan=self.preview_db(db,actor,payload['preview_id'])
                 if row['task_id'] is not None or any(plan[k]!=v for k,v in payload.items()):raise ValueError('迁移预览已使用或确认参数改变')
-                self.live(plan,actor,authority);original=plan['migration_id'];origin=self.origin_row(db.execute('SELECT * FROM ingress_origins WHERE node_id=? AND generation=?',(plan['spec']['node_id'],plan['control_generation'])).fetchone())
+                self.live(plan,actor,authority);original=plan['migration_id'];origin=self.current_origin(db,plan['spec']['node_id'],plan['control_generation'])
                 if origin is not None and (origin['migration_id']!=original or fingerprint(origin['spec'])!=plan['origin_spec_sha256'] or origin['last_revision']!=plan['command_revision'] or origin['node_plan_sha256']!=plan['node_plan_sha256'] or self.active_origin(db,original)):raise ValueError('原迁移记录已变化或仍有未结束任务')
                 changed=origin is not None and canonical(origin['spec'])!=canonical(plan['spec'])
                 if changed and (origin['last_revision'] or origin['node_plan_sha256'] is not None or db.execute('SELECT 1 FROM ingress_commands WHERE migration_id=?',(original,)).fetchone()):raise ValueError('已发送原意图不能重新绑定来源')
                 task_id=original if origin is None else uuid.uuid4().hex
                 db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(task_id,actor,key,ACTION,encoded,'queued',self.clock()))
-                if origin is None:db.execute('INSERT INTO ingress_origins VALUES (?,?,?,?,?,NULL)',(original,plan['spec']['node_id'],plan['control_generation'],canonical(plan['spec']),0))
+                if origin is None:
+                    db.execute('INSERT INTO ingress_origins VALUES (?,?,?,?,?,NULL)',(original,plan['spec']['node_id'],plan['control_generation'],canonical(plan['spec']),0))
+                    db.execute('INSERT INTO ingress_origin_slots VALUES (?,?,?)',(plan['spec']['node_id'],plan['control_generation'],original))
                 elif changed:db.execute('UPDATE ingress_origins SET spec=? WHERE migration_id=?',(canonical(plan['spec']),original))
                 db.execute('INSERT INTO ingress_tasks VALUES (?,?)',(task_id,original));db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'ingress-plan',canonical(plan)))
                 db.execute('UPDATE ingress_previews SET task_id=? WHERE id=?',(task_id,row['id']));self._event(db,task_id,'queued','迁移原确认已持久受理，尚未发送节点命令')

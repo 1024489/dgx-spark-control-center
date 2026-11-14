@@ -26,6 +26,7 @@ from .maintenance_transport import configure_maintenance_transport
 from .maintenance_tasks import ACTION as MAINTENANCE_ACTION
 from .ingress_transport import configure_ingress_transport
 from .rpc import INGRESS_ACTIONS
+from .ingress_schema import upgrade_locked
 
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -81,7 +82,9 @@ class ControllerServer:
             raise RuntimeError('管理服务已运行，不替换现有套接字或任务状态') from exc
         self.path = self.root / 'control.sock'
         try:
-            if service_factory is not None:self.service=service_factory()
+            if service_factory is not None:
+                upgrade_locked(self.root,self.lock)
+                self.service=service_factory()
             if self.path.exists() or self.path.is_symlink():
                 if self.path.is_symlink() or not self.path.is_socket():
                     raise ValueError('管理套接字路径被其他对象占用')
