@@ -49,5 +49,30 @@ class SuccessorRecoveryTests(unittest.TestCase):
         self.assertEqual(self.jobs.run_recovery(request['id'])['status'],'succeeded');self.assertEqual(self.f.store.get(self.f.f.task['id'])['status'],'succeeded')
         self.assertEqual([r['method'] for r in self.f.writes()],['ingress.migration.prepare','ingress.migration.apply'])
 
+    def test_revoke_reply_loss_reconciles_same_request_after_write_gate_closes(self):
+        original=self.f.store.new_successor_command
+        def stop(*args,**kwargs):result=original(*args,**kwargs);self.f.stopped=True;return result
+        from unittest.mock import patch
+        with patch.object(self.f.store,'new_successor_command',side_effect=stop),self.assertRaises(ValueError):self.f.jobs.run_successor(self.f.f.task['id'])
+        plan=self.jobs.successor_recovery_preview('admin',self.f.f.task['id'],direction='rollback');payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        request=self.f.store.submit_successor_recovery('admin','revoke-lost',payload,self.f.f.authority);runner=self.f.lose('ingress.migration.rollback')
+        with self.assertRaises(subprocess.TimeoutExpired):self.jobs.run_recovery(request['id'])
+        self.f.wire.transport.runner=runner;self.f.wire.control['ingress_migration']=False;self.f.wire.write('control.json',self.f.wire.control);self.f.f.f.f.f.permissions['ingress_migration']=False
+        before=len([r for r in self.f.wire.remote_calls if r['method']=='ingress.migration.rollback'])
+        self.assertEqual(self.jobs.reconcile_recovery(request['id'])['status'],'succeeded');self.assertEqual(self.f.store.get(self.f.f.task['id'])['status'],'cancelled')
+        self.assertEqual(len([r for r in self.f.wire.remote_calls if r['method']=='ingress.migration.rollback']),before)
+
+    def test_changed_boot_explicitly_reconfirms_only_revoke_and_preserves_original_source(self):
+        original=self.f.store.new_successor_command
+        def stop(*args,**kwargs):result=original(*args,**kwargs);self.f.stopped=True;return result
+        from unittest.mock import patch
+        with patch.object(self.f.store,'new_successor_command',side_effect=stop),self.assertRaises(ValueError):self.f.jobs.run_successor(self.f.f.task['id'])
+        self.f.wire.m.boot='33333333-3333-4333-8333-333333333333'
+        with self.assertRaises(ValueError):self.jobs.successor_recovery_preview('admin',self.f.f.task['id'],direction='apply')
+        plan=self.jobs.successor_recovery_preview('admin',self.f.f.task['id'],direction='rollback');self.assertNotEqual(plan['unprepared_spec']['source_sha256'],self.f.f.spec['source_sha256'])
+        payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')};request=self.f.store.submit_successor_recovery('admin','reconfirm',payload,self.f.f.authority)
+        self.assertEqual(self.jobs.run_recovery(request['id'])['status'],'succeeded')
+        self.assertEqual(self.f.store.origin(self.f.f.spec['node_id'],self.f.f.spec['generation'])['spec'],self.f.f.spec)
+
 
 if __name__=='__main__':unittest.main()
