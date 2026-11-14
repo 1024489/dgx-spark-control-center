@@ -310,6 +310,19 @@ class RPCService:
         value['role']=self.role_lookup(actor)
         return value
 
+    def completion_authority(self,actor,node):
+        """收尾受理须在来源守卫内调用；只读取当前身份与本机配置。"""
+        from .power_transport import fingerprint
+        transport=self.power_transport
+        if transport is None:raise ValueError('收尾固定电源通道不可用')
+        client=transport.client()
+        if node not in (client.control['roles']['head'],client.control['roles']['worker']):raise ValueError('收尾节点不是登记的 Spark 控制节点')
+        health=self.maintenance_health();read_only=self.read_only
+        return dict(role=self.role_lookup(actor),read_only=read_only,
+                    completion_recovery_enabled=not read_only and client.control['enabled'] is True and client.control.get('completion_recovery') is True,
+                    execution_ready=not read_only and health.get('alive') is True and health.get('status')=='ready',
+                    generation=client.control['generation'],control_sha256=fingerprint(client.control),transport_pin=transport.pin(client,node))
+
     @property
     def ingress_flag(self):
         if self.read_only or self.ingress_transport is None:return False
