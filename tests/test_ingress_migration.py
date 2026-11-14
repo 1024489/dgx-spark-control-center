@@ -12,11 +12,12 @@ from unittest.mock import patch
 from core.database import canonical
 from agents.control_rpc import ControlNode, SCHEMA
 from agents.writer_guard import render_wrapper, writer_access
-from test_ingress_precheck import IngressPrecheckTests, BOOT
+import test_ingress_precheck as precheck
 from test_ingress_legacy import SOURCE
 
 PROJECT=Path(__file__).resolve().parents[1]
 ID='1234567890abcdef1234567890abcdef'
+BOOT=precheck.BOOT
 def sha(raw):return hashlib.sha256(raw).hexdigest()
 def text(value):return json.dumps(value,ensure_ascii=False,sort_keys=True)
 
@@ -24,7 +25,7 @@ def text(value):return json.dumps(value,ensure_ascii=False,sort_keys=True)
 class IngressMigrationTests(unittest.TestCase):
     def setUp(self):
         from agents.ingress_migration import IngressMigration, COMPONENT_FILES
-        self.cls=IngressMigration;self.fixture=IngressPrecheckTests();self.fixture.setUp();self.addCleanup(self.fixture.doCleanups);f=self.fixture
+        self.cls=IngressMigration;self.fixture=precheck.IngressPrecheckTests();self.fixture.setUp();self.addCleanup(self.fixture.doCleanups);f=self.fixture
         for name in COMPONENT_FILES:
             path=f.node.component_root/name;path.parent.mkdir(parents=True,exist_ok=True,mode=0o700);path.write_bytes((PROJECT/name).read_bytes());path.chmod(0o600)
         self.component_digest=sha(canonical({name:(PROJECT/name).read_text() for name in COMPONENT_FILES}).encode())
