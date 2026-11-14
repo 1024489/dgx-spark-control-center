@@ -1,6 +1,12 @@
 """原电源联锁收尾预览绑定双读、新boot与当前来源，不发节点动作。"""
 import copy
+import importlib.util
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 import test_maintenance_boots as fixture
 
 
@@ -22,6 +28,10 @@ class CompletionPreviewTests(unittest.TestCase):
         self.source=dict(control_sha256='a'*64,transport_pin=self.plan['nodes']['worker']['transport_pin'],current_boot=fixture.NEW_BOOT)
     def preview(self,report=None):
         return self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report if report is None else report,self.authority,lambda plan,node:copy.deepcopy(self.source))
+    def preview_count(self):
+        with self.service.tasks.connect() as db:
+            exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_completion_previews'").fetchone()
+            return db.execute('SELECT count(*) FROM maintenance_completion_previews').fetchone()[0] if exists else 0
     def test_preview_binds_original_intent_and_retains_all_locks(self):
         before=list(self.locks());effects=list(self.power_effects);value=self.preview()
         self.assertEqual(value['parent_task_id'],self.task['id']);self.assertEqual(value['node_id'],'worker');self.assertEqual(value['recovery_boot'],fixture.NEW_BOOT)
@@ -51,7 +61,7 @@ class CompletionPreviewTests(unittest.TestCase):
             if len(calls)==2:self.actor_role='viewer'
             return copy.deepcopy(self.source)
         with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,source)
-        with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM maintenance_completion_previews').fetchone()[0],0)
+        self.assertEqual(self.preview_count(),0)
     def test_mutated_shared_source_object_cannot_preserve_old_boot(self):
         calls=[];shared=copy.deepcopy(self.source)
         def source(plan,node):
@@ -59,7 +69,25 @@ class CompletionPreviewTests(unittest.TestCase):
             if len(calls)==2:shared['current_boot']='bbbbbbbb-1111-4111-8111-111111111111'
             return shared
         with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,source)
-        with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM maintenance_completion_previews').fetchone()[0],0)
+        self.assertEqual(self.preview_count(),0)
+    def test_candidate_atomically_requires_new_format_and_rejects_real_old_component(self):
+        from controller.ingress_schema import version
+        import test_install as install
+        with self.service.tasks.connect() as db:self.assertIn(version(db),(2,3))
+        self.preview()
+        with self.service.tasks.connect() as db:
+            self.assertEqual(version(db),4);self.assertEqual([tuple(row) for row in db.execute('SELECT * FROM maintenance_recovery_schema')],[(1,1)])
+        project=Path(__file__).resolve().parents[1]
+        old=subprocess.run(['git','show','a55a475:controller/ingress_schema.py'],cwd=project,check=True,capture_output=True,text=True).stdout
+        with tempfile.TemporaryDirectory(prefix='maintenance-old-',dir='/private/tmp') as folder:
+            root=Path(folder);module=root/'old_schema.py';module.write_text(old)
+            spec=importlib.util.spec_from_file_location('controller.old_ingress_schema',module);old_schema=importlib.util.module_from_spec(spec);spec.loader.exec_module(old_schema)
+            before=self.service.tasks.path.read_bytes()
+            with self.assertRaises(ValueError):old_schema.preflight(self.service.tasks.path)
+            self.assertEqual(self.service.tasks.path.read_bytes(),before)
+            target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600);before=target.read_bytes()
+            with self.assertRaisesRegex(ValueError,'格式|兼容'):install.installer.confirm_database_compatible(root,'0.53.0')
+            install.installer.confirm_database_compatible(root,'0.54.0');self.assertEqual(target.read_bytes(),before)
 
 
 if __name__=='__main__':unittest.main()
