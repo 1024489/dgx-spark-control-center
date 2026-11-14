@@ -123,3 +123,10 @@ class IngressTransportTests(unittest.TestCase):
             def bad(body,field=field,value=value):body['result']['command'][field]=value;return body
             self.bad=bad
             with self.subTest(field=field),self.assertRaises(ValueError):self.send('find',spec)
+
+    def test_catalog_requires_explicit_ordered_protocol_before_claiming_support(self):
+        self.assertEqual(self.spec()['source']['ingress_migration_protocol'],2)
+        for version in (None,1,True,'2'):
+            def bad(body,version=version):body['result']['ingress_migration_protocol']=version;return body
+            self.bad=bad
+            with self.subTest(version=version),self.assertRaises(ValueError):self.spec()
