@@ -32,6 +32,9 @@ public struct ControllerCapabilities: Decodable {
     public let identity: String
     public let role: String
     public let authorModes: Bool
+    public let recoveryModeApprovalProtocol: Int?
+    public let recoveryModeApprovalRead: Bool?
+    public let recoveryModeApprovalWrite: Bool?
     public let executeModes: Bool
     public let inspect: Bool
     public let controlGeneration: String?

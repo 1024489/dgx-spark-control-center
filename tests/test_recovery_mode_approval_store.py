@@ -16,8 +16,8 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
         self.mode=self.modes.save({k:mode()[k] for k in ('name','description','scope','desired')},catalog_revision=4)
         self.store=ModeRecoveryApprovals(path);self.role='admin'
     def authority(self,actor):return dict(role=self.role,read_only=False)
-    def approve(self,key='approval-key'):
-        return self.store.approve('uid:501',key,self.mode['id'],1,self.authority,expected_sha256=recovery_mode_fingerprint(self.mode),expected_catalog_revision=4)
+    def approve(self,key='approval-key',version=0):
+        return self.store.approve('uid:501',key,self.mode['id'],1,self.authority,expected_sha256=recovery_mode_fingerprint(self.mode),expected_catalog_revision=4,expected_approval_version=version)
     def test_approval_is_durable_and_distinct_from_mode_save(self):
         with self.assertRaises(ValueError):self.store.active(self.mode['id'],1)
         first=self.approve();self.assertEqual(self.approve(),first)
@@ -25,10 +25,10 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
         self.assertEqual(saved,first);self.assertEqual(require_recovery_mode_approval(self.mode,latest_revision=1,archived=False,catalog_revision=4,approval=saved),first['mode_sha256'])
         with self.assertRaises(ValueError):self.modes.delete(self.mode['id'])
     def test_revoke_is_durable_and_reapproval_requires_new_record(self):
-        first=self.approve();revoked=self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority)
-        self.assertEqual(revoked['status'],'revoked');self.assertEqual(self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority),revoked)
+        first=self.approve();revoked=self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority,expected_approval_version=1)
+        self.assertEqual(revoked['status'],'revoked');self.assertEqual(self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority,expected_approval_version=1),revoked)
         with self.assertRaises(ValueError):self.store.active(self.mode['id'],1)
-        again=self.approve('new-key');self.assertNotEqual(first['approval_id'],again['approval_id'])
+        again=self.approve('new-key',version=2);self.assertNotEqual(first['approval_id'],again['approval_id'])
     def test_stale_revision_archive_and_revocation_of_authority_rejected(self):
         self.role='viewer'
         with self.assertRaises(ValueError):self.approve()
@@ -36,15 +36,15 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.approve()
     def test_same_key_cannot_approve_another_mode(self):
         self.approve();other=self.modes.save({k:mode(2)[k] for k in ('name','description','scope','desired')},catalog_revision=4)
-        with self.assertRaises(ValueError):self.store.approve('uid:501','approval-key',other['id'],1,self.authority,expected_sha256=recovery_mode_fingerprint(other),expected_catalog_revision=4)
+        with self.assertRaises(ValueError):self.store.approve('uid:501','approval-key',other['id'],1,self.authority,expected_sha256=recovery_mode_fingerprint(other),expected_catalog_revision=4,expected_approval_version=0)
 
 
     def test_approval_requires_reviewed_mode_digest_and_catalog(self):
         from core.modes import recovery_mode_fingerprint
         digest=recovery_mode_fingerprint(self.mode)
-        with self.assertRaises(ValueError):self.store.approve('uid:501','wrong',self.mode['id'],1,self.authority,expected_sha256='f'*64,expected_catalog_revision=4)
-        with self.assertRaises(ValueError):self.store.approve('uid:501','wrong-catalog',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=5)
-        result=self.store.approve('uid:501','matching',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=4)
+        with self.assertRaises(ValueError):self.store.approve('uid:501','wrong',self.mode['id'],1,self.authority,expected_sha256='f'*64,expected_catalog_revision=4,expected_approval_version=0)
+        with self.assertRaises(ValueError):self.store.approve('uid:501','wrong-catalog',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=5,expected_approval_version=0)
+        result=self.store.approve('uid:501','matching',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=4,expected_approval_version=0)
         self.assertEqual(result['mode_sha256'],digest)
 
     def test_delayed_approval_cannot_undo_a_later_revoke(self):
@@ -53,6 +53,13 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
         self.store.revoke('uid:501','revoke',b['approval_id'],self.authority,expected_approval_version=1)
         with self.assertRaises(ValueError):self.store.approve('uid:501','late-a',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=4,expected_approval_version=0)
         with self.assertRaises(ValueError):self.store.active(self.mode['id'],1)
+
+    def test_fence_rejects_unknown_late_approval_even_without_prior_change(self):
+        fence=self.store.fence('uid:501','fence-key',self.mode['id'],1,self.authority,expected_approval_version=0)
+        self.assertEqual(fence['approval_version'],1)
+        self.assertEqual(self.store.fence('uid:501','fence-key',self.mode['id'],1,self.authority,expected_approval_version=0),fence)
+        with self.assertRaises(ValueError):self.approve('late',version=0)
+        current=self.approve('new',version=1);self.assertEqual(self.store.active(self.mode['id'],1),current)
 
     def test_concurrent_approvals_allow_only_one_active_record(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -68,7 +75,7 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
             calls.append(actor)
             if len(calls)==2:self.role='viewer'
             return self.authority(actor)
-        with self.assertRaises(ValueError):self.store.approve('uid:501','key',self.mode['id'],1,authority,expected_sha256=recovery_mode_fingerprint(self.mode),expected_catalog_revision=4)
+        with self.assertRaises(ValueError):self.store.approve('uid:501','key',self.mode['id'],1,authority,expected_sha256=recovery_mode_fingerprint(self.mode),expected_catalog_revision=4,expected_approval_version=0)
         with self.modes.connect() as db:
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='mode_recovery_approvals'").fetchone())
             self.assertFalse(db.execute('SELECT 1 FROM mode_refs').fetchone())
@@ -80,17 +87,17 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
         first=self.approve()
         with self.store.connect(write=True,exclusive=True) as db:
             self.assertEqual(self.store.active_db(db,self.mode['id'],1),first)
-        self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority)
+        self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority,expected_approval_version=1)
         with self.store.connect(write=True,exclusive=True) as db:
             with self.assertRaises(ValueError):self.store.active_db(db,self.mode['id'],1)
     def test_original_approval_replay_is_historical_not_current_authority(self):
-        first=self.approve();self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority)
+        first=self.approve();self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority,expected_approval_version=1)
         self.assertEqual(self.approve(),first)
         with self.assertRaises(ValueError):self.store.active(self.mode['id'],1)
     def test_database_backup_contains_approval_and_revocation_records(self):
         import sqlite3
         from controller.backups import table_summary
-        first=self.approve();self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority)
+        first=self.approve();self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority,expected_approval_version=1)
         with self.store.connect() as source:
             expected=table_summary(source)
         copy=sqlite3.connect(':memory:')
@@ -101,7 +108,7 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
             self.assertEqual(expected['mode_recovery_approval_requests']['rows'],2)
         finally:copy.close()
     def test_revoke_key_cannot_be_reused_for_other_operation(self):
-        first=self.approve();self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority)
-        with self.assertRaises(ValueError):self.store.approve('uid:501','revoke-key',self.mode['id'],1,self.authority,expected_sha256=recovery_mode_fingerprint(self.mode),expected_catalog_revision=4)
+        first=self.approve();self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority,expected_approval_version=1)
+        with self.assertRaises(ValueError):self.store.approve('uid:501','revoke-key',self.mode['id'],1,self.authority,expected_sha256=recovery_mode_fingerprint(self.mode),expected_catalog_revision=4,expected_approval_version=0)
 
 if __name__=='__main__':unittest.main()

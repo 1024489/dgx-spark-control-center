@@ -74,7 +74,7 @@ class RPCService:
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact','maintenance.power.preflight'}
     READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight','maintenance.recovery.preflight','modes.recovery.approval.preview'}
-    WRITES=WRITES|{'modes.recovery.approval.approve','modes.recovery.approval.revoke','maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview','ingress.successor.recovery.preview'}
+    WRITES=WRITES|{'modes.recovery.approval.approve','modes.recovery.approval.revoke','modes.recovery.approval.fence','maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview','ingress.successor.recovery.preview'}
     READS=READS|{'ingress.preflight','ingress.preview.get','ingress.recovery.preview.get'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -395,6 +395,7 @@ class RPCService:
                     'model_verifications':True,'verify_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'model_recovery_requests':True,'recover_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
+                    'recovery_mode_approval_protocol':2,
                     'recovery_mode_approval_read':principal.role=='admin' and self.role_lookup(principal.identity)=='admin',
                     'recovery_mode_approval_write':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only,
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
@@ -630,13 +631,19 @@ class RPCService:
             if method=='modes.recovery.approval.preview':
                 fields(p,('mode_id','revision'))
                 return self.recovery_mode_approvals.preview(principal.identity,text(p['mode_id'],'模式 ID'),positive(p['revision'],'修订'),authority)
+            if method=='modes.recovery.approval.fence':
+                fields(p,('mode_id','revision','key','approval_version','expected_actor'))
+                if p['expected_actor']!=principal.identity:raise ValueError('同步前管理身份已变化')
+                return self.recovery_mode_approvals.fence(principal.identity,text(p['key'],'请求编号'),text(p['mode_id'],'模式 ID'),positive(p['revision'],'修订'),authority,expected_approval_version=p['approval_version'])
             if method=='modes.recovery.approval.approve':
-                fields(p,('mode_id','revision','key','mode_sha256','catalog_revision'))
-                receipt=self.recovery_mode_approvals.approve(principal.identity,text(p['key'],'请求编号'),text(p['mode_id'],'模式 ID'),positive(p['revision'],'修订'),authority,expected_sha256=p['mode_sha256'],expected_catalog_revision=positive(p['catalog_revision'],'登记目录修订'))
+                fields(p,('mode_id','revision','key','mode_sha256','catalog_revision','approval_version','expected_actor'))
+                if p['expected_actor']!=principal.identity:raise ValueError('审批前管理身份已变化')
+                receipt=self.recovery_mode_approvals.approve(principal.identity,text(p['key'],'请求编号'),text(p['mode_id'],'模式 ID'),positive(p['revision'],'修订'),authority,expected_sha256=p['mode_sha256'],expected_catalog_revision=positive(p['catalog_revision'],'登记目录修订'),expected_approval_version=p['approval_version'])
                 return dict(receipt=receipt,receipt_is_historical=True,execution_available=False)
             if method=='modes.recovery.approval.revoke':
-                fields(p,('approval_id','key'))
-                receipt=self.recovery_mode_approvals.revoke(principal.identity,text(p['key'],'请求编号'),text(p['approval_id'],'批准编号'),authority)
+                fields(p,('approval_id','key','approval_version','expected_actor'))
+                if p['expected_actor']!=principal.identity:raise ValueError('撤销前管理身份已变化')
+                receipt=self.recovery_mode_approvals.revoke(principal.identity,text(p['key'],'请求编号'),text(p['approval_id'],'批准编号'),authority,expected_approval_version=p['approval_version'])
                 return dict(receipt=receipt,receipt_is_historical=True,execution_available=False)
         if method == 'modes.list':
             fields(p)

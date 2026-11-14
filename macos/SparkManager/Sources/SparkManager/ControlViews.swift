@@ -17,6 +17,7 @@ struct ModeListView: View {
     @ControlState private var previewError: String?
     @ControlState private var checking = false
     @ControlState private var history: ModeHistoryReview?
+    @ControlState private var recoveryApproval: RecoveryModeApprovalReview?
     @ControlState private var importingTemplate = false
     @ControlState private var importContext: ModeTransferImportContext?
     @ControlState private var importReview: ModeTransferImportReview?
@@ -53,6 +54,13 @@ struct ModeListView: View {
                             .accessibilityLabel("编辑模式：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".edit")
                         Button("复制") { let generation = store.controlGeneration; Task { await store.cloneMode(mode, generation: generation) } }.disabled(store.capabilities?.allowsModeConfiguration(.modeClone) != true)
                             .accessibilityLabel("复制模式：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".copy")
+                        Button("恢复批准…") {
+                            do {
+                                guard let identity = store.capabilities?.identity else { throw ValidationError("管理身份未知") }
+                                recoveryApproval = RecoveryModeApprovalReview(mode: mode, controller: try store.management().node, identity: identity, generation: store.controlGeneration)
+                            } catch { previewError = error.localizedDescription }
+                        }.disabled(store.capabilities?.recoveryModeApprovalRead != true || store.capabilities?.recoveryModeApprovalProtocol != 2)
+                            .accessibilityLabel("维护恢复批准：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".recoveryApproval")
                         Button("历史与差异") { history = ModeHistoryReview(mode: mode, connectionGeneration: store.controlGeneration) }
                             .accessibilityLabel("模式历史与差异：\(mode.name)，修订\(mode.revision)").accessibilityIdentifier("mode." + mode.id + ".history")
                         Button("导出模板…") {
@@ -93,6 +101,7 @@ struct ModeListView: View {
         .sheet(item: $editing) { mode in ModeEditor(editing: mode).environmentObject(store) }
         .sheet(item: $preview) { review in ModeReviewView(review: review).environmentObject(store) }
         .sheet(item: $history) { review in ModeHistoryView(review: review).environmentObject(store) }
+        .sheet(item: $recoveryApproval) { review in RecoveryModeApprovalView(review: review).environmentObject(store) }
         .sheet(item: $importReview) { review in ModeTransferImportView(review: review).environmentObject(store) }
         .sheet(item: $exportReview) { review in ModeTransferExportView(review: review).environmentObject(store) }
         .fileImporter(isPresented: $importingTemplate, allowedContentTypes: [.json]) { result in
