@@ -85,6 +85,8 @@ class IngressRPCTests(unittest.TestCase):
         self.assertEqual(self.ok('ingress.recovery.preview.get',dict(preview_id=plan['preview_id']))['plan'],plan)
         request=self.submit(plan,key='recover',action='recover_ingress');self.assertEqual(self.ok('tasks.find',dict(key='recover'))['task'],request)
         saved=self.ok('tasks.result',dict(task_id=request['id']),actor='other');self.assertEqual(saved['ingress-recovery-plan'],plan)
+        with self.service.tasks.connect(write=True) as db:db.execute("DELETE FROM task_checkpoints WHERE task_id=? AND name='ingress-recovery-plan'",(request['id'],))
+        self.service.read_only=True;self.assertEqual(self.ok('tasks.result',dict(task_id=request['id']),actor='other')['ingress-recovery-plan'],plan);self.service.read_only=False
         self.service.ingress_jobs().run_recovery(request['id']);result=self.ok('tasks.result',dict(task_id=request['id']))
         self.assertEqual(result['ingress-recovery-result']['recovery_request_id'],request['id']);self.assertEqual(self.ok('tasks.get',dict(task_id=task['id']))['status'],'succeeded')
     def test_unready_worker_and_bad_confirmation_never_accept_new_task(self):
