@@ -9,6 +9,7 @@ struct MaintenanceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
+            MaintenancePowerConsoleView()
             SystemSnapshotConsoleView()
             GroupBox("官方系统更新") {
                 VStack(alignment: .leading, spacing: 12) {
@@ -30,7 +31,7 @@ struct MaintenanceView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
             }
             GroupBox("本应用维护状态") {
-                Text("尚未接管系统更新、重启或关机。系统版本记录见上方快照，可用更新以设备官方工作台为准。维护后仍需核对启动身份和业务入口；设备不可达不能作为已关机或恢复成功的证据。")
+                Text("系统更新使用官方工作台。重启和关机仅在配套组件、当前授权和后台就绪时提供，按原计划进入任务中心。维护后的服务恢复仍需单独核对；设备不可达不能作为已关机或恢复成功的证据。")
                     .frame(maxWidth: .infinity, alignment: .leading).padding(8)
             }
         }

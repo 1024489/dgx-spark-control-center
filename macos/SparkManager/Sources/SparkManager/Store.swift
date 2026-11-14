@@ -438,6 +438,28 @@ final class AppStore: ObservableObject {
         guard generation == controlGeneration else { throw ValidationError("告警复核期间原连接已变化") }
     }
 
+    func submitMaintenance(_ plan: MaintenancePlan, selection: MaintenanceSelection, controller: NodeConnection, identity: String, generation: UUID, receivedAt: Date) async -> Bool {
+        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+        do {
+            guard generation == controlGeneration, try management().node == controller, pendingSubmission == nil, submissionStorageError == nil,
+                  let capabilities, capabilities.identity == identity, capabilities.allowsMaintenanceSubmit else { throw ValidationError("维护确认的连接、身份或能力已变化") }
+            let operation = try OperationSubmission(maintenance: plan, selection: selection, identity: identity, controller: controller, receivedAt: receivedAt)
+            try operation.validateCatalogRevision(serviceCatalog?.registryRevision)
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送维护请求：" + error.localizedDescription; return false }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
+    private func validateCurrentMaintenance(_ operation: OperationSubmission, client: ManagementClient, generation: UUID) async throws {
+        let preview: MaintenancePreviewStatus = try await client.call("maintenance.preview.get", operation.payload.filter { $0.key == "preview_id" })
+        try operation.validateMaintenancePreview(preview)
+        let catalog: ServiceCatalog = try await client.call("catalog.get")
+        try operation.validateCatalogRevision(catalog.registryRevision)
+        let current: ControllerCapabilities = try await client.call("system.capabilities")
+        guard generation == controlGeneration, client.node == (try? management().node), operation.permitsSubmit(current) else { throw ValidationError("维护复核期间连接、身份或当前授权已变化") }
+        try operation.validateMaintenancePreview(preview); try operation.validateForRetry(identity: current.identity)
+    }
+
     func cancelTask(_ task: ManagedTask) async {
         let generation = controlGeneration
         do {
@@ -702,6 +724,9 @@ final class AppStore: ObservableObject {
             if operation.action.isScheduleConfiguration {
                 try await validateCurrentSchedule(operation, client: client, generation: session)
                 try operation.validateForRetry(identity: current.identity)
+            }
+            if operation.action == .maintainPower {
+                try await validateCurrentMaintenance(operation, client: client, generation: session)
             }
             if operation.action == .registrySave {
                 let snapshot: RegistrySnapshot = try await client.call("registry.get")

@@ -1,0 +1,177 @@
+import SwiftUI
+import Combine
+import SparkCore
+
+private typealias PowerState<Value> = SwiftUI.State<Value>
+
+private struct MaintenanceContext {
+    let controller: NodeConnection, identity: String, generation: UUID, revision: Int
+    @MainActor func matchesIdentity(_ store: AppStore) -> Bool {
+        generation == store.controlGeneration && controller == (try? store.management().node) && identity == store.capabilities?.identity && store.capabilities?.role == "admin"
+    }
+    @MainActor func matches(_ store: AppStore) -> Bool {
+        matchesIdentity(store) && revision == store.serviceCatalog?.registryRevision
+    }
+}
+
+struct MaintenancePowerConsoleView: View {
+    @EnvironmentObject var store: AppStore
+    @PowerState private var catalog: ServiceCatalog?
+    @PowerState private var caps: ControllerCapabilities?
+    @PowerState private var context: MaintenanceContext?
+    @PowerState private var action = "reboot"
+    @PowerState private var selected = Set<String>()
+    @PowerState private var plan: MaintenancePlan?
+    @PowerState private var reviewedSelection: MaintenanceSelection?
+    @PowerState private var receivedAt: Date?
+    @PowerState private var receivedUptime: Double?
+    @PowerState private var confirmed = false
+    @PowerState private var busy = false
+    @PowerState private var error: String?
+    @PowerState private var notice: String?
+    private var nodes: [String] { catalog?.nodes.filter { $0.value.role == "spark" }.keys.sorted() ?? [] }
+    private func invalidate() { plan = nil; reviewedSelection = nil; receivedAt = nil; receivedUptime = nil; confirmed = false; error = nil; notice = nil }
+    private func fresh(_ plan: MaintenancePlan, at date: Date) -> Bool { guard let receivedUptime else { return false }; return plan.isFresh(at: date) && (0...120).contains(ProcessInfo.processInfo.systemUptime - receivedUptime) }
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { tick in
+            GroupBox("重启与关机") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("先选择电源目标，再核对完整业务影响。单台维护也可能暂停双机服务；协调节点退出后，Mac可能暂时无法读取任务。")
+                    HStack {
+                        Picker("维护动作", selection: $action) { Text("重启").tag("reboot"); Text("关机").tag("poweroff") }.frame(width: 220).disabled(busy).accessibilityIdentifier("maintenance.action")
+                        Spacer(); Button("刷新维护能力") { Task { await load() } }.disabled(busy).accessibilityIdentifier("maintenance.refresh")
+                    }
+                    ForEach(nodes, id: \.self) { node in
+                        Toggle((catalog?.nodes[node]?.label ?? node) + "（" + node + "）", isOn: Binding(get: { selected.contains(node) }, set: { if $0 { selected.insert(node) } else { selected.remove(node) }; invalidate() })).disabled(busy || caps?.allowsMaintenancePreview != true).accessibilityIdentifier("maintenance.node." + node)
+                    }
+                    if caps?.allowsMaintenancePreview != true { Text("当前协调组件尚未提供兼容的管理员维护计划能力。请核对连接、身份及配套组件；目前不能提交电源操作。").foregroundStyle(.secondary) }
+                    else if caps?.allowsMaintenanceSubmit != true { Text("维护执行尚未启用或后台未就绪。预检查不形成执行授权，提交保持关闭。").foregroundStyle(.orange) }
+                    Button(busy ? "正在核对…" : "生成维护确认计划") { Task { await preview() } }.disabled(busy || selected.isEmpty || caps?.allowsMaintenancePreview != true).accessibilityIdentifier("maintenance.preview")
+                    if let plan, context?.matches(store) == true {
+                        MaintenancePlanSummary(plan: plan)
+                        if !fresh(plan, at: tick.date) { Text("原维护确认窗口已过期，请重新生成计划。").foregroundStyle(.orange) }
+                        Toggle("我已核对电源目标、受影响服务及手动恢复要求", isOn: $confirmed).disabled(busy).accessibilityIdentifier("maintenance.confirm")
+                        Button(action == "poweroff" ? "确认提交关机计划" : "确认提交重启计划", role: .destructive) { Task { await submit() } }
+                            .disabled(busy || !confirmed || !fresh(plan, at: tick.date) || caps?.allowsMaintenanceSubmit != true || store.capabilities?.allowsMaintenanceSubmit != true || store.submissionInFlight || store.pendingSubmission != nil || store.submissionStorageError != nil)
+                            .accessibilityIdentifier("maintenance.submit")
+                    } else if plan != nil { Text("连接、身份或登记范围已变化，原确认计划已隐藏，请重新核对。").foregroundStyle(.orange) }
+                    if busy { ProgressView().controlSize(.small) }
+                    if let error { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
+                    if let notice { Text(notice).foregroundStyle(.secondary) }
+                    Text("已受理任务由协调节点继续处理。取消是申请，须查询原电源回执确认；已停服务不会因取消自动启动。关机后的重新上电需按设备实际能力处理。").font(.caption).foregroundStyle(.secondary)
+                }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }.task { await load() }.onChange(of: action) { _, _ in invalidate() }
+    }
+    private func load() async {
+        guard !busy else { return }; busy = true; invalidate(); defer { busy = false }
+        let session = store.controlGeneration
+        do {
+            let client = try store.management(), value: ControllerCapabilities = try await client.call("system.capabilities")
+            try Task.checkCancellation(); guard session == store.controlGeneration else { return }; caps = value
+            let directory: ServiceCatalog = try await client.call("catalog.get")
+            try Task.checkCancellation(); guard session == store.controlGeneration, client.node == (try? store.management().node) else { return }
+            catalog = directory; selected.formIntersection(nodes)
+            if let revision = directory.registryRevision { context = MaintenanceContext(controller: client.node, identity: value.identity, generation: session, revision: revision) } else { context = nil }
+        } catch is CancellationError { }
+        catch { if session == store.controlGeneration { self.error = "维护能力未读取：" + error.localizedDescription } }
+    }
+    private func preview() async {
+        guard !busy else { return }; busy = true; invalidate(); defer { busy = false }
+        do {
+            guard let source = context, source.matches(store), caps?.allowsMaintenancePreview == true, let catalog else { throw ValidationError("连接、身份或登记目录仍在刷新，请重新读取") }
+            let selection = try MaintenanceSelection(action: action, nodes: selected.sorted(), catalog: catalog)
+            let value: MaintenancePlan = try await ManagementClient(node: source.controller).call("maintenance.preview", selection.parameters)
+            try Task.checkCancellation(); guard source.matches(store), selection.action == action, Set(selection.nodes) == selected else { return }
+            try value.validate(selection: selection, identity: source.identity)
+            plan = value; reviewedSelection = selection; receivedAt = Date(); receivedUptime = ProcessInfo.processInfo.systemUptime
+        } catch is CancellationError { }
+        catch { self.error = "维护计划未生成：" + error.localizedDescription }
+    }
+    private func submit() async {
+        guard !busy, confirmed, let plan, let selection = reviewedSelection, let receivedAt, let source = context, source.matches(store), fresh(plan, at: Date()) else { return }
+        busy = true; defer { busy = false }; confirmed = false
+        let accepted = await store.submitMaintenance(plan, selection: selection, controller: source.controller, identity: source.identity, generation: source.generation, receivedAt: receivedAt)
+        guard source.matches(store) else { return }
+        notice = accepted ? "维护原计划已受理，请到任务中心查看阶段和原编号。尚未确认电源或业务结果。" : "本次结果请核对主窗口的原待确认请求；查询或重试会沿用同一编号。"
+        self.plan = nil; reviewedSelection = nil
+    }
+}
+
+private struct MaintenancePlanSummary: View {
+    let plan: MaintenancePlan
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text((plan.action == "reboot" ? "重启" : "关机") + "目标：" + plan.powerNodes.joined(separator: "、")).font(.headline)
+            Text("安排顺序：" + plan.powerOrder.joined(separator: " → "))
+            Text("受影响设备：" + plan.affectedNodes.joined(separator: "、") + "；业务保护：" + plan.guardNodes.joined(separator: "、"))
+            if plan.coordinatorTargeted { Text("目标含管理协调节点，电源安排按协调节点最后处理；连接中断期间请保留原任务。").foregroundStyle(.orange) }
+            ForEach(plan.services) { service in
+                Text(service.label + "（" + service.id + "） · " + (["running": "运行中", "stopped": "已停止", "loading": "加载中", "unknown": "未知"][service.state] ?? "未知") + (service.isProtected ? " · 受保护服务" : "") + (service.managedStop ? "" : " · 停止能力未就绪")).font(.caption)
+            }
+            Text("按依赖停止：" + plan.stopOrder.joined(separator: " → ")).font(.caption)
+            Text("恢复策略：手动。只覆盖已登记对象；未登记进程和外部业务需另外核对。维护不会自动解除Dify应用归档。").font(.caption).foregroundStyle(.secondary)
+            Text("目录修订\(plan.registryRevision) · 确认截止 " + Date(timeIntervalSince1970: plan.expiresAt).formatted(date: .omitted, time: .standard)).font(.caption)
+            Text("计划：" + plan.previewID + " · " + plan.sha256).font(.caption.monospaced()).textSelection(.enabled).lineLimit(2)
+        }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(.background, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+struct MaintenanceTaskDetailsView: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    let reference: ManagedTask
+    @PowerState private var source: MaintenanceContext?
+    @PowerState private var plan: MaintenancePlan?
+    @PowerState private var latest: ManagedTask?
+    @PowerState private var events: [TaskEvent] = []
+    @PowerState private var busy = false
+    @PowerState private var error: String?
+    @PowerState private var confirmingCancel = false
+    private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack { Text("原维护任务").font(.title2.bold()); Spacer(); Button("关闭") { dismiss() } }
+            Text(reference.id).font(.caption.monospaced()).textSelection(.enabled)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let source, source.matchesIdentity(store), let plan, let latest {
+                        Text("当前阶段：" + taskStatus(latest.status)).font(.headline)
+                        if plan.registryRevision != store.serviceCatalog?.registryRevision { Text("当前登记目录已更新；此处保留原计划修订\(plan.registryRevision)供查询与申请取消，不据此提交新维护。").font(.caption).foregroundStyle(.orange) }
+                        MaintenancePlanSummary(plan: plan)
+                        ForEach(events) { event in Text(Date(timeIntervalSince1970: event.at).formatted(date: .omitted, time: .standard) + " · " + event.message).font(.caption).textSelection(.enabled) }
+                        Text("重启观察、电源回执、服务恢复和业务验证分别核对。待核查会保留影响锁；断线不能确认关机。当前页面不执行服务恢复。").font(.caption).foregroundStyle(.secondary)
+                        Button("申请取消原电源安排", role: .destructive) { confirmingCancel = true }.disabled(busy || !latest.canRequestCancel).accessibilityIdentifier("maintenance.cancel")
+                    } else { Text("尚未取得当前身份下的原维护记录，或连接与登记范围已变化。").foregroundStyle(.secondary) }
+                    if let error { Text(error).foregroundStyle(.orange) }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack { Button("刷新原任务") { Task { await load() } }.disabled(busy); if busy { ProgressView().controlSize(.small) } }
+        }.padding(24).frame(width: 760, height: 650).task { await load() }.onReceive(timer) { _ in Task { await load() } }
+            .confirmationDialog("申请取消原电源安排？", isPresented: $confirmingCancel, titleVisibility: .visible) {
+                Button("申请取消", role: .destructive) { Task { await cancel() } }; Button("返回", role: .cancel) { }
+            } message: { Text("安排可能已进入发送阶段，取消不保证及时阻止重启或关机。应用将查询原动作；已停服务不会自动恢复。") }
+    }
+    private func load() async {
+        guard !busy else { return }; busy = true; defer { busy = false }; let session = store.controlGeneration
+        do {
+            let client = try store.management(), caps: ControllerCapabilities = try await client.call("system.capabilities")
+            guard session == store.controlGeneration, caps.role == "admin", caps.maintenanceTasks == true else { throw ValidationError("当前身份或组件不能读取维护记录") }
+            let task: ManagedTask = try await client.call("tasks.get", ["task_id": .string(reference.id)])
+            let records: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(reference.id)])
+            guard case let .object(raw)? = records["maintenance-plan"] else { throw ValidationError("原维护任务缺少持久计划") }
+            let original = try MaintenancePlan(raw: raw), history: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(reference.id)])
+            try Task.checkCancellation()
+            guard task.id == reference.id, task.actor == reference.actor, task.action == "maintain_power", task.idemKey == reference.idemKey, task.payload == reference.payload, task.payload == original.payload, task.actor == original.actor, caps.identity == reference.actor else { throw ValidationError("维护回执不是原身份和原请求") }
+            let context = MaintenanceContext(controller: client.node, identity: caps.identity, generation: session, revision: original.registryRevision)
+            guard context.matchesIdentity(store) else { throw ValidationError("原维护连接或认证身份已变化") }
+            source = context; plan = original; latest = task; events = history; error = nil
+        } catch is CancellationError { }
+        catch { if session == store.controlGeneration { self.error = "原维护读取未完成：" + error.localizedDescription } }
+    }
+    private func cancel() async {
+        guard !busy, let latest, latest.canRequestCancel, source?.matchesIdentity(store) == true else { return }
+        await store.cancelTask(latest); await load()
+    }
+}

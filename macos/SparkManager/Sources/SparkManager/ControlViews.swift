@@ -240,7 +240,7 @@ struct TaskListView: View {
                     }
                     Spacer(); Text(taskStatus(task.status)).font(.callout)
                     Button("查看进度") { selected = task }
-                    if task.canRequestCancel && task.action != "download_model" {
+                    if task.canRequestCancel && !["download_model", "maintain_power"].contains(task.action) {
                         Button("请求取消") { Task { await store.cancelTask(task) } }
                     }
                 }.padding(18).background(.background, in: RoundedRectangle(cornerRadius: 12))
@@ -284,6 +284,7 @@ struct TaskDetails: View {
     let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     var body: some View {
         if ManagedOperation(rawValue: task.action)?.isDownloadOperation == true { ModelDownloadTaskDetailsView(reference: task) }
+        else if task.action == "maintain_power" { MaintenanceTaskDetailsView(reference: task) }
         else { standardBody }
     }
     private var standardBody: some View {
