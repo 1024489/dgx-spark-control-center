@@ -40,6 +40,9 @@ class IngressMigration:
 
     def validate_command(self,value,migration_id):
         common={'node_id','generation','component_digest','migration_id','source_sha256','command_revision','command_key','operation','expected_boot'}
+        if isinstance(value,dict) and 'unprepared_source_sha256' in value:
+            if value.get('operation')!='rollback' or value.get('plan_sha256') is not None or not sha(value['unprepared_source_sha256']):raise ValueError('重新确认来源只允许未准备的原意图撤销')
+            common.add('unprepared_source_sha256')
         if not isinstance(value,dict) or value.get('operation') not in ('prepare','apply','rollback') or set(value)!=common|({'plan_sha256'} if value['operation']!='prepare' else set()) or value['node_id']!=self.node.policy['node_id'] or value['generation']!=self.node.policy['generation'] or value['component_digest']!=self.expected_component or value['migration_id']!=migration_id or not isinstance(migration_id,str) or re.fullmatch(r'[0-9a-f]{32}',migration_id) is None or not sha(value['source_sha256']) or self.expected_source is not None and value['source_sha256']!=self.expected_source or type(value['command_revision']) is not int or not 1<=value['command_revision']<=2**31-1 or not isinstance(value['command_key'],str) or re.fullmatch(r'[0-9a-f]{32}',value['command_key']) is None or not boot(value['expected_boot']) or value['operation']!='prepare' and not (sha(value['plan_sha256']) or value['operation']=='rollback' and value['plan_sha256'] is None):raise ValueError('原迁移命令身份、序号或完整参数无效')
 
     def command_record(self,migration_id,allow_stage=False):
@@ -71,6 +74,13 @@ class IngressMigration:
         if any(raw is None or digest(raw)!=self.node.policy['files'][self.paths[name].name] for name,raw in values.items()):raise ValueError('撤销时原入口实现或包装来源不符')
         guard=self.read(self.node.component_root/'agents/writer_guard.py',private=True)[0]
         if render_wrapper('head',self.node.policy['node_id'],digest(values['implementation']),digest(guard)).encode()!=values['entry']:raise ValueError('撤销时原入口保护绑定不符')
+
+    def reconfirm_unprepared(self,expected_boot,expected_source):
+        first=sources(self.node,self.home);deadline=time.monotonic()+10;observed=containers(first[1],self.home,deadline,reader=read_docker_json);last=sources(self.node,self.home)
+        if read_boot_id()!=expected_boot or first[0]!=last[0] or observed!=containers(first[1],self.home,deadline,reader=read_docker_json) or last[6] or last[3]!=dict(prepared=True,owner='handoff',generation=self.node.policy['generation']) or any(value['running'] for value in observed.values()):raise ValueError('无计划撤销的当前完整来源、启动或停止状态变化')
+        raw,_,_,writer,component,_,_=last
+        scope=dict(node_id=self.node.policy['node_id'],generation=self.node.policy['generation'],boot_id=expected_boot,protected_sha256=digest(canonical({name:digest(value) for name,value in raw.items()}).encode()),containers=observed,writer=writer,component_version=component['version'],component_digest=component['digest'])
+        if digest(canonical(scope).encode())!=expected_source or read_boot_id()!=expected_boot or any(os.path.lexists(path.with_name(path.name+'.spark-ingress-next')) for path in self.paths.values()):raise ValueError('本次重新确认的完整来源不符或有未知暂存，未撤销')
 
     @contextmanager
     def directory(self,path):
@@ -276,7 +286,10 @@ class IngressMigration:
             self.component();plan,plan_sha=self.reference(migration_id,plan_sha256)
             if plan is None:
                 if direction!='before' or self.command is None or plan_sha256 is not None or read_boot_id()!=expected_boot or self.node.policy['enabled'] is not False or any(self.node.policy.get(key,{}).get('enabled',False) is not False for key in ('downloads','power')) or any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('没有完整原计划，不能执行文件回退或清除未知现场')
-                self.closed_handoff();self.settled();self.admit_command(migration_id,'rollback');return None
+                self.closed_handoff();self.settled()
+                if 'unprepared_source_sha256' in self.command:self.reconfirm_unprepared(expected_boot,self.command['unprepared_source_sha256'])
+                self.admit_command(migration_id,'rollback');return None
+            if self.command is not None and 'unprepared_source_sha256' in self.command:raise ValueError('已存在原备份，不能按无计划来源撤销')
             if not sha(plan_sha256):raise ValueError('已有迁移备份必须绑定确切计划摘要')
             actual=self.verify(plan)
             if read_boot_id()!=expected_boot:raise ValueError('当前启动身份与本次明确确认不符')
@@ -330,6 +343,7 @@ def handle(node,method,params):
     common={'node_id','generation','component_digest','migration_id','source_sha256'}
     extra={'prepare':{'expected_boot'},'apply':{'plan_sha256','expected_boot'},'rollback':{'plan_sha256','expected_boot'},'status':{'plan_sha256'},'find':set()}
     for key in ('prepare','apply','rollback'):extra[key]|={'command_revision','command_key'}
+    if operation=='rollback' and isinstance(params,dict) and 'unprepared_source_sha256' in params:extra[operation].add('unprepared_source_sha256')
     if operation not in extra or not isinstance(params,dict) or set(params)!=common|extra[operation] or params['node_id']!=node.policy['node_id'] or params['generation']!=node.policy['generation'] or not sha(params['source_sha256']):raise ValueError('固定原迁移请求字段、节点或代次无效')
     command=dict(params,operation=operation) if operation in ('prepare','apply','rollback') else None
     migration=IngressMigration(node,params['component_digest'],params['source_sha256'],command=command)

@@ -20,7 +20,9 @@ def migration_id(value):return isinstance(value,str) and re.fullmatch(r'[0-9a-f]
 
 def checked_command(value,spec,original_id):
     if not isinstance(value,dict) or value.get('operation') not in ('prepare','apply','rollback'):raise ValueError('原迁移命令元数据无效')
-    fields(value,('node_id','generation','component_digest','migration_id','source_sha256','command_revision','command_key','operation','expected_boot')+(('plan_sha256',) if value['operation']!='prepare' else ()))
+    reconfirmed=('unprepared_source_sha256',) if 'unprepared_source_sha256' in value else ()
+    fields(value,('node_id','generation','component_digest','migration_id','source_sha256','command_revision','command_key','operation','expected_boot')+(('plan_sha256',) if value['operation']!='prepare' else ())+reconfirmed)
+    if reconfirmed and (value['operation']!='rollback' or value.get('plan_sha256') is not None or not sha(value['unprepared_source_sha256'])):raise ValueError('本次来源重新确认只允许无计划撤销')
     if any(value[k]!=spec[k] for k in ('node_id','generation','component_digest','source_sha256')) or value['migration_id']!=original_id or type(value['command_revision']) is not int or not 1<=value['command_revision']<=2**31-1 or not migration_id(value['command_key']) or not boot(value['expected_boot']) or value['operation']!='prepare' and not (sha(value['plan_sha256']) or value['operation']=='rollback' and value['plan_sha256'] is None):raise ValueError('原迁移命令来源、序号或参数不符')
 
 
@@ -86,11 +88,12 @@ class IngressMigrationTransport(RuntimeControlTransport):
         if write and (not self.enabled(client) or fingerprint(client.control)!=spec['control_sha256']):raise ValueError('原迁移控制配置或独立开关变化，未发送写入')
         return client
 
-    def exchange(self,operation,spec,original_id,*,plan_sha256=None,current_boot=None,command_revision=None,command_key=None,admit=None):
+    def exchange(self,operation,spec,original_id,*,plan_sha256=None,current_boot=None,command_revision=None,command_key=None,admit=None,unprepared_source_sha256=None):
         if operation not in ('prepare','apply','rollback','status','find') or not migration_id(original_id):raise ValueError('只允许固定原迁移操作和编号')
         write=operation in ('prepare','apply','rollback')
         if operation in ('apply','status') and not sha(plan_sha256) or operation=='rollback' and not (sha(plan_sha256) or plan_sha256 is None) or operation in ('prepare','find') and plan_sha256 is not None or write and not boot(current_boot) or not write and current_boot is not None:raise ValueError('原迁移计划摘要或本次明确启动身份无效')
         if write and (type(command_revision) is not int or not 1<=command_revision<=2**31-1 or not migration_id(command_key)) or not write and (command_revision is not None or command_key is not None):raise ValueError('写入必须绑定持久命令序号和原键；查询不能携带新写意图')
+        if unprepared_source_sha256 is not None and (operation!='rollback' or plan_sha256 is not None or not sha(unprepared_source_sha256)):raise ValueError('重新确认来源只用于无计划撤销')
         client=self.local_source(spec,write)
         if operation=='prepare':
             latest=self.catalog(write=True)
@@ -100,6 +103,7 @@ class IngressMigrationTransport(RuntimeControlTransport):
         params={k:spec[k] for k in ('node_id','generation','component_digest','source_sha256')};params['migration_id']=original_id
         if write:params.update(expected_boot=current_boot,command_revision=command_revision,command_key=command_key)
         if operation in ('apply','rollback','status'):params['plan_sha256']=plan_sha256
+        if unprepared_source_sha256 is not None:params['unprepared_source_sha256']=unprepared_source_sha256
         response=client.exchange(spec['node_id'],client.request('ingress.migration.'+operation,params),240 if write else 30)
         self.local_source(spec,False)
         if response['ok'] is not True:raise ValueError('原迁移节点结果未确认，未重发')
