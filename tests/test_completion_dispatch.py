@@ -79,6 +79,18 @@ class CompletionDispatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.send()
         self.assertEqual(self.readback()['state'],'pending');self.assertEqual(self.calls_for('power.complete'),[]);self.assertTrue(self.locks())
 
+    def test_guard_exit_failure_after_send_is_reported_as_query_only(self):
+        from contextlib import contextmanager
+        real=self.service.recovery_control_guard
+        @contextmanager
+        def guard():
+            with real() as check:yield check
+            raise ValueError('模拟保护退出故障')
+        self.service.recovery_control_guard=guard
+        with self.assertRaises(UnconfirmedNodeAction):self.send()
+        self.assertEqual(len(self.calls_for('power.complete')),1);self.service.recovery_control_guard=real
+        self.assertEqual(self.readback()['state'],'confirmed');self.assertEqual(len(self.calls_for('power.complete')),1)
+
     def test_node_without_fence_is_not_sent_after_claim(self):
         self.fence_capability=None
         with self.assertRaises(UnconfirmedNodeAction):self.send()
