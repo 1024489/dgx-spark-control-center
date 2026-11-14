@@ -142,7 +142,7 @@ public struct MaintenancePreviewStatus: Decodable {
 }
 
 public struct MaintenanceRecoveryPreflight {
-    public struct Node: Identifiable { public let id: String, status: String, boot: String? }
+    public struct Node: Identifiable { public let id: String, status: String, boot: String?, sampledAt: Double? }
     public let lockMode: String, checkedAt: Double, nodes: [Node], conflicts: [String]
     public var executionAvailable: Bool { false }
     public init(raw: [String: RPCValue], original: MaintenancePlan, taskID: String) throws {
@@ -162,14 +162,15 @@ public struct MaintenanceRecoveryPreflight {
         for id in nodeIDs.sorted() {
             let value = try mpObject(observations[id]); try mpFields(value, ["status", "sampled_at"])
             let status = try mpText(value["status"]); try mpRequire(["fresh", "stale", "unknown"].contains(status))
-            if value["sampled_at"] != .null { let sampled = try mpTime(value["sampled_at"]); if status == "fresh" { try mpRequire((-5...30).contains(checkedAt - sampled)) } }
+            let sampled = value["sampled_at"] == .null ? nil : try mpTime(value["sampled_at"])
+            if let sampled { if status == "fresh" { try mpRequire((-5...30).contains(checkedAt - sampled)) } }
             else { try mpRequire(status != "fresh") }
             let boot = boots[id] == .null ? nil : try mpText(boots[id], pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
-            parsed.append(Node(id: id, status: status, boot: boot))
+            parsed.append(Node(id: id, status: status, boot: boot, sampledAt: sampled))
         }
         nodes = parsed
     }
-    public func isFresh(at now: Date) -> Bool { now.timeIntervalSince1970.isFinite && (-5...30).contains(now.timeIntervalSince1970 - checkedAt) }
+    public func isFresh(at now: Date) -> Bool { now.timeIntervalSince1970.isFinite && (-5...30).contains(now.timeIntervalSince1970 - checkedAt) && nodes.allSatisfy { $0.status != "fresh" || $0.sampledAt.map { (-5...30).contains(now.timeIntervalSince1970 - $0) } == true } }
 }
 
 extension ControllerCapabilities {
