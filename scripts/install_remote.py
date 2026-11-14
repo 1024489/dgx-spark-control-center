@@ -142,7 +142,9 @@ def confirm_database_compatible(home,version):
     if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise ValueError('数据库格式检查需要私有普通文件')
     with sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1) as db:
         objects=db.execute("SELECT name,type,sql FROM sqlite_master WHERE name IN ('ingress_origins','ingress_origins_next','ingress_origin_slots','ingress_origin_schema')").fetchall()
-        if not objects:return
+        if not objects:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE substr(name,1,8)='ingress_'").fetchone():raise ValueError('入口历史子对象仍在而主记录缺损，禁止切换组件')
+            return
         if any(kind!='table' or name=='ingress_origins_next' for name,kind,sql in objects):raise ValueError('数据库格式存在未知结构，禁止切换组件')
         if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND tbl_name IN ('ingress_origins','ingress_origin_slots','ingress_origin_schema')").fetchone():raise ValueError('数据库格式存在未知索引或触发器')
         # 远程引导尚未安装候选源码，须独立识别与候选相同的固定DDL。
