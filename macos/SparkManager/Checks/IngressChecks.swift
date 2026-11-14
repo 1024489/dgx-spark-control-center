@@ -88,6 +88,18 @@ func ingressChecks() throws {
         expect(primary.canRequestCancel == ["queued", "checking", "running", "needs_attention"].contains(status), "原迁移按真实持久阶段请求停止：" + status)
         expect(request.canRequestCancel == ["queued", "running", "needs_attention"].contains(status), "恢复申请按真实持久阶段请求停止：" + status)
     }
+    let resultFrame: [String: RPCValue] = ["schema_version": .int(1), "direction": .string("apply"), "migration_id": .string(plan.migrationID), "observation": .object(completeRaw)]
+    let primaryResult = try IngressMigrationResult(raw: resultFrame, original: plan, task: parentTask)
+    expect(primaryResult.recoveryRequestID == nil && primaryResult.observation.phase == "installed_closed", "初始迁移完整结果不伪装为恢复申请")
+    var recoveryFrame = resultFrame; recoveryFrame["recovery_request_id"] = .string(requestTask.id)
+    let ownResult = try IngressMigrationResult(raw: recoveryFrame, original: plan, task: requestTask, recovery: recovery)
+    expect(ownResult.recoveryRequestID == requestTask.id && ownResult.direction == recovery.direction, "本恢复结果须绑定原控制申请和方向")
+    let parentResult = try IngressMigrationResult(raw: recoveryFrame, original: plan, task: parentTask)
+    expect(parentResult.recoveryRequestID == requestTask.id, "父迁移允许由明确恢复完成，并保留该申请编号")
+    for change in [["recovery_request_id": RPCValue.string(String(repeating: "d", count: 32))], ["direction": .string("rollback")], ["migration_id": .string(String(repeating: "e", count: 32))], ["schema_version": .bool(true)], ["extra": .string("unknown")]] {
+        var frame = recoveryFrame; frame.merge(change) { _, new in new }
+        rejects("同父迁移也不能收养其他申请结果或错误封套") { _ = try IngressMigrationResult(raw: frame, original: plan, task: requestTask, recovery: recovery) }
+    }
     var wrong = completeRaw
     if case var .object(status)? = wrong["status"] { status["business_verified"] = .bool(true); wrong["status"] = .object(status) }
     rejects("文件迁移回执不能伪造业务恢复") { _ = try IngressMigrationObservation(raw: wrong, original: plan) }
