@@ -136,5 +136,35 @@ class SuccessorStoreTests(unittest.TestCase):
             installer_fixture.installer.confirm_database_compatible(root,'0.52.0')
             self.assertEqual(target.read_bytes(),before);self.assertEqual(self.store.get(task['id'])['status'],'queued')
 
+    def test_failed_link_insert_rolls_back_marker_and_entire_successor_task(self):
+        import sqlite3
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';fresh=self.f.f.f.spec()
+        plan=self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority);payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        with self.store.connect(write=True) as db:db.execute("CREATE TRIGGER fixture_link_failure BEFORE INSERT ON ingress_successor_links BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        with self.assertRaises(sqlite3.IntegrityError):self.store.submit_successor('admin','successor',payload,self.fence,self.f.f.authority)
+        with self.store.connect() as db:
+            self.assertEqual([tuple(row) for row in db.execute('SELECT * FROM ingress_origin_schema')],[(1,2)])
+            self.assertIsNone(db.execute('SELECT 1 FROM ingress_origins WHERE migration_id=?',(plan['migration_id'],)).fetchone())
+            self.assertIsNone(db.execute('SELECT task_id FROM ingress_previews WHERE id=?',(plan['preview_id'],)).fetchone()[0])
+        self.assertIsNone(self.store.find('admin','successor'));self.assertEqual(self.store.origin(self.spec['node_id'],self.spec['generation'])['migration_id'],self.identity)
+
+    def test_install_failure_after_format3_commit_does_not_restore_051(self):
+        import os,shutil,subprocess,tempfile
+        from pathlib import Path
+        import test_install as fixture
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';fresh=self.f.f.f.spec()
+        plan=self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority);payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        task=self.store.submit_successor('admin','successor',payload,self.fence,self.f.f.authority);self.store.request_cancel(task['id'],'admin',self.f.f.authority)
+        f=fixture.InstallTests();f.setUp();self.addCleanup(f.doCleanups)
+        old=fixture.payload();old['version']='0.51.0';fixture.installer.install_bundle(old,f.home,f.run_command)
+        current=f.home/'.local/share/sparkmanager/current';previous=current.readlink();new=fixture.payload();new['version']='0.52.0'
+        def run(args,**kwargs):
+            if 'enable' in args:
+                path=f.home/'.local/state/sparkmanager/control.sqlite';path.parent.mkdir(mode=0o700,parents=True,exist_ok=True);shutil.copyfile(self.store.path,path);os.chmod(path,0o600)
+            if args[-1].endswith('spark_rpc.py'):return subprocess.CompletedProcess(args,0,'{"ok":true,"result":{"component_digest":"wrong"}}','')
+            return f.run_command(args,**kwargs)
+        with self.assertRaisesRegex(RuntimeError,'保留.*未切回'):fixture.installer.install_bundle(new,f.home,run)
+        self.assertNotEqual(current.readlink(),previous);self.assertTrue(str(current.readlink()).startswith('releases/0.52.0-'))
+
 
 if __name__=='__main__':unittest.main()
