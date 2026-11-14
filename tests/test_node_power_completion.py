@@ -5,6 +5,8 @@ import sqlite3
 import threading
 import time
 import unittest
+from unittest.mock import patch
+from agents import power_control
 from agents.runtime_control import operation_lock
 import test_node_power as fixture
 
@@ -40,6 +42,20 @@ class NodePowerCompletionTests(unittest.TestCase):
     def test_same_request_after_closure_is_cached_and_query_returns_same_marker(self):
         self.sent();value=self.complete();self.assertTrue(value['ok'],value);self.node.policy['enabled']=False;self.power['enabled']=False;self.save_policy();self.root_policy['enabled']=False
         before=len(self.calls);self.assertEqual(self.complete(),value);status=self.call('power.completion',self.ref());self.assertTrue(status['ok'],status);self.assertEqual(status['result']['completion'],value['result']);self.assertEqual(len(self.calls),before)
+    def test_recorded_cancel_fence_blocks_completion_even_if_root_cancel_fails(self):
+        self.sent();original=power_control.root_call
+        def fail_cancel(node,method,params):
+            if method=='cancel':raise OSError('模拟原取消结果丢失')
+            return original(node,method,params)
+        with patch.object(power_control,'root_call',side_effect=fail_cancel):
+            self.assertFalse(self.call('power.cancel',self.params)['ok'])
+        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM power_cancellations WHERE action_id=?',(self.params['action_id'],)).fetchone()[0],1)
+        self.assertFalse(self.complete()['ok']);self.assertEqual(self.completed_rows(),0)
+    def test_completion_fence_blocks_late_original_cancel_before_root_call(self):
+        self.sent();self.assertTrue(self.complete()['ok']);before=len(self.calls)
+        self.assertFalse(self.call('power.cancel',self.params)['ok']);self.assertEqual(len(self.calls),before)
+        self.assertEqual(self.completed_rows(),1)
+
     def test_original_completion_cannot_be_rebound_to_another_recovery_request(self):
         self.sent();self.assertTrue(self.complete()['ok'])
         for changes in (dict(recovery_id='d'*32),dict(recovery_boot=fixture.BOOT),dict(task_id='other'),dict(command='start')):
