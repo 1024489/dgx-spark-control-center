@@ -49,6 +49,18 @@ class SuccessorRecoveryTests(unittest.TestCase):
         self.assertEqual(self.jobs.run_recovery(request['id'])['status'],'succeeded');self.assertEqual(self.f.store.get(self.f.f.task['id'])['status'],'succeeded')
         self.assertEqual([r['method'] for r in self.f.writes()],['ingress.migration.prepare','ingress.migration.apply'])
 
+    def test_explicit_continue_of_undelivered_prepare_fences_original_late_command(self):
+        original=self.f.store.new_successor_command
+        def stop(*args,**kwargs):result=original(*args,**kwargs);self.f.stopped=True;return result
+        from unittest.mock import patch
+        with patch.object(self.f.store,'new_successor_command',side_effect=stop),self.assertRaises(ValueError):self.f.jobs.run_successor(self.f.f.task['id'])
+        original_command=self.f.store.command(self.f.f.task['id'],self.f.f.plan['command_revision']+1)
+        plan=self.jobs.successor_recovery_preview('admin',self.f.f.task['id'],direction='apply');payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        request=self.f.store.submit_successor_recovery('admin','resume-undelivered',payload,self.f.f.authority)
+        self.assertEqual(self.jobs.run_recovery(request['id'])['status'],'succeeded');self.assertEqual(self.f.store.get(self.f.f.task['id'])['status'],'succeeded')
+        writes=self.f.writes();self.assertEqual([r['params']['command_revision'] for r in writes],[original_command['command_revision']+1,original_command['command_revision']+2])
+        with self.assertRaises(ValueError):self.f.wire.transport.exchange('prepare',self.f.f.spec,self.f.f.task['id'],current_boot=original_command['expected_boot'],command_revision=original_command['command_revision'],command_key=original_command['command_key'],predecessor=original_command['predecessor'])
+
     def test_revoke_reply_loss_reconciles_same_request_after_write_gate_closes(self):
         original=self.f.store.new_successor_command
         def stop(*args,**kwargs):result=original(*args,**kwargs);self.f.stopped=True;return result
