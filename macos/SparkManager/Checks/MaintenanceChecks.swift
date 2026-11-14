@@ -17,6 +17,13 @@ func maintenanceChecks() throws {
     }
     let aged = try MaintenanceRecoveryPreflight(raw: oldSample, original: recoveryPlan, taskID: parentID)
     expect(!aged.isFresh(at: Date(timeIntervalSince1970: aged.checkedAt + 8)), "恢复预检查不能把过期节点采样显示为新鲜")
+    expect(aged.nodes.first(where: { $0.id == "head" })?.status(at: Date(timeIntervalSince1970: aged.checkedAt + 8)) == "stale", "节点按自身采样时间过期")
+    var unknownSample = preflightRaw
+    if case var .object(impact)? = unknownSample["current_impact"], case var .object(observations)? = impact["node_observations"], case var .object(node)? = observations["business"] {
+        node["status"] = .string("unknown"); node["sampled_at"] = .null; observations["business"] = .object(node); impact["node_observations"] = .object(observations); unknownSample["current_impact"] = .object(impact)
+    }
+    let unknown = try MaintenanceRecoveryPreflight(raw: unknownSample, original: recoveryPlan, taskID: parentID)
+    expect(unknown.nodes.first(where: { $0.id == "business" })?.status(at: Date(timeIntervalSince1970: unknown.checkedAt + 60)) == "unknown", "无采样不能误报为采样过期")
     for key in ["parent_task_id", "original_plan_sha256", "execution_available", "business_verified"] {
         var bad = preflightRaw; bad[key] = key == "execution_available" || key == "business_verified" ? .bool(true) : .string("bad")
         rejects("恢复预检查固定边界不能损坏：" + key) { _ = try MaintenanceRecoveryPreflight(raw: bad, original: recoveryPlan, taskID: parentID) }
