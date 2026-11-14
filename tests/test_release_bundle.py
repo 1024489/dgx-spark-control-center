@@ -27,7 +27,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command,0,'{}','')
             with patch('sys.argv',['deploy','--config',str(config),'--node','head']),patch.object(deploy.subprocess,'run',side_effect=run),contextlib.redirect_stdout(io.StringIO()):
                 deploy.main()
-            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.49.0')
+            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.50.0')
             self.assertIn('core/ingress_gates.py',bundle['files'])
             self.assertIn('core/ingress_legacy.py',bundle['files'])
             self.assertIn('controller/ingress_transport.py',bundle['files'])
@@ -58,11 +58,12 @@ class ReleaseBundleTests(unittest.TestCase):
                 self.assertEqual(result.returncode,0,result.stderr)
 
     def test_development_fallback_version_matches_release(self):
-        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.49.0')
+        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.50.0')
 
     def test_maintenance_observation_protocol_advertises_boot_evidence_without_recovery_claim(self):
         from controller.rpc import Principal
         with tempfile.TemporaryDirectory() as folder:
             value=RPCService(folder).handle(dict(version=1,id='evidence-caps',method='system.capabilities',params={}),Principal('uid:501','viewer'))['result']
             self.assertTrue(value['ingress_history_plans'])
+            self.assertEqual(value['ingress_recovery_plan_versions'],[1,2])
             self.assertEqual(value['maintenance_observation_versions'],[1,2]);self.assertTrue(value['maintenance_boot_evidence']);self.assertEqual(value['maintenance_actions'],[])
