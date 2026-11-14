@@ -25,3 +25,9 @@ class NodeRecoveryRPCTests(unittest.TestCase):
             with self.subTest(params=params):self.assertFalse(self.call(params)['ok'])
         changed=copy.deepcopy(self.params);changed['actions'][0]['params']['target']='deepseek'
         self.assertFalse(self.call(changed)['ok']);self.assertEqual(self.case.calls,[])
+    def test_capability_reports_only_fixed_read_protocol(self):
+        caps=self.case.call('capabilities',{})['result']
+        self.assertEqual(caps['maintenance_recovery_interlock_protocol'],1);self.assertTrue(caps['maintenance_recovery_interlocks'])
+        with patch('agents.maintenance_recovery.RECOVERY_INTERLOCK_PROTOCOL',True):
+            caps=self.case.call('capabilities',{})['result']
+            self.assertIsNone(caps['maintenance_recovery_interlock_protocol']);self.assertFalse(caps['maintenance_recovery_interlocks'])
