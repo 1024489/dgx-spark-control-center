@@ -5,6 +5,16 @@ func maintenanceChecks() throws {
     let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/maintenance-plan-v2.json")
     let raw = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: fixture))
     let plan = try MaintenancePlan(raw: raw), now = Date(timeIntervalSince1970: 1001)
+    let recoveryFixture = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-recovery-preflight.json")
+    let recoveryDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: recoveryFixture))
+    guard case let .object(recoveryPlanRaw)? = recoveryDocument["plan"], case let .object(preflightRaw)? = recoveryDocument["preflight"], case let .string(parentID)? = recoveryDocument["task_id"] else { fatalError("维护恢复真实协议夹具缺失") }
+    let recoveryPlan = try MaintenancePlan(raw: recoveryPlanRaw)
+    let recoveryPreflight = try MaintenanceRecoveryPreflight(raw: preflightRaw, original: recoveryPlan, taskID: parentID)
+    expect(recoveryPreflight.lockMode == "parent" && recoveryPreflight.executionAvailable == false, "恢复预检查绑定原任务且不授权执行")
+    for key in ["parent_task_id", "original_plan_sha256", "execution_available", "business_verified"] {
+        var bad = preflightRaw; bad[key] = key == "execution_available" || key == "business_verified" ? .bool(true) : .string("bad")
+        rejects("恢复预检查固定边界不能损坏：" + key) { _ = try MaintenanceRecoveryPreflight(raw: bad, original: recoveryPlan, taskID: parentID) }
+    }
     func sourceVersion(_ version: String) -> [String: RPCValue] {
         var result = raw
         if case var .object(nodes)? = result["nodes"] {
