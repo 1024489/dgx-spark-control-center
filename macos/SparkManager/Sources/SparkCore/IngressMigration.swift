@@ -90,6 +90,7 @@ public struct IngressMigrationObservation {
             let status = try imObject(raw["status"]); try imFields(status, Set<String>(["migration_id", "plan_sha256", "phase", "installed", "original_boot", "current_boot", "target_hashes"]).union(ingressFalse))
             let phase = try imText(status["phase"]); try imRequire(["prepared", "needs_attention", "installed_closed", "rolled_back"].contains(phase))
             self.phase = phase; planSHA256 = try imText(status["plan_sha256"], ingressSHA); currentBoot = try imText(status["current_boot"], ingressBoot)
+            if let known = original.nodePlanSHA256 { try imRequire(planSHA256 == known) }
             try imRequire(status["migration_id"] == .string(original.migrationID) && status["original_boot"] == .string(original.expectedBoot) && status["installed"] == .bool(phase == "installed_closed"))
             if command["operation"] != .string("prepare") { try imRequire(command["plan_sha256"] == status["plan_sha256"]) }
             for key in ingressFalse { try imRequire(status[key] == .bool(false)) }
