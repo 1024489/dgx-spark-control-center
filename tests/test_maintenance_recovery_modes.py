@@ -77,4 +77,44 @@ class RecoveryModeCandidatesTests(unittest.TestCase):
         with self.service.tasks.connect(write=True) as db:db.execute('DELETE FROM resource_locks WHERE task_id=? AND resource=?',(self.task['id'],self.plan['impact']['required_locks'][0]))
         self.assertFalse(self.read()['ok'])
 
+
+
+class RealRegistryUpgradeTests(unittest.TestCase):
+    write=fixture.RecoveryParentTests.write
+    description=fixture.RecoveryParentTests.description
+    receipt=fixture.RecoveryParentTests.receipt
+    runner=fixture.RecoveryParentTests.runner
+    authority=fixture.RecoveryParentTests.authority
+    perform=fixture.RecoveryParentTests.perform
+    both=fixture.RecoveryParentTests.both
+    locks=fixture.RecoveryParentTests.locks
+    def call(self,method='maintenance.preview',params=None,role='admin'):
+        from test_maintenance_prepared_rpc import PreparedRPCTests
+        if params is None:params=dict(action='reboot',nodes=['worker'],registry_revision=2)
+        return PreparedRPCTests.call(self,method,params,role)
+    def setUp(self):
+        import copy
+        from unittest.mock import patch
+        from test_maintenance_prepared_rpc import PreparedRPCTests
+        original=PreparedRPCTests.setUp
+        def initialize(instance):
+            original(instance)
+            lock=instance.root/'daemon.lock';lock.touch(mode=0o600);instance.daemon_lock=lock.open('r+');fcntl.flock(instance.daemon_lock,fcntl.LOCK_EX|fcntl.LOCK_NB);instance.addCleanup(instance.daemon_lock.close);instance.service.recovery_mode_approvals.daemon_lock=instance.daemon_lock
+            service=next(iter(instance.doc['services']))
+            document=dict(name='旧目录模式',description='',scope=['head','worker'],desired={service:'running'})
+            instance.old=instance.service.modes.save(document,catalog_revision=1)
+            instance.service.recovery_mode_approvals.approve('uid:501','old',instance.old['id'],1,lambda _:dict(role='admin',read_only=False),expected_sha256=recovery_mode_fingerprint(instance.old),expected_catalog_revision=1,expected_approval_version=0)
+            changed=copy.deepcopy(instance.doc);changed['nodes']['head']['label']='新目录设备';instance.service.registry.save(changed,1)
+            document['name']='新目录模式';instance.new=instance.service.modes.save(document,catalog_revision=2)
+            instance.service.recovery_mode_approvals.approve('uid:501','new',instance.new['id'],1,lambda _:dict(role='admin',read_only=False),expected_sha256=recovery_mode_fingerprint(instance.new),expected_catalog_revision=2,expected_approval_version=0)
+        with patch.object(PreparedRPCTests,'setUp',new=initialize):fixture.RecoveryParentTests.setUp(self)
+        self.perform();self.service.tasks.reconcile_interrupted()
+    def test_real_registry_revision_change_preserves_old_but_returns_new_approval(self):
+        self.assertEqual(self.service.registry.get()['revision'],2)
+        value=self.call('maintenance.recovery.modes',dict(task_id=self.task['id']))
+        self.assertTrue(value['ok'],value)
+        self.assertEqual([item['mode']['id'] for item in value['result']['modes']],[self.new['id']])
+        self.assertEqual(self.service.modes.get(self.old['id'],1)['catalog_revision'],1)
+        self.assertFalse(value['result']['execution_available']);self.assertTrue(self.locks())
+
 if __name__=='__main__':unittest.main()

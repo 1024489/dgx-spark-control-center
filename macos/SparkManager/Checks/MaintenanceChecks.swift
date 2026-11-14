@@ -9,6 +9,19 @@ func maintenanceChecks() throws {
     let recoveryDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: recoveryFixture))
     guard case let .object(recoveryPlanRaw)? = recoveryDocument["plan"], case let .object(preflightRaw)? = recoveryDocument["preflight"], case let .string(parentID)? = recoveryDocument["task_id"] else { fatalError("维护恢复真实协议夹具缺失") }
     let recoveryPlan = try MaintenancePlan(raw: recoveryPlanRaw)
+    if let path = ProcessInfo.processInfo.environment["SPARK_RECOVERY_MODES_WIRE"] {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        guard let wrapper = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let envelope = wrapper["envelope"], let planObject = wrapper["plan"],
+              let task = wrapper["task_id"] as? String else { throw ValidationError("隔离恢复模式回执夹具无效") }
+        let planData = try JSONSerialization.data(withJSONObject: planObject)
+        let rawPlan = try JSONDecoder().decode([String: RPCValue].self, from: planData)
+        let original = try MaintenancePlan(raw: rawPlan)
+        let wire = try JSONSerialization.data(withJSONObject: envelope)
+        let raw: [String: RPCValue] = try RPCCodec.decode(wire, requestID: "candidate-wire")
+        let candidates = try MaintenanceRecoveryModes(raw: raw, original: original, taskID: task)
+        expect(original.registryRevision == 2 && candidates.lockMode == "parent" && candidates.modes.count == 1 && candidates.modes[0].mode.name == "新目录模式", "原生协议读取真实隔离目录升级后的恢复候选")
+    }
     let recoveryPreflight = try MaintenanceRecoveryPreflight(raw: preflightRaw, original: recoveryPlan, taskID: parentID)
     let modeID = "new-mode-4", approvalID = String(repeating: "b", count: 32)
     let desired = Dictionary(uniqueKeysWithValues: recoveryPlan.services.map { ($0.id, RPCValue.string("running")) })
