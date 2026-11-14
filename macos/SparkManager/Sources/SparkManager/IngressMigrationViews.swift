@@ -147,8 +147,8 @@ struct IngressMigrationTaskDetailsView: View {
                     if let notice { Text(notice).font(.caption).textSelection(.enabled) }; if let error { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack { Button("刷新原任务") { Task { await load() } }.disabled(busy); if busy { ProgressView().controlSize(.small) } }
-        }.padding(24).frame(width: 780, height: 680).task { await load() }.onReceive(timer) { _ in Task { await load() } }
+            HStack { Button("刷新原任务") { invalidateReview(); Task { await load() } }.disabled(busy); if busy { ProgressView().controlSize(.small) } }
+        }.padding(24).frame(width: 780, height: 680).task { await load() }.onReceive(timer) { _ in Task { if review == nil { await load() } } }
             .confirmationDialog("请求停止本次入口操作？", isPresented: $confirmingCancel, titleVisibility: .visible) {
                 Button("请求停止", role: .destructive) { Task { await cancel() } }; Button("返回", role: .cancel) { }
             } message: { Text("尚无命令时可直接取消；已有意图时保留原任务和影响锁，须明确继续或回退。取消原迁移不会撤销另外已受理的恢复申请。") }
