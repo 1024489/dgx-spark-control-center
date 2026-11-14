@@ -131,6 +131,7 @@ class IngressMigrationTransport(RuntimeControlTransport):
         self.local_source(spec,False)
         if response['ok'] is not True:raise ValueError('原迁移节点结果未确认，未重发')
         value=checked_observation(response['result'],spec,original_id)
+        if predecessor is not None and value['command'] is not None and 'predecessor' in value['command'] and value['command']['predecessor']!=predecessor:raise ValueError('查询回执的继任前驱与本次原屏障不符')
         if write and value['command']!=dict(params,operation=operation):raise ValueError('原迁移写回执不是本次明确有序命令')
         if value['found'] is False:
             if operation!='find' and not (operation=='rollback' and value['revoked_without_plan']):raise ValueError('只有原查询或已排序未准备撤销可报告事务不存在')
