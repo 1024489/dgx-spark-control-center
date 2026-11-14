@@ -476,7 +476,7 @@ final class AppStore: ObservableObject {
     private func validateCurrentIngress(_ operation: OperationSubmission, client: ManagementClient, generation: UUID) async throws {
         let parameters = operation.payload.filter { $0.key == "preview_id" }
         var migration: IngressPreviewStatus?, recovery: IngressRecoveryPreviewStatus?
-        if operation.action == .migrateIngress {
+        if operation.action == .migrateIngress || operation.action == .migrateIngressSuccessor {
             let status: IngressPreviewStatus = try await client.call("ingress.preview.get", parameters); try operation.validateIngressPreview(status); migration = status
         } else {
             let response: [String: RPCValue] = try await client.call("ingress.recovery.preview.get", parameters)

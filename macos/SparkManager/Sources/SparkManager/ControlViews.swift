@@ -240,7 +240,7 @@ struct TaskListView: View {
                     }
                     Spacer(); Text(taskStatus(task.status)).font(.callout)
                     Button("查看进度") { selected = task }
-                    if task.canRequestCancel && !["download_model", "maintain_power", "migrate_ingress", "recover_ingress"].contains(task.action) {
+                    if task.canRequestCancel && !["download_model", "maintain_power", "migrate_ingress", "migrate_ingress_successor", "recover_ingress"].contains(task.action) {
                         Button("请求取消") { Task { await store.cancelTask(task) } }
                     }
                 }.padding(18).background(.background, in: RoundedRectangle(cornerRadius: 12))
