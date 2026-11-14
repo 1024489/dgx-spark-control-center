@@ -39,6 +39,25 @@ class CompletionClaimTests(unittest.TestCase):
         with self.service.tasks.connect() as db:self.assertEqual(version(db),6)
         with self.assertRaises(ValueError):self.claim()
 
+    def test_claim_without_control_source_guard_cannot_enter_sending(self):
+        with self.assertRaises(ValueError):
+            self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock)
+        with self.service.tasks.connect() as db:
+            self.assertEqual(db.execute('SELECT status FROM maintenance_completion_intents').fetchone()[0],'accepted')
+            self.assertEqual(version(db),5)
+
+    def test_claim_guard_failure_rolls_back_sending_and_schema(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def broken_guard():
+            def check():raise ValueError('模拟控制配置锁被替换')
+            yield check
+        with self.assertRaises(ValueError):
+            self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock,guard=broken_guard)
+        with self.service.tasks.connect() as db:
+            self.assertEqual(db.execute('SELECT status FROM maintenance_completion_intents').fetchone()[0],'accepted')
+            self.assertEqual(version(db),5)
+
     def test_revoked_or_expired_authorization_preserves_accepted(self):
         self.enabled=False
         with self.assertRaises(ValueError):self.claim()
