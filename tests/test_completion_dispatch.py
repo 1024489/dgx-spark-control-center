@@ -91,9 +91,10 @@ class CompletionDispatchTests(unittest.TestCase):
         self.assertEqual(len(self.calls_for('power.complete')),1);self.service.recovery_control_guard=real
         self.assertEqual(self.readback()['state'],'confirmed');self.assertEqual(len(self.calls_for('power.complete')),1)
 
-    def test_node_without_fence_is_not_sent_after_claim(self):
+    def test_node_without_fence_remains_unclaimed(self):
         self.fence_capability=None
-        with self.assertRaises(UnconfirmedNodeAction):self.send()
+        with self.assertRaises(ValueError):self.send()
+        with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT status FROM maintenance_completion_intents').fetchone()[0],'accepted')
         self.assertEqual(self.calls_for('power.complete'),[]);self.assertTrue(self.locks())
     def test_dispatch_keeps_source_guards_without_holding_database_write_lock(self):
         import fcntl,os,sqlite3
