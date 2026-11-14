@@ -237,3 +237,12 @@ class IngressMigrationTests(unittest.TestCase):
                     with writer_access(f.state,'head',f.policy['generation']):self.fail('元数据暂存不能放行写入')
                 with self.assertRaises(ValueError):setup.writer_context(f.home,'head',f.policy['generation'],allow_enabled=True)
             path.unlink()
+    def test_rebased_legacy_unprepare_also_keeps_original_group_permissions(self):
+        path=self.fixture.root/'remote_agent.py';groups=[gid for gid in os.getgroups() if gid!=path.parent.stat().st_gid];gid=groups[0] if groups else os.getegid();os.chown(path,-1,gid);path.chmod(0o640)
+        self.prepare();self.apply();record=json.loads((self.fixture.state/'takeover.json').read_text());self.assertEqual(record['gids']['entry'],gid)
+        spec=importlib.util.spec_from_file_location('group_handback_setup',PROJECT/'scripts/node_setup_remote.py');setup=importlib.util.module_from_spec(spec);spec.loader.exec_module(setup)
+        base=self.fixture.home/'.local/share/sparkmanager-control';base.mkdir(parents=True,mode=0o700);(base/'current').symlink_to(self.fixture.node.component_root)
+        def caps(args,**kwargs):
+            request=json.loads(kwargs['input']);policy=json.loads((self.fixture.state/'policy.json').read_text());owner=json.loads((self.fixture.state/'writer.json').read_text())
+            return subprocess.CompletedProcess(args,0,text(dict(version=1,id=request['id'],ok=True,result=dict(node_id='head',generation=policy['generation'],enabled=policy['enabled'],component_version='0.14.0',component_digest=self.component_digest,writer=dict(prepared=True,owner=owner['owner'],generation=policy['generation'])))),'')
+        setup.transition_writer(self.fixture.home,'head',self.fixture.policy['generation'],self.component_digest,'handoff','legacy',caps);setup.restore_writer(self.fixture.home,'head',self.fixture.policy['generation']);self.assertEqual(path.stat().st_gid,gid);self.assertEqual(path.stat().st_mode&0o777,0o640)
