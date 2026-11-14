@@ -10,7 +10,7 @@ from .ingress_transport import checked_source, checked_observation, checked_comm
 from .power_transport import boot, fingerprint
 from .recipes import fields
 from .store import TaskStore, TERMINAL
-from .ingress_schema import initialize, preflight
+from .ingress_schema import initialize, preflight, require_successor_format
 
 ACTION='migrate_ingress'
 SUCCESSOR_ACTION='migrate_ingress_successor'
@@ -199,6 +199,7 @@ class IngressStore(TaskStore):
                 origin=self.current_origin(db,plan['spec']['node_id'],plan['control_generation']);predecessor=self.validate_successor_fence(db,origin,fence)
                 if predecessor!=plan['predecessor'] or fingerprint(origin['spec'])!=plan['predecessor_spec_sha256']:raise ValueError('继任原屏障或原来源已变化')
                 self.validate_successor_source(origin,plan['spec'],now,predecessor);task_id=plan['migration_id']
+                require_successor_format(db)
                 db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(task_id,actor,key,SUCCESSOR_ACTION,encoded,'queued',now))
                 db.execute('INSERT INTO ingress_origins VALUES (?,?,?,?,?,NULL)',(task_id,plan['spec']['node_id'],plan['control_generation'],canonical(plan['spec']),predecessor['command_revision']))
                 db.execute('INSERT INTO ingress_successor_links VALUES (?,?,?)',(task_id,origin['migration_id'],canonical(predecessor)))

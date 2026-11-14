@@ -15,6 +15,7 @@ LEGACY=ORIGINS[:-1]+',UNIQUE(node_id,generation))'
 SLOTS='''CREATE TABLE ingress_origin_slots(node_id TEXT NOT NULL,generation TEXT NOT NULL,
  migration_id TEXT NOT NULL UNIQUE REFERENCES ingress_origins(migration_id),PRIMARY KEY(node_id,generation))'''
 MARKER='''CREATE TABLE ingress_origin_schema(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL CHECK(version=2))'''
+SUCCESSOR_MARKER=MARKER.replace('version=2','version=3')
 
 
 def normalized(sql):
@@ -32,12 +33,23 @@ def version(db):
     if 'ingress_origins_next' in definitions:raise ValueError('入口升级存在未知临时表，保持原现场')
     if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND tbl_name IN ('ingress_origins','ingress_origin_slots','ingress_origin_schema')").fetchone():raise ValueError('入口表结构存在未知索引或触发器')
     if set(definitions)=={'ingress_origins'} and normalized(definitions['ingress_origins'])==normalized(LEGACY):return 1
-    if set(definitions)!=set(expected) or any(normalized(definitions[name])!=normalized(sql) for name,sql in expected.items()):raise ValueError('入口数据库结构未知，禁止自动修复或降级')
-    if [tuple(row) for row in db.execute('SELECT * FROM ingress_origin_schema')]!=[(1,2)]:raise ValueError('入口数据库格式标记不符')
+    if set(definitions)!=set(expected):raise ValueError('入口数据库结构未知，禁止自动修复或降级')
+    marker=normalized(definitions['ingress_origin_schema']);format_version=2 if marker==normalized(MARKER) else 3 if marker==normalized(SUCCESSOR_MARKER) else None
+    if format_version is None or any(normalized(definitions[name])!=normalized(expected[name]) for name in ('ingress_origins','ingress_origin_slots')):raise ValueError('入口数据库结构未知，禁止自动修复或降级')
+    if [tuple(row) for row in db.execute('SELECT * FROM ingress_origin_schema')]!=[(1,format_version)]:raise ValueError('入口数据库格式标记不符')
     groups={tuple(row) for row in db.execute('SELECT DISTINCT node_id,generation FROM ingress_origins')}
     slots=[tuple(row) for row in db.execute('SELECT s.node_id,s.generation,s.migration_id,o.node_id,o.generation FROM ingress_origin_slots s LEFT JOIN ingress_origins o ON o.migration_id=s.migration_id')]
     if {row[:2] for row in slots}!=groups or any(row[:2]!=row[3:] for row in slots):raise ValueError('入口当前槽位缺损或关联范围不符，禁止猜测恢复')
-    return 2
+    return format_version
+
+
+def require_successor_format(db):
+    current=version(db)
+    if current==2:
+        db.execute('DROP TABLE ingress_origin_schema')
+        db.execute(SUCCESSOR_MARKER)
+        db.execute('INSERT INTO ingress_origin_schema VALUES (1,3)')
+    elif current!=3:raise ValueError('继任任务需要已完成的入口格式升级')
 
 
 def private_database(path):
@@ -88,7 +100,7 @@ def upgrade_locked(root,lock):
                 db.execute('INSERT INTO ingress_origin_schema VALUES (1,2)')
                 after=table_summary(db)
                 if {name:after.get(name) for name in before}!=before or version(db)!=2:raise ValueError('入口升级未保持原行及历史引用')
-            elif current==2:table_summary(db)
+            elif current in (2,3):table_summary(db)
             db.commit()
         except BaseException:
             if db.in_transaction:db.rollback()

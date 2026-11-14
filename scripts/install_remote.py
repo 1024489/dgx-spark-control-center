@@ -155,11 +155,14 @@ def confirm_database_compatible(home,version):
         def normalized(sql):return re.sub(r'[\s"`\[\];]','',sql.lower().replace('if not exists',''))
         definitions={name:sql for name,kind,sql in objects}
         if set(definitions)=={'ingress_origins'} and normalized(definitions['ingress_origins'])==normalized(origins[:-1]+',UNIQUE(node_id,generation))'):return
-        if set(definitions)!=set(expected) or any(normalized(definitions[name])!=normalized(sql) for name,sql in expected.items()) or db.execute('SELECT * FROM ingress_origin_schema').fetchall()!=[(1,2)]:raise ValueError('数据库格式未知或不完整，禁止切换组件')
+        if set(definitions)!=set(expected):raise ValueError('数据库格式未知或不完整，禁止切换组件')
+        marker=normalized(definitions['ingress_origin_schema']);format_version=2 if marker==normalized(expected['ingress_origin_schema']) else 3 if marker==normalized(expected['ingress_origin_schema'].replace('version=2','version=3')) else None
+        if format_version is None or any(normalized(definitions[name])!=normalized(expected[name]) for name in ('ingress_origins','ingress_origin_slots')) or db.execute('SELECT * FROM ingress_origin_schema').fetchall()!=[(1,format_version)]:raise ValueError('数据库格式未知或不完整，禁止切换组件')
         groups=set(db.execute('SELECT DISTINCT node_id,generation FROM ingress_origins'))
         slots=db.execute('SELECT s.node_id,s.generation,o.node_id,o.generation FROM ingress_origin_slots s LEFT JOIN ingress_origins o ON o.migration_id=s.migration_id').fetchall()
         if {row[:2] for row in slots}!=groups or any(row[:2]!=row[2:] for row in slots):raise ValueError('数据库格式的当前槽位缺损或关联不符')
-        if not isinstance(version,str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version) or tuple(map(int,version.split('.')))<(0,51,0):raise ValueError('数据库已为入口历史格式2，旧组件不兼容；须独立恢复迁移前数据库')
+        minimum=(0,52,0) if format_version==3 else (0,51,0)
+        if not isinstance(version,str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version) or tuple(map(int,version.split('.')))<minimum:raise ValueError('数据库已为入口历史格式'+str(format_version)+'，旧组件不兼容；须独立恢复迁移前数据库')
 
 
 @contextmanager
