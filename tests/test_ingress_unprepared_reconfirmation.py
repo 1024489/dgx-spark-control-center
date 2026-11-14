@@ -1,6 +1,7 @@
 """无节点备份时重新确认当前来源，仅撤销旧意图；设备及boot为夹具。"""
 import copy
 import json
+import os
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -123,6 +124,20 @@ class IngressUnpreparedReconfirmationTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.f.jobs.run_recovery(self.f.ticket['id'])
         self.assertTrue(stage.exists());self.assertFalse(self.f.f.f.m.migration.command_path.exists())
         self.assertEqual(len(self.f.f.locks()),2)
+
+    def test_last_docker_read_cannot_hide_source_metadata_change(self):
+        self.request();runner=self.f.f.f.transport.runner;node=self.f.f.f.m.fixture
+        path=node.paths['qwen'];before=path.read_bytes();changed=[]
+        def hook(count):
+            if count==6:
+                stamp=path.stat();os.utime(path,ns=(stamp.st_atime_ns,stamp.st_mtime_ns+1000000));changed.append(True)
+        def drift(command,**kwargs):
+            if json.loads(kwargs['input'])['method']=='ingress.migration.rollback':node.calls.clear();node.hook=hook
+            return runner(command,**kwargs)
+        self.f.f.f.transport.runner=drift
+        with self.assertRaises(ValueError):self.f.jobs.run_recovery(self.f.ticket['id'])
+        self.assertEqual(changed,[True]);self.assertEqual(path.read_bytes(),before)
+        self.assertFalse(self.f.f.f.m.migration.command_path.exists());self.assertEqual(len(self.f.f.locks()),2)
 
 
 if __name__=='__main__':unittest.main()
