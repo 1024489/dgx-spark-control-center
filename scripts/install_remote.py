@@ -103,12 +103,12 @@ def write_private(path, content):
     path.chmod(0o600)
 
 
-def confirm_stopped(home):
+def confirm_stopped(home,*,daemon_locked=False):
     data = home / '.local/state/sparkmanager'
     lock = data / 'daemon.lock'
     if lock.is_symlink():
         raise ValueError('管理服务锁状态无效')
-    if lock.exists():
+    if lock.exists() and not daemon_locked:
         with lock.open('r') as stream:
             try:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -141,11 +141,40 @@ def confirm_database_compatible(home,version):
     info=path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise ValueError('数据库格式检查需要私有普通文件')
     with sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1) as db:
-        objects=dict(db.execute("SELECT name,type FROM sqlite_master WHERE name IN ('ingress_origins','ingress_origins_next','ingress_origin_slots','ingress_origin_schema')"))
-        if any(kind!='table' for kind in objects.values()) or 'ingress_origins_next' in objects:raise ValueError('数据库格式存在未知结构，禁止切换组件')
-        if not {'ingress_origin_slots','ingress_origin_schema'}&objects.keys():return
-        if set(objects)!={'ingress_origins','ingress_origin_slots','ingress_origin_schema'} or db.execute('SELECT * FROM ingress_origin_schema').fetchall()!=[(1,2)]:raise ValueError('数据库格式未知或不完整，禁止切换组件')
+        objects=db.execute("SELECT name,type,sql FROM sqlite_master WHERE name IN ('ingress_origins','ingress_origins_next','ingress_origin_slots','ingress_origin_schema')").fetchall()
+        if not objects:return
+        if any(kind!='table' or name=='ingress_origins_next' for name,kind,sql in objects):raise ValueError('数据库格式存在未知结构，禁止切换组件')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND tbl_name IN ('ingress_origins','ingress_origin_slots','ingress_origin_schema')").fetchone():raise ValueError('数据库格式存在未知索引或触发器')
+        # 远程引导尚未安装候选源码，须独立识别与候选相同的固定DDL。
+        origins='CREATE TABLE ingress_origins(migration_id TEXT PRIMARY KEY,node_id TEXT NOT NULL,generation TEXT NOT NULL,spec TEXT NOT NULL,last_revision INTEGER NOT NULL,node_plan_sha256 TEXT)'
+        expected={'ingress_origins':origins,
+                  'ingress_origin_slots':'CREATE TABLE ingress_origin_slots(node_id TEXT NOT NULL,generation TEXT NOT NULL,migration_id TEXT NOT NULL UNIQUE REFERENCES ingress_origins(migration_id),PRIMARY KEY(node_id,generation))',
+                  'ingress_origin_schema':'CREATE TABLE ingress_origin_schema(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL CHECK(version=2))'}
+        def normalized(sql):return re.sub(r'[\s"`\[\];]','',sql.lower().replace('if not exists',''))
+        definitions={name:sql for name,kind,sql in objects}
+        if set(definitions)=={'ingress_origins'} and normalized(definitions['ingress_origins'])==normalized(origins[:-1]+',UNIQUE(node_id,generation))'):return
+        if set(definitions)!=set(expected) or any(normalized(definitions[name])!=normalized(sql) for name,sql in expected.items()) or db.execute('SELECT * FROM ingress_origin_schema').fetchall()!=[(1,2)]:raise ValueError('数据库格式未知或不完整，禁止切换组件')
+        groups=set(db.execute('SELECT DISTINCT node_id,generation FROM ingress_origins'))
+        slots=db.execute('SELECT s.node_id,s.generation,o.node_id,o.generation FROM ingress_origin_slots s LEFT JOIN ingress_origins o ON o.migration_id=s.migration_id').fetchall()
+        if {row[:2] for row in slots}!=groups or any(row[:2]!=row[2:] for row in slots):raise ValueError('数据库格式的当前槽位缺损或关联不符')
         if not isinstance(version,str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version) or tuple(map(int,version.split('.')))<(0,51,0):raise ValueError('数据库已为入口历史格式2，旧组件不兼容；须独立恢复迁移前数据库')
+
+
+@contextmanager
+def replacement_guard(home):
+    state=Path(home)/'.local/state/sparkmanager'
+    if state.is_symlink():raise ValueError('组件切换状态目录不能为链接')
+    state.mkdir(mode=0o700,parents=True,exist_ok=True)
+    info=state.stat()
+    if info.st_uid!=os.geteuid() or info.st_mode&0o077:raise ValueError('组件切换状态目录必须私有')
+    descriptor=os.open(state/'daemon.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        info=os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise ValueError('组件切换单实例锁身份无效')
+        try:fcntl.flock(descriptor,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:raise ValueError('管理服务仍在运行，拒绝切换组件') from exc
+        yield descriptor
+    finally:os.close(descriptor)
 
 
 def verify_started(release, bundle, run):
@@ -184,7 +213,14 @@ def install_bundle(bundle, home, run=subprocess.run):
         values = dict(line.split('=', 1) for line in status.stdout.splitlines() if '=' in line)
         if status.returncode or values.get('ActiveState') not in ('inactive', 'failed') or values.get('MainPID') != '0':
             raise ValueError('管理服务仍在运行或状态未确认，拒绝更换组件')
-    confirm_stopped(home)
+    with replacement_guard(home) as guard:
+        confirm_stopped(home,daemon_locked=True)
+        confirm_database_compatible(home,bundle['version'])
+        return _install_stopped(bundle,home,run,guard)
+
+
+def _install_stopped(bundle,home,run,guard):
+    base=home/'.local/share/sparkmanager';unit=home/'.config/systemd/user/spark-manager.service'
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     if base.stat().st_uid != os.geteuid() or base.stat().st_mode & 0o077:
         raise ValueError('组件目录必须归当前账号所有且权限为 0700')
@@ -241,9 +277,11 @@ WantedBy=default.target
         write_private(unit, unit_content)
         run(['systemd-analyze', '--user', 'verify', str(unit)], check=True, capture_output=True, text=True, timeout=10)
         run(['systemctl', '--user', 'daemon-reload'], check=True, capture_output=True, text=True, timeout=10)
+        fcntl.flock(guard,fcntl.LOCK_UN)
         run(['systemctl', '--user', 'enable', '--now', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
         verify_started(release, bundle, run)
     except Exception as exc:
+        fcntl.flock(guard,fcntl.LOCK_UN)
         recovery_errors = []
         try:
             run(['systemctl', '--user', 'stop', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
@@ -251,30 +289,25 @@ WantedBy=default.target
             recovery_errors.append('未确认新管理服务已停止')
         try:
             if recovery_errors:raise ValueError('新管理服务未确认停止')
-            confirm_stopped(home)
-            metadata=json.loads((base/previous/'release.json').read_text()) if previous is not None else {}
-            confirm_database_compatible(home,metadata.get('version'))
+            with replacement_guard(home):
+                confirm_stopped(home,daemon_locked=True)
+                metadata=json.loads((base/previous/'release.json').read_text()) if previous is not None else {}
+                if not isinstance(metadata,dict):raise ValueError('原组件版本元数据无效')
+                confirm_database_compatible(home,metadata.get('version'))
+                if previous is None:current.unlink(missing_ok=True)
+                else:switch_current(base,previous)
+                if previous_unit is None:
+                    try:run(['systemctl','--user','disable','spark-manager.service'],check=True,capture_output=True,text=True,timeout=10)
+                    except (OSError,subprocess.SubprocessError):recovery_errors.append('未确认新服务自启动已禁用')
+                    unit.unlink(missing_ok=True)
+                else:write_private(unit,previous_unit)
+                try:run(['systemctl','--user','daemon-reload'],check=True,capture_output=True,text=True,timeout=10)
+                except (OSError,subprocess.SubprocessError):recovery_errors.append('恢复后的用户服务配置未确认重载')
         except (OSError,ValueError,sqlite3.Error) as compatibility_error:
             try:
                 run(['systemctl','--user','disable','spark-manager.service'],check=True,capture_output=True,text=True,timeout=10)
             except (OSError,subprocess.SubprocessError):recovery_errors.append('未确认新服务自启动已禁用')
             raise RuntimeError('安装未完成；保留新组件入口、服务文件与数据库，未切回旧组件；'+str(compatibility_error)+'；'+'；'.join(recovery_errors)) from exc
-        if previous is None:
-            current.unlink(missing_ok=True)
-        else:
-            switch_current(base, previous)
-        if previous_unit is None:
-            try:
-                run(['systemctl', '--user', 'disable', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
-            except (OSError, subprocess.SubprocessError):
-                recovery_errors.append('未确认新服务自启动已禁用')
-            unit.unlink(missing_ok=True)
-        else:
-            write_private(unit, previous_unit)
-        try:
-            run(['systemctl', '--user', 'daemon-reload'], check=True, capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.SubprocessError):
-            recovery_errors.append('恢复后的用户服务配置未确认重载')
         raise RuntimeError('安装未完成，已恢复原组件入口与服务文件；' + '；'.join(recovery_errors)) from exc
     return {'version': bundle['version'], 'digest': bundle['digest'], 'production_execution': False}
 
