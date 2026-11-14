@@ -85,4 +85,5 @@ class IngressMigrationTransport(RuntimeControlTransport):
         if status['migration_id']!=original_id or not sha(status['plan_sha256']) or plan_sha256 is not None and status['plan_sha256']!=plan_sha256 or status['phase'] not in ('prepared','needs_attention','installed_closed','rolled_back') or type(status['installed']) is not bool or status['installed']!=(status['phase']=='installed_closed') or status['original_boot']!=spec['expected_boot'] or not boot(status['current_boot']) or write and status['current_boot']!=current_boot or any(status[k] is not False for k in FALSE_FLAGS):raise ValueError('原迁移状态、计划或成功边界无效')
         fields(status['target_hashes'],TARGETS)
         if not all(sha(v) for v in status['target_hashes'].values()):raise ValueError('原迁移完整目标摘要缺失')
+        if any(status['target_hashes'][label]!=spec['source']['configurations'][label]['after_sha256'] for label in CONFIGS):raise ValueError('原迁移目标不是已核对的五配置候选')
         return value
