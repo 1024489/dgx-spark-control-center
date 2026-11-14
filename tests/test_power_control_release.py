@@ -40,7 +40,7 @@ class PowerControlReleaseTests(unittest.TestCase):
         bundles=[request['bundle'] for _,request in fixture.calls if request['action']=='install_control']
         self.assertEqual(len(bundles),3)
         for bundle in bundles:
-            self.assertEqual(bundle['version'],'0.12.0');self.assertEqual(set(bundle['files']),set(self.bundle['files']))
+            self.assertEqual(bundle['version'],'0.13.0');self.assertEqual(set(bundle['files']),set(self.bundle['files'])|{'agents/ingress_control.py','core/ingress_gates.py'})
             self.assertEqual(bundle['policy']['power'],self.policy['power'])
             self.assertFalse(bundle['policy']['enabled'])
         self.assertEqual(set(setup.control_files('0.11.0')),set(self.bundle['files']))
