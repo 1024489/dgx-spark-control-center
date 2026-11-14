@@ -655,7 +655,7 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
             if request['status'] not in TERMINAL:db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(request_id,));self._event(db,request_id,'needs_attention','本次恢复原结果未确认，未自动重发；原任务及影响锁保持')
 
     def ingress_candidates(self,*,pending=False,after=None):
-        where="t.action IN ('migrate_ingress','recover_ingress') AND t.status="+"'queued'" if not pending else "t.status IN ('checking','running','verifying','needs_attention') AND ((t.action='migrate_ingress' AND NOT EXISTS(SELECT 1 FROM ingress_recoveries r WHERE r.task_id=t.id)) OR (t.action='recover_ingress' AND EXISTS(SELECT 1 FROM ingress_recoveries r WHERE r.request_id=t.id AND r.serial=(SELECT max(new.serial) FROM ingress_recoveries new WHERE new.task_id=r.task_id))))"
+        where="t.action IN ('migrate_ingress','recover_ingress','migrate_ingress_successor') AND t.status="+"'queued'" if not pending else "t.status IN ('checking','running','verifying','needs_attention') AND ((t.action IN ('migrate_ingress','migrate_ingress_successor') AND NOT EXISTS(SELECT 1 FROM ingress_recoveries r WHERE r.task_id=t.id)) OR (t.action='recover_ingress' AND EXISTS(SELECT 1 FROM ingress_recoveries r WHERE r.request_id=t.id AND r.serial=(SELECT max(new.serial) FROM ingress_recoveries new WHERE new.task_id=r.task_id))))"
         params=[]
         if after is not None:where+=' AND (t.created_at,t.id)>(?,?)';params.extend(after)
         with self.connect() as db:return [dict(row) for row in db.execute('SELECT t.id,t.action,t.created_at FROM tasks t WHERE '+where+' ORDER BY t.created_at,t.id LIMIT 100',params)]

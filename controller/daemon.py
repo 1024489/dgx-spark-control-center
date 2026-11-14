@@ -270,7 +270,7 @@ class ControllerServer:
                     for task in batch:
                         if self.stopping.is_set():break
                         cursor=(task['created_at'],task['id']);self.ingress_worker_state=dict(status='ready',at=time.time(),active_task_id=task['id'])
-                        try:(jobs.run if task['action']==INGRESS_ACTIONS[0] else jobs.run_recovery)(task['id'])
+                        try:(jobs.run if task['action']==INGRESS_ACTIONS[0] else jobs.run_successor if task['action']==INGRESS_RESERVED_ACTIONS[-1] else jobs.run_recovery)(task['id'])
                         except Exception:print('入口迁移执行或原回执未确认，保留原任务记录',file=sys.stderr,flush=True)
                     # 每轮至多观察一项；新排队任务优先，旧原任务已有恢复申请时不另行完成。
                     if not self.stopping.is_set() and time.monotonic()-observed_at>=3:
@@ -278,7 +278,7 @@ class ControllerServer:
                         if not pending:observed_cursor=None
                         else:
                             task=pending[0];observed_cursor=(task['created_at'],task['id']);self.ingress_worker_state=dict(status='ready',at=time.time(),active_task_id=task['id'])
-                            try:(jobs.reconcile if task['action']==INGRESS_ACTIONS[0] else jobs.reconcile_recovery)(task['id'])
+                            try:(jobs.reconcile if task['action']==INGRESS_ACTIONS[0] else jobs.reconcile_successor if task['action']==INGRESS_RESERVED_ACTIONS[-1] else jobs.reconcile_recovery)(task['id'])
                             except Exception:print('入口迁移原状态查询未确认，未重发写命令',file=sys.stderr,flush=True)
                         observed_at=time.monotonic()
                     self.ingress_worker_state=dict(status='ready',at=time.time())
