@@ -50,6 +50,13 @@ class CompletionIntentTests(unittest.TestCase):
         self.source['current_boot']=fixture.fixture.NEW_BOOT
         with self.service.tasks.connect(write=True) as db:db.execute('DELETE FROM resource_locks WHERE task_id=? AND resource=?',(self.task['id'],self.plan['impact']['required_locks'][0]))
         with self.assertRaises(ValueError):self.submit()
+    def test_clock_rollback_during_source_check_cannot_accept_future_preview(self):
+        self.now+=20;self.value=self.preview()
+        def source(plan,node):
+            self.now-=11
+            return copy.deepcopy(self.source)
+        with self.assertRaises(ValueError):self.submit(source=source)
+        with self.service.tasks.connect() as db:self.assertEqual(version(db),4)
 
 
 if __name__=='__main__':unittest.main()
