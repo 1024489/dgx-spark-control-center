@@ -56,6 +56,39 @@ class NodePowerCompletionTests(unittest.TestCase):
         self.assertFalse(self.call('power.cancel',self.params)['ok']);self.assertEqual(len(self.calls),before)
         self.assertEqual(self.completed_rows(),1)
 
+    def test_replaced_completion_table_cannot_hide_completed_action_from_cancel(self):
+        self.sent();self.assertTrue(self.complete()['ok'])
+        with self.node.journal().connect(write=True) as db:
+            db.execute('DROP TABLE power_completions');db.execute('CREATE VIEW power_completions AS SELECT action_id FROM node_actions WHERE 0')
+        before=len(self.calls);self.assertFalse(self.call('power.cancel',self.params)['ok']);self.assertEqual(len(self.calls),before)
+
+    def test_concurrent_cancel_holds_node_lock_and_fences_later_completion(self):
+        self.sent();entered=threading.Event();release=threading.Event();results=[];original=power_control.root_call
+        def slow_cancel(node,method,params):
+            if method=='cancel':
+                entered.set()
+                if not release.wait(3):raise RuntimeError('隔离线程未继续')
+                raise OSError('模拟原取消回执丢失')
+            return original(node,method,params)
+        with patch.object(power_control,'root_call',side_effect=slow_cancel):
+            thread=threading.Thread(target=lambda:results.append(self.call('power.cancel',self.params)));thread.start()
+            try:self.assertTrue(entered.wait(2));self.assertFalse(self.complete()['ok'])
+            finally:release.set();thread.join(4)
+        self.assertFalse(thread.is_alive());self.assertFalse(results[0]['ok']);self.assertFalse(self.complete()['ok']);self.assertEqual(self.completed_rows(),0)
+    def test_concurrent_completion_holds_node_lock_and_fences_later_cancel(self):
+        self.sent();entered=threading.Event();release=threading.Event();results=[];original=power_control.root_call
+        def slow_status(node,method,params):
+            if method=='status' and not entered.is_set():
+                entered.set()
+                if not release.wait(3):raise RuntimeError('隔离线程未继续')
+            return original(node,method,params)
+        with patch.object(power_control,'root_call',side_effect=slow_status):
+            thread=threading.Thread(target=lambda:results.append(self.complete()));thread.start()
+            try:self.assertTrue(entered.wait(2));self.assertFalse(self.call('power.cancel',self.params)['ok'])
+            finally:release.set();thread.join(4)
+        self.assertFalse(thread.is_alive());self.assertTrue(results[0]['ok']);before=len(self.calls)
+        self.assertFalse(self.call('power.cancel',self.params)['ok']);self.assertEqual(len(self.calls),before)
+
     def test_original_completion_cannot_be_rebound_to_another_recovery_request(self):
         self.sent();self.assertTrue(self.complete()['ok'])
         for changes in (dict(recovery_id='d'*32),dict(recovery_boot=fixture.BOOT),dict(task_id='other'),dict(command='start')):
