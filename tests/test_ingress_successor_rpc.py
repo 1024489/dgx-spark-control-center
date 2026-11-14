@@ -79,5 +79,45 @@ class SuccessorRPCTests(unittest.TestCase):
         with patch.object(self.f.f.f.f.transport,'catalog',side_effect=slow):self.assertFalse(self.call('ingress.successor.preview')['ok'])
         with self.f.store.connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM ingress_previews WHERE json_extract(plan,'$.schema_version')=2").fetchone()[0],0)
 
+    def test_real_unix_uid_and_dedicated_worker_complete_public_successor(self):
+        import threading,time
+        from controller.daemon import ControllerServer,rpc_exchange
+        server=ControllerServer(Path(self.temp.name),service=self.service);thread=threading.Thread(target=server.serve_forever);thread.start()
+        def rpc(method,params=None):return rpc_exchange(server.path,dict(version=1,id='unix-successor',method=method,params=params or {}))
+        try:
+            end=time.monotonic()+6
+            while not self.service.ingress_health().get('alive') and time.monotonic()<end:time.sleep(.02)
+            preview=rpc('ingress.successor.preview');self.assertTrue(preview['ok'],preview);plan=preview['result']
+            payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+            submitted=rpc('tasks.submit',dict(action='migrate_ingress_successor',key='uid-successor',payload=payload));self.assertTrue(submitted['ok'],submitted);task_id=submitted['result']['id']
+            while self.f.store.get(task_id)['status'] not in ('succeeded','failed','needs_attention') and time.monotonic()<end:time.sleep(.02)
+            result=rpc('tasks.get',dict(task_id=task_id));self.assertTrue(result['ok'],result);self.assertEqual(result['result']['status'],'succeeded')
+            self.assertEqual(rpc('tasks.find',dict(key='uid-successor'))['result']['task']['id'],task_id)
+        finally:server.shutdown();thread.join(4)
+
+    def test_real_unix_uid_can_confirm_recovery_after_prepare_reply_loss(self):
+        import json,subprocess,threading,time
+        from controller.daemon import ControllerServer,rpc_exchange
+        runner=self.f.f.f.f.transport.runner;lost=[]
+        def lose(args,**kwargs):
+            value=runner(args,**kwargs)
+            if json.loads(kwargs['input'])['method']=='ingress.migration.prepare' and not lost:lost.append(True);raise subprocess.TimeoutExpired(args,kwargs['timeout'])
+            return value
+        self.f.f.f.f.transport.runner=lose
+        server=ControllerServer(Path(self.temp.name),service=self.service);thread=threading.Thread(target=server.serve_forever);thread.start()
+        def rpc(method,params=None):return rpc_exchange(server.path,dict(version=1,id='unix-recovery',method=method,params=params or {}))
+        try:
+            end=time.monotonic()+8
+            while not self.service.ingress_health().get('alive') and time.monotonic()<end:time.sleep(.02)
+            preview=rpc('ingress.successor.preview');self.assertTrue(preview['ok'],preview);plan=preview['result'];payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+            submitted=rpc('tasks.submit',dict(action='migrate_ingress_successor',key='uid-lost',payload=payload));self.assertTrue(submitted['ok'],submitted);task_id=submitted['result']['id']
+            while self.f.store.get(task_id)['status']!='needs_attention' and time.monotonic()<end:time.sleep(.02)
+            self.assertEqual(self.f.store.get(task_id)['status'],'needs_attention');self.f.f.f.f.transport.runner=runner
+            preview=rpc('ingress.successor.recovery.preview',dict(task_id=task_id,direction='apply'));self.assertTrue(preview['ok'],preview);recovery=preview['result']
+            request=rpc('tasks.submit',dict(action='recover_ingress',key='uid-recover',payload={k:recovery[k] for k in ('preview_id','plan_sha256','control_generation')}));self.assertTrue(request['ok'],request);request_id=request['result']['id']
+            while self.f.store.get(request_id)['status'] not in ('succeeded','failed','needs_attention') and time.monotonic()<end:time.sleep(.02)
+            self.assertEqual(self.f.store.get(request_id)['status'],'succeeded');self.assertEqual(self.f.store.get(task_id)['status'],'succeeded')
+        finally:server.shutdown();thread.join(4)
+
 
 if __name__=='__main__':unittest.main()
