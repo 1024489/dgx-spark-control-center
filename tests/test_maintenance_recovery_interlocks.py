@@ -56,6 +56,17 @@ class RecoveryInterlockTests(unittest.TestCase):
         with patch.object(store,'checkpoints',side_effect=tracked):
             value=self.inspect()
         self.assertEqual(len(calls),1);self.assertEqual(value['nodes']['worker']['state'],'completion_required')
+    def test_normal_observation_refresh_does_not_invalidate_original_intent(self):
+        report=self.executor.reconcile(self.task['id']);original=self.service.power_transport.exchange;updated=[]
+        def exchange(node,request,spec,**kwargs):
+            if request['method']=='power.completion':return dict(ok=True,result=dict(protocol_version=1,scope='power_interlock_status',**request['params'],completion=None))
+            value=original(node,request,spec,**kwargs)
+            if not updated:
+                self.service.maintenance_store.record_observation(self.task['id'],report,source=self.executor.evidence_source);updated.append(True)
+            return value
+        with patch.object(self.service.power_transport,'exchange',side_effect=exchange):
+            result=self.executor.inspect_recovery_interlocks(self.task['id'],'uid:501')
+        self.assertTrue(updated);self.assertEqual(result['nodes']['worker']['state'],'completion_required');self.assertTrue(self.locks())
 
 
 if __name__=='__main__':unittest.main()
