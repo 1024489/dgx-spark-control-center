@@ -50,6 +50,18 @@ func ingressChecks() throws {
         return try decoder.decode(ControllerCapabilities.self, from: JSONEncoder().encode(raw))
     }
     let allowed = try capabilities(), closed = try capabilities(["ingress_migration": .bool(false), "ingress_actions": .array([])])
+    let successorNow = Date(timeIntervalSince1970: successor.createdAt + 1)
+    let successorOperation = try OperationSubmission(migration: successor, direction: successor.direction, identity: successor.actor, controller: node(), receivedAt: successorNow, now: successorNow)
+    expect(successorOperation.action.rawValue == "migrate_ingress_successor", "继任提交使用独立动作")
+    let successorCaps = try capabilities(["ingress_plan_versions": .array([.int(1), .int(2)]), "ingress_recovery_plan_versions": .array([.int(1), .int(3)]), "ingress_actions": .array([.string("migrate_ingress"), .string("migrate_ingress_successor"), .string("recover_ingress")])])
+    expect(successorOperation.permitsSubmit(successorCaps) && !successorOperation.permitsSubmit(allowed), "继任提交必须同时拥有独立动作和计划版本能力")
+    let successorStatus = try IngressPreviewStatus(raw: ["plan": .object(successorRaw), "expired": .bool(false), "execution_available": .bool(true), "task_id": .null])
+    try successorOperation.validateIngressPreview(successorStatus, now: successorNow)
+    let successorTaskRaw: [String: RPCValue] = ["id": .string(successor.migrationID), "actor": .string(successor.actor), "action": .string("migrate_ingress_successor"), "status": .string("needs_attention"), "created_at": .int(Int(successor.createdAt)), "payload": .object(successor.payload), "idem_key": .string("original")]
+    let successorTaskDecoder = JSONDecoder(); successorTaskDecoder.keyDecodingStrategy = .convertFromSnakeCase
+    let successorTask = try successorTaskDecoder.decode(ManagedTask.self, from: JSONEncoder().encode(successorTaskRaw))
+    try successor.validateTask(successorTask)
+    expect(successorTask.canRequestCancel, "继任任务沿原任务请求停止")
     expect(operation.permitsSubmit(allowed) && resume.permitsSubmit(allowed), "管理员的独立迁移能力不依赖模式写开关")
     expect(!operation.permitsSubmit(closed) && operation.permitsWithdrawal(closed) && resume.permitsWithdrawal(closed), "关闭后只可沿原键撤销或查询")
     for change in [["role": RPCValue.string("operator")], ["role": .string("viewer")], ["identity": .string("other")], ["ingress_tasks": .bool(false)], ["ingress_history_plans": .bool(false)], ["ingress_migration_protocol": .int(1)], ["ingress_plan_versions": .array([])], ["ingress_actions": .array([])]] {
