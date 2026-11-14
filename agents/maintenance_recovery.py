@@ -22,6 +22,7 @@ from .ingress_control import read_bound
 from .writer_guard import ingress_migration_pending, render_wrapper
 
 ACTION={'node_id','generation','task_id','action_id','operation','target','expected_boot','require_blocked'}
+RECOVERY_INTERLOCK_PROTOCOL=1
 
 
 def _id(value):

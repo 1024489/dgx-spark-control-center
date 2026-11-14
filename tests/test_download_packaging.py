@@ -35,7 +35,9 @@ class DownloadPackagingTests(unittest.TestCase):
         self.assertEqual(set(setup.control_files('0.11.0')),previous);self.assertEqual(set(setup.control_files('0.12.0')),previous)
         self.assertEqual(set(setup.control_files('0.13.0')),latest)
         current=latest|{'core/ingress_legacy.py','agents/ingress_migration.py'}
-        self.assertEqual(set(provision.CONTROL_FILES),current);self.assertEqual(set(setup.control_files('0.14.0')),current)
+        self.assertEqual(set(setup.control_files('0.14.0')),current);self.assertEqual(set(setup.control_files('0.15.0')),current)
+        new=current|{'agents/maintenance_recovery.py'}
+        self.assertEqual(set(provision.CONTROL_FILES),new);self.assertEqual(set(setup.control_files('0.16.0')),new)
         self.assertEqual(len(setup.control_files('0.8.0')),17)
 
     def test_download_root_discovery_is_private_nofollow_and_readonly(self):

@@ -29,10 +29,10 @@ class Node014ReleaseTests(unittest.TestCase):
         f=self.fixture(provisioning.ProvisionControlTests)
         provisioning.provision.provision_controls(f.config,f.control,f.invoke)
         bundles=[r['bundle'] for _,r in f.calls if r['action']=='install_control']
-        expected=set(CONTROL_FILES)|{'agents/power_control.py','agents/maintenance_control.py','agents/ingress_control.py','core/ingress_gates.py','core/ingress_legacy.py','agents/ingress_migration.py'}
-        self.assertEqual(len(expected),29)
+        expected=set(CONTROL_FILES)|{'agents/maintenance_recovery.py','agents/power_control.py','agents/maintenance_control.py','agents/ingress_control.py','core/ingress_gates.py','core/ingress_legacy.py','agents/ingress_migration.py'}
+        self.assertEqual(len(expected),30)
         for bundle in bundles:
-            self.assertEqual(bundle['version'],'0.15.0');self.assertEqual(set(bundle['files']),expected)
+            self.assertEqual(bundle['version'],'0.16.0');self.assertEqual(set(bundle['files']),expected)
             self.assertEqual(bundle['digest'],hashlib.sha256(canonical(bundle['files']).encode()).hexdigest())
             self.assertIs(bundle['policy']['enabled'],False);self.assertIs(bundle['policy']['downloads']['enabled'],False);self.assertIs(bundle['policy']['power']['enabled'],False)
 
@@ -51,7 +51,7 @@ class Node014ReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):check()
                 with self.assertRaises(ValueError):component_pins(node)
                 target.write_text(contents[name])
-            (root/'release.json').write_text(canonical(dict(version='0.16.0',digest=digest)))
+            (root/'release.json').write_text(canonical(dict(version='0.17.0',digest=digest)))
             with self.assertRaises(ValueError):component_pins(node)
 
     def test_all_fixed_channels_accept_014_but_reject_unknown_versions_and_closed_gates(self):
@@ -63,7 +63,7 @@ class Node014ReleaseTests(unittest.TestCase):
             with self.subTest(channel=kind.__name__):
                 transport=object.__new__(kind)
                 self.assertEqual(transport.capabilities(client,'worker',True)['component_version'],'0.14.0')
-                for version in ('0.14.1','0.16.0','99.0.0'):
+                for version in ('0.14.1','0.17.0','99.0.0'):
                     caps['component_version']=version
                     with self.assertRaises(ValueError):transport.capabilities(client,'worker',False)
                 caps['component_version']='0.14.0';control[gate]=False
@@ -73,7 +73,7 @@ class Node014ReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):transport.capabilities(client,'worker',True)
                 caps['writer']['owner']='manager'
         factory=object.__new__(ConfiguredModeFactory);factory.control=control;factory.generation='owner-one';factory.check_nodes(client)
-        caps['component_version']='0.16.0'
+        caps['component_version']='0.17.0'
         with self.assertRaises(ValueError):factory.check_nodes(client)
 
     def test_014_original_cancel_retains_full_request_after_power_gate_closes(self):
@@ -95,6 +95,6 @@ class Node014ReleaseTests(unittest.TestCase):
         plan=f.store.create_preview('admin',f.request,report,'head',f.authority)
         MaintenanceStore.validate_plan(plan)
         for node in plan['preparation']['nodes']:
-            bad=copy.deepcopy(plan);bad['preparation']['nodes'][node]['component_version']='0.16.0'
+            bad=copy.deepcopy(plan);bad['preparation']['nodes'][node]['component_version']='0.17.0'
             bad['plan_sha256']=fingerprint({k:v for k,v in bad.items() if k!='plan_sha256'})
             with self.subTest(node=node),self.assertRaises(ValueError):MaintenanceStore.validate_plan(bad)

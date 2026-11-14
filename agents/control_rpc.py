@@ -251,6 +251,12 @@ class ControlNode:
                 download_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('download_control.py').is_file()
                 power_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('power_control.py').is_file()
                 maintenance_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('maintenance_control.py').is_file()
+                recovery_supported=Path(__file__).with_name('maintenance_recovery.py').is_file()
+                if recovery_supported:
+                    from . import maintenance_recovery
+                    recovery_protocol=getattr(maintenance_recovery,'RECOVERY_INTERLOCK_PROTOCOL',None)
+                    recovery_protocol=recovery_protocol if type(recovery_protocol) is int and recovery_protocol==1 else None
+                else:recovery_protocol=None
                 if power_supported:
                     from . import power_control
                     fence=getattr(power_control,'POWER_COMPLETION_CANCEL_FENCE',None)
@@ -264,6 +270,7 @@ class ControlNode:
                                                   'power_protocol':1 if power_supported else None,'power_maintenance':power_supported and self.policy['enabled'] and self.policy.get('power',{}).get('enabled') is True and writer.get('prepared') is True and writer.get('owner')=='manager',
                                                   'power_completion_protocol':1 if power_supported else None,'power_completion_cancel_fence':fence,'power_completion':power_supported and self.policy['enabled'] and writer==dict(prepared=True,owner='manager',generation=self.policy['generation']),
                                                   'maintenance_protocol':1 if maintenance_supported else None,'maintenance_preparation':maintenance_supported and self.policy['enabled'] and self.policy.get('power',{}).get('enabled') is True and writer==dict(prepared=True,owner='manager',generation=self.policy['generation']),
+                                                  'maintenance_recovery_interlock_protocol':recovery_protocol,'maintenance_recovery_interlocks':recovery_protocol==1 and self.policy['enabled'] and writer==dict(prepared=True,owner='manager',generation=self.policy['generation']),
                                                   'runtime_probe_protocol': 1 if runtime_supported else None,
                                                   'runtime_probes': runtime_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager',
                                                   'model_probe_protocol': 1 if model_supported else None, 'model_validation_bindings': ['qwen'] if model_supported else [],
@@ -290,6 +297,9 @@ class ControlNode:
             elif request['method']=='maintenance.status':
                 from .maintenance_control import status
                 result=status(self,request['params'])
+            elif request['method']=='maintenance.recovery.interlocks':
+                from .maintenance_recovery import inspect_original_interlocks
+                result=dict(ok=True,result=inspect_original_interlocks(self,request['params']))
             elif request['method']=='power.schedule':
                 from .power_control import schedule
                 result=schedule(self,request['params'])

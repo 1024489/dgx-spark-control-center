@@ -207,8 +207,8 @@ class IngressMigration:
     def component(self):
         root=self.node.component_root;meta_raw,_,_=self.read(root/'release.json',private=True)
         meta=json.loads(meta_raw)
-        if not isinstance(meta,dict) or set(meta)!={'version','digest'} or meta['version'] not in ('0.14.0','0.15.0') or meta['digest']!=self.expected_component:raise ValueError('入口迁移需要完整且确切的受支持组件')
-        values={name:self.read(root/name,private=True)[0].decode() for name in COMPONENT_FILES}
+        if not isinstance(meta,dict) or set(meta)!={'version','digest'} or meta['version'] not in ('0.14.0','0.15.0','0.16.0') or meta['digest']!=self.expected_component:raise ValueError('入口迁移需要完整且确切的受支持组件')
+        values={name:self.read(root/name,private=True)[0].decode() for name in COMPONENT_FILES+(('agents/maintenance_recovery.py',) if meta['version']=='0.16.0' else ())}
         if digest(canonical(values).encode())!=self.expected_component:raise ValueError('入口迁移完整组件摘要已变化')
         return values
 

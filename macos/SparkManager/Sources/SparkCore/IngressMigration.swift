@@ -40,7 +40,7 @@ public struct IngressMigrationPlan: Decodable {
         spec = try imObject(raw["spec"]); try imFields(spec, ["node_id", "generation", "component_version", "component_digest", "transport_pin", "control_sha256", "source_sha256", "expected_boot", "source"])
         nodeID = try imText(spec["node_id"], ingressNode); expectedBoot = try imText(spec["expected_boot"], ingressBoot)
         for key in ["component_digest", "transport_pin", "control_sha256", "source_sha256"] { _ = try imText(spec[key], ingressSHA) }
-        try imRequire(spec["generation"] == .string(controlGeneration) && ["0.14.0", "0.15.0"].contains(try imText(spec["component_version"])))
+        try imRequire(spec["generation"] == .string(controlGeneration) && ["0.14.0", "0.15.0", "0.16.0"].contains(try imText(spec["component_version"])))
         let source = try imObject(spec["source"])
         try imFields(source, Set<String>(["protocol_version", "scope", "node_id", "generation", "boot_id", "protected_sha256", "containers", "writer", "component_version", "component_digest", "source_sha256", "active_mode", "configurations", "checked_at", "host_sources_verified", "legacy_adapter_update_required", "permission_review_required", "permission_findings_count", "source_write_guards_satisfied", "migration_ready", "installed", "ingress_migration_protocol"]).union(ingressFalse))
         try imRequire(source["protocol_version"] == .int(1) && source["ingress_migration_protocol"] == .int(2) && source["scope"] == .string("ingress_migration_precheck"))

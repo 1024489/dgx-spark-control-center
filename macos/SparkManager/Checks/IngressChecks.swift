@@ -21,7 +21,8 @@ func ingressChecks() throws {
     }
     _ = try IngressMigrationPlan(raw: nodeVersion(raw, "0.15.0"))
     _ = try IngressMigrationPlan(raw: nodeVersion(successorRaw, "0.15.0"))
-    rejects("未知迁移节点版本仍拒绝") { _ = try IngressMigrationPlan(raw: nodeVersion(raw, "0.16.0")) }
+    _ = try IngressMigrationPlan(raw: nodeVersion(raw, "0.16.0"))
+    rejects("未知迁移节点版本仍拒绝") { _ = try IngressMigrationPlan(raw: nodeVersion(raw, "0.17.0")) }
     let successor = try IngressMigrationPlan(raw: successorRaw)
     let successorRecovery = try IngressRecoveryPlan(raw: successorRecoveryRaw, original: successor, taskID: successor.migrationID)
     expect(successorRecovery.schemaVersion == 3 && successor.commandRevision > 0, "继任恢复沿原任务和前驱确认")

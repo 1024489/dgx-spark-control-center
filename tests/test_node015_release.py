@@ -25,7 +25,7 @@ class Node015ReleaseTests(unittest.TestCase):
         f=kind();f.setUp();self.addCleanup(f.doCleanups);return f
     def bundle(self):
         f=self.fixture(release.PowerControlReleaseTests)
-        files={name:(ROOT/name).read_text() for name in provisioning.provision.CONTROL_FILES}
+        files={name:(ROOT/name).read_text() for name in provisioning.provision.CONTROL_FILES if name != 'agents/maintenance_recovery.py'}
         digest=hashlib.sha256(canonical(files).encode()).hexdigest()
         bundle=dict(f.bundle,version='0.15.0',files=files,digest=digest,policy=dict(f.policy,downloads=dict(f.policy['downloads'],component_digest=digest)))
         return f,bundle
@@ -34,7 +34,7 @@ class Node015ReleaseTests(unittest.TestCase):
         bundles=[request['bundle'] for _,request in f.calls if request['action']=='install_control']
         self.assertEqual(len(bundles),3)
         for bundle in bundles:
-            self.assertEqual(bundle['version'],'0.15.0');self.assertEqual(set(bundle['files']),set(provisioning.provision.CONTROL_FILES));self.assertFalse(bundle['policy']['enabled'])
+            self.assertEqual(bundle['version'],'0.16.0');self.assertEqual(set(bundle['files']),set(provisioning.provision.CONTROL_FILES));self.assertFalse(bundle['policy']['enabled'])
             self.assertEqual(bundle['digest'],hashlib.sha256(canonical(bundle['files']).encode()).hexdigest())
     def test_real_closed_install_advertises_fence_and_rejects_wrong_type(self):
         f,bundle=self.bundle();value=release.setup.install_control(bundle,f.home,f.fixture.run_entry);self.assertEqual(value['version'],'0.15.0')
@@ -55,7 +55,7 @@ class Node015ReleaseTests(unittest.TestCase):
         self.assertIsNone(caps['power_completion_cancel_fence']);self.assertFalse(caps['power_completion'])
 
     def test_download_pin_covers_complete_015_sources(self):
-        files={name:(ROOT/name).read_text() for name in provisioning.provision.CONTROL_FILES};digest=hashlib.sha256(canonical(files).encode()).hexdigest()
+        files={name:(ROOT/name).read_text() for name in provisioning.provision.CONTROL_FILES if name != 'agents/maintenance_recovery.py'};digest=hashlib.sha256(canonical(files).encode()).hexdigest()
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory).resolve();root.chmod(0o700)
             for name,raw in dict(files,**{'release.json':canonical(dict(version='0.15.0',digest=digest))}).items():
