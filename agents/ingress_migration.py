@@ -234,23 +234,22 @@ class IngressMigration:
             actual=self.verify(plan)
             if read_boot_id()!=expected_boot:raise ValueError('当前启动身份与本次明确确认不符')
             target=plan[direction]
-            if True:
-                self.ensure_active(plan,plan_sha)
-                for name,path in self.paths.items():
-                    actual=self.verify(plan)
-                    if read_boot_id()!=expected_boot:raise ValueError('迁移期间启动身份变化')
-                    self.put(path,target[name].encode(),plan['modes'][name],(plan['before'][name].encode(),plan['after'][name].encode()),name,gid=plan['gids'][name]);self.fault('after:'+name)
+            self.ensure_active(plan,plan_sha)
+            for name,path in self.paths.items():
                 actual=self.verify(plan)
-                if actual!=target or read_boot_id()!=expected_boot:raise ValueError('原迁移完整文件组未确认')
-                expected=canonical(dict(migration_id=migration_id,plan_sha256=plan_sha)).encode()
-                with self.directory(self.active.parent) as directory:
-                    if self.named(directory,self.active.name,private=True)[0]!=expected:raise ValueError('原迁移保护发生变化')
-                    os.unlink(self.active.name,dir_fd=directory)
-                    try:os.fsync(directory)
-                    except OSError:
-                        # 清保护的落盘失败时重新留下原保护；明确重试前不能确认完成。
-                        self.put(self.active,expected,0o600,(None,),'active')
-                        raise
+                if read_boot_id()!=expected_boot:raise ValueError('迁移期间启动身份变化')
+                self.put(path,target[name].encode(),plan['modes'][name],(plan['before'][name].encode(),plan['after'][name].encode()),name,gid=plan['gids'][name]);self.fault('after:'+name)
+            actual=self.verify(plan)
+            if actual!=target or read_boot_id()!=expected_boot:raise ValueError('原迁移完整文件组未确认')
+            expected=canonical(dict(migration_id=migration_id,plan_sha256=plan_sha)).encode()
+            with self.directory(self.active.parent) as directory:
+                if self.named(directory,self.active.name,private=True)[0]!=expected:raise ValueError('原迁移保护发生变化')
+                os.unlink(self.active.name,dir_fd=directory)
+                try:os.fsync(directory)
+                except OSError:
+                    # 清保护的落盘失败时重新留下原保护；明确重试前不能确认完成。
+                    self.put(self.active,expected,0o600,(None,),'active')
+                    raise
             return self.summary(plan,plan_sha,actual)
 
     def apply(self,migration_id,plan_sha256,expected_boot):return self.execute(migration_id,plan_sha256,expected_boot,'after')
