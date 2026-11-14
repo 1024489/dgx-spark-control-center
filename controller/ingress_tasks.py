@@ -406,6 +406,52 @@ class IngressJobs:
         value=self.transport.exchange(operation,plan['spec'],plan['migration_id'],**args)
         self.store.observe(task_id,value,self.authority);return value
 
+    def successor_admit(self,task_id,command):
+        if self.stopping():raise ValueError('继任后台正在停止，未发送新命令')
+        self.store.admit_successor(task_id,command,self.authority)
+        if self.stopping():raise ValueError('继任SQL准入后已停止，未发送新命令')
+
+    def run_successor(self,task_id):
+        task=self.store.get(task_id)
+        if task['action']!=SUCCESSOR_ACTION:raise ValueError('任务不是入口继任')
+        if task['status'] in TERMINAL or self.stopping():return task
+        if task['status']!='queued':raise ValueError('原继任任务已经开始或等待核查，不会重新执行')
+        try:self.store.claim_successor(task_id,self.authority)
+        except MigrationBusy:return self.store.get(task_id)
+        except Exception:
+            self.store.fail_if_queued(task_id,'继任任务尚未取得执行权，确认或权限未通过');raise
+        try:
+            _,plan,_=self.plan(task_id)
+            with self.store.connect() as db:previous=self.store.origin_row(db.execute('SELECT * FROM ingress_origins WHERE migration_id=?',(plan['predecessor']['migration_id'],)).fetchone())
+            if previous is None or self.stopping():raise ValueError('继任原记录不存在或后台正在停止')
+            fresh=self.transport.catalog(write=True)
+            if any(fresh[k]!=plan['spec'][k] for k in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','source_sha256','expected_boot')):raise ValueError('继任新来源在执行前变化')
+            fence=self.transport.fence(previous['spec'],previous['migration_id'])
+            if self.stopping():raise ValueError('继任后台正在停止，未分配原意图')
+            command=self.store.new_successor_command(task_id,fence,self.authority)
+            value=self.transport.exchange('prepare',plan['spec'],task_id,current_boot=command['expected_boot'],command_revision=command['command_revision'],command_key=command['command_key'],predecessor=command['predecessor'],admit=lambda:self.successor_admit(task_id,command))
+            self.store.observe(task_id,value,self.authority)
+            if self.stopping():raise ValueError('继任后台正在停止，未分配应用意图')
+            command=self.store.new_successor_apply(task_id,self.authority)
+            value=self.transport.exchange('apply',plan['spec'],task_id,plan_sha256=command['plan_sha256'],current_boot=command['expected_boot'],command_revision=command['command_revision'],command_key=command['command_key'],admit=lambda:self.successor_admit(task_id,command))
+            self.store.observe(task_id,value,self.authority);self.store.finish(task_id,value,self.authority)
+        except Exception:
+            self.store.fail_or_attention(task_id);raise
+        return self.store.get(task_id)
+
+    def reconcile_successor(self,task_id):
+        task=self.store.get(task_id)
+        if task['action']!=SUCCESSOR_ACTION:raise ValueError('任务不是入口继任')
+        if task['status'] in TERMINAL or task['status']=='queued':return task
+        _,plan,_=self.plan(task_id)
+        try:
+            observation=self.transport.exchange('find',plan['spec'],task_id,predecessor=plan['predecessor']);self.store.observe(task_id,observation,self.authority)
+            try:self.store.finish(task_id,observation,self.authority)
+            except ValueError:self.store.attention(task_id)
+        except Exception:
+            self.store.attention(task_id);raise
+        return self.store.get(task_id)
+
     def run(self,task_id):
         task=self.store.get(task_id)
         if task['action']!=ACTION:raise ValueError('任务不是入口迁移')
