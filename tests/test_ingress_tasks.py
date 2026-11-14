@@ -15,7 +15,7 @@ class IngressTaskTests(unittest.TestCase):
         self.f=wire.IngressTransportTests();self.f.setUp();self.addCleanup(self.f.doCleanups)
         self.spec=self.f.spec();self.now=[time.time()];self.permissions=dict(role='admin',read_only=False,ingress_migration=True,execution_ready=True,generation=self.spec['generation'])
         from controller.ingress_tasks import IngressStore
-        self.cls=IngressStore;self.store=self.cls(self.f.root/'control.sqlite',clock=lambda:self.now[0])
+        self.cls=IngressStore;self.store=self.cls(self.f.root/'ingress-tests.sqlite',clock=lambda:self.now[0])
     def authority(self,actor):return dict(self.permissions)
     def preview(self,**extra):return self.store.create_preview('admin',self.spec,self.authority,**extra)
     def payload(self,plan):return {k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}

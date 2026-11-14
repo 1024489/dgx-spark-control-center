@@ -23,6 +23,24 @@ def checked_command(value,spec,original_id):
     if any(value[k]!=spec[k] for k in ('node_id','generation','component_digest','source_sha256')) or value['migration_id']!=original_id or type(value['command_revision']) is not int or not 1<=value['command_revision']<=2**31-1 or not migration_id(value['command_key']) or not boot(value['expected_boot']) or value['operation']!='prepare' and not (sha(value['plan_sha256']) or value['operation']=='rollback' and value['plan_sha256'] is None):raise ValueError('原迁移命令来源、序号或参数不符')
 
 
+def checked_observation(value,spec,original_id):
+    fields(value,('protocol_version','node_id','generation','component_digest','migration_id','source_sha256','found','status','command','revoked_without_plan'))
+    if type(value['protocol_version']) is not int or value['protocol_version']!=2 or type(value['found']) is not bool or any(value[k]!=spec[k] for k in ('node_id','generation','component_digest','source_sha256')) or value['migration_id']!=original_id:raise ValueError('原迁移回执身份或协议不符')
+    command=value['command']
+    if command is not None:checked_command(command,spec,original_id)
+    revoked=value['found'] is False and command is not None and command['operation']=='rollback' and command['plan_sha256'] is None
+    if type(value['revoked_without_plan']) is not bool or value['revoked_without_plan']!=revoked:raise ValueError('原迁移未准备撤销边界不符')
+    if value['found'] is False:
+        if value['status'] is not None:raise ValueError('未找到原计划时不能携带迁移状态')
+        return value
+    status=value['status'];fields(status,('migration_id','plan_sha256','phase','installed','original_boot','current_boot','target_hashes',*FALSE_FLAGS))
+    if command is not None and command['operation']!='prepare' and command['plan_sha256']!=status['plan_sha256']:raise ValueError('原命令不属于该完整迁移计划')
+    if status['migration_id']!=original_id or not sha(status['plan_sha256']) or status['phase'] not in ('prepared','needs_attention','installed_closed','rolled_back') or type(status['installed']) is not bool or status['installed']!=(status['phase']=='installed_closed') or status['original_boot']!=spec['expected_boot'] or not boot(status['current_boot']) or any(status[k] is not False for k in FALSE_FLAGS):raise ValueError('原迁移状态、计划或成功边界无效')
+    fields(status['target_hashes'],TARGETS)
+    if not all(sha(v) for v in status['target_hashes'].values()) or any(status['target_hashes'][label]!=spec['source']['configurations'][label]['after_sha256'] for label in CONFIGS):raise ValueError('原迁移目标不是已核对的完整候选')
+    return value
+
+
 def checked_source(value):
     fields(value,('protocol_version','scope',*SCOPE,'source_sha256','active_mode','configurations','checked_at','host_sources_verified','legacy_adapter_update_required','permission_review_required','permission_findings_count','source_write_guards_satisfied','migration_ready','installed','ingress_migration_protocol',*FALSE_FLAGS))
     if type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['scope']!='ingress_migration_precheck' or value['component_version']!='0.14.0' or not all(sha(value[k]) for k in ('component_digest','protected_sha256','source_sha256')) or not boot(value['boot_id']) or value['source_sha256']!=fingerprint({k:value[k] for k in SCOPE}):raise ValueError('迁移完整来源协议或摘要不符')
@@ -84,20 +102,10 @@ class IngressMigrationTransport(RuntimeControlTransport):
         response=client.exchange(spec['node_id'],client.request('ingress.migration.'+operation,params),240 if write else 30)
         self.local_source(spec,False)
         if response['ok'] is not True:raise ValueError('原迁移节点结果未确认，未重发')
-        value=response['result'];fields(value,('protocol_version','node_id','generation','component_digest','migration_id','source_sha256','found','status','command','revoked_without_plan'))
-        if type(value['protocol_version']) is not int or value['protocol_version']!=2 or type(value['found']) is not bool or any(value[k]!=params[k] for k in ('node_id','generation','component_digest','migration_id','source_sha256')):raise ValueError('原迁移回执身份或协议不符')
-        command=value['command']
-        if command is not None:checked_command(command,spec,original_id)
-        if write and command!=dict(params,operation=operation):raise ValueError('原迁移写回执不是本次明确有序命令')
-        revoked=value['found'] is False and command is not None and command['operation']=='rollback' and command['plan_sha256'] is None
-        if type(value['revoked_without_plan']) is not bool or value['revoked_without_plan']!=revoked:raise ValueError('原迁移未准备撤销边界不符')
+        value=checked_observation(response['result'],spec,original_id)
+        if write and value['command']!=dict(params,operation=operation):raise ValueError('原迁移写回执不是本次明确有序命令')
         if value['found'] is False:
-            if operation!='find' and not (operation=='rollback' and revoked) or value['status'] is not None:raise ValueError('只有原查询或已排序未准备撤销可报告事务不存在')
+            if operation!='find' and not (operation=='rollback' and value['revoked_without_plan']):raise ValueError('只有原查询或已排序未准备撤销可报告事务不存在')
             return value
-        status=value['status'];fields(status,('migration_id','plan_sha256','phase','installed','original_boot','current_boot','target_hashes',*FALSE_FLAGS))
-        if command is not None and command['operation']!='prepare' and command['plan_sha256']!=status['plan_sha256']:raise ValueError('原命令不属于该完整迁移计划')
-        if status['migration_id']!=original_id or not sha(status['plan_sha256']) or plan_sha256 is not None and status['plan_sha256']!=plan_sha256 or status['phase'] not in ('prepared','needs_attention','installed_closed','rolled_back') or type(status['installed']) is not bool or status['installed']!=(status['phase']=='installed_closed') or status['original_boot']!=spec['expected_boot'] or not boot(status['current_boot']) or write and status['current_boot']!=current_boot or any(status[k] is not False for k in FALSE_FLAGS):raise ValueError('原迁移状态、计划或成功边界无效')
-        fields(status['target_hashes'],TARGETS)
-        if not all(sha(v) for v in status['target_hashes'].values()):raise ValueError('原迁移完整目标摘要缺失')
-        if any(status['target_hashes'][label]!=spec['source']['configurations'][label]['after_sha256'] for label in CONFIGS):raise ValueError('原迁移目标不是已核对的五配置候选')
+        if plan_sha256 is not None and value['status']['plan_sha256']!=plan_sha256 or write and value['status']['current_boot']!=current_boot:raise ValueError('原迁移计划或本次启动身份不符')
         return value

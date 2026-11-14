@@ -1,0 +1,230 @@
+"""迁移原记录、持久预览及发送前意图；恢复请求和公开后台另行接入。"""
+import json
+import time
+import uuid
+
+from core.database import canonical
+from core.modes import identifier
+from core.system_versions import finite
+from .ingress_transport import checked_source, checked_observation, checked_command, sha, migration_id
+from .power_transport import boot, fingerprint
+from .recipes import fields
+from .store import TaskStore, TERMINAL
+
+ACTION='migrate_ingress'
+SCHEMA='''
+CREATE TABLE IF NOT EXISTS ingress_origins(migration_id TEXT PRIMARY KEY,node_id TEXT NOT NULL,generation TEXT NOT NULL,
+ spec TEXT NOT NULL,last_revision INTEGER NOT NULL,node_plan_sha256 TEXT,UNIQUE(node_id,generation));
+CREATE TABLE IF NOT EXISTS ingress_previews(id TEXT PRIMARY KEY,actor TEXT NOT NULL,plan TEXT NOT NULL,sha256 TEXT NOT NULL,
+ expires_at REAL NOT NULL,task_id TEXT UNIQUE REFERENCES tasks(id));
+CREATE TABLE IF NOT EXISTS ingress_tasks(task_id TEXT PRIMARY KEY REFERENCES tasks(id),migration_id TEXT NOT NULL REFERENCES ingress_origins(migration_id));
+CREATE TABLE IF NOT EXISTS ingress_commands(migration_id TEXT NOT NULL REFERENCES ingress_origins(migration_id),revision INTEGER NOT NULL,
+ task_id TEXT NOT NULL REFERENCES ingress_tasks(task_id),attempt TEXT NOT NULL,operation TEXT NOT NULL,command TEXT NOT NULL,
+ PRIMARY KEY(migration_id,revision),UNIQUE(task_id,attempt,operation));
+'''
+
+
+def check_payload(value):
+    fields(value,('preview_id','plan_sha256','control_generation'))
+    if not migration_id(value['preview_id']) or not sha(value['plan_sha256']) or not identifier(value['control_generation']):raise ValueError('迁移确认编号、摘要或代次无效')
+
+
+def text(value):
+    if not isinstance(value,str) or not 1<=len(value)<=200 or any(ord(c)<32 or ord(c)==127 for c in value):raise ValueError('迁移身份或幂等键无效')
+
+
+class MigrationBusy(ValueError):pass
+
+
+class IngressStore(TaskStore):
+    def __init__(self,path,*,clock=time.time):
+        super().__init__(path);self.clock=clock
+        with self.connect() as db:db.executescript(SCHEMA)
+
+    @staticmethod
+    def permission(actor,authority,*,generation=None,execute=False,mutate=False):
+        value=authority(actor)
+        if not isinstance(value,dict) or value.get('role')!='admin' or (execute or mutate) and value.get('read_only') is not False:raise ValueError('迁移需要当前管理员及相应服务权限')
+        if execute and (value.get('ingress_migration') is not True or value.get('execution_ready') is not True or value.get('generation')!=generation):raise ValueError('迁移独立开关、后台或代次尚未就绪')
+
+    @staticmethod
+    def validate_plan(plan):
+        fields(plan,('schema_version','preview_id','actor','spec','direction','migration_id','current_boot','node_plan_sha256','command_revision','required_locks','control_generation','created_at','expires_at','plan_sha256'))
+        spec=plan['spec'];fields(spec,('node_id','generation','component_version','component_digest','transport_pin','control_sha256','source_sha256','expected_boot','source'));checked_source(spec['source'])
+        if type(plan['schema_version']) is not int or plan['schema_version']!=1 or not migration_id(plan['preview_id']) or not migration_id(plan['migration_id']) or plan['direction'] not in ('apply','rollback') or not boot(plan['current_boot']) or plan['node_plan_sha256'] is not None and not sha(plan['node_plan_sha256']) or type(plan['command_revision']) is not int or not 0<=plan['command_revision']<=2**31-1 or not identifier(spec['node_id']) or not identifier(spec['generation']) or plan['control_generation']!=spec['generation'] or spec['expected_boot']!=spec['source']['boot_id'] or any(spec[k]!=spec['source'][k] for k in ('node_id','generation','component_version','component_digest','source_sha256')) or not sha(spec['transport_pin']) or not sha(spec['control_sha256']):raise ValueError('迁移预览原来源或范围无效')
+        text(plan['actor'])
+        if plan['required_locks']!=sorted(['node:'+spec['node_id'],'entry:managed']) or not finite(plan['created_at']) or plan['expires_at']!=plan['created_at']+120 or plan['plan_sha256']!=fingerprint({k:v for k,v in plan.items() if k!='plan_sha256'}):raise ValueError('迁移预览锁、期限或摘要不符')
+
+    @staticmethod
+    def origin_row(row):
+        if row is None:return None
+        value=dict(row);value['spec']=json.loads(value['spec']);return value
+
+    def origin(self,node_id,generation):
+        with self.connect() as db:return self.origin_row(db.execute('SELECT * FROM ingress_origins WHERE node_id=? AND generation=?',(node_id,generation)).fetchone())
+
+    @staticmethod
+    def active_origin(db,original):
+        return db.execute("SELECT 1 FROM ingress_tasks i JOIN tasks t ON i.task_id=t.id WHERE i.migration_id=? AND t.status NOT IN ('succeeded','cancelled','failed','rolled_back')",(original,)).fetchone() is not None
+
+    def create_preview(self,actor,spec,authority,*,direction='apply',migration_id=None,observed=None,current_boot=None):
+        text(actor);checked_source(spec['source']);now=self.clock()
+        with self.connect(write=True,exclusive=True) as db:
+            self.permission(actor,authority,mutate=True);origin=self.origin_row(db.execute('SELECT * FROM ingress_origins WHERE node_id=? AND generation=?',(spec['node_id'],spec['generation'])).fetchone())
+            if origin is None:
+                if migration_id is not None or observed is not None or direction!='apply' or not finite(now) or not -5<=now-spec['source']['checked_at']<=30:raise ValueError('新迁移必须使用新鲜完整来源')
+                original=uuid.uuid4().hex;plan_sha=None;revision=0;current_boot=spec['expected_boot'] if current_boot is None else current_boot
+            else:
+                if migration_id!=origin['migration_id'] or canonical(spec)!=canonical(origin['spec']) or self.active_origin(db,migration_id):raise ValueError('原迁移仍未结束或不能更换原来源')
+                original=migration_id;plan_sha=origin['node_plan_sha256'];revision=origin['last_revision']
+                if observed is not None:
+                    command=self.known_observation(db,origin,observed)
+                    if (command['command_revision'] if command else 0)!=revision or (observed['status']['plan_sha256'] if observed['found'] else None)!=plan_sha:raise ValueError('迁移预览未核对最新原记录')
+                    if current_boot is None:current_boot=observed['status']['current_boot'] if observed['found'] else spec['expected_boot']
+                elif revision or plan_sha is not None:raise ValueError('再次迁移必须先核对原节点记录')
+                else:current_boot=spec['expected_boot'] if current_boot is None else current_boot
+            plan=dict(schema_version=1,preview_id=uuid.uuid4().hex,actor=actor,spec=json.loads(canonical(spec)),direction=direction,migration_id=original,current_boot=current_boot,node_plan_sha256=plan_sha,command_revision=revision,required_locks=sorted(['node:'+spec['node_id'],'entry:managed']),control_generation=spec['generation'],created_at=now,expires_at=now+120)
+            plan['plan_sha256']=fingerprint(plan);self.validate_plan(plan)
+            db.execute('INSERT INTO ingress_previews VALUES (?,?,?,?,?,NULL)',(plan['preview_id'],actor,canonical(plan),plan['plan_sha256'],plan['expires_at']))
+        return plan
+
+    def preview_db(self,db,actor,preview_id):
+        row=db.execute('SELECT * FROM ingress_previews WHERE id=?',(preview_id,)).fetchone()
+        if row is None or row['actor']!=actor:raise ValueError('迁移预览不存在或不属于原身份')
+        plan=json.loads(row['plan']);self.validate_plan(plan)
+        if plan['preview_id']!=preview_id or plan['actor']!=actor or plan['plan_sha256']!=row['sha256'] or plan['expires_at']!=row['expires_at']:raise ValueError('迁移预览持久关联不符')
+        return row,plan
+
+    def get_preview(self,actor,preview_id):
+        with self.connect() as db:return self.preview_db(db,actor,preview_id)[1]
+
+    def live(self,plan,actor,authority):
+        self.permission(actor,authority,generation=plan['control_generation'],execute=True)
+        now=self.clock()
+        if not finite(now) or not plan['created_at']-5<=now<=plan['expires_at']:raise ValueError('迁移原确认窗口已过期')
+
+    def submit_migration(self,actor,key,payload,authority):
+        text(actor);text(key);check_payload(payload);encoded=canonical(payload)
+        with self.connect(write=True,exclusive=True) as db:
+            self.permission(actor,authority);self.reject_recovery_key(db,actor,key);prior=db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone()
+            if prior is not None:
+                if prior['action']!=ACTION or prior['payload']!=encoded:raise ValueError('迁移原键已被其他参数使用')
+                task_id=prior['id']
+            else:
+                if db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('原迁移提交已经撤销')
+                row,plan=self.preview_db(db,actor,payload['preview_id'])
+                if row['task_id'] is not None or any(plan[k]!=v for k,v in payload.items()):raise ValueError('迁移预览已使用或确认参数改变')
+                self.live(plan,actor,authority);original=plan['migration_id'];origin=self.origin_row(db.execute('SELECT * FROM ingress_origins WHERE node_id=? AND generation=?',(plan['spec']['node_id'],plan['control_generation'])).fetchone())
+                if origin is not None and (origin['migration_id']!=original or canonical(origin['spec'])!=canonical(plan['spec']) or origin['last_revision']!=plan['command_revision'] or origin['node_plan_sha256']!=plan['node_plan_sha256'] or self.active_origin(db,original)):raise ValueError('原迁移记录已变化或仍有未结束任务')
+                task_id=original if origin is None else uuid.uuid4().hex
+                db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(task_id,actor,key,ACTION,encoded,'queued',self.clock()))
+                if origin is None:db.execute('INSERT INTO ingress_origins VALUES (?,?,?,?,?,NULL)',(original,plan['spec']['node_id'],plan['control_generation'],canonical(plan['spec']),0))
+                db.execute('INSERT INTO ingress_tasks VALUES (?,?)',(task_id,original));db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'ingress-plan',canonical(plan)))
+                db.execute('UPDATE ingress_previews SET task_id=? WHERE id=?',(task_id,row['id']));self._event(db,task_id,'queued','迁移原确认已持久受理，尚未发送节点命令')
+        return self.get(task_id)
+
+    def withdraw_migration(self,actor,key,payload,authority):
+        check_payload(payload)
+        return self.withdraw(actor,key,ACTION,payload,before_write=lambda:self.permission(actor,authority,mutate=True))
+
+    def task_plan(self,db,task_id):
+        task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();saved=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='ingress-plan'",(task_id,)).fetchone()
+        if task is None or task['action']!=ACTION or saved is None:raise ValueError('原迁移任务或计划不存在')
+        plan=json.loads(saved[0]);self.validate_plan(plan);origin=self.origin_row(db.execute('SELECT o.* FROM ingress_origins o JOIN ingress_tasks t ON o.migration_id=t.migration_id WHERE t.task_id=?',(task_id,)).fetchone())
+        if task['actor']!=plan['actor'] or json.loads(task['payload'])!={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')} or origin is None or origin['migration_id']!=plan['migration_id'] or canonical(origin['spec'])!=canonical(plan['spec']):raise ValueError('迁移原任务、来源与记录关联不符')
+        return task,plan,origin
+
+    @staticmethod
+    def holds(db,task_id,plan):
+        actual={row[0] for row in db.execute('SELECT resource FROM resource_locks WHERE task_id=?',(task_id,))}
+        if not set(plan['required_locks'])<=actual:raise ValueError('迁移原影响锁未完整持有')
+
+    def claim_migration(self,task_id,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan,_=self.task_plan(db,task_id)
+            if task['status']!='queued':raise ValueError('原迁移任务不能重复开始')
+            self.live(plan,task['actor'],authority)
+            if any(db.execute('SELECT 1 FROM resource_locks WHERE resource=?',(resource,)).fetchone() for resource in plan['required_locks']):raise MigrationBusy('原迁移影响资源正在使用')
+            db.executemany('INSERT INTO resource_locks VALUES (?,?)',[(resource,task_id) for resource in plan['required_locks']]);db.execute("UPDATE tasks SET status='checking' WHERE id=?",(task_id,));self._event(db,task_id,'checking','原影响锁已取得，尚未发送迁移命令')
+
+    def admit_db(self,db,task_id,authority):
+        task,plan,origin=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.live(plan,task['actor'],authority)
+        if task['status'] not in ('checking','running','verifying') or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone():raise ValueError('原迁移已取消或不在初始执行阶段')
+        return task,plan,origin
+
+    def new_command(self,task_id,operation,current_boot,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan,origin=self.admit_db(db,task_id,authority)
+            if operation not in (('prepare','apply') if plan['direction']=='apply' else ('rollback',)) or current_boot!=plan['current_boot'] or operation=='prepare' and origin['node_plan_sha256'] is not None or operation=='apply' and origin['node_plan_sha256'] is None or origin['last_revision']>=2**31-1:raise ValueError('迁移步骤、计划摘要或原明确启动身份不符')
+            if db.execute("SELECT 1 FROM ingress_commands WHERE task_id=? AND attempt='initial' AND operation=?",(task_id,operation)).fetchone():raise ValueError('原迁移步骤已有持久意图，不能自动重发')
+            command={k:plan['spec'][k] for k in ('node_id','generation','component_digest','source_sha256')};command.update(migration_id=origin['migration_id'],operation=operation,expected_boot=current_boot,command_revision=origin['last_revision']+1,command_key=uuid.uuid4().hex)
+            if operation!='prepare':command['plan_sha256']=origin['node_plan_sha256']
+            checked_command(command,plan['spec'],origin['migration_id'])
+            db.execute('UPDATE ingress_origins SET last_revision=? WHERE migration_id=?',(command['command_revision'],origin['migration_id']));db.execute('INSERT INTO ingress_commands VALUES (?,?,?,?,?,?)',(origin['migration_id'],command['command_revision'],task_id,'initial',operation,canonical(command)))
+            db.execute("UPDATE tasks SET status='running' WHERE id=?",(task_id,));self._event(db,task_id,'running','原迁移命令意图已持久保存：'+operation)
+        return command
+
+    def command(self,original,revision):
+        with self.connect() as db:
+            row=db.execute('SELECT command FROM ingress_commands WHERE migration_id=? AND revision=?',(original,revision)).fetchone()
+            if row is None:raise ValueError('原迁移命令不存在')
+            return json.loads(row[0])
+
+    def admit(self,task_id,command,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            _,plan,origin=self.admit_db(db,task_id,authority);checked_command(command,plan['spec'],origin['migration_id'])
+            row=db.execute('SELECT * FROM ingress_commands WHERE migration_id=? AND revision=?',(origin['migration_id'],command['command_revision'])).fetchone()
+            if row is None or row['task_id']!=task_id or row['attempt']!='initial' or row['command']!=canonical(command) or command['command_revision']!=origin['last_revision']:raise ValueError('原命令未持久绑定当前尝试或已经被替代')
+
+    @staticmethod
+    def known_observation(db,origin,value):
+        checked_observation(value,origin['spec'],origin['migration_id']);command=value['command']
+        if command is not None:
+            row=db.execute('SELECT command FROM ingress_commands WHERE migration_id=? AND revision=?',(origin['migration_id'],command['command_revision'])).fetchone()
+            if row is None or row[0]!=canonical(command):raise ValueError('节点命令不属于已持久记录的原意图，不能收养')
+        elif value['found']:raise ValueError('节点计划没有本系统的原命令记录')
+        if value['found'] and origin['node_plan_sha256'] is not None and origin['node_plan_sha256']!=value['status']['plan_sha256']:raise ValueError('节点原完整计划摘要变化')
+        return command
+
+    def save_observation(self,db,task_id,origin,value):
+        command=self.known_observation(db,origin,value)
+        if value['found'] and origin['node_plan_sha256'] is None:db.execute('UPDATE ingress_origins SET node_plan_sha256=? WHERE migration_id=?',(value['status']['plan_sha256'],origin['migration_id']))
+        payload=canonical(dict(observed_at=self.clock(),observation=value));db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'ingress-observation:'+uuid.uuid4().hex,payload))
+        db.execute('INSERT INTO task_checkpoints VALUES (?,?,?) ON CONFLICT(task_id,name) DO UPDATE SET payload=excluded.payload',(task_id,'ingress-observation',payload))
+        return command
+
+    def observe(self,task_id,value,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan,origin=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.permission(task['actor'],authority,mutate=True)
+            if task['status'] in TERMINAL:raise ValueError('不能改写已结束的迁移任务')
+            self.save_observation(db,task_id,origin,value)
+
+    def finish(self,task_id,value,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            task,plan,origin=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.permission(task['actor'],authority,mutate=True)
+            if task['status'] in TERMINAL or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone():raise ValueError('原迁移已结束或已要求取消，需沿明确恢复处理')
+            command=self.known_observation(db,origin,value)
+            if command is None or command['command_revision']!=origin['last_revision'] or command['operation']!=plan['direction']:raise ValueError('原迁移最新明确命令尚未完成')
+            row=db.execute('SELECT task_id,attempt FROM ingress_commands WHERE migration_id=? AND revision=?',(origin['migration_id'],command['command_revision'])).fetchone()
+            if row['task_id']!=task_id or row['attempt']!='initial':raise ValueError('不能用其他尝试的回执完成本任务')
+            if plan['direction']=='apply':
+                if not value['found'] or value['status']['phase']!='installed_closed':raise ValueError('完整迁移文件组尚未确认')
+                status='succeeded'
+            else:
+                if not value['revoked_without_plan'] and (not value['found'] or value['status']['phase']!='rolled_back'):raise ValueError('原撤销屏障或整组回退尚未确认')
+                status='cancelled' if value['revoked_without_plan'] else 'rolled_back'
+            self.save_observation(db,task_id,origin,value);db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'ingress-result',canonical(dict(schema_version=1,direction=plan['direction'],migration_id=origin['migration_id'],observation=value))))
+            self._event(db,task_id,'verifying','原文件组及持久命令已核对，未恢复运行服务');db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));self._event(db,task_id,status,'原文件迁移或回退已确认；运行配置和业务恢复仍未确认');db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
+
+    def request_cancel(self,task_id,actor,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            task,_,_=self.task_plan(db,task_id);self.permission(actor,authority,mutate=True)
+            if task['status'] in TERMINAL:return
+            db.execute('INSERT OR IGNORE INTO cancel_requests VALUES (?,?)',(task_id,self.clock()));sent=db.execute('SELECT 1 FROM ingress_commands WHERE task_id=?',(task_id,)).fetchone()
+            status='cancelled' if sent is None and task['status'] in ('queued','checking') else 'needs_attention';db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));self._event(db,task_id,status,'未发送命令，本次迁移已取消' if status=='cancelled' else '原意图可能已受理，保留影响锁，须明确核对及回退')
+            if status=='cancelled':db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
+
+    def attention(self,task_id):
+        with self.connect(write=True) as db:
+            task,_,_=self.task_plan(db,task_id)
+            if task['status'] not in TERMINAL:db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(task_id,));self._event(db,task_id,'needs_attention','迁移原步骤或回执未确认，保留原意图和影响锁，未自动重发')
