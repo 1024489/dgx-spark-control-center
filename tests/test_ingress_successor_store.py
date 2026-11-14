@@ -109,6 +109,10 @@ class SuccessorStoreTests(unittest.TestCase):
             try:
                 time.sleep(.7);self.assertEqual(self.store.get(task['id'])['status'],'queued')
             finally:server.shutdown();thread.join(4)
+            service.role_lookup=lambda identity:'admin';service.ingress_authority=lambda actor:self.f.f.authority(actor)
+            result=service.handle(dict(version=1,id='cancel',method='tasks.cancel',params=dict(task_id=task['id'])),Principal('admin','admin'))
+            self.assertTrue(result['ok'],result);self.assertEqual(result['result']['status'],'cancelled')
+            with self.store.connect() as db:self.assertIsNotNone(db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task['id'],)).fetchone())
 
 
 if __name__=='__main__':unittest.main()
