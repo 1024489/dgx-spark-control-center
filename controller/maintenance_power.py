@@ -37,10 +37,12 @@ class MaintenancePower(MaintenancePreparations):
             return dict(control_sha256=control,transport_pin=pin,current_boot=sampled_boot)
         return self.store.create_completion_preview(task_id,node,actor,report,self.authority,source,daemon_lock=daemon_lock)
 
-    def query_completion_intent(self,actor,key,*,daemon_lock=None,persist=False):
+    def query_completion_intent(self,actor,key,*,daemon_lock=None,persist=False,guard=None):
         """只查询已领取的原收尾回执；结果未知时不重新发送。"""
         started=time.monotonic();deadline=started+30
-        if persist:require_daemon_lock(self.store.path.parent,daemon_lock)
+        if persist:
+            if not callable(guard):raise ValueError('收尾回执来源保护无效')
+            require_daemon_lock(self.store.path.parent,daemon_lock)
         with self.store.connect() as db:
             self.store.permission(actor,self.authority)
             row=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
@@ -76,7 +78,10 @@ class MaintenancePower(MaintenancePreparations):
         if self.store.recovery_parent(task_id,actor,self.authority,verify=verify)!=context or time.monotonic()>=deadline:raise ValueError('原收尾查询期间父任务、锁或期限已变化')
         if persist and marker is not None:
             from core.database import canonical
-            with self.store.connect(write=True,exclusive=True) as db:
+            with self.store.connect(write=True,exclusive=True) as db, guard() as guard_check:
+                if guard_check is not None:
+                    if not callable(guard_check):raise ValueError('收尾来源保护检查无效')
+                    guard_check()
                 require_daemon_lock(self.store.path.parent,daemon_lock)
                 task,current_plan=self.store.task_plan(db,task_id);self.store.holds(db,task_id,current_plan)
                 if task['status']!='needs_attention' or current_plan!=plan or self.store.registry(db)!=plan['registry']:raise ValueError('收尾保存时原维护任务或登记已变化')
@@ -86,11 +91,13 @@ class MaintenancePower(MaintenancePreparations):
                 existing=db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(task_id,name)).fetchone()
                 if existing is not None and existing[0]!=encoded:raise ValueError('原收尾已记录不同回执')
                 if existing is None:db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,name,encoded))
+                if guard_check is not None:guard_check()
                 require_daemon_lock(self.store.path.parent,daemon_lock)
+                db.commit()
         return dict(parent_task_id=task_id,node_id=node,recovery_id=frozen['id'],state='pending' if marker is None else 'confirmed',receipt=marker,services_restored=False,business_verified=False)
 
-    def reconcile_completion_intent(self,actor,key,*,daemon_lock):
-        return self.query_completion_intent(actor,key,daemon_lock=daemon_lock,persist=True)
+    def reconcile_completion_intent(self,actor,key,*,daemon_lock,guard=None):
+        return self.query_completion_intent(actor,key,daemon_lock=daemon_lock,persist=True,guard=guard)
 
     def inspect_recovery_interlocks(self,task_id,actor):
         """查询原电源与收尾状态；不发新动作，不授权启动或释放锁。"""

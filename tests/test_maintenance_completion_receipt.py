@@ -1,5 +1,6 @@
 """记录原收尾回执，保持原任务锁和未恢复边界。"""
 import copy
+from contextlib import nullcontext
 import unittest
 from unittest.mock import patch
 import test_maintenance_completion_query as fixture
@@ -23,12 +24,12 @@ class CompletionReceiptTests(unittest.TestCase):
     submit=fixture.CompletionQueryTests.submit
     claim=fixture.CompletionQueryTests.claim
     def setUp(self):fixture.CompletionQueryTests.setUp(self)
-    def reconcile(self, *, guard=None):
+    def reconcile(self, *, guard=nullcontext):
         def exchange(node,request,spec,**kwargs):
             self.methods.append(request['method'])
             if request['method']=='power.completion':return dict(ok=True,result=dict(protocol_version=1,scope='power_interlock_status',**request['params'],completion=copy.deepcopy(self.marker)))
             return self.original(node,request,spec,**kwargs)
-        with patch.object(self.service.power_transport,'exchange',side_effect=exchange):return self.executor.reconcile_completion_intent('uid:501','recovery-key',daemon_lock=self.daemon_lock,**({} if guard is None else {'guard':guard}))
+        with patch.object(self.service.power_transport,'exchange',side_effect=exchange):return self.executor.reconcile_completion_intent('uid:501','recovery-key',daemon_lock=self.daemon_lock,guard=guard)
     def test_matching_receipt_is_saved_once_while_original_locks_remain(self):
         locks=self.locks();first=self.reconcile();self.assertEqual(first['state'],'confirmed');self.assertEqual(first['receipt'],self.marker)
         self.assertEqual(self.locks(),locks);self.assertEqual(self.reconcile(),first)
@@ -37,7 +38,7 @@ class CompletionReceiptTests(unittest.TestCase):
         self.assertFalse(first['services_restored']);self.assertFalse(first['business_verified'])
 
     def test_receipt_persistence_requires_control_source_guard(self):
-        with self.assertRaises(ValueError):self.reconcile()
+        with self.assertRaises(ValueError):self.reconcile(guard=None)
         self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
 
     def test_receipt_guard_failure_after_insert_rolls_back(self):
@@ -52,6 +53,16 @@ class CompletionReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.reconcile(guard=broken_guard)
         self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
         self.assertEqual(len(checks),2)
+    def test_receipt_is_committed_before_source_guard_releases(self):
+        from contextlib import contextmanager
+        observed=[]
+        @contextmanager
+        def guard():
+            yield None
+            observed.append(self.service.tasks.checkpoints(self.task['id']).get('maintenance-completion:worker'))
+        self.reconcile(guard=guard)
+        self.assertEqual(observed,[self.marker])
+
     def test_missing_or_mismatched_receipt_does_not_create_checkpoint(self):
         self.marker=None;self.assertEqual(self.reconcile()['state'],'pending')
         self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
