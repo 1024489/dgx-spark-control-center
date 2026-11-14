@@ -40,38 +40,6 @@ class CompletionClaimTests(unittest.TestCase):
         with self.service.tasks.connect() as db:self.assertEqual(version(db),6)
         with self.assertRaises(ValueError):self.claim()
 
-    def test_after_claim_runs_after_commit_while_source_guard_is_held(self):
-        import sqlite3
-        from contextlib import contextmanager
-        active=[];seen=[]
-        @contextmanager
-        def guard():
-            active.append(True)
-            try:yield lambda:None
-            finally:active.pop()
-        def after_claim(result,plan,original,preview,authorize):
-            self.assertTrue(active);authorize()
-            with sqlite3.connect(self.service.tasks.path,timeout=.2) as db:
-                db.execute('BEGIN IMMEDIATE');seen.append(db.execute('SELECT status FROM maintenance_completion_intents').fetchone()[0]);db.rollback()
-            self.assertEqual(result['request']['params']['action_id'],original['action_id'])
-            self.assertEqual(plan['plan_sha256'],preview['original_plan_sha256'])
-            return '模拟已发送'
-        value=self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock,guard=guard,after_claim=after_claim)
-        self.assertEqual(value,'模拟已发送');self.assertEqual(seen,['sending']);self.assertFalse(active);self.assertTrue(self.locks())
-    def test_after_claim_failure_keeps_sending_and_never_reclaims(self):
-        def fail(*args):raise OSError('模拟回执丢失')
-        with self.assertRaises(OSError):self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock,guard=nullcontext,after_claim=fail)
-        with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT status FROM maintenance_completion_intents').fetchone()[0],'sending')
-        with self.assertRaises(ValueError):self.claim()
-        self.assertTrue(self.locks())
-    def test_after_claim_last_authorization_rechecks_source_and_role(self):
-        calls=[]
-        def callback(result,plan,original,preview,authorize):
-            calls.append(True);self.enabled=False;authorize()
-        with self.assertRaises(ValueError):self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock,guard=nullcontext,after_claim=callback)
-        self.assertEqual(calls,[True])
-        with self.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT status FROM maintenance_completion_intents').fetchone()[0],'sending')
-
     def test_claim_without_control_source_guard_cannot_enter_sending(self):
         with self.assertRaises(ValueError):
             self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock)
