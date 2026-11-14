@@ -450,6 +450,47 @@ final class AppStore: ObservableObject {
         return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
     }
 
+    func submitIngress(_ plan: IngressMigrationPlan, direction: String, controller: NodeConnection, identity: String, generation: UUID, receivedAt: Date) async -> Bool {
+        do { return await persistIngress(try OperationSubmission(migration: plan, direction: direction, identity: identity, controller: controller, receivedAt: receivedAt), generation: generation) }
+        catch { submissionNotice = "尚未发送迁移请求：" + error.localizedDescription; return false }
+    }
+
+    func submitIngressRecovery(_ plan: IngressRecoveryPlan, direction: String, taskID: String, controller: NodeConnection, identity: String, generation: UUID, receivedAt: Date) async -> Bool {
+        do { return await persistIngress(try OperationSubmission(ingressRecovery: plan, direction: direction, identity: identity, taskID: taskID, controller: controller, receivedAt: receivedAt), generation: generation) }
+        catch { submissionNotice = "尚未发送恢复申请：" + error.localizedDescription; return false }
+    }
+
+    private func persistIngress(_ operation: OperationSubmission, generation: UUID) async -> Bool {
+        guard !submissionInFlight else { return false }; reloadPendingSubmission()
+        do {
+            guard generation == controlGeneration, try management().node == operation.controller, pendingSubmission == nil, submissionStorageError == nil,
+                  let capabilities, operation.action.isIngressOperation, operation.permitsSubmit(capabilities) else { throw ValidationError("入口迁移的连接、身份、能力或本机待确认记录已变化") }
+            try submissionJournal.saveOperation(operation); pendingSubmission = .operation(operation)
+        } catch { reloadPendingSubmission(); submissionNotice = "尚未发送入口操作：" + error.localizedDescription; return false }
+        return await resolvePendingSubmission(allowSubmit: true, expected: pendingSubmission)
+    }
+
+    private func validateCurrentIngress(_ operation: OperationSubmission, client: ManagementClient, generation: UUID) async throws {
+        let parameters = operation.payload.filter { $0.key == "preview_id" }
+        var migration: IngressPreviewStatus?, recovery: IngressRecoveryPreviewStatus?
+        if operation.action == .migrateIngress {
+            let status: IngressPreviewStatus = try await client.call("ingress.preview.get", parameters); try operation.validateIngressPreview(status); migration = status
+        } else {
+            let response: [String: RPCValue] = try await client.call("ingress.recovery.preview.get", parameters)
+            guard case let .object(raw)? = response["plan"], case let .string(taskID)? = raw["parent_task_id"], taskID.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else { throw ValidationError("原恢复确认缺少父任务") }
+            let parent: ManagedTask = try await client.call("tasks.get", ["task_id": .string(taskID)])
+            let records: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(taskID)])
+            guard parent.id == taskID, case let .object(rawPlan)? = records["ingress-plan"] else { throw ValidationError("原迁移计划缺失") }
+            let original = try IngressMigrationPlan(raw: rawPlan); try original.validateTask(parent)
+            let status = try IngressRecoveryPreviewStatus(raw: response, original: original, taskID: taskID); try operation.validateIngressRecoveryPreview(status); recovery = status
+        }
+        let current: ControllerCapabilities = try await client.call("system.capabilities")
+        try Task.checkCancellation()
+        guard generation == controlGeneration, client.node == (try? management().node), operation.permitsSubmit(current) else { throw ValidationError("入口复核期间连接、身份或授权已变化") }
+        if let migration { try operation.validateIngressPreview(migration) }; if let recovery { try operation.validateIngressRecoveryPreview(recovery) }
+        try operation.validateForRetry(identity: current.identity); _ = try submissionJournal.loadPending(expected: .operation(operation))
+    }
+
     private func validateCurrentMaintenance(_ operation: OperationSubmission, client: ManagementClient, generation: UUID) async throws {
         let preview: MaintenancePreviewStatus = try await client.call("maintenance.preview.get", operation.payload.filter { $0.key == "preview_id" })
         try operation.validateMaintenancePreview(preview)
@@ -728,6 +769,7 @@ final class AppStore: ObservableObject {
             if operation.action == .maintainPower {
                 try await validateCurrentMaintenance(operation, client: client, generation: session)
             }
+            if operation.action.isIngressOperation { try await validateCurrentIngress(operation, client: client, generation: session) }
             if operation.action == .registrySave {
                 let snapshot: RegistrySnapshot = try await client.call("registry.get")
                 let registry = try RegistryDraft(snapshot: snapshot)

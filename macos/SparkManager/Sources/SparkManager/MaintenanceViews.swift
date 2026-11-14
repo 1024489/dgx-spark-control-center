@@ -9,6 +9,7 @@ struct MaintenanceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
+            IngressMigrationConsoleView()
             MaintenancePowerConsoleView()
             SystemSnapshotConsoleView()
             GroupBox("官方系统更新") {
