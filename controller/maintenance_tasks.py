@@ -208,13 +208,13 @@ class MaintenanceStore(TaskStore):
             observed=json.loads(canonical(source(plan,node)));fields(observed,('control_sha256','transport_pin','current_boot'))
             if not isinstance(observed['control_sha256'],str) or re.fullmatch(r'[0-9a-f]{64}',observed['control_sha256']) is None or observed['transport_pin']!=plan['nodes'][node]['transport_pin'] or observed['current_boot']!=pair[-1]['receipt']['current_boot']:raise ValueError('收尾当前控制来源、连接或启动身份不符')
             value=dict(schema_version=1,preview_id=uuid.uuid4().hex,actor=actor,parent_task_id=task_id,node_id=node,original_action_id=original['action_id'],original_plan_sha256=plan['plan_sha256'],recovery_boot=observed['current_boot'],control_sha256=observed['control_sha256'],transport_pin=observed['transport_pin'],observation=report,created_at=now,expires_at=min(now+120,min(item['received_at']+30 for item in pair)),execution_available=False)
-            value['plan_sha256']=fingerprint(value);self.permission(actor,authority)
+            value['plan_sha256']=fingerprint(value);require_daemon_lock(self.path.parent,daemon_lock);require_maintenance_format(db)
+            self.permission(actor,authority)
             if source(plan,node)!=observed:raise ValueError('收尾当前来源在核对期间已变化')
             self.permission(actor,authority)
             current=self.clock();validate_observation(plan,task_id,intents,report,current)
             if current>value['expires_at']:raise ValueError('收尾候选采样已过期')
             require_daemon_lock(self.path.parent,daemon_lock)
-            require_maintenance_format(db)
             db.execute('INSERT INTO maintenance_completion_previews VALUES (?,?,?,?,?,?)',(value['preview_id'],actor,task_id,canonical(value),value['plan_sha256'],value['expires_at']))
         return value
 
