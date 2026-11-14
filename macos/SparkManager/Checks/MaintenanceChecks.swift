@@ -292,9 +292,22 @@ func maintenanceChecks() throws {
     let journal = SubmissionJournal(directory: root); try journal.saveOperation(op)
     let completionURL = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-completion.json")
     let completionData = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: completionURL))
-    guard case let .object(completionOriginalRaw)? = completionData["original"], case let .object(completionRaw)? = completionData["preview"], case let .object(completionIntent)? = completionData["intent"], case let .string(completionTask)? = completionData["task_id"] else { fatalError("原收尾协议夹具缺失") }
+    guard case let .object(completionOriginalRaw)? = completionData["original"], case let .object(completionRaw)? = completionData["preview"], case let .object(completionIntent)? = completionData["intent"], case let .object(originalPowerIntent)? = completionData["original_intent"], case let .string(completionTask)? = completionData["task_id"] else { fatalError("原收尾协议夹具缺失") }
     let completionOriginal = try MaintenancePlan(raw: completionOriginalRaw)
-    let completion = try MaintenanceCompletionPreview(raw: completionRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker")
+    let completion = try MaintenanceCompletionPreview(raw: completionRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent)
+    for key in ["actor", "parent_task_id", "node_id", "original_action_id", "original_plan_sha256", "recovery_boot", "transport_pin"] {
+        var altered = completionRaw; altered[key] = .string("forged")
+        rejects("收尾候选不能改变原来源：" + key) { _ = try MaintenanceCompletionPreview(raw: altered, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent) }
+    }
+    var incomplete = completionRaw
+    if case var .object(observation)? = incomplete["observation"] { observation["samples"] = .object([:]); incomplete["observation"] = .object(observation) }
+    rejects("缺少原节点双读不能用于确认") { _ = try MaintenanceCompletionPreview(raw: incomplete, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent) }
+    for (field, badValue) in [("nodes", RPCValue.object([:])), ("boots", .object([:])), ("power_confirmed", .string("unknown"))] {
+        var bad = completionRaw
+        if case var .object(observation)? = bad["observation"] { observation[field] = badValue; bad["observation"] = .object(observation) }
+        rejects("原收尾观察派生字段不能改变：" + field) { _ = try MaintenanceCompletionPreview(raw: bad, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent) }
+    }
+    expect(completion.isFresh(at: Date(timeIntervalSince1970: completion.createdAt)) && !completion.isFresh(at: Date(timeIntervalSince1970: completion.expiresAt + 1)), "收尾候选按原时限失效")
     let completionRequest = try MaintenanceCompletionRequest(preview: completion, identity: "uid:501", controller: node(), key: "request-one")
     let completionReceipt = try MaintenanceCompletionReceipt(raw: completionIntent, request: completionRequest)
     expect(completionReceipt.state == "accepted" && completionReceipt.requestID != nil, "原收尾受理绑定任务、原候选与编号")
@@ -307,6 +320,8 @@ func maintenanceChecks() throws {
     let differentCompletion = try MaintenanceCompletionRequest(preview: completion, identity: "uid:501", controller: node(), key: "different")
     rejects("不能覆盖未确认的原收尾请求") { try journal.saveCompletion(differentCompletion) }
     rejects("不能清除其他原收尾请求") { try journal.clearCompletion(differentCompletion) }
+    let nilCompletion = try MaintenanceCompletionReceipt(raw: ["intent": .null], request: completionRequest)
+    expect(nilCompletion.state == nil && nilCompletion.requestID == nil, "未找到原请求时不能推断已执行")
     try journal.clearCompletion(completionRequest)
     let clearedCompletion = try journal.loadCompletion()
     expect(clearedCompletion == nil, "原收尾记录可按同一请求清除")

@@ -1,7 +1,7 @@
 {
   "original": {
     "schema_version": 2,
-    "preview_id": "7beabac7567b4768985cced735ad97e1",
+    "preview_id": "f2443a3dc13647498220fbc16c09c49e",
     "actor": "uid:501",
     "request": {
       "action": "reboot",
@@ -169,7 +169,7 @@
         "worker"
       ],
       "business_verified": false,
-      "checked_at": 1794685745.93744,
+      "checked_at": 1794685968.9614148,
       "connection_sha256": "c9b4a477c8f85fd2b17ad515140d53aa7d510e885f5a097180d223953611e50e",
       "coordinator_targeted": false,
       "dependency_stop_order": [
@@ -199,15 +199,15 @@
       },
       "node_observations": {
         "business": {
-          "sampled_at": 1794685745.937047,
+          "sampled_at": 1794685968.961035,
           "status": "fresh"
         },
         "head": {
-          "sampled_at": 1794685745.937056,
+          "sampled_at": 1794685968.961044,
           "status": "fresh"
         },
         "worker": {
-          "sampled_at": 1794685745.937065,
+          "sampled_at": 1794685968.961052,
           "status": "fresh"
         }
       },
@@ -312,27 +312,27 @@
         "control_sha256": "177bcca49e70a71786319283495be204174319dd6ddbdb74d8c5de32aa19642f",
         "enabled": true,
         "expected_boot": "00000002-1111-4111-8111-111111111111",
-        "expires_at": 1794686345.9157639,
+        "expires_at": 1794686568.94142,
         "generation": "owner-one",
         "helper_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         "node_id": "worker",
         "reason": "ready",
-        "sampled_at": 1794685745.932926,
+        "sampled_at": 1794685968.957226,
         "status": "available",
-        "transport_pin": "5d277ff221581607a8f1e76027e46ee1d7c0049ada502df897f7efe27d6238eb"
+        "transport_pin": "3abb4e33ece4bbf012569ede5cb5663a47a55453cdb688b411e0a89f7e7312dc"
       }
     },
     "coordinator_node": "head",
     "control_generation": "owner-one",
-    "created_at": 1794685745.9378061,
-    "expires_at": 1794685865.9378061,
+    "created_at": 1794685968.961764,
+    "expires_at": 1794686088.961764,
     "preparation": {
       "boot_ids": {
         "business": "00000003-1111-4111-8111-111111111111",
         "head": "00000001-1111-4111-8111-111111111111",
         "worker": "00000002-1111-4111-8111-111111111111"
       },
-      "checked_at": 1794685745.936803,
+      "checked_at": 1794685968.960792,
       "control_sha256": "177bcca49e70a71786319283495be204174319dd6ddbdb74d8c5de32aa19642f",
       "generation": "owner-one",
       "nodes": {
@@ -344,7 +344,7 @@
           "generation": "owner-one",
           "node_id": "business",
           "role": "business",
-          "transport_pin": "0511321e8d9b98d8aa571a38088eacd60b75e5ce62b4260c50967881f376fa6a",
+          "transport_pin": "09b99822489b396e047980c0c1c5486fe508da9d59738f5109d662df607319ee",
           "writer": {
             "generation": "owner-one",
             "owner": "manager",
@@ -388,7 +388,7 @@
           "generation": "owner-one",
           "node_id": "head",
           "role": "head",
-          "transport_pin": "56df37727217f67585bfe8d4cd78d853bb4d0873713e453e16727722f47efdf7",
+          "transport_pin": "17f0e616a962a22b17e9a5daea152eeefba0c5cbf21dfaa4ad2828d0907ba43f",
           "writer": {
             "generation": "owner-one",
             "owner": "manager",
@@ -421,7 +421,7 @@
           "generation": "owner-one",
           "node_id": "worker",
           "role": "worker",
-          "transport_pin": "5d277ff221581607a8f1e76027e46ee1d7c0049ada502df897f7efe27d6238eb",
+          "transport_pin": "3abb4e33ece4bbf012569ede5cb5663a47a55453cdb688b411e0a89f7e7312dc",
           "writer": {
             "generation": "owner-one",
             "owner": "manager",
@@ -449,37 +449,37 @@
       },
       "schema_version": 1
     },
-    "plan_sha256": "bf19a19bdabdc14dccb8ce20566ec1547668baca9f2106295ff0b47e98096353"
+    "plan_sha256": "c8741c3c36e9bf85a0c4ba6ecb7f741213abe49519d42bd7110abcf409c58a14"
   },
   "preview": {
     "schema_version": 1,
-    "preview_id": "0494809e8ee84dc19b7679df54f370e2",
+    "preview_id": "898988dfcd364b7ebd550a2ca06ad7bc",
     "actor": "uid:501",
-    "parent_task_id": "85d2954daa1a457197376630f8ecf3b5",
+    "parent_task_id": "fb36f193508c4645868d2be91b8a3cfd",
     "node_id": "worker",
-    "original_action_id": "e272025c6a6348909de0b3b3f4874c78",
-    "original_plan_sha256": "bf19a19bdabdc14dccb8ce20566ec1547668baca9f2106295ff0b47e98096353",
+    "original_action_id": "778cfd8a971a49bb961de834c4f707be",
+    "original_plan_sha256": "c8741c3c36e9bf85a0c4ba6ecb7f741213abe49519d42bd7110abcf409c58a14",
     "recovery_boot": "aaaaaaaa-1111-4111-8111-111111111111",
     "control_sha256": "4fcefcedde3761cf24b18d77040c538e99374eb7be5e3bb4e16cfa1cb9d27e33",
-    "transport_pin": "5d277ff221581607a8f1e76027e46ee1d7c0049ada502df897f7efe27d6238eb",
+    "transport_pin": "3abb4e33ece4bbf012569ede5cb5663a47a55453cdb688b411e0a89f7e7312dc",
     "observation": {
       "schema_version": 2,
       "scope": "maintenance_power_observation",
-      "plan_sha256": "bf19a19bdabdc14dccb8ce20566ec1547668baca9f2106295ff0b47e98096353",
+      "plan_sha256": "c8741c3c36e9bf85a0c4ba6ecb7f741213abe49519d42bd7110abcf409c58a14",
       "nodes": {
         "worker": {
           "action": "reboot",
-          "action_id": "e272025c6a6348909de0b3b3f4874c78",
+          "action_id": "778cfd8a971a49bb961de834c4f707be",
           "expected_boot": "00000002-1111-4111-8111-111111111111",
           "generation": "owner-one",
           "node_id": "worker",
-          "task_id": "85d2954daa1a457197376630f8ecf3b5",
+          "task_id": "fb36f193508c4645868d2be91b8a3cfd",
           "protocol_version": 1,
           "phase": "sent",
-          "unit": "spark-maint-8b01429b32d8c5c57e0e7e2624d8412b0b6c693417de8ce7919f5b3dbd87beea",
-          "created_at": 1794685746.0389178,
-          "not_before": 1794685806.0389178,
-          "cancel_before": 1794685801.0389178,
+          "unit": "spark-maint-3082ca1e9c22d44e52519fc95802dde2bda15f81f84672f7a2231848ac271ce1",
+          "created_at": 1794685969.061634,
+          "not_before": 1794686029.061634,
+          "cancel_before": 1794686024.061634,
           "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
           "execution_revoked": false,
           "timer_stop_confirmed": false,
@@ -490,20 +490,20 @@
       "samples": {
         "worker": [
           {
-            "received_at": 1794685811.0409658,
+            "received_at": 1794686034.0637069,
             "receipt": {
               "action": "reboot",
-              "action_id": "e272025c6a6348909de0b3b3f4874c78",
+              "action_id": "778cfd8a971a49bb961de834c4f707be",
               "expected_boot": "00000002-1111-4111-8111-111111111111",
               "generation": "owner-one",
               "node_id": "worker",
-              "task_id": "85d2954daa1a457197376630f8ecf3b5",
+              "task_id": "fb36f193508c4645868d2be91b8a3cfd",
               "protocol_version": 1,
               "phase": "sent",
-              "unit": "spark-maint-8b01429b32d8c5c57e0e7e2624d8412b0b6c693417de8ce7919f5b3dbd87beea",
-              "created_at": 1794685746.0389178,
-              "not_before": 1794685806.0389178,
-              "cancel_before": 1794685801.0389178,
+              "unit": "spark-maint-3082ca1e9c22d44e52519fc95802dde2bda15f81f84672f7a2231848ac271ce1",
+              "created_at": 1794685969.061634,
+              "not_before": 1794686029.061634,
+              "cancel_before": 1794686024.061634,
               "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
               "execution_revoked": false,
               "timer_stop_confirmed": false,
@@ -513,20 +513,20 @@
             "issue": null
           },
           {
-            "received_at": 1794685811.0409658,
+            "received_at": 1794686034.0637069,
             "receipt": {
               "action": "reboot",
-              "action_id": "e272025c6a6348909de0b3b3f4874c78",
+              "action_id": "778cfd8a971a49bb961de834c4f707be",
               "expected_boot": "00000002-1111-4111-8111-111111111111",
               "generation": "owner-one",
               "node_id": "worker",
-              "task_id": "85d2954daa1a457197376630f8ecf3b5",
+              "task_id": "fb36f193508c4645868d2be91b8a3cfd",
               "protocol_version": 1,
               "phase": "sent",
-              "unit": "spark-maint-8b01429b32d8c5c57e0e7e2624d8412b0b6c693417de8ce7919f5b3dbd87beea",
-              "created_at": 1794685746.0389178,
-              "not_before": 1794685806.0389178,
-              "cancel_before": 1794685801.0389178,
+              "unit": "spark-maint-3082ca1e9c22d44e52519fc95802dde2bda15f81f84672f7a2231848ac271ce1",
+              "created_at": 1794685969.061634,
+              "not_before": 1794686029.061634,
+              "cancel_before": 1794686024.061634,
               "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
               "execution_revoked": false,
               "timer_stop_confirmed": false,
@@ -551,24 +551,40 @@
       "services_restored": false,
       "business_verified": false
     },
-    "created_at": 1794685811.0409658,
-    "expires_at": 1794685841.0409658,
+    "created_at": 1794686034.0637069,
+    "expires_at": 1794686064.0637069,
     "execution_available": false,
-    "plan_sha256": "6766b242ef8cc7b2eef1b9d0115f880f167d42d43c99619c0fc169cf8656273e"
+    "plan_sha256": "0b1b3e6fcef5a225750dd5b79350ccb4d58b96e76a0ef0a0ced2a581c284d978"
   },
   "intent": {
     "intent": {
-      "request_id": "bc1c06331c954267aad0e61907fb15c8",
+      "request_id": "100c3167a77d43afa92ba3d1a4a7f446",
       "request_key": "request-one",
-      "parent_task_id": "85d2954daa1a457197376630f8ecf3b5",
+      "parent_task_id": "fb36f193508c4645868d2be91b8a3cfd",
       "node_id": "worker",
-      "preview_id": "0494809e8ee84dc19b7679df54f370e2",
-      "plan_sha256": "6766b242ef8cc7b2eef1b9d0115f880f167d42d43c99619c0fc169cf8656273e",
-      "created_at": 1794685811.0409658,
+      "preview_id": "898988dfcd364b7ebd550a2ca06ad7bc",
+      "plan_sha256": "0b1b3e6fcef5a225750dd5b79350ccb4d58b96e76a0ef0a0ced2a581c284d978",
+      "created_at": 1794686034.0637069,
       "state": "accepted",
       "services_restored": false,
       "business_verified": false
     }
   },
-  "task_id": "85d2954daa1a457197376630f8ecf3b5"
+  "task_id": "fb36f193508c4645868d2be91b8a3cfd",
+  "original_intent": {
+    "recorded_at": 1794685969.059314,
+    "request": {
+      "id": "4d5c0104861149e1ba9d9358d02d0c64",
+      "method": "power.schedule",
+      "params": {
+        "action": "reboot",
+        "action_id": "778cfd8a971a49bb961de834c4f707be",
+        "expected_boot": "00000002-1111-4111-8111-111111111111",
+        "generation": "owner-one",
+        "node_id": "worker",
+        "task_id": "fb36f193508c4645868d2be91b8a3cfd"
+      },
+      "version": 1
+    }
+  }
 }
