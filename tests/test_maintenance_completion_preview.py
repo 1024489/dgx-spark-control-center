@@ -92,6 +92,18 @@ class CompletionPreviewTests(unittest.TestCase):
             target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600);before=target.read_bytes()
             with self.assertRaisesRegex(ValueError,'格式|兼容'):install.installer.confirm_database_compatible(root,'0.53.0')
             install.installer.confirm_database_compatible(root,'0.54.0');self.assertEqual(target.read_bytes(),before)
+    def test_failed_install_after_format4_does_not_restore_old_component(self):
+        import test_install as fixture
+        self.preview();install=fixture.InstallTests();install.setUp();self.addCleanup(install.doCleanups)
+        old=fixture.payload();old['version']='0.53.0';fixture.installer.install_bundle(old,install.home,install.run_command)
+        current=install.home/'.local/share/sparkmanager/current';previous=current.readlink();new=fixture.payload();new['version']='0.54.0'
+        def run(args,**kwargs):
+            if 'enable' in args:
+                target=install.home/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(mode=0o700,parents=True,exist_ok=True);shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600)
+            if args[-1].endswith('spark_rpc.py'):return subprocess.CompletedProcess(args,0,'{"ok":true,"result":{"component_digest":"wrong"}}','')
+            return install.run_command(args,**kwargs)
+        with self.assertRaisesRegex(RuntimeError,'保留.*未切回'):fixture.installer.install_bundle(new,install.home,run)
+        self.assertNotEqual(current.readlink(),previous);self.assertTrue(str(current.readlink()).startswith('releases/0.54.0-'))
     def test_format_upgrade_preserves_existing_successor_slot_and_history(self):
         from controller.ingress_schema import require_successor_format,version
         with self.service.tasks.connect(write=True) as db:
