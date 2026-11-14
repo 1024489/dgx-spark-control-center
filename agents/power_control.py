@@ -13,6 +13,7 @@ from core.database import canonical
 from .runtime_control import operation_lock
 from .runtime_sandbox import require_settled
 
+POWER_COMPLETION_CANCEL_FENCE = 1
 HELPER = Path('/usr/local/libexec/sparkmanager-power.py')
 REFERENCES = {'node_id','generation','task_id','action_id'}
 SCHEDULE = REFERENCES | {'action','expected_boot'}

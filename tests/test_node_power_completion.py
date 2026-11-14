@@ -29,6 +29,12 @@ class NodePowerCompletionTests(unittest.TestCase):
         self.assertIs(type(caps['power_completion_cancel_fence']),int)
         self.assertEqual(caps['power_completion_cancel_fence'],1)
 
+    def test_node_does_not_claim_fence_if_power_module_has_no_capability(self):
+        with patch.object(power_control,'POWER_COMPLETION_CANCEL_FENCE',None):
+            self.assertIsNone(self.call('capabilities',{})['result']['power_completion_cancel_fence'])
+        with patch.object(power_control,'POWER_COMPLETION_CANCEL_FENCE',True):
+            self.assertIsNone(self.call('capabilities',{})['result']['power_completion_cancel_fence'])
+
     def test_new_boot_completion_closes_only_original_interlock_and_late_status_keeps_it_closed(self):
         self.sent()
         with self.assertRaises(ValueError):

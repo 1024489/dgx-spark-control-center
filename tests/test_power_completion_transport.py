@@ -33,7 +33,7 @@ class PowerCompletionTransportTests(unittest.TestCase):
             self.after(method);return subprocess.CompletedProcess(command,0,json.dumps(dict(version=1,id=request['id'],ok=True,result=value)),'')
         value=fixture.PowerTransportTests.runner(self,command,**kwargs)
         if method=='capabilities':
-            body=json.loads(value.stdout);body['result'].update(power_maintenance=self.before_recovery and self.enabled,power_completion_protocol=self.completion_protocol,power_completion=self.completion_enabled);value=subprocess.CompletedProcess(command,0,json.dumps(body),'')
+            body=json.loads(value.stdout);body['result'].update(power_maintenance=self.before_recovery and self.enabled,power_completion_protocol=self.completion_protocol,power_completion_cancel_fence=1,power_completion=self.completion_enabled);value=subprocess.CompletedProcess(command,0,json.dumps(body),'')
         return value
     def exchange(self,method='power.complete',**kwargs):return self.transport.exchange('worker',self.request(method),self.original,**kwargs)
     def test_completion_requires_independent_coordinator_switch(self):
@@ -77,6 +77,17 @@ class PowerCompletionTransportTests(unittest.TestCase):
             with self.subTest(value=value),self.assertRaises(ValueError):self.exchange()
             self.assertFalse(any(request['method']=='power.complete' for _,request,_ in self.calls))
             self.assertTrue(self.exchange('power.completion')['ok'])
+
+    def test_legacy_node_without_fence_field_still_allows_original_receipt_query(self):
+        original=self.runner
+        def legacy(command,**kwargs):
+            result=original(command,**kwargs);body=json.loads(result.stdout)
+            if json.loads(kwargs['input'])['method']=='capabilities':body['result'].pop('power_completion_cancel_fence',None)
+            return subprocess.CompletedProcess(command,0,json.dumps(body),'')
+        self.transport.runner=legacy;self.calls.clear()
+        with self.assertRaises(ValueError):self.exchange()
+        self.assertTrue(self.exchange('power.completion')['ok'])
+        self.assertFalse(any(request['method']=='power.complete' for _,request,_ in self.calls))
 
     def test_old_component_missing_protocol_or_closed_node_cannot_complete(self):
         for version,protocol,enabled in [('0.11.0',1,True),('0.12.0',None,True),('0.12.0',1,False)]:

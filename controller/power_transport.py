@@ -97,6 +97,7 @@ class PowerControlTransport(RuntimeControlTransport):
         if method in ('power.complete','power.completion'):
             if caps['component_version'] not in ('0.12.0','0.13.0','0.14.0') or type(caps.get('power_completion_protocol')) is not int or caps['power_completion_protocol']!=1 or type(caps.get('power_completion')) is not bool:raise ValueError('原电源保护收尾需要受支持的Node0.12/0.13/0.14固定协议')
             if method=='power.complete':
+                if type(caps.get('power_completion_cancel_fence')) is not int or caps['power_completion_cancel_fence']!=1:raise ValueError('节点缺少原取消与收尾互斥能力')
                 if client.control['enabled'] is not True or client.control.get('completion_recovery') is not True or caps['enabled'] is not True or caps['power_completion'] is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=original['generation']):raise ValueError('原电源保护收尾需要当前模式控制和manager授权')
                 if admit is not None:admit()
                 client=self.deadline_client(deadline)

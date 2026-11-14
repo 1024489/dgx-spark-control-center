@@ -251,13 +251,18 @@ class ControlNode:
                 download_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('download_control.py').is_file()
                 power_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('power_control.py').is_file()
                 maintenance_supported=self.policy['role'] in ('head','worker') and Path(__file__).with_name('maintenance_control.py').is_file()
+                if power_supported:
+                    from . import power_control
+                    fence=getattr(power_control,'POWER_COMPLETION_CANCEL_FENCE',None)
+                    fence=fence if type(fence) is int and fence==1 else None
+                else:fence=None
                 ingress_supported=self.policy['role']=='head' and Path(__file__).with_name('ingress_control.py').is_file()
                 writer = self.writer_state()
                 result = {'ok': True, 'result': {'node_id': self.policy['node_id'], 'role': self.policy['role'], 'enabled': self.policy['enabled'], 'generation': self.policy['generation'],
                                                   'component_digest': component.get('digest'), 'component_version': component.get('version'), 'writer': writer,
                                                   'ingress_precheck_protocol':1 if ingress_supported else None,'ingress_precheck':ingress_supported,'ingress_migration':False,
                                                   'power_protocol':1 if power_supported else None,'power_maintenance':power_supported and self.policy['enabled'] and self.policy.get('power',{}).get('enabled') is True and writer.get('prepared') is True and writer.get('owner')=='manager',
-                                                  'power_completion_protocol':1 if power_supported else None,'power_completion':power_supported and self.policy['enabled'] and writer==dict(prepared=True,owner='manager',generation=self.policy['generation']),
+                                                  'power_completion_protocol':1 if power_supported else None,'power_completion_cancel_fence':fence,'power_completion':power_supported and self.policy['enabled'] and writer==dict(prepared=True,owner='manager',generation=self.policy['generation']),
                                                   'maintenance_protocol':1 if maintenance_supported else None,'maintenance_preparation':maintenance_supported and self.policy['enabled'] and self.policy.get('power',{}).get('enabled') is True and writer==dict(prepared=True,owner='manager',generation=self.policy['generation']),
                                                   'runtime_probe_protocol': 1 if runtime_supported else None,
                                                   'runtime_probes': runtime_supported and self.policy['enabled'] and writer.get('prepared') is True and writer.get('owner') == 'manager',
