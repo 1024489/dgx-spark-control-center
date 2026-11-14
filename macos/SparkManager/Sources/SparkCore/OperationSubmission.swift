@@ -2,6 +2,7 @@ import Foundation
 
 public enum ManagedOperation: String, Codable {
     case migrateIngress = "migrate_ingress"
+    case migrateIngressSuccessor = "migrate_ingress_successor"
     case recoverIngress = "recover_ingress"
     case maintainPower = "maintain_power"
     case downloadModel = "download_model"
@@ -35,7 +36,7 @@ public enum ManagedOperation: String, Codable {
         switch self { case .recoverRecipeRuntime: return "recipes.runtime"; case .recoverRecipeModel: return "recipes.model"; default: return nil }
     }
 
-    public var isIngressOperation: Bool { [.migrateIngress, .recoverIngress].contains(self) }
+    public var isIngressOperation: Bool { [.migrateIngress, .migrateIngressSuccessor, .recoverIngress].contains(self) }
     public var isDownloadOperation: Bool { [.downloadModel, .pauseDownload, .resumeDownload].contains(self) }
     public var isBackupOperation: Bool { [.createBackup, .verifyBackup].contains(self) }
     public var isModeConfiguration: Bool { [.modeSave, .modeClone, .modeArchive].contains(self) }
@@ -45,6 +46,7 @@ public enum ManagedOperation: String, Codable {
     public var displayName: String {
         switch self {
         case .migrateIngress: return "迁移入口保护配置"
+        case .migrateIngressSuccessor: return "继任迁移入口保护配置"
         case .recoverIngress: return "明确恢复原入口迁移"
         case .maintainPower: return "计划维护"
         case .downloadModel: return "下载模型文件"
@@ -95,7 +97,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public let modelPlanVersion: Int?
 
     public init(action: ManagedOperation, payload: [String: RPCValue], identity: String, controller: NodeConnection, now: Date = Date()) throws {
-        guard ![.migrateIngress, .recoverIngress, .maintainPower, .downloadModel, .resumeDownload, .cleanupBackup, .applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime, .verifyRecipeModel, .recoverRecipeModel].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
+        guard ![.migrateIngress, .migrateIngressSuccessor, .recoverIngress, .maintainPower, .downloadModel, .resumeDownload, .cleanupBackup, .applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime, .verifyRecipeModel, .recoverRecipeModel].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
         self.key = UUID().uuidString; self.action = action
         // 固定与落盘、网络传输及服务端回执一致的数值表示。
         self.payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(payload))
@@ -221,7 +223,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         guard action == .verifyRecipeRuntime ? runtimePlanVersion.map({ [1, 2].contains($0) }) == true : runtimePlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带运行时计划版本") }
         guard action == .verifyRecipeModel ? modelPlanVersion == 1 : modelPlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带GPU计划版本") }
         switch action {
-        case .migrateIngress, .recoverIngress:
+        case .migrateIngress, .migrateIngressSuccessor, .recoverIngress:
             try fields(payload, required: ["preview_id", "plan_sha256", "control_generation"])
             let id = try text(payload["preview_id"], maximum: 32), digest = try text(payload["plan_sha256"], maximum: 64)
             try identifier(payload["control_generation"])

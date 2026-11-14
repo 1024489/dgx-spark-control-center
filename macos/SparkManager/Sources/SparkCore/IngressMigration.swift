@@ -174,21 +174,21 @@ public struct IngressRecoveryPreviewStatus {
 
 extension ControllerCapabilities {
     public var allowsIngressPreview: Bool { role == "admin" && ingressTasks == true && ingressHistoryPlans == true && ingressMigrationProtocol == 2 && ingressPlanVersions?.contains(1) == true && ingressRecoveryPlanVersions?.contains(1) == true }
-    public func allowsIngressSubmit(_ action: ManagedOperation) -> Bool { allowsIngressPreview && action.isIngressOperation && ingressMigration == true && ingressActions?.contains(action.rawValue) == true }
+    public func allowsIngressSubmit(_ action: ManagedOperation) -> Bool { allowsIngressPreview && action.isIngressOperation && ingressMigration == true && ingressActions?.contains(action.rawValue) == true && (action != .migrateIngressSuccessor || ingressPlanVersions?.contains(2) == true) }
     public func allowsIngressRecovery(_ plan: IngressRecoveryPlan) -> Bool { allowsIngressSubmit(.recoverIngress) && ingressRecoveryPlanVersions?.contains(plan.schemaVersion) == true }
 }
 
 extension OperationSubmission {
     public init(migration plan: IngressMigrationPlan, direction: String, identity: String, controller: NodeConnection, receivedAt: Date, now: Date = Date()) throws {
         try plan.validate(direction: direction, identity: identity, now: now); try imRequire((0...120).contains(now.timeIntervalSince(receivedAt)))
-        key = UUID().uuidString; action = .migrateIngress; payload = plan.payload; self.identity = identity; self.controller = controller; createdAt = now; catalogRevision = nil; runtimePlanVersion = nil; modelPlanVersion = nil; try validate()
+        key = UUID().uuidString; action = plan.schemaVersion == 2 ? .migrateIngressSuccessor : .migrateIngress; payload = plan.payload; self.identity = identity; self.controller = controller; createdAt = now; catalogRevision = nil; runtimePlanVersion = nil; modelPlanVersion = nil; try validate()
     }
     public init(ingressRecovery plan: IngressRecoveryPlan, direction: String, identity: String, taskID: String, controller: NodeConnection, receivedAt: Date, now: Date = Date()) throws {
         try plan.validate(direction: direction, identity: identity, taskID: taskID, now: now); try imRequire((0...120).contains(now.timeIntervalSince(receivedAt)))
         key = UUID().uuidString; action = .recoverIngress; payload = plan.payload; self.identity = identity; self.controller = controller; createdAt = now; catalogRevision = nil; runtimePlanVersion = nil; modelPlanVersion = nil; try validate()
     }
     public func validateIngressPreview(_ status: IngressPreviewStatus, now: Date = Date()) throws {
-        try validate(); try imRequire(action == .migrateIngress && payload == status.plan.payload && identity == status.plan.actor && status.plan.isFresh(at: now) && !status.expired && status.executionAvailable && status.taskID == nil)
+        try validate(); try imRequire(action == (status.plan.schemaVersion == 2 ? .migrateIngressSuccessor : .migrateIngress) && payload == status.plan.payload && identity == status.plan.actor && status.plan.isFresh(at: now) && !status.expired && status.executionAvailable && status.taskID == nil)
     }
     public func validateIngressRecoveryPreview(_ status: IngressRecoveryPreviewStatus, now: Date = Date()) throws {
         try validate(); let plan = status.plan; try imRequire(action == .recoverIngress && payload == plan.payload && identity == plan.actor && imFresh(plan.createdAt, plan.expiresAt, now) && !status.expired && status.executionAvailable && status.requestID == nil)
@@ -202,7 +202,7 @@ private func imTask(_ task: ManagedTask, action: String, actor: String, payload:
 }
 
 extension IngressMigrationPlan {
-    public func validateTask(_ task: ManagedTask, reference: ManagedTask? = nil) throws { try imTask(task, action: "migrate_ingress", actor: actor, payload: payload, reference: reference) }
+    public func validateTask(_ task: ManagedTask, reference: ManagedTask? = nil) throws { try imTask(task, action: schemaVersion == 2 ? "migrate_ingress_successor" : "migrate_ingress", actor: actor, payload: payload, reference: reference) }
 }
 
 extension IngressRecoveryPlan {
@@ -219,7 +219,7 @@ public struct IngressMigrationResult {
         if request != nil { fields.insert("recovery_request_id") }; try imFields(raw, fields)
         try imRequire(raw["schema_version"] == .int(1) && raw["migration_id"] == .string(original.migrationID))
         direction = try imText(raw["direction"]); try imRequire(["apply", "rollback"].contains(direction)); recoveryRequestID = request == nil ? nil : try imText(request, ingressID)
-        if task.action == "migrate_ingress" {
+        if task.action == "migrate_ingress" || task.action == "migrate_ingress_successor" {
             try original.validateTask(task)
             if recoveryRequestID == nil { try imRequire(direction == original.direction) } else { try imRequire(recoveryRequestID != task.id) }
         } else {

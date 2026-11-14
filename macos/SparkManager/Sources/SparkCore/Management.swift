@@ -179,6 +179,7 @@ public struct ManagedTask: Decodable, Identifiable {
     public var displayName: String {
         switch action {
         case "migrate_ingress": return "迁移入口保护配置"
+        case "migrate_ingress_successor": return "继任迁移入口保护配置"
         case "recover_ingress": return "明确恢复原入口迁移"
         case "maintain_power": return "计划维护"
         case "download_model": return "下载模型文件"
@@ -209,7 +210,7 @@ public struct ManagedTask: Decodable, Identifiable {
         }
     }
     public var canRequestCancel: Bool {
-        if action == "migrate_ingress" { return ["queued", "checking", "running", "needs_attention"].contains(status) }
+        if ["migrate_ingress", "migrate_ingress_successor"].contains(action) { return ["queued", "checking", "running", "needs_attention"].contains(status) }
         if action == "recover_ingress" { return ["queued", "running", "needs_attention"].contains(status) }
         return (action == "maintain_power" && ["queued", "checking", "waiting_drain", "running", "verifying", "needs_attention"].contains(status)) || (action == "download_model" && ["queued", "checking", "running", "verifying", "paused", "needs_attention"].contains(status)) || ["queued", "checking", "waiting_drain"].contains(status) || (["verify_model_files", "assess_recipe", "verify_recipe_runtime", "verify_recipe_model"].contains(action) && ["running", "verifying", "needs_attention"].contains(status))
     }
