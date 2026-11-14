@@ -60,5 +60,23 @@ class SuccessorJobsTests(unittest.TestCase):
         with self.assertRaises(ValueError):recovery.recovery_preview('admin',self.f.task['id'],direction='apply')
         self.assertEqual(len(self.writes()),before);self.assertEqual(self.store.get(self.f.task['id'])['status'],'needs_attention')
 
+    def test_dedicated_worker_executes_queued_successor_on_same_original_task(self):
+        import tempfile,threading,time
+        from pathlib import Path
+        from controller.rpc import RPCService
+        from controller.daemon import ControllerServer
+        from controller.ingress_tasks import IngressJobs
+        with tempfile.TemporaryDirectory(prefix='successor-worker-',dir='/private/tmp') as folder:
+            service=RPCService(folder);service.tasks=self.store;service.ingress_store=self.store;service.ingress_transport=self.wire.transport
+            service.ingress_jobs=lambda stopping:IngressJobs(self.store,self.wire.transport,self.f.authority,stopping=stopping)
+            server=ControllerServer(Path(folder),service=service);thread=threading.Thread(target=server.serve_forever);thread.start()
+            try:
+                end=time.monotonic()+5
+                while self.store.get(self.f.task['id'])['status']=='queued' and time.monotonic()<end:time.sleep(.02)
+                while self.store.get(self.f.task['id'])['status'] in ('checking','running','verifying') and time.monotonic()<end:time.sleep(.02)
+                self.assertEqual(self.store.get(self.f.task['id'])['status'],'succeeded')
+                self.assertEqual([r['method'] for r in self.writes()],['ingress.migration.prepare','ingress.migration.apply'])
+            finally:server.shutdown();thread.join(4)
+
 
 if __name__=='__main__':unittest.main()
