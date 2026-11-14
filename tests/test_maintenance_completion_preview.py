@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -88,6 +89,17 @@ class CompletionPreviewTests(unittest.TestCase):
             target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600);before=target.read_bytes()
             with self.assertRaisesRegex(ValueError,'格式|兼容'):install.installer.confirm_database_compatible(root,'0.53.0')
             install.installer.confirm_database_compatible(root,'0.54.0');self.assertEqual(target.read_bytes(),before)
+    def test_orphan_maintenance_marker_cannot_be_treated_as_empty_database(self):
+        from controller.ingress_schema import RECOVERY_MARKER,version
+        with sqlite3.connect(':memory:') as db:
+            db.execute(RECOVERY_MARKER);db.execute('INSERT INTO maintenance_recovery_schema VALUES (1,1)')
+            with self.assertRaises(ValueError):version(db)
+    def test_unknown_maintenance_trigger_is_rejected(self):
+        from controller.ingress_schema import version
+        self.preview()
+        with self.service.tasks.connect(write=True) as db:db.execute('CREATE TRIGGER fixture_unknown BEFORE INSERT ON maintenance_completion_previews BEGIN SELECT 1; END')
+        with self.service.tasks.connect() as db:
+            with self.assertRaises(ValueError):version(db)
 
 
 if __name__=='__main__':unittest.main()
