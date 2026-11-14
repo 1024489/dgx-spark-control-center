@@ -100,6 +100,18 @@ func ingressChecks() throws {
         var frame = recoveryFrame; frame.merge(change) { _, new in new }
         rejects("同父迁移也不能收养其他申请结果或错误封套") { _ = try IngressMigrationResult(raw: frame, original: plan, task: requestTask, recovery: recovery) }
     }
+    var noPlanRaw = recoveryRaw
+    guard case var .object(unprepared)? = noPlanRaw["observation"], case var .object(revokeCommand)? = unprepared["command"] else { fatalError("未准备撤销夹具缺原命令") }
+    unprepared["found"] = .bool(false); unprepared["status"] = .null; unprepared["revoked_without_plan"] = .bool(false)
+    noPlanRaw["direction"] = .string("rollback"); noPlanRaw["node_plan_sha256"] = .null; noPlanRaw["observation"] = .object(unprepared)
+    let noPlan = try IngressRecoveryPlan(raw: noPlanRaw, original: plan, taskID: parentTask.id), revokeTask = try task("recover_ingress", payload: noPlan.payload)
+    revokeCommand["operation"] = .string("rollback"); revokeCommand["command_revision"] = .int(2); revokeCommand["command_key"] = .string(String(repeating: "e", count: 32)); revokeCommand["plan_sha256"] = .null
+    unprepared["command"] = .object(revokeCommand); unprepared["revoked_without_plan"] = .bool(true)
+    var revokedFrame: [String: RPCValue] = ["schema_version": .int(1), "direction": .string("rollback"), "migration_id": .string(plan.migrationID), "recovery_request_id": .string(revokeTask.id), "observation": .object(unprepared)]
+    let revokedResult = try IngressMigrationResult(raw: revokedFrame, original: plan, task: revokeTask, recovery: noPlan)
+    expect(!revokedResult.observation.found, "无计划回退仍可沿本次明确启动身份确认撤销屏障")
+    revokeCommand["expected_boot"] = .string("aaaaaaaa-1111-4111-8111-111111111111"); unprepared["command"] = .object(revokeCommand); revokedFrame["observation"] = .object(unprepared)
+    rejects("无计划撤销回执不能换成本次未确认的另一个启动身份") { _ = try IngressMigrationResult(raw: revokedFrame, original: plan, task: revokeTask, recovery: noPlan) }
     var wrong = completeRaw
     if case var .object(status)? = wrong["status"] { status["business_verified"] = .bool(true); wrong["status"] = .object(status) }
     rejects("文件迁移回执不能伪造业务恢复") { _ = try IngressMigrationObservation(raw: wrong, original: plan) }
