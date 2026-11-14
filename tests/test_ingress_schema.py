@@ -127,5 +127,41 @@ class IngressSchemaTests(unittest.TestCase):
             db.execute('INSERT INTO ingress_origins VALUES (?,?,?,?,?,NULL)',('b'*32,'head','generation','{}',99))
         self.assertEqual(store.origin('head','generation')['migration_id'],'a'*32)
 
+    def test_reserved_view_names_refuse_before_factory_or_base_store_schema_writes(self):
+        from controller.daemon import ControllerServer
+        from controller.ingress_tasks import IngressStore
+        TaskStore(self.path)
+        for name in ('ingress_origins','ingress_origin_slots','ingress_origin_schema','ingress_origins_next'):
+            with sqlite3.connect(self.path) as db:db.execute('CREATE VIEW '+name+' AS SELECT 1 AS protected')
+            before=self.path.read_bytes();calls=[]
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):self.upgrade()
+                with self.assertRaises(ValueError):IngressStore(self.path)
+                self.lock.close()
+                with self.assertRaises(ValueError):ControllerServer(self.root,service_factory=lambda:calls.append('unexpected'))
+                self.assertFalse(calls);self.assertEqual(self.path.read_bytes(),before)
+                self.lock=(self.root/'daemon.lock').open('a');self.addCleanup(self.lock.close)
+                with sqlite3.connect(self.path) as db:db.execute('DROP VIEW '+name)
+
+    def test_relative_root_works_for_fresh_and_already_upgraded_real_main(self):
+        import signal
+        import time
+        from controller.daemon import rpc_exchange
+        project=Path(__file__).resolve().parents[1]
+        code='import sys\nsys.path.insert(0,'+repr(str(project))+')\nfrom controller.daemon import main\nsys.argv=["relative-main","--data-dir","./state"]\nmain()\n'
+        for stage in ('fresh','reopen'):
+            child=subprocess.Popen([sys.executable,'-I','-B','-c',code],cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            try:
+                socket=self.root/'state/control.sock';deadline=time.monotonic()+5
+                while not socket.exists() and child.poll() is None and time.monotonic()<deadline:time.sleep(.01)
+                self.assertTrue(socket.exists(),stage)
+                value=rpc_exchange(socket,dict(version=1,id='relative',method='system.capabilities',params={}))
+                self.assertTrue(value['ok'])
+            finally:
+                if child.poll() is None:child.send_signal(signal.SIGTERM)
+                try:out,err=child.communicate(timeout=8)
+                except subprocess.TimeoutExpired:child.kill();child.communicate(timeout=5);self.fail('相对目录服务未退出')
+            self.assertEqual(child.returncode,0,err.decode());self.assertFalse(socket.exists())
+
 
 if __name__=='__main__':unittest.main()
