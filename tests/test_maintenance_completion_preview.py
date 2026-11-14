@@ -133,6 +133,21 @@ class CompletionPreviewTests(unittest.TestCase):
             self.assertEqual(version(db),before)
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE lower(name)='maintenance_recovery_schema'").fetchone())
         self.assertEqual(self.preview_count(),0)
+    def test_actual_process_exit_at_each_format_step_preserves_old_database(self):
+        from controller.backups import table_summary
+        from controller.ingress_schema import version
+        project=Path(__file__).resolve().parents[1]
+        with self.service.tasks.connect() as db:before=table_summary(db);before_version=version(db)
+        stages=('CREATE TABLE maintenance_completion_previews','CREATE TABLE maintenance_recovery_schema','INSERT INTO maintenance_recovery_schema','DROP TABLE ingress_origin_schema','CREATE TABLE ingress_origin_schema','INSERT INTO ingress_origin_schema','INSERT INTO maintenance_completion_previews')
+        code='''import os,sqlite3,sys\nsys.path.insert(0,sys.argv[1])\nfrom controller.ingress_schema import require_maintenance_format\ndb=sqlite3.connect(sys.argv[2],isolation_level=None)\ndb.execute("BEGIN EXCLUSIVE")\ndb.set_trace_callback(lambda sql:os._exit(42) if sql.startswith(sys.argv[3]) else None)\nrequire_maintenance_format(db)\ndb.execute("INSERT INTO maintenance_completion_previews VALUES (?,?,?,?,?,?)",("x","actor","parent","{}","digest",1))\ndb.commit()\n'''
+        with tempfile.TemporaryDirectory(prefix='maintenance-format-crash-',dir='/private/tmp') as folder:
+            for index,stage in enumerate(stages):
+                target=Path(folder)/('case-'+str(index)+'.sqlite');shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600)
+                result=subprocess.run(['python3','-I','-B','-c',code,str(project),str(target),stage],capture_output=True,text=True,timeout=10)
+                self.assertEqual(result.returncode,42,(stage,result.stderr))
+                with sqlite3.connect(target) as db:
+                    self.assertEqual(version(db),before_version,stage);self.assertEqual(table_summary(db),before,stage)
+                    self.assertEqual(db.execute('PRAGMA integrity_check').fetchall(),[('ok',)]);self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(),[])
 
 
 if __name__=='__main__':unittest.main()
