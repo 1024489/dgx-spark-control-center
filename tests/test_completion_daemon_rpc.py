@@ -28,6 +28,7 @@ class CompletionDaemonRPCTests(unittest.TestCase):
         self.remote_marker=None;self.lose_reply=False;self.revoke_on_send_capability=False;self.late_capabilities=0;self.on_complete=lambda:None;self.fence_capability=1
         acceptance.CompletionAcceptanceWiringTests.setUp(self)
         self.service.fleet.collect=lambda nodes,**kwargs:self.reader.collect(nodes)
+        self.service.maintenance_health=lambda:dict(self.server.maintenance_worker_state,alive=self.server.maintenance_worker.is_alive() and not self.server.stopping.is_set())
         self.clock_patch=patch('time.time',side_effect=lambda:self.now);self.clock_patch.start()
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start();self.addCleanup(self.stop)
         self.wait_ready()
@@ -71,5 +72,26 @@ class CompletionDaemonRPCTests(unittest.TestCase):
         wrong=self.params();wrong['expected_actor']='uid:999';self.assertFalse(self.rpc('maintenance.completion.accept',wrong)['ok'])
         self.now=self.candidate['expires_at']+1;self.assertFalse(self.rpc('maintenance.completion.accept',self.params())['ok'])
         self.assertEqual(self.calls_for('power.complete'),[]);self.assertIsNone(self.find()['result']['intent'])
+
+    def test_restart_does_not_resend_sending_intent(self):
+        from controller.daemon import ControllerServer
+        self.lose_reply=True;self.assertTrue(self.rpc('maintenance.completion.accept',self.params())['ok'])
+        deadline=time.monotonic()+4
+        while time.monotonic()<deadline and len(self.calls_for('power.complete'))<1:time.sleep(.02)
+        self.assertEqual(len(self.calls_for('power.complete')),1);self.wait_state('explicit-one',{'sending'})
+        self.server.shutdown();self.thread.join(5);self.assertFalse(self.thread.is_alive())
+        self.server=ControllerServer(self.root,self.service);self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start();self.wait_ready()
+        time.sleep(.35);self.assertEqual(len(self.calls_for('power.complete')),1)
+        self.assertEqual(self.find()['result']['intent']['state'],'sending');self.assertTrue(self.locks())
+
+    def test_expired_unsent_request_is_explicitly_replaced_through_rpc(self):
+        self.fence_capability=None
+        first=self.rpc('maintenance.completion.accept',self.params());self.assertTrue(first['ok'],first)
+        old=first['result']['intent'];self.now=self.candidate['expires_at']+1
+        candidate=self.executor.preview_power_completion(self.task['id'],'worker','uid:501',daemon_lock=self.server.lock,guard=self.service.recovery_control_guard)
+        params=dict(task_id=self.task['id'],key='explicit-two',preview_id=candidate['preview_id'],plan_sha256=candidate['plan_sha256'],expected_actor='uid:'+str(os.getuid()),replace_request_id=old['request_id'])
+        result=self.rpc('maintenance.completion.replace',params);self.assertTrue(result['ok'],result)
+        self.assertEqual(result['result']['intent']['state'],'accepted');self.assertNotEqual(result['result']['intent']['request_id'],old['request_id'])
+        self.assertEqual(self.find()['result']['intent']['state'],'replaced');self.assertEqual(self.calls_for('power.complete'),[]);self.assertTrue(self.locks())
 
 if __name__=='__main__':unittest.main()
