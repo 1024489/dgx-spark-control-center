@@ -65,3 +65,30 @@ class CompletionReplacementTests(fixture.CompletionAcceptanceWiringTests):
         with patch.object(self.service.power_transport,'exchange',side_effect=OSError('offline')):
             retry=self.replace(old,candidate)
         self.assertEqual(retry,first)
+
+    def test_invalid_original_protocol_version_cannot_be_archived(self):
+        import json
+        from controller.ingress_schema import version
+        old=self.accept();candidate=self.fresh_candidate()
+        for value in (True,1.0):
+            with self.service.tasks.connect(write=True) as db:
+                row=db.execute('SELECT request FROM maintenance_completion_intents WHERE id=?',(old['id'],)).fetchone()
+                request=json.loads(row['request']);request['version']=value
+                db.execute('UPDATE maintenance_completion_intents SET request=? WHERE id=?',(json.dumps(request),old['id']))
+            with self.assertRaises(ValueError):self.replace(old,candidate)
+            with self.service.tasks.connect() as db:
+                self.assertEqual(version(db),5)
+                self.assertEqual(db.execute('SELECT count(*) FROM maintenance_completion_intents').fetchone()[0],1)
+                self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE lower(name)='maintenance_completion_archives'").fetchone())
+
+    def test_missing_archive_in_format10_fails_closed(self):
+        old=self.accept();candidate=self.fresh_candidate();self.replace(old,candidate)
+        with self.service.tasks.connect(write=True) as db:db.execute('DROP TABLE maintenance_completion_archives')
+        with self.service.tasks.connect() as db:
+            with self.assertRaises(ValueError):self.service.tasks.reject_recovery_key(db,'uid:501','request-one')
+        with self.assertRaises(ValueError):self.service.maintenance_store.find_completion_intent(self.task['id'],'request-one','uid:501',self.authority)
+
+    def test_retry_rejects_damaged_archive_evidence(self):
+        old=self.accept();candidate=self.fresh_candidate();self.replace(old,candidate)
+        with self.service.tasks.connect(write=True) as db:db.execute('UPDATE maintenance_completion_archives SET sha256=? WHERE id=?',('f'*64,old['id']))
+        with self.assertRaises(ValueError):self.replace(old,candidate)
