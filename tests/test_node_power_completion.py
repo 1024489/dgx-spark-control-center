@@ -61,6 +61,14 @@ class NodePowerCompletionTests(unittest.TestCase):
         with self.node.journal().connect(write=True) as db:db.execute('DROP TABLE power_completions')
         before=len(self.calls);self.assertFalse(self.call('power.cancel',self.params)['ok']);self.assertEqual(len(self.calls),before)
 
+    def test_missing_completion_cannot_be_recreated_or_rebound(self):
+        self.sent();self.assertTrue(self.complete()['ok'])
+        with self.node.journal().connect(write=True) as db:db.execute('DROP TABLE power_completions')
+        before=len(self.calls)
+        for params in (self.completion,dict(self.completion,recovery_id='d'*32)):
+            with self.subTest(params=params):self.assertFalse(self.complete(params)['ok'])
+        self.assertEqual(len(self.calls),before);self.assertEqual(self.completed_rows(),0)
+
     def test_missing_completion_cannot_be_hidden_by_status_read_before_cancel(self):
         self.sent();self.assertTrue(self.complete()['ok'])
         with self.node.journal().connect(write=True) as db:db.execute('DROP TABLE power_completions')
