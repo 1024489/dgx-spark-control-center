@@ -153,3 +153,12 @@ class IngressTaskTests(unittest.TestCase):
         task_b=self.submit(plan_b,key='source-b');self.store.request_cancel(task_b['id'],'admin',self.authority)
         with self.assertRaises(ValueError):self.submit(plan_c,key='stale-source-c')
         self.assertEqual(self.store.origin(self.spec['node_id'],self.spec['generation'])['spec'],source_b)
+
+    def test_unissued_origin_cannot_mint_another_preview_from_its_stale_cached_source(self):
+        self.start();self.store.request_cancel(self.task['id'],'admin',self.authority);self.now[0]+=40
+        with self.assertRaises(ValueError):self.preview(migration_id=self.plan['migration_id'])
+
+    def test_issued_origin_observation_ages_during_authority_wait_and_is_not_retimestamped(self):
+        self.complete();observation=self.f.transport.exchange('find',self.spec,self.plan['migration_id'])
+        def slow(actor):self.now[0]+=40;return self.authority(actor)
+        with self.assertRaises(ValueError):self.store.create_preview('admin',self.spec,slow,direction='rollback',migration_id=self.plan['migration_id'],observed=observation)
