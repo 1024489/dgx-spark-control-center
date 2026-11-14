@@ -71,6 +71,7 @@ struct IngressMigrationConsoleView: View {
     }
     private func submit() async {
         guard !busy, confirmed, let source, source.matches(store), let plan, let receivedAt, plan.isFresh(at: Date()), uptime.map({ (0...120).contains(ProcessInfo.processInfo.systemUptime - $0) }) == true else { return }
+        guard direction == "successor" ? plan.schemaVersion == 2 && plan.direction == "apply" : plan.schemaVersion == 1 && plan.direction == direction else { invalidate(); error = "所选动作已变化，请重新生成确认计划。"; return }
         busy = true; confirmed = false; defer { busy = false }
         let accepted = await store.submitIngress(plan, direction: plan.direction, controller: source.controller, identity: source.identity, generation: source.generation, receivedAt: receivedAt)
         guard source.matches(store) else { return }; self.plan = nil
