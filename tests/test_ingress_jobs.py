@@ -1,6 +1,8 @@
 """初始迁移执行器及中断后只读核对；实际Node类运行，外部设备为夹具。"""
 import json
 import subprocess
+import sqlite3
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -74,3 +76,66 @@ class IngressJobTests(unittest.TestCase):
             return result
         with patch.object(self.f.store,'observe',side_effect=observe),self.assertRaises(ValueError):self.perform()
         self.assertEqual(self.methods(),['ingress.migration.prepare']);self.assertEqual(self.f.store.get(self.f.task['id'])['status'],'needs_attention');self.assertEqual(len(self.f.locks()),2)
+
+    def test_reconcile_does_not_touch_a_queue_that_has_not_started(self):
+        task=self.submit();before=len(self.f.f.remote_calls)
+        self.assertEqual(self.jobs.reconcile(task['id']),task);self.assertEqual(len(self.f.f.remote_calls),before);self.assertEqual(self.f.locks(),[])
+
+    def test_stop_during_real_sql_admission_wait_never_reaches_node_write(self):
+        self.submit();entered=threading.Event();go=threading.Event();waiting=threading.Event();errors=[];original=sqlite3.connect;admit=self.f.store.admit
+        locker=original(self.f.store.path,isolation_level=None)
+        def gate(*args,**kwargs):
+            entered.set()
+            if not go.wait(3):raise AssertionError('准入挂闸未释放')
+            return admit(*args,**kwargs)
+        def connect(*args,**kwargs):
+            db=original(*args,**kwargs);db.set_trace_callback(lambda sql:waiting.set() if entered.is_set() and sql=='BEGIN EXCLUSIVE' else None);return db
+        def perform():
+            try:self.perform()
+            except Exception as error:errors.append(error)
+        try:
+            with patch.object(self.f.store,'admit',side_effect=gate),patch('core.database.sqlite3.connect',side_effect=connect):
+                thread=threading.Thread(target=perform);thread.start();self.assertTrue(entered.wait(3));locker.execute('BEGIN IMMEDIATE');go.set();self.assertTrue(waiting.wait(2));self.stopped=True;locker.rollback();thread.join(3)
+            self.assertFalse(thread.is_alive());self.assertTrue(errors);self.assertEqual(self.methods(),[]);self.assertEqual(len(self.f.locks()),2)
+        finally:go.set();locker.rollback();locker.close();thread.join(3)
+
+    def test_stop_from_admission_authority_is_rechecked_before_network_write(self):
+        self.submit();authority=self.jobs.authority;admit=self.f.store.admit;inside=[False]
+        def current(actor):
+            value=authority(actor)
+            if inside[0]:self.stopped=True
+            return value
+        def gate(*args,**kwargs):inside[0]=True;return admit(*args,**kwargs)
+        self.jobs.authority=current
+        with patch.object(self.f.store,'admit',side_effect=gate),self.assertRaises(ValueError):self.perform()
+        self.assertEqual(self.methods(),[]);self.assertEqual(len(self.f.locks()),2)
+
+    def test_losing_concurrent_run_never_cleans_the_winners_state_or_locks(self):
+        task=self.submit();barrier=threading.Barrier(2);catalog_entered=threading.Event();release=threading.Event();loser_done=threading.Event();errors=[];results=[]
+        get=self.f.store.get;catalog=self.f.f.transport.catalog;seen=set();mutex=threading.Lock()
+        def snapshot(task_id):
+            value=get(task_id);name=threading.current_thread().name
+            with mutex:first=name in ('migration-a','migration-b') and name not in seen;seen.add(name)
+            if first:barrier.wait(3)
+            return value
+        def gated(*args,**kwargs):
+            if kwargs.get('write'):
+                catalog_entered.set()
+                if not release.wait(3):raise AssertionError('赢家挂闸未释放')
+            return catalog(*args,**kwargs)
+        def perform():
+            try:results.append(self.perform())
+            except Exception as error:errors.append(error)
+            finally:loser_done.set()
+        threads=[threading.Thread(target=perform,name=name) for name in ('migration-a','migration-b')]
+        try:
+            with patch.object(self.f.store,'get',side_effect=snapshot),patch.object(self.f.f.transport,'catalog',side_effect=gated):
+                for thread in threads:thread.start()
+                self.assertTrue(catalog_entered.wait(3));self.assertTrue(loser_done.wait(3))
+                self.assertEqual(get(task['id'])['status'],'checking');self.assertEqual(len(self.f.locks()),2);release.set()
+                for thread in threads:thread.join(4)
+            self.assertTrue(all(not thread.is_alive() for thread in threads));self.assertEqual(len(errors),1);self.assertEqual(len(results),1);self.assertEqual(results[0]['status'],'succeeded')
+            self.assertEqual(self.methods(),['ingress.migration.prepare','ingress.migration.apply'])
+        finally:
+            release.set()
+            for thread in threads:thread.join(4)

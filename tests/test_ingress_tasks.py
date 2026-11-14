@@ -140,3 +140,8 @@ class IngressTaskTests(unittest.TestCase):
         def slow(actor):self.now[0]+=40;return self.authority(actor)
         with self.assertRaises(ValueError):self.store.create_preview('admin',self.spec,slow)
         with self.store.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM ingress_previews').fetchone()[0],0)
+
+    def test_interrupted_check_without_any_intent_can_still_be_cancelled_safely(self):
+        self.start();self.store.reconcile_interrupted();self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention')
+        self.store.request_cancel(self.task['id'],'admin',self.authority)
+        self.assertEqual(self.store.get(self.task['id'])['status'],'cancelled');self.assertEqual(self.locks(),[]);self.assertFalse(self.f.m.plan_path.exists())
