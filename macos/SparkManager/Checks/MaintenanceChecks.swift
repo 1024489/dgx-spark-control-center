@@ -327,6 +327,11 @@ func maintenanceChecks() throws {
     expect(nilCompletion.state == nil && nilCompletion.requestID == nil, "未找到原请求时不能推断已执行")
     let replacementPreview = try MaintenanceCompletionPreview(raw: replacementRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent)
     let replacementRequest = try MaintenanceCompletionRequest(preview: replacementPreview, identity: "uid:501", controller: node(), key: "request-two", createdAt: Date(timeIntervalSince1970: replacementPreview.createdAt), replaceRequestID: completionReceipt.requestID, replacing: completionRequest)
+    let previousState = try replacementRequest.previousState(completionIntent)
+    expect(previousState == "accepted", "替换请求能够严格回查原编号和候选")
+    var wrongPrevious = completionIntent
+    if case var .object(value)? = wrongPrevious["intent"] { value["plan_sha256"] = .string(String(repeating: "e", count: 64)); wrongPrevious["intent"] = .object(value) }
+    rejects("替换请求不能接受其他旧候选回执") { _ = try replacementRequest.previousState(wrongPrevious) }
     try journal.replaceCompletion(replacementRequest, replacing: completionRequest, receipt: completionReceipt, now: Date(timeIntervalSince1970: replacementPreview.createdAt))
     let reloadedReplacement = try SubmissionJournal(directory: root).loadCompletion()
     expect(reloadedReplacement == replacementRequest && reloadedReplacement?.replacedPreviewID == completion.previewID && reloadedReplacement?.replacedPlanSHA == completion.sha256, "替换后重开仍保留原请求候选和摘要")
