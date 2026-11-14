@@ -169,7 +169,7 @@ class MaintenanceStore(TaskStore):
         if task['actor']!=plan['actor'] or json.loads(task['payload'])!={key:plan[key] for key in ('preview_id','plan_sha256','control_generation')}:raise ValueError('维护原任务与计划不符')
         return task,plan
 
-    def recovery_parent(self,task_id,actor,authority):
+    def recovery_parent(self,task_id,actor,authority,*,verify=None):
         """只读核对原维护和锁；返回值不授权恢复、取锁或节点动作。"""
         with self.connect() as db:
             self.permission(actor,authority);task,plan=self.task_plan(db,task_id);saved=self.checkpoints_db(db,task_id)
@@ -188,6 +188,7 @@ class MaintenanceStore(TaskStore):
                 mode='reacquire'
             else:raise ValueError('原维护任务不在可核对恢复的状态')
             conflicts={resource:row['task_id'] for resource in required if (row:=db.execute('SELECT task_id FROM resource_locks WHERE resource=?',(resource,)).fetchone()) is not None and row['task_id']!=task_id}
+            if verify is not None:verify(db)
             self.permission(actor,authority)
             return dict(task_id=task_id,plan=plan,lock_mode=mode,required_locks=required,lock_conflicts=conflicts)
 

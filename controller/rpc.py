@@ -13,7 +13,7 @@ from agents.readonly_probe import sample
 from core.modes import ModeStore, plan_mode
 from core.registry import RegistryStore, build_catalog
 from core.database import canonical
-from core.system_versions import make_snapshot
+from core.system_versions import make_snapshot, finite
 from core.maintenance import check_request as maintenance_request, maintenance_impact
 from core.model_sources import digest, resolve_model_source
 from .store import TaskStore
@@ -449,7 +449,15 @@ class RPCService:
             original=self.maintenance_store.recovery_parent(task_id,principal.identity,self.maintenance_authority);plan=original['plan']
             impact=self.dispatch('maintenance.impact',plan['request'],principal)
             if any(impact[key]!=plan['impact'][key] for key in ('registry_sha256','connection_sha256','power_nodes','affected_nodes','guard_nodes','required_locks')):raise ValueError('恢复预检查期间原登记、连接或影响范围已变化')
-            if self.maintenance_store.recovery_parent(task_id,principal.identity,self.maintenance_authority)!=original:raise ValueError('恢复预检查期间原任务或资源锁已变化')
+            def verify_sources(db):
+                if self.maintenance_store.registry(db)!=plan['registry']:raise ValueError('恢复预检查期间登记目录已变化')
+                path=self.fleet.root/'fleet.json'
+                try:private_file(path);config=json.loads(path.read_text());validate_fleet(config)
+                except (OSError,ValueError) as error:raise ValueError('恢复预检查连接来源无效') from error
+                if hashlib.sha256(canonical(config).encode()).hexdigest()!=impact['connection_sha256']:raise ValueError('恢复预检查期间连接来源已变化')
+            if self.maintenance_store.recovery_parent(task_id,principal.identity,self.maintenance_authority,verify=verify_sources)!=original:raise ValueError('恢复预检查期间原任务或资源锁已变化')
+            now=time.time()
+            if not finite(now) or not -5<=now-impact['checked_at']<=30 or any(not finite(item['sampled_at']) or not -5<=now-item['sampled_at']<=30 for item in impact['node_observations'].values() if item['status']=='fresh'):raise ValueError('恢复预检查采样已过期')
             return dict(schema_version=1,scope='maintenance_recovery_preflight',parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],lock_mode=original['lock_mode'],lock_conflicts=original['lock_conflicts'],current_impact=impact,execution_available=False,reason='recovery_protocol_unavailable',services_restored=False,business_verified=False)
         if method=='maintenance.preparation.preflight':
             if self.preparation_transport is None:raise NotImplementedError()
