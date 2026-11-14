@@ -45,6 +45,11 @@ class AcceptanceBridgeTests(unittest.TestCase):
         payload = dict(schedule_id='schedule-1', revision=2)
         self.assertEqual(checked_request(control_command, self.encoded('schedules.get', payload))['params'], payload)
 
+    def test_maintenance_recovery_preflight_is_read_only(self):
+        payload = dict(task_id='a'*32)
+        self.assertEqual(checked_request(control_command, self.encoded('maintenance.recovery.preflight', payload))['params'], payload)
+        with self.assertRaises(ValueError): checked_request(control_command, self.encoded('maintenance.recovery.submit', payload))
+
     def test_malformed_action_type_is_a_clean_protocol_rejection(self):
         for action in [[], {}, True, None]:
             with self.subTest(action=action), self.assertRaises(ValueError):
