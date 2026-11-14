@@ -165,7 +165,7 @@ class IngressMigration:
         raw,_,_=self.read(self.plan_path,private=True)
         if raw is None:return None,None
         value=json.loads(raw)
-        if self.expected_source is not None and value.get('source_sha256')!=self.expected_source:raise ValueError('迁移原编号不能更换完整来源')
+        if self.expected_source is not None and (not isinstance(value,dict) or value.get('source_sha256')!=self.expected_source):raise ValueError('迁移原编号不能更换完整来源')
         if not isinstance(value,dict) or set(value)!={'protocol_version','migration_id','node_id','generation','component_digest','original_boot','source_sha256','before','after','modes','gids','owner_uid','guards'} or type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['migration_id']!=migration_id or value['node_id']!=self.node.policy['node_id'] or value['generation']!=self.node.policy['generation'] or value['component_digest']!=self.expected_component or type(value['owner_uid']) is not int or value['owner_uid']!=os.geteuid() or not boot(value['original_boot']) or not sha(value['source_sha256']) or canonical(value).encode()!=raw or plan_sha256 is not None and digest(raw)!=plan_sha256:raise ValueError('原迁移备份身份或完整摘要不匹配')
         if any(not isinstance(value[key],dict) or set(value[key])!=set(self.paths) for key in ('before','after','modes','gids')) or any(not isinstance(content,str) or not 0<len(content.encode())<=LIMIT for key in ('before','after') for content in value[key].values()) or any(type(mode) is not int or not 0<=mode<=0o777 or mode&0o022 for mode in value['modes'].values()) or any(type(gid) is not int or not 0<=gid<=2**31-1 for gid in value['gids'].values()) or value['after']!=self.after(value['before'],value['modes'],value['gids']):raise ValueError('原迁移文件组或确定性目标不一致')
         if not isinstance(value['guards'],dict) or not all(isinstance(name,str) and not Path(name).is_absolute() and '..' not in Path(name).parts and isinstance(spec,dict) and set(spec)=={'sha256','mode','gid'} and sha(spec['sha256']) and type(spec['mode']) is int and not spec['mode']&0o022 and type(spec['gid']) is int and 0<=spec['gid']<=2**31-1 for name,spec in value['guards'].items()):raise ValueError('迁移原保护来源无效')
@@ -233,6 +233,7 @@ class IngressMigration:
             return self.summary(plan,plan_sha,before)
 
     def execute(self,migration_id,plan_sha256,expected_boot,direction):
+        if not sha(plan_sha256):raise ValueError('继续原迁移需要确切计划摘要')
         if not boot(expected_boot):raise ValueError('继续原迁移需要明确当前boot')
         with self.locks():
             self.component();plan,plan_sha=self.reference(migration_id,plan_sha256)
@@ -264,6 +265,7 @@ class IngressMigration:
     def apply(self,migration_id,plan_sha256,expected_boot):return self.execute(migration_id,plan_sha256,expected_boot,'after')
     def rollback(self,migration_id,plan_sha256,expected_boot):return self.execute(migration_id,plan_sha256,expected_boot,'before')
     def status(self,migration_id,plan_sha256):
+        if not sha(plan_sha256):raise ValueError('查询原迁移需要确切计划摘要')
         with self.locks(False):
             self.component();plan,plan_sha=self.reference(migration_id,plan_sha256)
             if plan is None:raise ValueError('原迁移不存在')
