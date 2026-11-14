@@ -122,7 +122,7 @@ public struct IngressRecoveryPlan {
         let observation = try IngressMigrationObservation(raw: imObject(raw["observation"]), original: original)
         try imRequire(parentTaskID == taskID && migrationID == original.migrationID && controlGeneration == original.controlGeneration && ["apply", "rollback"].contains(direction) && commandRevision >= original.commandRevision && observedRevision <= commandRevision && observedRevision == observation.commandRevision && nodePlanSHA256 == observation.planSHA256 && expiresAt == createdAt + 120)
         if schemaVersion == 2 {
-            try imRequire(direction == "rollback" && !observation.found && nodePlanSHA256 == nil)
+            try imRequire(direction == "rollback" && !observation.found && nodePlanSHA256 == nil && original.nodePlanSHA256 == nil)
             let spec = try imObject(raw["unprepared_spec"])
             for key in ["node_id", "generation", "component_version", "component_digest", "transport_pin", "control_sha256"] { try imRequire(spec[key] == original.spec[key]) }
             // 复用完整来源校验；此临时对象只校验数据，不产生迁移授权或替换原计划。
