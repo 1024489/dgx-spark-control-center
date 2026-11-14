@@ -536,6 +536,7 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
     def recovery_parent(self,db,task_id,*,successor=False):
         task,original,origin=self.task_plan(db,task_id);self.holds(db,task_id,original)
         if task['action']!=(SUCCESSOR_ACTION if successor else ACTION):raise ValueError('继任任务需要绑定原前驱的独立恢复流程')
+        if successor and self.current_origin(db,origin['node_id'],origin['generation'])!=origin:raise ValueError('继任恢复必须属于当前槽位')
         if task['status']!='needs_attention':raise ValueError('原迁移不在待明确恢复阶段')
         return task,original,origin
 
@@ -560,7 +561,7 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
     def snapshot_matches(plan,origin):
         if plan['migration_id']!=origin['migration_id'] or plan['control_generation']!=origin['generation'] or plan['origin_spec_sha256']!=fingerprint(origin['spec']) or plan['command_revision']!=origin['last_revision'] or plan['node_plan_sha256']!=origin['node_plan_sha256']:raise ValueError('恢复确认后原记录或意图已变化')
 
-    def submit_recovery(self,actor,key,payload,authority):
+    def submit_recovery(self,actor,key,payload,authority,*,successor=False):
         text(actor);text(key);check_payload(payload);encoded=canonical(payload)
         with self.connect(write=True,exclusive=True) as db:
             self.permission(actor,authority);self.reject_recovery_key(db,actor,key);prior=db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone()
@@ -570,15 +571,19 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
             else:
                 if db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('原恢复申请已经撤销')
                 row,plan=self.recovery_preview_db(db,actor,payload['preview_id'])
-                if plan['schema_version']==3:raise ValueError('继任明确恢复的执行通道尚未接通')
+                if (plan['schema_version']==3)!=successor:raise ValueError('恢复确认必须使用匹配的继任执行通道')
                 self.live(plan,actor,authority)
                 if row['request_id'] is not None or any(plan[k]!=v for k,v in payload.items()):raise ValueError('恢复预览已使用或原确认不同')
-                _,_,origin=self.recovery_parent(db,plan['parent_task_id']);self.snapshot_matches(plan,origin)
+                _,original,origin=self.recovery_parent(db,plan['parent_task_id'],successor=successor);self.snapshot_matches(plan,origin)
+                if successor and plan['predecessor']!=original['predecessor']:raise ValueError('继任恢复前驱与原任务不同')
                 if db.execute("SELECT 1 FROM ingress_recoveries r JOIN tasks t ON t.id=r.request_id WHERE r.task_id=? AND t.status IN ('queued','checking','running','verifying')",(plan['parent_task_id'],)).fetchone():raise ValueError('已有明确恢复申请正在排队或执行')
                 request_id=uuid.uuid4().hex;db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(request_id,actor,key,'recover_ingress',encoded,'queued',self.clock()))
                 db.execute('INSERT INTO ingress_recoveries(request_id,task_id,preview_id) VALUES (?,?,?)',(request_id,plan['parent_task_id'],plan['preview_id']));db.execute('UPDATE ingress_recovery_previews SET request_id=? WHERE id=?',(request_id,row['id']));self._event(db,request_id,'queued','明确恢复申请已持久受理；原任务和影响锁保持')
                 db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(request_id,'ingress-recovery-plan',canonical(plan)))
         return self.get(request_id)
+
+    def submit_successor_recovery(self,actor,key,payload,authority):
+        return self.submit_recovery(actor,key,payload,authority,successor=True)
 
     def withdraw_recovery(self,actor,key,payload,authority):
         check_payload(payload)
@@ -599,16 +604,19 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
         if latest and db.execute('SELECT request_id FROM ingress_recoveries WHERE task_id=? ORDER BY serial DESC LIMIT 1',(ref['task_id'],)).fetchone()[0]!=request_id:raise ValueError('原恢复申请已经被新确认替代')
         _,original,origin=self.task_plan(db,ref['task_id']);self.known_observation(db,origin,plan['observation'])
         if plan['schema_version']==2:self.reconfirmed_spec(plan['unprepared_spec'],original['spec'])
+        if plan['schema_version']==3:
+            if original['schema_version']!=2 or plan['predecessor']!=original['predecessor']:raise ValueError('继任恢复前驱与原任务不同')
+            if plan['unprepared_spec'] is not None:self.reconfirmed_spec(plan['unprepared_spec'],original['spec'])
         return request,plan,original,origin
 
     def claim_recovery(self,request_id,authority):
         with self.connect(write=True,exclusive=True) as db:
-            request,plan,_,origin=self.recovery_context(db,request_id);self.live(plan,request['actor'],authority);self.recovery_parent(db,plan['parent_task_id']);self.snapshot_matches(plan,origin)
+            request,plan,_,origin=self.recovery_context(db,request_id);self.live(plan,request['actor'],authority);self.recovery_parent(db,plan['parent_task_id'],successor=plan['schema_version']==3);self.snapshot_matches(plan,origin)
             if request['status']!='queued':raise ValueError('原恢复申请不能重新开始')
             db.execute("UPDATE tasks SET status='running' WHERE id=?",(request_id,));self._event(db,request_id,'running','明确恢复申请取得执行权，尚未发送新命令')
 
     def recovery_admission(self,db,request_id,authority):
-        request,plan,original,origin=self.recovery_context(db,request_id);self.live(plan,request['actor'],authority);self.recovery_parent(db,plan['parent_task_id'])
+        request,plan,original,origin=self.recovery_context(db,request_id);self.live(plan,request['actor'],authority);self.recovery_parent(db,plan['parent_task_id'],successor=plan['schema_version']==3)
         if request['status']!='running' or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(request_id,)).fetchone():raise ValueError('恢复申请已中断或取消，未发送新命令')
         if origin['last_revision']<plan['command_revision'] or plan['origin_spec_sha256']!=fingerprint(origin['spec']) or db.execute('SELECT 1 FROM ingress_commands WHERE migration_id=? AND revision>? AND attempt!=?',(origin['migration_id'],plan['command_revision'],request_id)).fetchone():raise ValueError('本次恢复的原记录已变化')
         if origin['node_plan_sha256']!=plan['node_plan_sha256'] and (plan['node_plan_sha256'] is not None or not db.execute("SELECT 1 FROM ingress_commands WHERE task_id=? AND attempt=? AND operation='prepare'",(plan['parent_task_id'],request_id)).fetchone()):raise ValueError('完整计划不是本次确认或本次准备')
@@ -620,7 +628,8 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
             if operation not in (('prepare','apply') if plan['direction']=='apply' else ('rollback',)) or operation=='prepare' and origin['node_plan_sha256'] is not None or operation=='apply' and origin['node_plan_sha256'] is None or origin['last_revision']>=2**31-1 or db.execute('SELECT 1 FROM ingress_commands WHERE task_id=? AND attempt=? AND operation=?',(plan['parent_task_id'],request_id,operation)).fetchone():raise ValueError('本次恢复步骤无效或已有持久意图，未自动重发')
             command={k:original['spec'][k] for k in ('node_id','generation','component_digest','source_sha256')};command.update(migration_id=origin['migration_id'],operation=operation,expected_boot=plan['current_boot'],command_revision=origin['last_revision']+1,command_key=uuid.uuid4().hex)
             if operation!='prepare':command['plan_sha256']=origin['node_plan_sha256']
-            if plan['schema_version']==2:command['unprepared_source_sha256']=plan['unprepared_spec']['source_sha256']
+            if plan['schema_version']==2 or plan['schema_version']==3 and plan['unprepared_spec'] is not None:command['unprepared_source_sha256']=plan['unprepared_spec']['source_sha256']
+            if plan['schema_version']==3 and (operation=='prepare' or operation=='rollback' and origin['node_plan_sha256'] is None):command['predecessor']=plan['predecessor']
             checked_command(command,original['spec'],origin['migration_id']);db.execute('UPDATE ingress_origins SET last_revision=? WHERE migration_id=?',(command['command_revision'],origin['migration_id']));db.execute('INSERT INTO ingress_commands VALUES (?,?,?,?,?,?)',(origin['migration_id'],command['command_revision'],plan['parent_task_id'],request_id,operation,canonical(command)));self._event(db,request_id,'running','本次恢复命令意图已持久保存：'+operation)
         return command
 
@@ -631,17 +640,17 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
 
     def observe_recovery(self,request_id,value,authority):
         with self.connect(write=True,exclusive=True) as db:
-            request,plan,_,origin=self.recovery_context(db,request_id);self.permission(request['actor'],authority,mutate=True);self.recovery_parent(db,plan['parent_task_id'])
+            request,plan,_,origin=self.recovery_context(db,request_id);self.permission(request['actor'],authority,mutate=True);self.recovery_parent(db,plan['parent_task_id'],successor=plan['schema_version']==3)
             if request['status'] in TERMINAL:raise ValueError('已结束的恢复申请不能追加观测')
             self.save_observation(db,plan['parent_task_id'],origin,value)
 
     def finish_recovery(self,request_id,value,authority):
         with self.connect(write=True,exclusive=True) as db:
-            request,plan,_,origin=self.recovery_context(db,request_id);self.permission(request['actor'],authority,mutate=True);self.recovery_parent(db,plan['parent_task_id'])
+            request,plan,_,origin=self.recovery_context(db,request_id);self.permission(request['actor'],authority,mutate=True);self.recovery_parent(db,plan['parent_task_id'],successor=plan['schema_version']==3)
             if request['status'] not in ('running','needs_attention') or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(request_id,)).fetchone():raise ValueError('原恢复未开始、已结束或已取消')
             command=self.known_observation(db,origin,value)
             if command is None or command['command_revision']!=origin['last_revision'] or command['operation']!=plan['direction'] or (value['status']['current_boot'] if value['found'] else command['expected_boot'])!=plan['current_boot']:raise ValueError('最新原命令或本次明确启动身份未完成')
-            if plan['schema_version']==2 and command.get('unprepared_source_sha256')!=plan['unprepared_spec']['source_sha256']:raise ValueError('原撤销回执未绑定本次明确来源，保留待核查')
+            if (plan['schema_version']==2 or plan['schema_version']==3 and plan['unprepared_spec'] is not None) and command.get('unprepared_source_sha256')!=plan['unprepared_spec']['source_sha256']:raise ValueError('原撤销回执未绑定本次明确来源，保留待核查')
             row=db.execute('SELECT task_id,attempt FROM ingress_commands WHERE migration_id=? AND revision=?',(origin['migration_id'],command['command_revision'])).fetchone()
             acknowledged=command['command_revision']==plan['command_revision']==plan['observed_command_revision'] and command==plan['observation']['command']
             if row['task_id']!=plan['parent_task_id'] or row['attempt']!=request_id and not acknowledged:raise ValueError('不是本次恢复命令或已明确确认的原任务完成回执')
@@ -676,7 +685,7 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
 
     def confirm_recovery_observation(self,request_id,value,authority):
         with self.connect(write=True,exclusive=True) as db:
-            request,plan,_,origin=self.recovery_context(db,request_id);self.permission(request['actor'],authority,mutate=True);self.recovery_parent(db,plan['parent_task_id']);self.snapshot_matches(plan,origin)
+            request,plan,_,origin=self.recovery_context(db,request_id);self.permission(request['actor'],authority,mutate=True);self.recovery_parent(db,plan['parent_task_id'],successor=plan['schema_version']==3);self.snapshot_matches(plan,origin)
             command=self.known_observation(db,origin,value);revision=command['command_revision'] if command else 0;plan_sha=value['status']['plan_sha256'] if value['found'] else None
             if request['status']!='running' or not plan['observed_command_revision']<=revision<=plan['command_revision'] or plan_sha!=plan['node_plan_sha256'] or value['found'] and value['status']['current_boot']!=plan['current_boot']:raise ValueError('本次确认后Node原计划、命令或启动身份变化，请重新预览')
             self.save_observation(db,plan['parent_task_id'],origin,value)
@@ -725,7 +734,7 @@ class IngressRecoveryJobs(IngressJobs):
     def admit_recovery(self,request_id,command):
         if self.stopping():raise ValueError('迁移恢复工作正在停止，未发送新命令')
         _,plan,original,_=self.context(request_id)
-        if plan['schema_version']==2:self.unprepared_source(original,plan['current_boot'],plan['unprepared_spec'])
+        if plan['schema_version']==2 or plan['schema_version']==3 and plan['unprepared_spec'] is not None:self.unprepared_source(original,plan['current_boot'],plan['unprepared_spec'])
         self.store.admit_recovery(request_id,command,self.authority)
         if self.stopping():raise ValueError('恢复SQL准入后已停止，未发送新命令')
 
@@ -735,6 +744,7 @@ class IngressRecoveryJobs(IngressJobs):
         args=dict(current_boot=command['expected_boot'],command_revision=command['command_revision'],command_key=command['command_key'],admit=lambda:self.admit_recovery(request_id,command))
         if operation!='prepare':args['plan_sha256']=command['plan_sha256']
         if 'unprepared_source_sha256' in command:args['unprepared_source_sha256']=command['unprepared_source_sha256']
+        if 'predecessor' in command:args['predecessor']=command['predecessor']
         value=self.transport.exchange(operation,original['spec'],plan['migration_id'],**args);self.store.observe_recovery(request_id,value,self.authority);return value
 
     def can_acknowledge(self,request_id,value):
@@ -743,7 +753,7 @@ class IngressRecoveryJobs(IngressJobs):
             if command is None or command['operation']!=plan['direction'] or command['command_revision']!=origin['last_revision'] or command!=plan['observation']['command'] or command['command_revision']!=plan['command_revision'] or command['command_revision']!=plan['observed_command_revision']:return False
             row=db.execute('SELECT task_id FROM ingress_commands WHERE migration_id=? AND revision=?',(origin['migration_id'],command['command_revision'])).fetchone()
             complete=value['found'] and value['status']['phase']==('installed_closed' if plan['direction']=='apply' else 'rolled_back') or plan['direction']=='rollback' and value['revoked_without_plan']
-            if not value['found'] and (command['expected_boot']!=plan['current_boot'] or plan['schema_version']==2 and command.get('unprepared_source_sha256')!=plan['unprepared_spec']['source_sha256']):return False
+            if not value['found'] and (command['expected_boot']!=plan['current_boot'] or (plan['schema_version']==2 or plan['schema_version']==3 and plan['unprepared_spec'] is not None) and command.get('unprepared_source_sha256')!=plan['unprepared_spec']['source_sha256']):return False
             return row is not None and row['task_id']==plan['parent_task_id'] and complete
 
     def run_recovery(self,request_id):
@@ -755,12 +765,12 @@ class IngressRecoveryJobs(IngressJobs):
         except Exception:
             self.store.fail_if_queued(request_id,'恢复申请尚未取得执行权，原确认或权限未通过');raise
         try:
-            _,plan,original,_=self.context(request_id);value=self.transport.exchange('find',original['spec'],plan['migration_id'])
+            _,plan,original,_=self.context(request_id);value=self.transport.exchange('find',original['spec'],plan['migration_id'],**(dict(predecessor=plan['predecessor']) if plan['schema_version']==3 else {}))
             if not value['found']:self.unprepared_source(original,plan['current_boot'],plan.get('unprepared_spec'))
             self.store.confirm_recovery_observation(request_id,value,self.authority)
             if not self.can_acknowledge(request_id,value):
                 if plan['direction']=='apply' and not value['found']:self.recovery_step(request_id,'prepare')
-                self.recovery_step(request_id,plan['direction']);value=self.transport.exchange('find',original['spec'],plan['migration_id']);self.store.observe_recovery(request_id,value,self.authority)
+                self.recovery_step(request_id,plan['direction']);value=self.transport.exchange('find',original['spec'],plan['migration_id'],**(dict(predecessor=plan['predecessor']) if plan['schema_version']==3 else {}));self.store.observe_recovery(request_id,value,self.authority)
             self.store.finish_recovery(request_id,value,self.authority)
         except Exception:
             self.store.recovery_attention(request_id);raise
@@ -772,7 +782,7 @@ class IngressRecoveryJobs(IngressJobs):
         if request['status'] in TERMINAL or request['status']=='queued' or not self.current(request_id):return request
         _,plan,original,_=self.context(request_id)
         try:
-            value=self.transport.exchange('find',original['spec'],plan['migration_id']);self.store.observe_recovery(request_id,value,self.authority)
+            value=self.transport.exchange('find',original['spec'],plan['migration_id'],**(dict(predecessor=plan['predecessor']) if plan['schema_version']==3 else {}));self.store.observe_recovery(request_id,value,self.authority)
             try:self.store.finish_recovery(request_id,value,self.authority)
             except ValueError:self.store.recovery_attention(request_id)
         except Exception:
