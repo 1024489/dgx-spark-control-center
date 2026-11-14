@@ -159,7 +159,7 @@ struct MaintenanceTaskDetailsView: View {
                                         ForEach(recoveryPreflight.nodes) { node in Text(node.id + " · " + (["fresh": "采样新鲜", "stale": "采样过期", "unknown": "状态未知"][node.status(at: tick.date)] ?? "状态未知") + " · 启动：" + (node.boot ?? "未知")).font(.caption.monospaced()).textSelection(.enabled) }
                                         if let interlocks = recoveryPreflight.interlocks {
                                             ForEach(interlocks) { item in
-                                                let label = ["no_intent": "无原电源意图", "pending_power": "原电源仍待处理", "closed": "原电源已关闭", "completion_required": "等待电源联锁收尾", "released": "电源联锁已收尾", "unknown": "电源联锁未知"][item.state] ?? "电源联锁未知"
+                                                let label = ["no_intent": "无原电源意图", "pending_power": "原电源安排仍待处理", "closed": "原电源安排已拒绝或已取消", "completion_required": "等待电源联锁收尾", "released": "电源联锁已收尾", "unknown": "电源联锁未知"][item.state] ?? "电源联锁未知"
                                                 Text(item.id + " · " + (fresh ? label : "上次核对：" + label + "（已过期）")).font(.caption).textSelection(.enabled)
                                             }
                                         } else { Text("当前未取得电源联锁核对，状态未知。").font(.caption).foregroundStyle(.secondary) }
