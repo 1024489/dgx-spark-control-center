@@ -14,7 +14,7 @@ from .fleet import private_file, run_isolated, ssh_base, validate_fleet
 def load_control(root):
     path = Path(root) / 'control.json'; private_file(path)
     value = json.loads(path.read_text())
-    if not isinstance(value, dict) or not {'version', 'enabled', 'generation', 'roles'}<=set(value) or set(value)-{'version', 'enabled', 'generation', 'roles','runtime_probes','model_probes','downloads','power_maintenance','ingress_migration'} or type(value['version']) is not int or value['version'] != 1 or type(value['enabled']) is not bool or any(field in value and type(value[field]) is not bool for field in ('runtime_probes','model_probes','downloads','power_maintenance','ingress_migration')) or not identifier(value['generation']):
+    if not isinstance(value, dict) or not {'version', 'enabled', 'generation', 'roles'}<=set(value) or set(value)-{'version', 'enabled', 'generation', 'roles','runtime_probes','model_probes','downloads','power_maintenance','ingress_migration','completion_recovery'} or type(value['version']) is not int or value['version'] != 1 or type(value['enabled']) is not bool or any(field in value and type(value[field]) is not bool for field in ('runtime_probes','model_probes','downloads','power_maintenance','ingress_migration','completion_recovery')) or not identifier(value['generation']):
         raise ValueError('固定控制连接格式无效')
     roles = value['roles']
     if not isinstance(roles, dict) or set(roles) != {'head', 'worker', 'business'} or not all(identifier(node) for node in roles.values()) or len(set(roles.values())) != 3:

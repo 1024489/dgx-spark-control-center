@@ -97,10 +97,10 @@ class PowerControlTransport(RuntimeControlTransport):
         if method in ('power.complete','power.completion'):
             if caps['component_version'] not in ('0.12.0','0.13.0','0.14.0') or type(caps.get('power_completion_protocol')) is not int or caps['power_completion_protocol']!=1 or type(caps.get('power_completion')) is not bool:raise ValueError('原电源保护收尾需要受支持的Node0.12/0.13/0.14固定协议')
             if method=='power.complete':
-                if client.control['enabled'] is not True or caps['enabled'] is not True or caps['power_completion'] is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=original['generation']):raise ValueError('原电源保护收尾需要当前模式控制和manager授权')
+                if client.control['enabled'] is not True or client.control.get('completion_recovery') is not True or caps['enabled'] is not True or caps['power_completion'] is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=original['generation']):raise ValueError('原电源保护收尾需要当前模式控制和manager授权')
                 if admit is not None:admit()
                 client=self.deadline_client(deadline)
-                if client.control['enabled'] is not True or fingerprint(client.control)!=spec.get('recovery_control_sha256') or self.pin(client,node)!=spec['transport_pin']:raise ValueError('恢复发送前控制来源、开关或信任已经变化')
+                if client.control['enabled'] is not True or client.control.get('completion_recovery') is not True or fingerprint(client.control)!=spec.get('recovery_control_sha256') or self.pin(client,node)!=spec['transport_pin']:raise ValueError('恢复发送前控制来源、开关或信任已经变化')
         if method=='power.schedule':
             current=self.catalog(node,write=True,deadline=deadline)
             if any(current[key]!=spec[key] for key in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','helper_sha256','allowed_uid','expected_boot','expires_at')) or original['action'] not in current['actions']:raise ValueError('电源原来源、授权窗口或启动身份改变')

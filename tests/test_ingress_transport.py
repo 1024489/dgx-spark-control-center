@@ -34,7 +34,7 @@ class IngressTransportTests(unittest.TestCase):
         return spec,value['status']['plan_sha256']
     def test_independent_closed_migration_gate_and_unknown_boolean_are_enforced(self):
         self.assertTrue(self.transport.ready());self.assertFalse(self.control['enabled'])
-        for key,value in [('enabled',True),('power_maintenance',True),('downloads',True),('runtime_probes',True),('model_probes',True),('ingress_migration',False)]:
+        for key,value in [('enabled',True),('power_maintenance',True),('completion_recovery',True),('downloads',True),('runtime_probes',True),('model_probes',True),('ingress_migration',False)]:
             original=copy.deepcopy(self.control);self.control[key]=value;self.write('control.json',self.control)
             self.assertFalse(self.transport.ready());self.control=original
         self.control['ingress_migration']=1;self.write('control.json',self.control)

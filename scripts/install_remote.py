@@ -22,7 +22,7 @@ def confirm_control_closed(home):
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
         raise ValueError('安装控制配置必须为私有普通文件')
     value = json.loads(path.read_text())
-    if not isinstance(value, dict) or value.get('enabled') is not False or any(value.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads','power_maintenance','ingress_migration')):
+    if not isinstance(value, dict) or value.get('enabled') is not False or any(value.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads','power_maintenance','ingress_migration','completion_recovery')):
         raise ValueError('模式、运行时、GPU模型及入口迁移执行必须均已关闭')
 
 

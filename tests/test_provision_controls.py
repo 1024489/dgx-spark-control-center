@@ -60,6 +60,11 @@ class ProvisionControlTests(unittest.TestCase):
                 with self.assertRaises(ValueError): provision.provision_controls(config, control, self.invoke)
         self.assertEqual(self.calls, [])
 
+    def test_completion_recovery_cannot_be_enabled_during_bootstrap(self):
+        for value in (True,0,None,'false'):
+            with self.subTest(value=value),self.assertRaises(ValueError):provision.provision_controls(self.config,dict(self.control,completion_recovery=value),self.invoke)
+        self.assertEqual(self.calls,[])
+
     def test_active_tasks_or_enabled_controller_abort_before_discovery(self):
         for value in ({'execute_modes': True}, {'nonterminal_tasks': 1}, {'worker_alive': False}, {'nonterminal_tasks': None}):
             self.calls = []; self.bad_preflight = value

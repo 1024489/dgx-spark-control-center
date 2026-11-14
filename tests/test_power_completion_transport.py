@@ -17,7 +17,7 @@ class PowerCompletionTransportTests(unittest.TestCase):
     def setUp(self):
         self.completion_protocol=1;self.completion_enabled=True;self.bad_marker={};self.no_marker=False;self.before_recovery=True
         fixture.PowerTransportTests.setUp(self);self.version='0.12.0';self.original=dict(self.transport.catalog('worker',True),request=self.params())
-        self.before_recovery=False;self.control.update(enabled=True,power_maintenance=False);self.write('control.json',self.control);self.original['recovery_control_sha256']=fingerprint(load_control(self.root))
+        self.before_recovery=False;self.control.update(enabled=True,power_maintenance=False,completion_recovery=True);self.write('control.json',self.control);self.original['recovery_control_sha256']=fingerprint(load_control(self.root))
     def request(self,method='power.complete'):
         params={k:self.params()[k] for k in ('node_id','generation','task_id','action_id')}
         if method=='power.complete':params.update(recovery_id='c'*32,recovery_boot=NEW_BOOT)
@@ -37,9 +37,20 @@ class PowerCompletionTransportTests(unittest.TestCase):
         return value
     def exchange(self,method='power.complete',**kwargs):return self.transport.exchange('worker',self.request(method),self.original,**kwargs)
     def test_completion_requires_independent_coordinator_switch(self):
-        self.calls.clear()
+        self.control['completion_recovery']=False;self.write('control.json',self.control);self.original['recovery_control_sha256']=fingerprint(load_control(self.root));self.calls.clear()
         with self.assertRaises(ValueError):self.exchange()
         self.assertFalse(any(request['method']=='power.complete' for _,request,_ in self.calls))
+
+    def test_completion_switch_type_and_final_revocation_are_enforced(self):
+        for value in (0,1,None,'true'):
+            self.control['completion_recovery']=value;self.write('control.json',self.control)
+            with self.subTest(value=value),self.assertRaises(ValueError):load_control(self.root)
+        self.control['completion_recovery']=True;self.write('control.json',self.control)
+        def close():
+            self.control['completion_recovery']=False;self.write('control.json',self.control)
+        with self.assertRaises(ValueError):self.exchange(admit=close)
+        self.assertFalse(any(request['method']=='power.complete' for _,request,_ in self.calls))
+        self.assertTrue(self.exchange('power.completion')['ok'])
 
     def test_mode_authorization_can_complete_after_power_window_closed_without_power_commands(self):
         self.calls.clear();value=self.exchange();self.assertTrue(value['ok']);self.assertTrue(value['result']['interlock_released']);self.assertFalse(value['result']['services_restored']);self.assertFalse(value['result']['power_confirmed']);self.assertEqual([r['method'] for _,r,_ in self.calls],['capabilities','power.complete','capabilities'])

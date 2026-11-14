@@ -73,7 +73,7 @@ def checked_source(value):
 class IngressMigrationTransport(RuntimeControlTransport):
     @staticmethod
     def enabled(client):
-        return client.control.get('ingress_migration') is True and all(client.control.get(key,False) is False for key in ('enabled','runtime_probes','model_probes','downloads','power_maintenance'))
+        return client.control.get('ingress_migration') is True and all(client.control.get(key,False) is False for key in ('enabled','runtime_probes','model_probes','downloads','power_maintenance','completion_recovery'))
 
     def ready(self):
         try:return self.enabled(self.client())
