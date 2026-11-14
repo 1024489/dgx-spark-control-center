@@ -37,7 +37,10 @@ class MaintenancePower(MaintenancePreparations):
                         state='released'
                 nodes[node]=dict(state=state,current_boot=current)
             except (ValueError,KeyError,TypeError,OSError,subprocess.SubprocessError,UnconfirmedNodeAction):nodes[node]=dict(state='unknown',current_boot=None)
-        if self.store.recovery_parent(task_id,actor,self.authority)!=context or self.store.checkpoints(task_id)!=saved:raise ValueError('电源联锁核对期间原任务或记录已变化')
+        def verify_saved(db):
+            if self.store.checkpoints_db(db,task_id)!=saved:raise ValueError('电源联锁核对期间原记录已变化')
+            self.store.permission(actor,self.authority)
+        if self.store.recovery_parent(task_id,actor,self.authority,verify=verify_saved)!=context:raise ValueError('电源联锁核对期间原任务或资源锁已变化')
         return dict(schema_version=1,parent_task_id=task_id,plan_sha256=plan['plan_sha256'],checked_at=self.store.clock(),nodes=nodes,services_restored=False,business_verified=False)
 
     def schedule(self,task_id,node,deadline,intents,receipts):
