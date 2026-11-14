@@ -80,6 +80,9 @@ class MaintenancePower(MaintenancePreparations):
 
     def claim_power_completion(self,actor,key):
         """重新观察后领取唯一发送资格；该步骤不发送或重发节点动作。"""
+        return self._claim_power_completion(actor,key)
+
+    def _claim_power_completion(self,actor,key,*,dispatch=None):
         text(actor,200);text(key,200)
         guard=self.service.recovery_control_guard;daemon_lock=getattr(self.store,'daemon_lock',None)
         if not callable(guard):raise ValueError('收尾控制来源保护不可用')
@@ -94,7 +97,20 @@ class MaintenancePower(MaintenancePreparations):
         if candidate['node_id']!=node:raise ValueError('原收尾候选节点已变化')
         authority=lambda current:self.service.completion_authority(current,node)
         source=self.completion_observed_source(actor,candidate,authority)
-        return self.store.claim_completion_intent(actor,key,authority,source,daemon_lock=daemon_lock,guard=guard)
+        return self.store.claim_completion_intent(actor,key,authority,source,daemon_lock=daemon_lock,guard=guard,_dispatch=dispatch)
+
+    def send_power_completion(self,actor,key):
+        """仅唯一领取者发送持久化原请求；回执不明时绝不重发。"""
+        def dispatch(claim,plan,original,preview,authorize):
+            node=claim['node_id'];spec=dict(plan['nodes'][node],request=original,recovery_control_sha256=preview['control_sha256'])
+            try:
+                response=self.power.exchange(node,claim['request'],spec,admit=authorize,deadline=time.monotonic()+30)
+                if response.get('ok') is not True:raise ValueError('原收尾节点未确认')
+            except Exception as error:
+                raise UnconfirmedNodeAction('原收尾可能已发送，仅能查询原回执，不能重发') from error
+        self._claim_power_completion(actor,key,dispatch=dispatch)
+        try:return self.reconcile_power_completion(actor,key)
+        except Exception as error:raise UnconfirmedNodeAction('原收尾回执尚未核对，仅能查询原请求，不能重发') from error
 
     def query_completion_intent(self,actor,key,*,daemon_lock=None,persist=False,guard=None):
         """只查询已领取的原收尾回执；结果未知时不重新发送。"""

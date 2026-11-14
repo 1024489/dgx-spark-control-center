@@ -448,42 +448,62 @@ class MaintenanceStore(TaskStore):
             require_daemon_lock(self.path.parent,daemon_lock);db.commit()
         return result
 
-    def claim_completion_intent(self,actor,key,authority,source,*,daemon_lock=None,guard=None):
+    def claim_completion_intent(self,actor,key,authority,source,*,daemon_lock=None,guard=None,_dispatch=None):
         """原子登记可能发送；重启后不得再次领取同一请求。"""
         text(actor,200);text(key,200)
-        if not callable(source) or not callable(guard):raise ValueError('收尾来源或受控保护无效')
+        if not callable(source) or not callable(guard) or _dispatch is not None and not callable(_dispatch):raise ValueError('收尾来源或受控保护无效')
         require_daemon_lock(self.path.parent,daemon_lock)
-        with self.connect(write=True,exclusive=True) as db, guard() as guard_check:
-            if guard_check is not None:
-                if not callable(guard_check):raise ValueError('收尾来源保护检查无效')
-                guard_check()
-            self.permission(actor,authority)
-            row=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
-            if row is None or row['status']!='accepted':raise ValueError('收尾请求不存在或已进入发送阶段')
-            preview_row=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(row['preview_id'],actor)).fetchone()
-            if preview_row is None:raise ValueError('原收尾候选不存在')
-            preview=json.loads(preview_row['plan']);payload=json.loads(row['payload']);request=json.loads(row['request'])
-            if payload!=dict(preview_id=row['preview_id'],plan_sha256=preview_row['sha256']) or preview.get('plan_sha256')!=preview_row['sha256'] or fingerprint({k:v for k,v in preview.items() if k!='plan_sha256'})!=preview_row['sha256'] or preview.get('actor')!=actor or preview.get('preview_id')!=row['preview_id'] or preview.get('parent_task_id')!=row['parent_task_id'] or preview.get('node_id')!=row['node_id'] or preview.get('expires_at')!=preview_row['expires_at'] or preview.get('execution_available') is not False:raise ValueError('原收尾候选或请求已变化')
-            task,plan=self.task_plan(db,row['parent_task_id']);self.holds(db,task['id'],plan);node=row['node_id'];saved=self.checkpoints_db(db,task['id'])
-            if task['status']!='needs_attention' or self.cancelled_db(db,task['id']) or node not in plan['nodes'] or self.registry(db)!=plan['registry'] or preview['original_plan_sha256']!=plan['plan_sha256']:raise ValueError('原维护任务、取消状态、目录或节点已变化')
-            intents={name:saved['maintenance-intent:'+name]['request']['params'] for name in plan['nodes'] if 'maintenance-intent:'+name in saved}
-            if node not in intents or intents[node]['action_id']!=preview['original_action_id']:raise ValueError('原电源意图已变化')
-            original=intents[node];params={k:original[k] for k in ('node_id','generation','task_id','action_id')};params.update(recovery_id=row['id'],recovery_boot=preview['recovery_boot'])
-            if request!=dict(version=1,id=row['id'],method='power.complete',params=params):raise ValueError('原节点收尾请求已变化')
-            def admit():
-                value=authority(actor)
-                if not isinstance(value,dict) or value.get('role')!='admin' or value.get('read_only') is not False or value.get('completion_recovery_enabled') is not True or value.get('execution_ready') is not True or value.get('generation')!=plan['control_generation'] or value.get('control_sha256')!=preview['control_sha256'] or value.get('transport_pin')!=preview['transport_pin']:raise ValueError('收尾独立授权、后台或控制来源未就绪')
-            def check():
-                now=self.clock();validate_observation(plan,task['id'],intents,preview['observation'],now)
-                if not finite(now) or not preview['created_at']-5<=now<=preview['expires_at']:raise ValueError('收尾确认已过期或时钟回退')
-            check();require_completion_sending_format(db);require_completion_parent_fence_format(db);admit()
-            actual=source(plan,node);fields(actual,('control_sha256','transport_pin','current_boot'))
-            if actual!=dict(control_sha256=preview['control_sha256'],transport_pin=preview['transport_pin'],current_boot=preview['recovery_boot']):raise ValueError('收尾确认的当前来源已变化')
-            admit();check();require_daemon_lock(self.path.parent,daemon_lock)
-            db.execute("UPDATE maintenance_completion_intents SET status='sending' WHERE id=?",(row['id'],))
-            result=dict(row);result['payload']=payload;result['request']=request;result['status']='sending'
-            if guard_check is not None:guard_check()
-            require_daemon_lock(self.path.parent,daemon_lock);db.commit()
+        commit_started=False
+        try:
+            with self.connect(write=True,exclusive=True) as db, guard() as guard_check:
+                if guard_check is not None:
+                    if not callable(guard_check):raise ValueError('收尾来源保护检查无效')
+                    guard_check()
+                self.permission(actor,authority)
+                row=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+                if row is None or row['status']!='accepted':raise ValueError('收尾请求不存在或已进入发送阶段')
+                preview_row=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(row['preview_id'],actor)).fetchone()
+                if preview_row is None:raise ValueError('原收尾候选不存在')
+                preview=json.loads(preview_row['plan']);payload=json.loads(row['payload']);request=json.loads(row['request'])
+                if payload!=dict(preview_id=row['preview_id'],plan_sha256=preview_row['sha256']) or preview.get('plan_sha256')!=preview_row['sha256'] or fingerprint({k:v for k,v in preview.items() if k!='plan_sha256'})!=preview_row['sha256'] or preview.get('actor')!=actor or preview.get('preview_id')!=row['preview_id'] or preview.get('parent_task_id')!=row['parent_task_id'] or preview.get('node_id')!=row['node_id'] or preview.get('expires_at')!=preview_row['expires_at'] or preview.get('execution_available') is not False:raise ValueError('原收尾候选或请求已变化')
+                task,plan=self.task_plan(db,row['parent_task_id']);self.holds(db,task['id'],plan);node=row['node_id'];saved=self.checkpoints_db(db,task['id'])
+                if task['status']!='needs_attention' or self.cancelled_db(db,task['id']) or node not in plan['nodes'] or self.registry(db)!=plan['registry'] or preview['original_plan_sha256']!=plan['plan_sha256']:raise ValueError('原维护任务、取消状态、目录或节点已变化')
+                intents={name:saved['maintenance-intent:'+name]['request']['params'] for name in plan['nodes'] if 'maintenance-intent:'+name in saved}
+                if node not in intents or intents[node]['action_id']!=preview['original_action_id']:raise ValueError('原电源意图已变化')
+                original=intents[node];params={k:original[k] for k in ('node_id','generation','task_id','action_id')};params.update(recovery_id=row['id'],recovery_boot=preview['recovery_boot'])
+                if request!=dict(version=1,id=row['id'],method='power.complete',params=params):raise ValueError('原节点收尾请求已变化')
+                def admit():
+                    value=authority(actor)
+                    if not isinstance(value,dict) or value.get('role')!='admin' or value.get('read_only') is not False or value.get('completion_recovery_enabled') is not True or value.get('execution_ready') is not True or value.get('generation')!=plan['control_generation'] or value.get('control_sha256')!=preview['control_sha256'] or value.get('transport_pin')!=preview['transport_pin']:raise ValueError('收尾独立授权、后台或控制来源未就绪')
+                def check():
+                    now=self.clock();validate_observation(plan,task['id'],intents,preview['observation'],now)
+                    if not finite(now) or not preview['created_at']-5<=now<=preview['expires_at']:raise ValueError('收尾确认已过期或时钟回退')
+                check();require_completion_sending_format(db);require_completion_parent_fence_format(db);admit()
+                actual=source(plan,node);fields(actual,('control_sha256','transport_pin','current_boot'))
+                if actual!=dict(control_sha256=preview['control_sha256'],transport_pin=preview['transport_pin'],current_boot=preview['recovery_boot']):raise ValueError('收尾确认的当前来源已变化')
+                admit();check();require_daemon_lock(self.path.parent,daemon_lock)
+                db.execute("UPDATE maintenance_completion_intents SET status='sending' WHERE id=?",(row['id'],))
+                result=dict(row);result['payload']=payload;result['request']=request;result['status']='sending'
+                if guard_check is not None:guard_check()
+                require_daemon_lock(self.path.parent,daemon_lock);commit_started=True;db.commit()
+                if _dispatch is not None:
+                    active=[True]
+                    def authorize():
+                        if not active[0]:raise ValueError('原收尾发送授权已结束')
+                        if guard_check is not None:guard_check()
+                        require_daemon_lock(self.path.parent,daemon_lock);check();admit()
+                        actual=source(plan,node);fields(actual,('control_sha256','transport_pin','current_boot'))
+                        if actual!=dict(control_sha256=preview['control_sha256'],transport_pin=preview['transport_pin'],current_boot=preview['recovery_boot']):raise ValueError('收尾发送前当前来源已变化')
+                        admit();check()
+                        if guard_check is not None:guard_check()
+                        require_daemon_lock(self.path.parent,daemon_lock)
+                    try:
+                        authorize()
+                        return _dispatch(json.loads(canonical(result)),json.loads(canonical(plan)),json.loads(canonical(original)),json.loads(canonical(preview)),authorize)
+                    finally:active[0]=False
+        except Exception as error:
+            if commit_started and _dispatch is not None:raise UnconfirmedNodeAction('原收尾可能已领取，仅能查询原回执，不能重发') from error
+            raise
         return result
 
     @staticmethod
