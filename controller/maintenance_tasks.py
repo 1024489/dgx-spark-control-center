@@ -19,6 +19,9 @@ ACTION='maintain_power'
 SCHEMA='''CREATE TABLE IF NOT EXISTS maintenance_previews(
 id TEXT PRIMARY KEY,actor TEXT NOT NULL,plan TEXT NOT NULL,sha256 TEXT NOT NULL,
 expires_at REAL NOT NULL,task_id TEXT UNIQUE REFERENCES tasks(id));'''
+COMPLETION_PREVIEWS='''CREATE TABLE IF NOT EXISTS maintenance_completion_previews(
+id TEXT PRIMARY KEY,actor TEXT NOT NULL,parent_task_id TEXT NOT NULL REFERENCES tasks(id),
+plan TEXT NOT NULL,sha256 TEXT NOT NULL,expires_at REAL NOT NULL);'''
 
 
 def check_payload(payload):
@@ -32,7 +35,7 @@ def closed(value):return value['phase']=='rejected' or value['phase']=='cancelle
 class MaintenanceStore(TaskStore):
     def __init__(self,path,*,clock=time.time):
         super().__init__(path);self.clock=clock
-        with self.connect() as db:db.execute(SCHEMA)
+        with self.connect() as db:db.execute(SCHEMA);db.execute(COMPLETION_PREVIEWS)
 
     @staticmethod
     def permission(actor,authority,*,generation=None,write=False):
@@ -191,6 +194,35 @@ class MaintenanceStore(TaskStore):
             self.permission(actor,authority)
             if verify is not None:verify(db)
             return dict(task_id=task_id,plan=plan,lock_mode=mode,required_locks=required,lock_conflicts=conflicts)
+
+    def create_completion_preview(self,task_id,node,actor,report,authority,source):
+        """保存只读核对的收尾候选；此记录不允许发命令或释放维护锁。"""
+        text(actor,200)
+        if not callable(source):raise ValueError('收尾候选需要认证来源核对')
+        with self.connect(write=True,exclusive=True) as db:
+            self.permission(actor,authority);task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
+            if task['status']!='needs_attention' or node not in plan['nodes'] or self.registry(db)!=plan['registry']:raise ValueError('原维护状态、节点或登记目录不符')
+            intents={name:saved['maintenance-intent:'+name]['request']['params'] for name in plan['nodes'] if 'maintenance-intent:'+name in saved}
+            if node not in intents:raise ValueError('原电源意图不存在')
+            now=self.clock();validate_observation(plan,task_id,intents,report,now);pair=report['samples'][node];original=intents[node]
+            if any(item['receipt'] is None or item['receipt']['phase'] not in ('firing','sent') or item['receipt']['current_boot']==original['expected_boot'] or item['received_at']<item['receipt']['not_before']-5 for item in pair) or pair[0]['receipt']['current_boot']!=pair[1]['receipt']['current_boot']:raise ValueError('原电源发送阶段和稳定新启动未确认')
+            observed=source(plan,node);fields(observed,('control_sha256','transport_pin','current_boot'))
+            if not isinstance(observed['control_sha256'],str) or re.fullmatch(r'[0-9a-f]{64}',observed['control_sha256']) is None or observed['transport_pin']!=plan['nodes'][node]['transport_pin'] or observed['current_boot']!=pair[-1]['receipt']['current_boot']:raise ValueError('收尾当前控制来源、连接或启动身份不符')
+            value=dict(schema_version=1,preview_id=uuid.uuid4().hex,actor=actor,parent_task_id=task_id,node_id=node,original_action_id=original['action_id'],original_plan_sha256=plan['plan_sha256'],recovery_boot=observed['current_boot'],control_sha256=observed['control_sha256'],transport_pin=observed['transport_pin'],observation=report,created_at=now,expires_at=min(now+120,min(item['received_at']+30 for item in pair)),execution_available=False)
+            value['plan_sha256']=fingerprint(value);self.permission(actor,authority)
+            if source(plan,node)!=observed:raise ValueError('收尾当前来源在核对期间已变化')
+            current=self.clock();validate_observation(plan,task_id,intents,report,current)
+            if current>value['expires_at']:raise ValueError('收尾候选采样已过期')
+            db.execute('INSERT INTO maintenance_completion_previews VALUES (?,?,?,?,?,?)',(value['preview_id'],actor,task_id,canonical(value),value['plan_sha256'],value['expires_at']))
+        return value
+
+    def get_completion_preview(self,actor,preview_id):
+        with self.connect() as db:
+            row=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(preview_id,actor)).fetchone()
+            if row is None:raise ValueError('原收尾候选不存在或不属于当前身份')
+            plan=json.loads(row['plan'])
+            if plan.get('preview_id')!=preview_id or plan.get('actor')!=actor or plan.get('parent_task_id')!=row['parent_task_id'] or plan.get('expires_at')!=row['expires_at'] or plan.get('execution_available') is not False or plan.get('plan_sha256')!=row['sha256'] or fingerprint({key:value for key,value in plan.items() if key!='plan_sha256'})!=row['sha256']:raise ValueError('原收尾候选记录不一致')
+            return plan
 
     @staticmethod
     def holds(db,task_id,plan):
