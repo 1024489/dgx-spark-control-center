@@ -66,5 +66,5 @@ class ReleaseBundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             value=RPCService(folder).handle(dict(version=1,id='evidence-caps',method='system.capabilities',params={}),Principal('uid:501','viewer'))['result']
             self.assertTrue(value['ingress_history_plans'])
-            self.assertEqual(value['ingress_recovery_plan_versions'],[1,2])
+            self.assertEqual(value['ingress_recovery_plan_versions'],[1,2,3])
             self.assertEqual(value['maintenance_observation_versions'],[1,2]);self.assertTrue(value['maintenance_boot_evidence']);self.assertEqual(value['maintenance_actions'],[])

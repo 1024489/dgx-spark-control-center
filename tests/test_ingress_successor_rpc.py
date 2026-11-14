@@ -17,12 +17,37 @@ class SuccessorRPCTests(unittest.TestCase):
     def call(self,method,params=None,actor='admin',role='admin'):
         return self.service.handle(dict(version=1,id='successor',method=method,params=params or {}),Principal(actor,role))
 
-    def test_admin_can_preview_and_read_but_not_submit_until_recovery_supported(self):
+    def test_admin_can_preview_submit_and_replay_exact_successor(self):
         response=self.call('ingress.successor.preview');self.assertTrue(response['ok'],response);plan=response['result'];self.assertEqual(plan['schema_version'],2)
-        view=self.call('ingress.preview.get',dict(preview_id=plan['preview_id']));self.assertTrue(view['ok'],view);self.assertFalse(view['result']['execution_available'])
+        view=self.call('ingress.preview.get',dict(preview_id=plan['preview_id']));self.assertTrue(view['ok'],view);self.assertTrue(view['result']['execution_available'])
         payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
-        result=self.call('tasks.submit',dict(action='migrate_ingress_successor',key='successor',payload=payload));self.assertFalse(result['ok'])
-        self.assertIsNone(self.f.store.find('admin','successor'))
+        params=dict(action='migrate_ingress_successor',key='successor',payload=payload)
+        result=self.call('tasks.submit',params);self.assertTrue(result['ok'],result);self.assertEqual(result['result']['status'],'queued')
+        self.f.f.f.f.control['ingress_migration']=False;self.f.f.f.f.write('control.json',self.f.f.f.f.control)
+        self.assertEqual(self.call('tasks.submit',params)['result'],result['result'])
+
+    def test_explicit_successor_recovery_is_available_and_finishes_same_original(self):
+        import subprocess
+        plan=self.call('ingress.successor.preview')['result'];payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        submitted=self.call('tasks.submit',dict(action='migrate_ingress_successor',key='original',payload=payload));self.assertTrue(submitted['ok'],submitted);task=submitted['result']
+        runner=self.f.f.f.f.transport.runner
+        def lose(args,**kwargs):
+            value=runner(args,**kwargs)
+            if __import__('json').loads(kwargs['input'])['method']=='ingress.migration.prepare':raise subprocess.TimeoutExpired(args,kwargs['timeout'])
+            return value
+        self.f.f.f.f.transport.runner=lose
+        with self.assertRaises(subprocess.TimeoutExpired):self.service.ingress_jobs().run_successor(task['id'])
+        self.f.f.f.f.transport.runner=runner
+        response=self.call('ingress.successor.recovery.preview',dict(task_id=task['id'],direction='apply'));self.assertTrue(response['ok'],response);recovery=response['result'];self.assertEqual(recovery['schema_version'],3)
+        self.assertTrue(self.call('ingress.recovery.preview.get',dict(preview_id=recovery['preview_id']))['result']['execution_available'])
+        request=self.call('tasks.submit',dict(action='recover_ingress',key='recovery',payload={k:recovery[k] for k in ('preview_id','plan_sha256','control_generation')}));self.assertTrue(request['ok'],request)
+        self.assertEqual(self.service.ingress_jobs().run_recovery(request['result']['id'])['status'],'succeeded')
+        self.assertEqual(self.f.store.get(task['id'])['status'],'succeeded')
+
+    def test_withdraw_successor_blocks_late_submit(self):
+        plan=self.call('ingress.successor.preview')['result'];payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        params=dict(action='migrate_ingress_successor',key='withdrawn',payload=payload)
+        self.assertTrue(self.call('tasks.withdraw',params)['result']['withdrawn']);self.assertFalse(self.call('tasks.submit',params)['ok'])
 
     def test_nonadmin_cannot_generate_or_read_successor_preview(self):
         self.assertEqual(self.call('ingress.successor.preview',actor='viewer',role='viewer')['error']['code'],'forbidden')

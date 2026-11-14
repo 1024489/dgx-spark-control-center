@@ -27,7 +27,7 @@ class IngressRPCTests(unittest.TestCase):
     def test_capabilities_advertise_raw_flag_with_worker_down_but_offer_no_execution(self):
         self.health=dict(status='not_started',alive=False);caps=self.ok('system.capabilities')
         self.assertTrue(caps['ingress_migration']);self.assertEqual(caps['ingress_actions'],[]);self.assertEqual(caps['ingress_migration_protocol'],2)
-        self.health=dict(status='ready',alive=True);self.assertEqual(set(self.ok('system.capabilities')['ingress_actions']),{'migrate_ingress','recover_ingress'})
+        self.health=dict(status='ready',alive=True);self.assertEqual(set(self.ok('system.capabilities')['ingress_actions']),{'migrate_ingress','recover_ingress','migrate_ingress_successor'})
     def test_preflight_only_reads_complete_source_without_tasks_or_locks(self):
         value=self.ok('ingress.preflight');self.assertTrue(value['execution_available']);self.assertEqual(value['spec']['component_version'],'0.14.0')
         with self.service.tasks.connect() as db:
