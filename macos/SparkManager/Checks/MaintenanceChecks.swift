@@ -10,6 +10,16 @@ func maintenanceChecks() throws {
     guard case let .object(recoveryPlanRaw)? = recoveryDocument["plan"], case let .object(preflightRaw)? = recoveryDocument["preflight"], case let .string(parentID)? = recoveryDocument["task_id"] else { fatalError("维护恢复真实协议夹具缺失") }
     let recoveryPlan = try MaintenancePlan(raw: recoveryPlanRaw)
     let recoveryPreflight = try MaintenanceRecoveryPreflight(raw: preflightRaw, original: recoveryPlan, taskID: parentID)
+    let interlockFixture = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-recovery-interlocks.json")
+    let interlockDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: interlockFixture))
+    guard case let .object(interlockPlanRaw)? = interlockDocument["plan"], case let .object(interlockRaw)? = interlockDocument["preflight"], case let .string(interlockTask)? = interlockDocument["task_id"] else { fatalError("联锁预检查真实协议夹具缺失") }
+    let interlockPlan = try MaintenancePlan(raw: interlockPlanRaw)
+    let interlockPreflight = try MaintenanceRecoveryPreflight(raw: interlockRaw, original: interlockPlan, taskID: interlockTask)
+    expect(!interlockPreflight.executionAvailable, "包含电源联锁的预检查仍不能执行")
+    if case var .object(interlocks)? = interlockRaw["power_interlocks"] {
+        interlocks["parent_task_id"] = .string(String(repeating: "f", count: 32)); var bad = interlockRaw; bad["power_interlocks"] = .object(interlocks)
+        rejects("联锁查询不能换原维护任务") { _ = try MaintenanceRecoveryPreflight(raw: bad, original: interlockPlan, taskID: interlockTask) }
+    }
     expect(recoveryPreflight.lockMode == "parent" && recoveryPreflight.executionAvailable == false, "恢复预检查绑定原任务且不授权执行")
     var oldSample = preflightRaw
     if case var .object(impact)? = oldSample["current_impact"], case var .object(observations)? = impact["node_observations"], case var .object(node)? = observations["head"] {
