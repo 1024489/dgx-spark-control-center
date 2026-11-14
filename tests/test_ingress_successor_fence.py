@@ -30,6 +30,13 @@ class IngressSuccessorFenceTests(unittest.TestCase):
         current=self.wire.transport.fence(self.f.f.fresh,'b'*32)
         self.assertEqual(current['predecessor']['ledger_sha256'],hashlib.sha256(self.f.f.m.command_path.read_bytes()).hexdigest())
 
+    def test_sealed_history_does_not_borrow_current_unknown_target_state(self):
+        self.f.accepted(self.f.call('rollback',self.f.command('rollback',4)));saved=self.f.f.m.command_path.read_bytes()
+        path=self.f.f.m.paths['qwen'];stage=path.with_name(path.name+'.spark-ingress-next');stage.write_bytes(b'unknown-current-target')
+        self.assertFalse(self.f.query(self.f.f.fresh,'b'*32)['ok'])
+        old=self.f.accepted(self.f.query(self.spec,self.identity));self.assertEqual(old['command'],self.f.f.a);self.assertFalse(old['found'])
+        self.assertEqual(stage.read_bytes(),b'unknown-current-target');self.assertEqual(self.f.f.m.command_path.read_bytes(),saved)
+
     def test_prepared_or_unknown_staged_state_is_never_a_no_plan_fence(self):
         self.f.accepted(self.f.call('prepare',self.f.command()))
         with self.assertRaises(ValueError):self.wire.transport.fence(self.f.f.fresh,'b'*32)
