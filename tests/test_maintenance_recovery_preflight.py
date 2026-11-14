@@ -1,5 +1,6 @@
 """恢复预检查只读原任务及实时影响，不提供执行授权。"""
 import unittest
+import time
 from unittest.mock import patch
 from controller.rpc import Principal
 import test_maintenance_power as fixture
@@ -39,6 +40,14 @@ class RecoveryPreflightTests(unittest.TestCase):
             with self.service.tasks.connect(write=True) as db:db.execute('DELETE FROM resource_locks WHERE task_id=? AND resource=?',(self.task['id'],self.plan['impact']['required_locks'][0]))
             return value
         with patch.object(self.reader,'collect',side_effect=changed):self.assertFalse(self.preflight()['ok'])
+    def test_samples_expiring_during_last_parent_read_are_rejected(self):
+        self.perform();self.service.tasks.reconcile_interrupted();now=[time.time()];original=self.service.maintenance_store.recovery_parent;calls=[0]
+        def delayed(*args,**kwargs):
+            value=original(*args,**kwargs);calls[0]+=1
+            if calls[0]==2:now[0]+=40
+            return value
+        with patch('time.time',side_effect=lambda:now[0]),patch.object(self.service.maintenance_store,'recovery_parent',side_effect=delayed):
+            self.assertFalse(self.preflight()['ok'])
 
 
 if __name__=='__main__':unittest.main()
