@@ -166,5 +166,23 @@ class SuccessorStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'保留.*未切回'):fixture.installer.install_bundle(new,f.home,run)
         self.assertNotEqual(current.readlink(),previous);self.assertTrue(str(current.readlink()).startswith('releases/0.52.0-'))
 
+    def test_format2_marker_with_existing_successor_data_is_corrupt_not_downgradeable(self):
+        import os,shutil,tempfile
+        from pathlib import Path
+        from controller.ingress_schema import MARKER,version
+        import test_install as fixture
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';fresh=self.f.f.f.spec()
+        plan=self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority);payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        task=self.store.submit_successor('admin','successor',payload,self.fence,self.f.f.authority)
+        with self.store.connect(write=True,exclusive=True) as db:
+            db.execute('DROP TABLE ingress_origin_schema');db.execute(MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,2)')
+        before=self.store.path.read_bytes()
+        with self.store.connect() as db:
+            with self.assertRaises(ValueError):version(db)
+        with tempfile.TemporaryDirectory(prefix='successor-corrupt-',dir='/private/tmp') as folder:
+            root=Path(folder);target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.store.path,target);os.chmod(target,0o600)
+            with self.assertRaises(ValueError):fixture.installer.confirm_database_compatible(root,'0.51.0')
+        self.assertEqual(self.store.path.read_bytes(),before);self.assertEqual(self.store.get(task['id'])['status'],'queued')
+
 
 if __name__=='__main__':unittest.main()
