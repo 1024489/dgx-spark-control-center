@@ -1,7 +1,6 @@
 """0.14完整发布来源及各固定通道的兼容边界；不连接设备。"""
 import copy
 import hashlib
-import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -42,7 +41,7 @@ class Node014ReleaseTests(unittest.TestCase):
         names=CONTROL_FILES+('agents/power_control.py','agents/maintenance_control.py','agents/ingress_control.py','core/ingress_gates.py','core/ingress_legacy.py','agents/ingress_migration.py')
         contents={name:(project/name).read_text() for name in names};digest=hashlib.sha256(canonical(contents).encode()).hexdigest()
         with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory);root.chmod(0o700)
+            root=Path(directory).resolve();root.chmod(0o700)
             for name,raw in dict(contents,**{'release.json':canonical(dict(version='0.14.0',digest=digest))}).items():
                 target=root/name;target.parent.mkdir(exist_ok=True,mode=0o700);target.write_text(raw);target.chmod(0o600)
             node=SimpleNamespace(component_root=root,policy=dict(downloads=dict(component_digest=digest)))
