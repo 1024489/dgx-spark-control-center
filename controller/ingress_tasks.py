@@ -462,3 +462,84 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
         with self.connect(write=True,exclusive=True) as db:
             request,_,_,_=self.recovery_context(db,request_id,latest=False)
             if request['status'] not in TERMINAL:db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(request_id,));self._event(db,request_id,'needs_attention','本次恢复原结果未确认，未自动重发；原任务及影响锁保持')
+
+    def confirm_recovery_observation(self,request_id,value,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            request,plan,_,origin=self.recovery_context(db,request_id);self.permission(request['actor'],authority,mutate=True);self.recovery_parent(db,plan['parent_task_id']);self.snapshot_matches(plan,origin)
+            command=self.known_observation(db,origin,value);revision=command['command_revision'] if command else 0;plan_sha=value['status']['plan_sha256'] if value['found'] else None
+            if request['status']!='running' or not plan['observed_command_revision']<=revision<=plan['command_revision'] or plan_sha!=plan['node_plan_sha256'] or value['found'] and value['status']['current_boot']!=plan['current_boot']:raise ValueError('本次确认后Node原计划、命令或启动身份变化，请重新预览')
+            self.save_observation(db,plan['parent_task_id'],origin,value)
+
+
+class IngressRecoveryJobs(IngressJobs):
+    def context(self,request_id,*,latest=True):
+        with self.store.connect() as db:return self.store.recovery_context(db,request_id,latest=latest)
+
+    def current(self,request_id):
+        with self.store.connect() as db:
+            _,plan,_,_=self.store.recovery_context(db,request_id,latest=False)
+            return db.execute('SELECT request_id FROM ingress_recoveries WHERE task_id=? ORDER BY serial DESC LIMIT 1',(plan['parent_task_id'],)).fetchone()[0]==request_id
+
+    def unprepared_source(self,original,current_boot):
+        fresh=self.transport.catalog();spec=original['spec']
+        if any(fresh[k]!=spec[k] for k in ('node_id','generation','component_version','component_digest','transport_pin','source_sha256','expected_boot')) or fresh['expected_boot']!=current_boot:raise ValueError('未准备原迁移的来源或启动身份已变化，不能推定可恢复')
+
+    def recovery_preview(self,actor,task_id,*,direction='apply'):
+        self.store.permission(actor,self.authority,mutate=True)
+        with self.store.connect() as db:_,original,origin=self.store.recovery_parent(db,task_id)
+        sampled=self.store.clock();value=self.transport.exchange('find',original['spec'],origin['migration_id']);current_boot=value['status']['current_boot'] if value['found'] else original['spec']['expected_boot']
+        if not value['found']:self.unprepared_source(original,current_boot)
+        return self.store.create_recovery_preview(actor,task_id,direction,value,self.authority,current_boot=current_boot,observed_at=sampled)
+
+    def admit_recovery(self,request_id,command):
+        if self.stopping():raise ValueError('迁移恢复工作正在停止，未发送新命令')
+        self.store.admit_recovery(request_id,command,self.authority)
+        if self.stopping():raise ValueError('恢复SQL准入后已停止，未发送新命令')
+
+    def recovery_step(self,request_id,operation):
+        if self.stopping():raise ValueError('迁移恢复正在停止，未分配新命令')
+        _,plan,original,_=self.context(request_id);command=self.store.new_recovery_command(request_id,operation,self.authority)
+        args=dict(current_boot=command['expected_boot'],command_revision=command['command_revision'],command_key=command['command_key'],admit=lambda:self.admit_recovery(request_id,command))
+        if operation!='prepare':args['plan_sha256']=command['plan_sha256']
+        value=self.transport.exchange(operation,original['spec'],plan['migration_id'],**args);self.store.observe_recovery(request_id,value,self.authority);return value
+
+    def can_acknowledge(self,request_id,value):
+        with self.store.connect() as db:
+            _,plan,_,origin=self.store.recovery_context(db,request_id);command=value['command']
+            if command is None or command['operation']!=plan['direction'] or command['command_revision']!=origin['last_revision'] or command!=plan['observation']['command'] or command['command_revision']!=plan['command_revision'] or command['command_revision']!=plan['observed_command_revision']:return False
+            row=db.execute('SELECT task_id FROM ingress_commands WHERE migration_id=? AND revision=?',(origin['migration_id'],command['command_revision'])).fetchone()
+            complete=value['found'] and value['status']['phase']==('installed_closed' if plan['direction']=='apply' else 'rolled_back') or plan['direction']=='rollback' and value['revoked_without_plan']
+            return row is not None and row['task_id']==plan['parent_task_id'] and complete
+
+    def run_recovery(self,request_id):
+        request=self.store.get(request_id)
+        if request['action']!='recover_ingress':raise ValueError('任务不是明确迁移恢复申请')
+        if request['status'] in TERMINAL or self.stopping():return request
+        if request['status']!='queued':raise ValueError('原恢复已经开始或中断，不会重新发送')
+        try:self.store.claim_recovery(request_id,self.authority)
+        except Exception:
+            self.store.fail_if_queued(request_id,'恢复申请尚未取得执行权，原确认或权限未通过');raise
+        try:
+            _,plan,original,_=self.context(request_id);value=self.transport.exchange('find',original['spec'],plan['migration_id'])
+            if not value['found']:self.unprepared_source(original,plan['current_boot'])
+            self.store.confirm_recovery_observation(request_id,value,self.authority)
+            if not self.can_acknowledge(request_id,value):
+                if plan['direction']=='apply' and not value['found']:self.recovery_step(request_id,'prepare')
+                self.recovery_step(request_id,plan['direction']);value=self.transport.exchange('find',original['spec'],plan['migration_id']);self.store.observe_recovery(request_id,value,self.authority)
+            self.store.finish_recovery(request_id,value,self.authority)
+        except Exception:
+            self.store.recovery_attention(request_id);raise
+        return self.store.get(request_id)
+
+    def reconcile_recovery(self,request_id):
+        request=self.store.get(request_id)
+        if request['action']!='recover_ingress':raise ValueError('任务不是明确迁移恢复申请')
+        if request['status'] in TERMINAL or request['status']=='queued' or not self.current(request_id):return request
+        _,plan,original,_=self.context(request_id)
+        try:
+            value=self.transport.exchange('find',original['spec'],plan['migration_id']);self.store.observe_recovery(request_id,value,self.authority)
+            try:self.store.finish_recovery(request_id,value,self.authority)
+            except ValueError:self.store.recovery_attention(request_id)
+        except Exception:
+            self.store.recovery_attention(request_id);raise
+        return self.store.get(request_id)
