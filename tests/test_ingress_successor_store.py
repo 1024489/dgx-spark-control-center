@@ -45,5 +45,25 @@ class SuccessorStoreTests(unittest.TestCase):
                 with self.subTest(key=key),self.assertRaises(ValueError):self.store.validate_successor_source(origin,changed,self.f.f.now[0],predecessor)
             with self.assertRaises(ValueError):self.store.validate_successor_source(origin,fresh,self.f.f.now[0]+500,predecessor)
 
+    def test_successor_preview_is_durable_and_does_not_change_original_slot(self):
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';fresh=self.f.f.f.spec()
+        before=self.store.origin(self.spec['node_id'],self.spec['generation'])
+        plan=self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority)
+        self.assertEqual(plan['schema_version'],2);self.assertNotEqual(plan['migration_id'],self.identity)
+        self.assertEqual(plan['predecessor'],self.fence['predecessor']);self.assertEqual(plan['spec'],fresh)
+        self.assertEqual(self.store.get_preview('admin',plan['preview_id']),plan)
+        self.assertEqual(self.store.origin(self.spec['node_id'],self.spec['generation']),before)
+        with self.assertRaises(ValueError):self.store.get_preview('other',plan['preview_id'])
+        with self.assertRaises(ValueError):self.store.submit_migration('admin','successor',{k:plan[k] for k in ('preview_id','plan_sha256','control_generation')},self.f.f.authority)
+
+    def test_successor_preview_rejects_stale_source_and_wrong_fence_without_creating_preview(self):
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';fresh=self.f.f.f.spec()
+        with self.store.connect() as db:before=db.execute('SELECT COUNT(*) FROM ingress_previews').fetchone()[0]
+        bad=copy.deepcopy(self.fence);bad['command']['command_key']='f'*32
+        with self.assertRaises(ValueError):self.store.create_successor_preview('admin',fresh,bad,self.f.f.authority)
+        self.f.f.now[0]+=500
+        with self.assertRaises(ValueError):self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority)
+        with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM ingress_previews').fetchone()[0],before)
+
 
 if __name__=='__main__':unittest.main()
