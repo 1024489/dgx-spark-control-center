@@ -35,6 +35,15 @@ class RecoveryInterlockTests(unittest.TestCase):
     def test_sent_with_no_completion_is_pending_and_never_sends_write(self):
         value=self.inspect();self.assertEqual(value['nodes']['worker']['state'],'completion_required');self.assertEqual(self.methods,['power.status','power.completion','power.status'])
         self.assertFalse(value['services_restored']);self.assertFalse(value['business_verified']);self.assertTrue(self.locks())
+    def test_sampling_time_is_not_refreshed_after_slow_node_read(self):
+        now=[time.time()];start=now[0];self.service.maintenance_store.clock=lambda:now[0];calls=[]
+        def exchange(node,request,spec,**kwargs):
+            if not calls:now[0]+=25
+            calls.append(request['method'])
+            if request['method']=='power.completion':return dict(ok=True,result=dict(protocol_version=1,scope='power_interlock_status',**request['params'],completion=None))
+            return self.exchange(node,request,spec,**kwargs)
+        with patch.object(self.service.power_transport,'exchange',side_effect=exchange):result=self.executor.inspect_recovery_interlocks(self.task['id'],'uid:501')
+        self.assertEqual(result['checked_at'],start)
     def test_completion_must_match_original_and_current_boot(self):
         self.marker=self.make_marker();self.assertEqual(self.inspect()['nodes']['worker']['state'],'released')
         self.marker['recovery_boot']='bbbbbbbb-1111-4111-8111-111111111111'
