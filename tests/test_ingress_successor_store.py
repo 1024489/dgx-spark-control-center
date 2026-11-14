@@ -33,5 +33,17 @@ class SuccessorStoreTests(unittest.TestCase):
         with self.store.connect(write=True) as db:db.execute('UPDATE ingress_origins SET last_revision=last_revision-1,node_plan_sha256=? WHERE migration_id=?',('e'*64,self.identity))
         with self.assertRaises(ValueError):self.check(self.fence)
 
+    def test_new_source_is_bound_to_current_control_and_checked_for_freshness(self):
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222'
+        fresh=self.f.f.f.spec()
+        with self.store.connect() as db:
+            origin=self.store.current_origin(db,self.spec['node_id'],self.spec['generation'])
+            predecessor=self.store.validate_successor_fence(db,origin,self.fence)
+            self.store.validate_successor_source(origin,fresh,self.f.f.now[0],predecessor)
+            for key,value in (('transport_pin','f'*64),('control_sha256','f'*64)):
+                changed=copy.deepcopy(fresh);changed[key]=value
+                with self.subTest(key=key),self.assertRaises(ValueError):self.store.validate_successor_source(origin,changed,self.f.f.now[0],predecessor)
+            with self.assertRaises(ValueError):self.store.validate_successor_source(origin,fresh,self.f.f.now[0]+500,predecessor)
+
 
 if __name__=='__main__':unittest.main()
