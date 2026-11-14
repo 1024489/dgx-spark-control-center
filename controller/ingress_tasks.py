@@ -226,6 +226,7 @@ class IngressStore(TaskStore):
     def claim_migration(self,task_id,authority):
         with self.connect(write=True,exclusive=True) as db:
             task,plan,_=self.task_plan(db,task_id)
+            if task['action']!=ACTION:raise ValueError('继任任务须等待独立槽位切换执行流程')
             if task['status']!='queued':raise ValueError('原迁移任务不能重复开始')
             self.live(plan,task['actor'],authority)
             if any(db.execute('SELECT 1 FROM resource_locks WHERE resource=?',(resource,)).fetchone() for resource in plan['required_locks']):raise MigrationBusy('原迁移影响资源正在使用')
