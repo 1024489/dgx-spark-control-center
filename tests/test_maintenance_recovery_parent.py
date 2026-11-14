@@ -1,5 +1,7 @@
 """恢复预览只能读取原维护任务，不授予节点执行或释放锁。"""
 import unittest
+import sqlite3
+import threading
 import test_maintenance_power as fixture
 
 
@@ -49,6 +51,21 @@ class RecoveryParentTests(unittest.TestCase):
     def test_cancelled_without_recovery_evidence_is_rejected(self):
         self.perform('cancel','uid:501')
         with self.assertRaises(ValueError):self.read()
+
+    def test_role_revoked_while_waiting_for_database_cannot_read_plan(self):
+        self.perform();self.service.tasks.reconcile_interrupted()
+        blocker=sqlite3.connect(self.service.tasks.path,isolation_level=None);blocker.execute('BEGIN EXCLUSIVE')
+        entered=threading.Event();results=[];errors=[]
+        def authority(actor):
+            value=self.authority(actor);entered.set();return value
+        def read():
+            try:results.append(self.service.maintenance_store.recovery_parent(self.task['id'],'uid:501',authority))
+            except Exception as error:errors.append(error)
+        thread=threading.Thread(target=read);thread.start()
+        try:
+            self.assertTrue(entered.wait(2));self.assertTrue(thread.is_alive());self.actor_role='viewer'
+        finally:blocker.rollback();blocker.close();thread.join(4)
+        self.assertFalse(thread.is_alive());self.assertFalse(results);self.assertTrue(errors)
 
 
 if __name__=='__main__':unittest.main()
