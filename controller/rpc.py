@@ -402,7 +402,7 @@ class RPCService:
                     'maintenance_tasks':True,'maintenance_monitor':self.maintenance_health(),
                     'maintenance_observation_versions':[1,2],'maintenance_boot_evidence':True,
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
-                    'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,'maintenance_recovery_preflight':True,
+                    'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,'maintenance_recovery_preflight':True,'maintenance_recovery_preflight_versions':[1,2],
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
@@ -445,9 +445,10 @@ class RPCService:
             if self.role_lookup(principal.identity)!='admin':raise ValueError('持久维护确认计划需要当前管理员权限')
             return result
         if method=='maintenance.recovery.preflight':
-            fields(p,('task_id',));task_id=text(p['task_id'],'原维护任务ID',128)
+            fields(p,('task_id',),('version',));task_id=text(p['task_id'],'原维护任务ID',128);version=p.get('version',1)
+            if type(version) is not int or version not in (1,2):raise ValueError('恢复预检查版本未支持')
             original=self.maintenance_store.recovery_parent(task_id,principal.identity,self.maintenance_authority);plan=original['plan']
-            interlocks=self.maintenance_jobs.inspect_recovery_interlocks(task_id,principal.identity) if self.power_transport is not None and self.preparation_transport is not None else None
+            interlocks=self.maintenance_jobs.inspect_recovery_interlocks(task_id,principal.identity) if version==2 and self.power_transport is not None and self.preparation_transport is not None else None
             impact=self.dispatch('maintenance.impact',plan['request'],principal)
             if any(impact[key]!=plan['impact'][key] for key in ('registry_sha256','connection_sha256','power_nodes','affected_nodes','guard_nodes','required_locks')):raise ValueError('恢复预检查期间原登记、连接或影响范围已变化')
             def verify_sources(db):
@@ -460,7 +461,9 @@ class RPCService:
             now=time.time()
             if not finite(now) or not -5<=now-impact['checked_at']<=30 or any(not finite(item['sampled_at']) or not -5<=now-item['sampled_at']<=30 for item in impact['node_observations'].values() if item['status']=='fresh'):raise ValueError('恢复预检查采样已过期')
             if interlocks is not None and (not finite(interlocks['checked_at']) or not -5<=now-interlocks['checked_at']<=30):raise ValueError('原电源联锁核对已过期')
-            return dict(schema_version=2,scope='maintenance_recovery_preflight',parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],lock_mode=original['lock_mode'],lock_conflicts=original['lock_conflicts'],current_impact=impact,power_interlocks=interlocks,execution_available=False,reason='recovery_protocol_unavailable',services_restored=False,business_verified=False)
+            result=dict(schema_version=version,scope='maintenance_recovery_preflight',parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],lock_mode=original['lock_mode'],lock_conflicts=original['lock_conflicts'],current_impact=impact,execution_available=False,reason='recovery_protocol_unavailable',services_restored=False,business_verified=False)
+            if version==2:result['power_interlocks']=interlocks
+            return result
         if method=='maintenance.preparation.preflight':
             if self.preparation_transport is None:raise NotImplementedError()
             report=self.dispatch('maintenance.power.preflight',p,principal);impact=report['impact']
