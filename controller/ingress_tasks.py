@@ -68,9 +68,10 @@ class IngressStore(TaskStore):
         return db.execute("SELECT 1 FROM ingress_tasks i JOIN tasks t ON i.task_id=t.id WHERE i.migration_id=? AND t.status NOT IN ('succeeded','cancelled','failed','rolled_back')",(original,)).fetchone() is not None
 
     def create_preview(self,actor,spec,authority,*,direction='apply',migration_id=None,observed=None,current_boot=None):
-        text(actor);checked_source(spec['source']);now=self.clock()
+        text(actor);checked_source(spec['source'])
         with self.connect(write=True,exclusive=True) as db:
             self.permission(actor,authority,mutate=True);origin=self.origin_row(db.execute('SELECT * FROM ingress_origins WHERE node_id=? AND generation=?',(spec['node_id'],spec['generation'])).fetchone())
+            now=self.clock()
             if origin is None:
                 if migration_id is not None or observed is not None or direction!='apply' or not finite(now) or not -5<=now-spec['source']['checked_at']<=30:raise ValueError('新迁移必须使用新鲜完整来源')
                 original=uuid.uuid4().hex;plan_sha=None;revision=0;current_boot=spec['expected_boot'] if current_boot is None else current_boot
