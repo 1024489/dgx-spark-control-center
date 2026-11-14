@@ -146,6 +146,14 @@ func ingressChecks() throws {
     boundCommand["unprepared_source_sha256"] = .string(String(repeating: "f", count: 64)); revokedObservation["command"] = .object(boundCommand)
     var badResult = reconfirmedResult; badResult["observation"] = .object(revokedObservation)
     rejects("本次结果不能借用其他来源的撤销屏障") { _ = try IngressMigrationResult(raw: badResult, original: oldPlan, task: newTask, recovery: reconfirmed) }
+    var rollbackRaw = originalRaw; rollbackRaw["direction"] = .string("rollback"); rollbackRaw["node_plan_sha256"] = .string(String(repeating: "a", count: 64))
+    let knownRollback = try IngressMigrationPlan(raw: rollbackRaw)
+    guard case var .object(rollbackTaskRaw)? = revokeDocument["parent"] else { fatalError("撤销夹具缺父任务") }
+    rollbackTaskRaw["payload"] = .object(knownRollback.payload)
+    let rollbackTask = try taskDecoder.decode(ManagedTask.self, from: JSONEncoder().encode(rollbackTaskRaw))
+    boundCommand.removeValue(forKey: "unprepared_source_sha256"); boundCommand["expected_boot"] = .string(knownRollback.currentBoot); revokedObservation["command"] = .object(boundCommand)
+    let vanishedBackup: [String: RPCValue] = ["schema_version": .int(1), "direction": .string("rollback"), "migration_id": .string(knownRollback.migrationID), "observation": .object(revokedObservation)]
+    rejects("已有原备份的初始回退结果不能变成未准备撤销成功") { _ = try IngressMigrationResult(raw: vanishedBackup, original: knownRollback, task: rollbackTask) }
 }
 
 private func tryPendingRoundTrip(_ operation: OperationSubmission) -> OperationSubmission? {
