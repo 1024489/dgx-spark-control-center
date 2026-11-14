@@ -21,6 +21,18 @@ func maintenanceChecks() throws {
     expect(!draftWireRequest.matchesController(renamed), "原草案不能切换管理目标")
     let receipt = try MaintenanceRecoveryDraftReceipt(raw: receiptRaw, original: draftPlan, request: draftWireRequest)
     expect(!receipt.executionAvailable && !receipt.complete, "历史草案回执绑定原请求，且不代表恢复完成")
+    let withdrawnRaw: [String: RPCValue] = ["task_id": .string(draftTask), "key": .string("wire-fixture"), "actor": .string("uid:501"), "withdrawn": .bool(true), "draft": .null]
+    let withdrawn = try MaintenanceRecoveryDraftWithdrawal(raw: withdrawnRaw, original: draftPlan, request: draftWireRequest)
+    expect(withdrawn.withdrawn && withdrawn.receipt == nil, "封存回执确认原请求未保存且编号已封存")
+    var acceptedRaw = withdrawnRaw; acceptedRaw["withdrawn"] = .bool(false); acceptedRaw["draft"] = .object(receiptRaw)
+    let accepted = try MaintenanceRecoveryDraftWithdrawal(raw: acceptedRaw, original: draftPlan, request: draftWireRequest)
+    expect(!accepted.withdrawn && accepted.receipt?.draftID == receipt.draftID, "已有草案时保留并校验原草案")
+    for key in ["task_id", "key", "actor"] {
+        var forged = withdrawnRaw; forged[key] = .string("other")
+        rejects("封存回执不能替换原身份或编号：" + key) { _ = try MaintenanceRecoveryDraftWithdrawal(raw: forged, original: draftPlan, request: draftWireRequest) }
+    }
+    var ambiguous = withdrawnRaw; ambiguous["draft"] = .object(receiptRaw)
+    rejects("封存与已有草案不能同时成立") { _ = try MaintenanceRecoveryDraftWithdrawal(raw: ambiguous, original: draftPlan, request: draftWireRequest) }
     for key in ["actor", "request_key", "parent_task_id", "original_plan_sha256", "draft_id"] {
         var altered = receiptRaw; altered[key] = .string("forged")
         rejects("草案回执不能替换原身份、请求或任务：" + key) { _ = try MaintenanceRecoveryDraftReceipt(raw: altered, original: draftPlan, request: draftWireRequest) }
