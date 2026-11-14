@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -47,6 +49,8 @@ class IngressPrecheckTests(unittest.TestCase):
         for name in ('operation.lock','writer.lock'):(self.state/name).touch(mode=0o600)
         self.node=ControlNode(self.policy,self.state,runner=lambda *_a,**_k:self.fail('预检查不应启动子进程'))
         self.node.component_root=self.home/'component';self.node.component_root.mkdir();(self.node.component_root/'release.json').write_text(text(dict(version='0.13.0',digest='c'*64)))
+        from agents import writer_guard
+        (self.node.component_root/'agents').mkdir();(self.node.component_root/'agents/writer_guard.py').write_bytes(Path(writer_guard.__file__).read_bytes())
 
     def sync(self):
         self.policy['enabled']=self.owner=='manager'
@@ -146,3 +150,34 @@ class IngressPrecheckTests(unittest.TestCase):
         from agents import ingress_control
         with patch.object(ingress_control,'read_boot_id',side_effect=[BOOT,'22222222-2222-4222-8222-222222222222']),patch.object(ingress_control,'read_docker_json',side_effect=self.docker):
             value=self.node.handle(dict(version=1,id='boot-drift',method='ingress.describe',params={}));self.assertFalse(value['ok'])
+
+    def test_fifo_locks_manifest_and_legacy_source_are_bounded_in_real_process(self):
+        for target in ('operation.lock','writer.lock','manifest','source'):
+            with self.subTest(target=target):
+                code=('import sys,tempfile,os\nfrom pathlib import Path\nsys.path[:0]='+repr([str(Path(__file__).resolve().parents[1]),str(Path(__file__).resolve().parent)])+'\n'
+                      'tempfile.tempdir='+repr(str(self.home))+'\nfrom test_ingress_precheck import IngressPrecheckTests\n'
+                      'case=IngressPrecheckTests();case.setUp()\ntry:\n'
+                      ' target='+repr(target)+'\n p=case.root/"manifest.json" if target=="manifest" else case.root/"resources.py" if target=="source" else case.state/target\n'
+                      ' p.unlink();os.mkfifo(p)\n value=case.call();assert value["ok"] is False,value\n assert not (case.state/"actions.sqlite").exists()\n print("bounded-rejection")\n'
+                      'finally:case.doCleanups()\n')
+                result=subprocess.run([sys.executable,'-I','-B','-c',code],capture_output=True,text=True,timeout=2)
+                self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stdout.strip(),'bounded-rejection')
+
+    def test_precheck_never_uses_unbounded_legacy_pin_or_owner_readers(self):
+        with patch.object(self.node,'check_pins',side_effect=AssertionError('不能无界读来源')),patch.object(self.node,'writer_state',side_effect=AssertionError('不能无界读归属')):
+            value=self.call();self.assertTrue(value['ok'],value)
+
+    def test_writable_home_root_is_not_a_verified_source_anchor(self):
+        self.home.chmod(0o777)
+        try:self.assertFalse(self.call()['ok'])
+        finally:self.home.chmod(0o700)
+
+    def test_escaped_extra_main_include_is_not_a_complete_source_group(self):
+        self.main.write_text('events {}\nhttp {\n include /config/active.conf;\n incl\\ude /config/extra.conf;\n}\n');self.sync()
+        self.assertFalse(self.call()['ok'])
+
+    def test_unknown_image_identity_and_boolean_takeover_version_are_refused(self):
+        identity=next(iter(self.items));self.items[identity]['Image']=None
+        self.manifest['containers']['spark-vllm-dify-proxy']['image']=None;self.sync();self.assertFalse(self.call()['ok'])
+        self.items[identity]['Image']='sha256:'+'a'*64;self.manifest['containers']['spark-vllm-dify-proxy']['image']=self.items[identity]['Image'];self.sync()
+        path=self.state/'takeover.json';value=json.loads(path.read_text());value['version']=True;path.write_text(text(value));self.assertFalse(self.call()['ok'])
