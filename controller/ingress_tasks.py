@@ -13,6 +13,7 @@ from .store import TaskStore, TERMINAL
 from .ingress_schema import initialize, preflight
 
 ACTION='migrate_ingress'
+SUCCESSOR_ACTION='migrate_ingress_successor'
 SCHEMA='''
 CREATE TABLE IF NOT EXISTS ingress_previews(id TEXT PRIMARY KEY,actor TEXT NOT NULL,plan TEXT NOT NULL,sha256 TEXT NOT NULL,
  expires_at REAL NOT NULL,task_id TEXT UNIQUE REFERENCES tasks(id));
@@ -20,6 +21,8 @@ CREATE TABLE IF NOT EXISTS ingress_tasks(task_id TEXT PRIMARY KEY REFERENCES tas
 CREATE TABLE IF NOT EXISTS ingress_commands(migration_id TEXT NOT NULL REFERENCES ingress_origins(migration_id),revision INTEGER NOT NULL,
  task_id TEXT NOT NULL REFERENCES ingress_tasks(task_id),attempt TEXT NOT NULL,operation TEXT NOT NULL,command TEXT NOT NULL,
  PRIMARY KEY(migration_id,revision),UNIQUE(task_id,attempt,operation));
+CREATE TABLE IF NOT EXISTS ingress_successor_links(migration_id TEXT PRIMARY KEY REFERENCES ingress_origins(migration_id),
+ predecessor_id TEXT NOT NULL REFERENCES ingress_origins(migration_id),predecessor TEXT NOT NULL);
 '''
 
 
@@ -180,11 +183,38 @@ class IngressStore(TaskStore):
         check_payload(payload)
         return self.withdraw(actor,key,ACTION,payload,before_write=lambda:self.permission(actor,authority,mutate=True))
 
+    def submit_successor(self,actor,key,payload,fence,authority):
+        text(actor);text(key);check_payload(payload);encoded=canonical(payload);fence=json.loads(canonical(fence));observed_at=self.clock()
+        with self.connect(write=True,exclusive=True) as db:
+            self.permission(actor,authority);self.reject_recovery_key(db,actor,key);prior=db.execute('SELECT * FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone()
+            if prior is not None:
+                if prior['action']!=SUCCESSOR_ACTION or prior['payload']!=encoded:raise ValueError('继任原键已被其他参数使用')
+                task_id=prior['id']
+            else:
+                if db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('继任提交已经撤销')
+                row,plan=self.preview_db(db,actor,payload['preview_id'])
+                if plan['schema_version']!=2 or row['task_id'] is not None or any(plan[k]!=v for k,v in payload.items()):raise ValueError('继任预览已使用或确认参数改变')
+                self.live(plan,actor,authority);now=self.clock()
+                if not finite(observed_at) or not finite(now) or not -5<=now-observed_at<=30:raise ValueError('前驱屏障观测已过期')
+                origin=self.current_origin(db,plan['spec']['node_id'],plan['control_generation']);predecessor=self.validate_successor_fence(db,origin,fence)
+                if predecessor!=plan['predecessor'] or fingerprint(origin['spec'])!=plan['predecessor_spec_sha256']:raise ValueError('继任原屏障或原来源已变化')
+                self.validate_successor_source(origin,plan['spec'],now,predecessor);task_id=plan['migration_id']
+                db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(task_id,actor,key,SUCCESSOR_ACTION,encoded,'queued',now))
+                db.execute('INSERT INTO ingress_origins VALUES (?,?,?,?,?,NULL)',(task_id,plan['spec']['node_id'],plan['control_generation'],canonical(plan['spec']),predecessor['command_revision']))
+                db.execute('INSERT INTO ingress_successor_links VALUES (?,?,?)',(task_id,origin['migration_id'],canonical(predecessor)))
+                db.execute('INSERT INTO ingress_tasks VALUES (?,?)',(task_id,task_id));db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'ingress-plan',canonical(plan)))
+                db.execute('UPDATE ingress_previews SET task_id=? WHERE id=?',(task_id,row['id']));self._event(db,task_id,'queued','继任任务与原屏障已保存，尚未切换当前记录或发送命令')
+        return self.get(task_id)
+
     def task_plan(self,db,task_id):
         task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone();saved=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='ingress-plan'",(task_id,)).fetchone()
-        if task is None or task['action']!=ACTION or saved is None:raise ValueError('原迁移任务或计划不存在')
+        if task is None or task['action'] not in (ACTION,SUCCESSOR_ACTION) or saved is None:raise ValueError('原迁移任务或计划不存在')
         plan=json.loads(saved[0]);self.validate_plan(plan);origin=self.origin_row(db.execute('SELECT o.* FROM ingress_origins o JOIN ingress_tasks t ON o.migration_id=t.migration_id WHERE t.task_id=?',(task_id,)).fetchone())
         if task['actor']!=plan['actor'] or json.loads(task['payload'])!={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')} or origin is None or origin['migration_id']!=plan['migration_id']:raise ValueError('迁移原任务与记录关联不符')
+        if task['action']==SUCCESSOR_ACTION:
+            link=db.execute('SELECT * FROM ingress_successor_links WHERE migration_id=?',(origin['migration_id'],)).fetchone()
+            if plan['schema_version']!=2 or link is None or link['predecessor_id']!=plan['predecessor']['migration_id'] or link['predecessor']!=canonical(plan['predecessor']):raise ValueError('继任任务与不可变前驱关联不符')
+        elif plan['schema_version']!=1:raise ValueError('普通迁移任务不能使用继任计划')
         if canonical(origin['spec'])!=canonical(plan['spec']) and (task['status'] not in TERMINAL or db.execute('SELECT 1 FROM ingress_commands WHERE task_id=?',(task_id,)).fetchone()):raise ValueError('有原意图或未结束任务的来源不允许变化')
         return task,plan,origin
 
