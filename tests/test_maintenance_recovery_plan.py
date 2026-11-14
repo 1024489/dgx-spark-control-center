@@ -117,3 +117,59 @@ class RecoveryPlanTests(unittest.TestCase):
         self.assertFalse(self.service.handle(request,Principal('uid:other','admin'))['ok'])
         self.service.recovery_mode_approvals.revoke('uid:501','revoke-plan',approval['approval_id'],lambda _:dict(role='admin',read_only=False),expected_approval_version=1)
         self.assertFalse(self.call('maintenance.recovery.plan',params)['ok'])
+
+    def test_rpc_rechecks_approval_after_sampling(self):
+        from unittest.mock import patch
+        draft,_,_,_,approval=self.candidate();params=dict(task_id=self.task['id'],draft_id=draft['draft_id'])
+        collect=self.service.maintenance_impact_with_catalog
+        def revoke(*args,**kwargs):
+            value=collect(*args,**kwargs)
+            self.service.recovery_mode_approvals.revoke('uid:501','late-revoke-plan',approval['approval_id'],lambda _:dict(role='admin',read_only=False),expected_approval_version=1)
+            return value
+        with patch.object(self.service,'maintenance_impact_with_catalog',side_effect=revoke):self.assertFalse(self.call('maintenance.recovery.plan',params)['ok'])
+
+    def test_rpc_does_not_expose_raw_catalog_or_connection_data(self):
+        draft,_,_,_,_=self.candidate();value=self.call('maintenance.recovery.plan',dict(task_id=self.task['id'],draft_id=draft['draft_id']))
+        self.assertTrue(value['ok'],value)
+        self.assertNotIn('catalog',value['result']);self.assertNotIn('fleet',value['result']);self.assertNotIn('connection',value['result'])
+
+    def test_plan_capability_reflects_admin_and_required_transports(self):
+        admin=self.call('system.capabilities',{})['result'];self.assertTrue(admin['maintenance_recovery_plans'])
+        viewer=self.call('system.capabilities',{},role='viewer')['result'];self.assertFalse(viewer['maintenance_recovery_plans'])
+        self.service.power_transport=None
+        self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_plans'])
+
+    def test_rpc_expiry_covers_every_required_node_sample(self):
+        from unittest.mock import patch
+        draft,_,_,mode,_=self.candidate();captured=[];collect=self.service.maintenance_impact_with_catalog
+        def capture(*args,**kwargs):
+            result=collect(*args,**kwargs);captured.append(result[1]);return result
+        with patch.object(self.service,'maintenance_impact_with_catalog',side_effect=capture):
+            response=self.call('maintenance.recovery.plan',dict(task_id=self.task['id'],draft_id=draft['draft_id']))
+        self.assertTrue(response['ok'],response);result=response['result'];catalog=captured[0]
+        nodes=set(mode['scope'])|{value.split(':',1)[1] for value in result['required_locks'] if value.startswith(('node:','guard:'))}
+        self.assertTrue(all(result['expires_at']<=catalog['nodes'][node]['sampled_at']+30 for node in nodes))
+
+    def test_rpc_rejects_expired_additional_node_after_planning(self):
+        from unittest.mock import patch
+        draft,_,_,_,_=self.candidate();collect=self.service.maintenance_impact_with_catalog
+        def capture(*args,**kwargs):
+            impact,catalog=collect(*args,**kwargs);catalog['nodes']['outside']=dict(sampled_at=time.time()-31)
+            return impact,catalog
+        with patch.object(self.service,'maintenance_impact_with_catalog',side_effect=capture),patch('controller.rpc.plan_recovery',return_value=dict(required_locks=['node:outside'],execution_available=False)):
+            response=self.call('maintenance.recovery.plan',dict(task_id=self.task['id'],draft_id=draft['draft_id']))
+        self.assertFalse(response['ok'])
+
+    def test_shared_claim_service_node_is_included_in_candidate_deadline(self):
+        from core.modes import plan_mode
+        from controller.rpc import recovery_plan_sample_nodes
+        now=time.time()
+        nodes={key:dict(online=True,memory_gib=128,reserved_memory_gib=0,sampled_at=now) for key in ('worker','third','business')}
+        services={'target':dict(node='worker',allocations={'worker':1},state='stopped',depends_on=[],claims={'shared':'same'},actions=['start','stop'],protected=False),
+                  'outside':dict(node='third',allocations={'third':1},state='stopped',depends_on=[],claims={'shared':'same'},actions=['start','stop'],protected=False)}
+        catalog=dict(registry_revision=1,nodes=nodes,services=services,guard_nodes=['business'])
+        mode=dict(id='mode-4',revision=1,catalog_revision=1,name='第四模式',description='',scope=['worker'],desired={'target':'running'})
+        plan=plan_mode(mode,catalog)
+        self.assertNotIn('node:third',plan['lock_resources'])
+        self.assertIn('profile:shared',plan['lock_resources'])
+        self.assertEqual(recovery_plan_sample_nodes(mode,plan,catalog),{'worker','third','business'})
