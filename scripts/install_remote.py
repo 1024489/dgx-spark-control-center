@@ -135,6 +135,19 @@ def switch_current(base, target):
     os.replace(temporary, base / 'current')
 
 
+def confirm_database_compatible(home,version):
+    path=Path(home)/'.local/state/sparkmanager/control.sqlite'
+    if not path.exists() and not path.is_symlink():return
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise ValueError('数据库格式检查需要私有普通文件')
+    with sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1) as db:
+        objects=dict(db.execute("SELECT name,type FROM sqlite_master WHERE name IN ('ingress_origins','ingress_origins_next','ingress_origin_slots','ingress_origin_schema')"))
+        if any(kind!='table' for kind in objects.values()) or 'ingress_origins_next' in objects:raise ValueError('数据库格式存在未知结构，禁止切换组件')
+        if not {'ingress_origin_slots','ingress_origin_schema'}&objects.keys():return
+        if set(objects)!={'ingress_origins','ingress_origin_slots','ingress_origin_schema'} or db.execute('SELECT * FROM ingress_origin_schema').fetchall()!=[(1,2)]:raise ValueError('数据库格式未知或不完整，禁止切换组件')
+        if not isinstance(version,str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version) or tuple(map(int,version.split('.')))<(0,51,0):raise ValueError('数据库已为入口历史格式2，旧组件不兼容；须独立恢复迁移前数据库')
+
+
 def verify_started(release, bundle, run):
     request = json.dumps({'version': 1, 'id': 'installation-check', 'method': 'system.capabilities', 'params': {}})
     deadline = time.monotonic() + 8
@@ -159,6 +172,7 @@ def install_bundle(bundle, home, run=subprocess.run):
     validate_bundle(bundle)
     home = Path(home)
     confirm_control_closed(home)
+    confirm_database_compatible(home,bundle['version'])
     base = home / '.local/share/sparkmanager'
     unit = home / '.config/systemd/user/spark-manager.service'
     if base.is_symlink() or unit.is_symlink():
@@ -235,6 +249,16 @@ WantedBy=default.target
             run(['systemctl', '--user', 'stop', 'spark-manager.service'], check=True, capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.SubprocessError):
             recovery_errors.append('未确认新管理服务已停止')
+        try:
+            if recovery_errors:raise ValueError('新管理服务未确认停止')
+            confirm_stopped(home)
+            metadata=json.loads((base/previous/'release.json').read_text()) if previous is not None else {}
+            confirm_database_compatible(home,metadata.get('version'))
+        except (OSError,ValueError,sqlite3.Error) as compatibility_error:
+            try:
+                run(['systemctl','--user','disable','spark-manager.service'],check=True,capture_output=True,text=True,timeout=10)
+            except (OSError,subprocess.SubprocessError):recovery_errors.append('未确认新服务自启动已禁用')
+            raise RuntimeError('安装未完成；保留新组件入口、服务文件与数据库，未切回旧组件；'+str(compatibility_error)+'；'+'；'.join(recovery_errors)) from exc
         if previous is None:
             current.unlink(missing_ok=True)
         else:
