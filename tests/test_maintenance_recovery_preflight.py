@@ -19,6 +19,9 @@ class RecoveryPreflightTests(unittest.TestCase):
     def setUp(self):fixture.MaintenancePowerTests.setUp(self)
     def preflight(self,role='admin'):
         return self.call('maintenance.recovery.preflight',dict(task_id=self.task['id']),role=role)
+    def test_capabilities_declare_readonly_recovery_preflight(self):
+        value=self.call('system.capabilities',{})
+        self.assertTrue(value['ok'],value);self.assertIs(value['result']['maintenance_recovery_preflight'],True)
     def test_interrupted_parent_reports_current_scope_without_authorizing(self):
         self.perform();self.service.tasks.reconcile_interrupted()
         with self.service.tasks.connect() as db:before=[db.execute('SELECT count(*) FROM '+name).fetchone()[0] for name in ('tasks','task_events','resource_locks','maintenance_previews')]
