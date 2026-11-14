@@ -347,14 +347,26 @@ func maintenanceChecks() throws {
     rejects("受理状态尚未核对完成，不能清除原请求") { try journal.clearCompletion(completionRequest, receipt: completionReceipt) }
     let nilCompletion = try MaintenanceCompletionReceipt(raw: ["intent": .null], request: completionRequest)
     expect(nilCompletion.state == nil && nilCompletion.requestID == nil, "未找到原请求时不能推断已执行")
+    let initiallyMissing = try MaintenanceCompletionResolution.decide(request: completionRequest, result: ["intent": .null], previous: nil, allowSubmit: false, writeAvailable: true, now: Date(timeIntervalSince1970: completion.createdAt))
+    expect(initiallyMissing == .notFound, "只查询时找不到原请求不能自动发送")
+    let freshSubmission = try MaintenanceCompletionResolution.decide(request: completionRequest, result: ["intent": .null], previous: nil, allowSubmit: true, writeAvailable: true, now: Date(timeIntervalSince1970: completion.createdAt))
+    expect(freshSubmission == .submit, "明确确认且原候选有效时才可提交")
+    rejects("过期后不能自动补发") { _ = try MaintenanceCompletionResolution.decide(request: completionRequest, result: ["intent": .null], previous: nil, allowSubmit: true, writeAvailable: true, now: Date(timeIntervalSince1970: completion.expiresAt + 1)) }
+    let acceptedDecision = try MaintenanceCompletionResolution.decide(request: completionRequest, result: completionIntent, previous: nil, allowSubmit: true, writeAvailable: true, now: Date(timeIntervalSince1970: completion.createdAt))
+    expect(acceptedDecision == .accepted, "受理不代表完成，不再次提交")
     let replacementPreview = try MaintenanceCompletionPreview(raw: replacementRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": originalPowerIntent])
     let replacementRequest = try MaintenanceCompletionRequest(preview: replacementPreview, identity: "uid:501", controller: node(), key: "request-two", createdAt: Date(timeIntervalSince1970: replacementPreview.createdAt), replaceRequestID: completionReceipt.requestID, replacing: completionRequest)
     var sendingIntent = completionIntent
     if case var .object(value)? = sendingIntent["intent"] { value["state"] = .string("sending"); sendingIntent["intent"] = .object(value) }
     let sendingReceipt = try MaintenanceCompletionReceipt(raw: sendingIntent, request: completionRequest)
+    let sendingDecision = try MaintenanceCompletionResolution.decide(request: completionRequest, result: sendingIntent, previous: nil, allowSubmit: true, writeAvailable: true, now: Date(timeIntervalSince1970: completion.createdAt))
+    expect(sendingDecision == .sending, "领取后只查询，不重发")
     rejects("已领取的旧请求不能替换") { try journal.replaceCompletion(replacementRequest, replacing: completionRequest, receipt: sendingReceipt, now: Date(timeIntervalSince1970: replacementPreview.createdAt)) }
     let previousState = try replacementRequest.previousState(completionIntent)
     expect(previousState == "accepted", "替换请求能够严格回查原编号和候选")
+    let replacementDecision = try MaintenanceCompletionResolution.decide(request: replacementRequest, result: ["intent": .null], previous: completionIntent, allowSubmit: true, writeAvailable: true, now: Date(timeIntervalSince1970: replacementPreview.createdAt))
+    expect(replacementDecision == .submit, "替换前按原编号确认旧请求仍未领取")
+    rejects("已领取的旧请求不能作为替换依据") { _ = try MaintenanceCompletionResolution.decide(request: replacementRequest, result: ["intent": .null], previous: sendingIntent, allowSubmit: true, writeAvailable: true, now: Date(timeIntervalSince1970: replacementPreview.createdAt)) }
     var wrongPrevious = completionIntent
     if case var .object(value)? = wrongPrevious["intent"] { value["plan_sha256"] = .string(String(repeating: "e", count: 64)); wrongPrevious["intent"] = .object(value) }
     rejects("替换请求不能接受其他旧候选回执") { _ = try replacementRequest.previousState(wrongPrevious) }
