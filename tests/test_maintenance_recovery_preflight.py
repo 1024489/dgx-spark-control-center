@@ -18,7 +18,12 @@ class RecoveryPreflightTests(unittest.TestCase):
     locks=fixture.MaintenancePowerTests.locks
     def setUp(self):fixture.MaintenancePowerTests.setUp(self)
     def preflight(self,role='admin'):
-        return self.call('maintenance.recovery.preflight',dict(task_id=self.task['id']),role=role)
+        return self.call('maintenance.recovery.preflight',dict(task_id=self.task['id'],version=2),role=role)
+    def test_default_remains_v1_for_old_clients(self):
+        self.perform();self.service.tasks.reconcile_interrupted()
+        value=self.call('maintenance.recovery.preflight',dict(task_id=self.task['id']))
+        self.assertTrue(value['ok'],value);self.assertEqual(value['result']['schema_version'],1);self.assertNotIn('power_interlocks',value['result'])
+        for version in (True,0,3):self.assertFalse(self.call('maintenance.recovery.preflight',dict(task_id=self.task['id'],version=version))['ok'])
     def test_capabilities_declare_readonly_recovery_preflight(self):
         value=self.call('system.capabilities',{})
         self.assertTrue(value['ok'],value);self.assertIs(value['result']['maintenance_recovery_preflight'],True)
