@@ -10,6 +10,19 @@ func maintenanceChecks() throws {
     guard case let .object(recoveryPlanRaw)? = recoveryDocument["plan"], case let .object(preflightRaw)? = recoveryDocument["preflight"], case let .string(parentID)? = recoveryDocument["task_id"] else { fatalError("维护恢复真实协议夹具缺失") }
     let recoveryPlan = try MaintenancePlan(raw: recoveryPlanRaw)
     let recoveryPreflight = try MaintenanceRecoveryPreflight(raw: preflightRaw, original: recoveryPlan, taskID: parentID)
+    let modeID = "new-mode-4", approvalID = String(repeating: "b", count: 32), digest = String(repeating: "a", count: 64)
+    let desired = Dictionary(uniqueKeysWithValues: recoveryPlan.services.map { ($0.id, RPCValue.string("running")) })
+    let modeRaw: [String: RPCValue] = ["id": .string(modeID), "revision": .int(1), "catalog_revision": .int(recoveryPlan.registryRevision), "name": .string("扩展模式"), "description": .string(""), "scope": .array(recoveryPlan.affectedNodes.map(RPCValue.string)), "desired": .object(desired)]
+    let approvalRaw: [String: RPCValue] = ["approval_id": .string(approvalID), "purpose": .string("maintenance_recovery"), "mode_id": .string(modeID), "revision": .int(1), "mode_sha256": .string(digest), "catalog_revision": .int(recoveryPlan.registryRevision), "approved_by": .string("uid:501"), "status": .string("approved")]
+    let candidate: [String: RPCValue] = ["mode": .object(modeRaw), "approval": .object(approvalRaw), "affected_services_not_specified": .array([]), "additional_services": .array([]), "additional_nodes": .array([])]
+    let modesRaw: [String: RPCValue] = ["schema_version": .int(1), "parent_task_id": .string(parentID), "original_plan_sha256": .string(recoveryPlan.sha256), "lock_mode": .string("parent"), "modes": .array([.object(candidate)]), "execution_available": .bool(false), "services_restored": .bool(false), "business_verified": .bool(false)]
+    let modes = try MaintenanceRecoveryModes(raw: modesRaw, original: recoveryPlan, taskID: parentID)
+    expect(modes.modes.count == 1 && modes.modes[0].mode.name == "扩展模式", "已批准新增模式按原维护展示")
+    var badModes = modesRaw; badModes["parent_task_id"] = .string(String(repeating: "f", count: 32))
+    rejects("恢复模式不能换原任务") { _ = try MaintenanceRecoveryModes(raw: badModes, original: recoveryPlan, taskID: parentID) }
+    var badCandidate = candidate; badCandidate["additional_services"] = .array([.string("forged")]); badModes = modesRaw; badModes["modes"] = .array([.object(badCandidate)])
+    rejects("恢复范围差异不能伪造") { _ = try MaintenanceRecoveryModes(raw: badModes, original: recoveryPlan, taskID: parentID) }
+
     let interlockFixture = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-recovery-interlocks.json")
     let interlockDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: interlockFixture))
     guard case let .object(interlockPlanRaw)? = interlockDocument["plan"], case let .object(interlockRaw)? = interlockDocument["preflight"], case let .string(interlockTask)? = interlockDocument["task_id"] else { fatalError("联锁预检查真实协议夹具缺失") }
