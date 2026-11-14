@@ -217,6 +217,7 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
         result = json.loads(response.stdout)
         caps = result.get('result', {})
         if control:
+            ingress_valid=True
             expected_caps = {'enabled': False, 'role': bundle['policy']['role'], 'generation': bundle['policy']['generation'],
                              'component_digest': bundle['digest'], 'component_version': bundle['version']}
             if tuple(map(int, bundle['version'].split('.'))) >= (0, 6, 0):
@@ -233,8 +234,10 @@ def _install_node(bundle, home, run, control=False, preserved_policy=None):
             if tuple(map(int,bundle['version'].split('.'))) >= (0,12,0):
                 expected_caps.update(power_completion=False,power_completion_protocol=1 if bundle['policy']['role'] in ('head','worker') else None)
             if tuple(map(int,bundle['version'].split('.'))) >= (0,13,0):
-                expected_caps.update(ingress_migration=False,ingress_precheck=bundle['policy']['role']=='head',ingress_precheck_protocol=1 if bundle['policy']['role']=='head' else None)
-            valid = result.get('id') == request['id'] and caps.get('enabled') is False and all(caps.get(key) == value for key, value in expected_caps.items())
+                head=bundle['policy']['role']=='head'
+                expected_caps.update(ingress_migration=False,ingress_precheck=head,ingress_precheck_protocol=1 if head else None)
+                ingress_valid=caps.get('ingress_migration') is False and caps.get('ingress_precheck') is head and (type(caps.get('ingress_precheck_protocol')) is int and caps['ingress_precheck_protocol']==1 if head else caps.get('ingress_precheck_protocol') is None)
+            valid = result.get('id') == request['id'] and caps.get('enabled') is False and ingress_valid and all(caps.get(key) == value for key, value in expected_caps.items())
         else:
             valid = caps.get('online') is True
         if response.returncode or result.get('version') != 1 or result.get('ok') is not True or caps.get('node_id') != bundle['policy']['node_id'] or not valid:
