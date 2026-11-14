@@ -58,7 +58,19 @@ class IngressMigration:
         old,raw=self.command_record(migration_id,allow_stage=True)
         if old is not None and (self.command['command_revision']<old['command_revision'] or self.command['command_revision']==old['command_revision'] and self.command!=old):raise ValueError('原迁移命令已被后续明确操作取代或同序号参数变化')
         encoded=canonical(dict(protocol_version=1,command=self.command)).encode()
+        pending,_,_=self.read(self.command_path.with_name(self.command_path.name+'.spark-ingress-next'),private=True,empty=True)
+        if pending is not None and pending!=encoded:raise ValueError('命令暂存未完整绑定本次原序号和原参数，不能清理或重放')
         self.put(self.command_path,encoded,0o600,(raw,),'command')
+
+    def closed_handoff(self):
+        raw,_,_=self.read(self.paths['writer'],private=True);owner=json.loads(raw)
+        if not isinstance(owner,dict) or set(owner)!={'version','node_id','generation','owner'} or type(owner['version']) is not int or owner!=dict(version=1,node_id=self.node.policy['node_id'],generation=self.node.policy['generation'],owner='handoff'):raise ValueError('未准备迁移撤销要求确切handoff归属')
+        policy,_,_=self.read(self.paths['control_policy'],private=True)
+        if json.loads(policy)!=self.node.policy:raise ValueError('撤销时原控制策略已变化')
+        values={name:self.read(self.paths[name])[0] for name in ('entry','implementation')}
+        if any(raw is None or digest(raw)!=self.node.policy['files'][self.paths[name].name] for name,raw in values.items()):raise ValueError('撤销时原入口实现或包装来源不符')
+        guard=self.read(self.node.component_root/'agents/writer_guard.py',private=True)[0]
+        if render_wrapper('head',self.node.policy['node_id'],digest(values['implementation']),digest(guard)).encode()!=values['entry']:raise ValueError('撤销时原入口保护绑定不符')
 
     @contextmanager
     def directory(self,path):
@@ -263,8 +275,8 @@ class IngressMigration:
         with self.locks():
             self.component();plan,plan_sha=self.reference(migration_id,plan_sha256)
             if plan is None:
-                if direction!='before' or self.command is None or plan_sha256 is not None or read_boot_id()!=expected_boot or self.node.policy['enabled'] is not False or any(self.node.policy.get(key,{}).get('enabled',False) is not False for key in ('downloads','power')) or self.node.writer_state()!=dict(prepared=True,owner='handoff',generation=self.node.policy['generation']) or any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('没有完整原计划，不能执行文件回退或清除未知现场')
-                self.settled();self.admit_command(migration_id,'rollback');return None
+                if direction!='before' or self.command is None or plan_sha256 is not None or read_boot_id()!=expected_boot or self.node.policy['enabled'] is not False or any(self.node.policy.get(key,{}).get('enabled',False) is not False for key in ('downloads','power')) or any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('没有完整原计划，不能执行文件回退或清除未知现场')
+                self.closed_handoff();self.settled();self.admit_command(migration_id,'rollback');return None
             if not sha(plan_sha256):raise ValueError('已有迁移备份必须绑定确切计划摘要')
             actual=self.verify(plan)
             if read_boot_id()!=expected_boot:raise ValueError('当前启动身份与本次明确确认不符')
