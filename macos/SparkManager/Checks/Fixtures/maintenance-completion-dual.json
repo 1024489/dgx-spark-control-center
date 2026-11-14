@@ -1,0 +1,707 @@
+{
+  "original": {
+    "schema_version": 2,
+    "preview_id": "0b09788cb8984d69a72902c4522bede7",
+    "actor": "uid:501",
+    "request": {
+      "action": "reboot",
+      "nodes": [
+        "head",
+        "worker"
+      ],
+      "registry_revision": 1
+    },
+    "registry": {
+      "nodes": {
+        "business": {
+          "label": "business",
+          "reserved_memory_gib": 4,
+          "role": "guard"
+        },
+        "head": {
+          "label": "head",
+          "reserved_memory_gib": 4,
+          "role": "spark"
+        },
+        "worker": {
+          "label": "worker",
+          "reserved_memory_gib": 4,
+          "role": "spark"
+        }
+      },
+      "revision": 1,
+      "services": {
+        "chat": {
+          "actions": [
+            "start",
+            "stop"
+          ],
+          "allocations": {
+            "head": {
+              "gib": 65
+            }
+          },
+          "claims": {},
+          "depends_on": [],
+          "driver": "legacy_engine",
+          "label": "legacy_engine",
+          "members": {
+            "head": "qwen"
+          },
+          "node": "head",
+          "protected": false
+        },
+        "embedding": {
+          "actions": [
+            "start",
+            "stop"
+          ],
+          "allocations": {
+            "worker": {
+              "gib": 12
+            }
+          },
+          "claims": {},
+          "depends_on": [],
+          "driver": "legacy_engine",
+          "label": "legacy_engine",
+          "members": {
+            "worker": "embedding"
+          },
+          "node": "worker",
+          "protected": false
+        },
+        "pair": {
+          "actions": [
+            "start",
+            "stop"
+          ],
+          "allocations": {
+            "head": {
+              "gib": 90
+            },
+            "worker": {
+              "gib": 90
+            }
+          },
+          "claims": {},
+          "depends_on": [],
+          "driver": "legacy_engine",
+          "label": "legacy_engine",
+          "members": {
+            "head": "deepseek",
+            "worker": "container.spark-deepseek-v4-flash"
+          },
+          "node": "head",
+          "protected": false
+        },
+        "replica": {
+          "actions": [
+            "start",
+            "stop"
+          ],
+          "allocations": {
+            "worker": {
+              "gib": 65
+            }
+          },
+          "claims": {},
+          "depends_on": [
+            "embedding"
+          ],
+          "driver": "legacy_engine",
+          "label": "legacy_engine",
+          "members": {
+            "worker": "qwen"
+          },
+          "node": "worker",
+          "protected": false
+        },
+        "route": {
+          "actions": [
+            "start",
+            "stop"
+          ],
+          "allocations": {
+            "head": {
+              "gib": 0
+            }
+          },
+          "claims": {},
+          "depends_on": [
+            "chat",
+            "replica"
+          ],
+          "driver": "legacy_route",
+          "label": "legacy_route",
+          "members": {
+            "head": "route"
+          },
+          "node": "head",
+          "protected": false
+        },
+        "video": {
+          "actions": [
+            "start",
+            "stop"
+          ],
+          "allocations": {
+            "worker": {
+              "exclusive": true
+            }
+          },
+          "claims": {},
+          "depends_on": [],
+          "driver": "legacy_video",
+          "label": "legacy_video",
+          "members": {
+            "worker": "video"
+          },
+          "node": "worker",
+          "protected": false
+        }
+      },
+      "version": 1
+    },
+    "impact": {
+      "action": "reboot",
+      "affected_nodes": [
+        "head",
+        "worker"
+      ],
+      "business_verified": false,
+      "checked_at": 1794686269.206891,
+      "connection_sha256": "c9b4a477c8f85fd2b17ad515140d53aa7d510e885f5a097180d223953611e50e",
+      "coordinator_targeted": true,
+      "dependency_stop_order": [
+        "video",
+        "route",
+        "replica",
+        "pair",
+        "embedding",
+        "chat"
+      ],
+      "drain_verified": false,
+      "execution_available": false,
+      "guard_nodes": [
+        "business"
+      ],
+      "limitations": [
+        "registered_objects_only",
+        "unregistered_workloads_not_checked",
+        "queues_not_checked",
+        "node_identity_and_boot_not_verified",
+        "no_power_command",
+        "not_execution_authorization"
+      ],
+      "node_boot_ids": {
+        "business": "00000003-1111-4111-8111-111111111111",
+        "head": "00000001-1111-4111-8111-111111111111",
+        "worker": "00000002-1111-4111-8111-111111111111"
+      },
+      "node_observations": {
+        "business": {
+          "sampled_at": 1794686269.206505,
+          "status": "fresh"
+        },
+        "head": {
+          "sampled_at": 1794686269.206514,
+          "status": "fresh"
+        },
+        "worker": {
+          "sampled_at": 1794686269.2065222,
+          "status": "fresh"
+        }
+      },
+      "observed_lock_conflicts": [],
+      "power_confirmed": false,
+      "power_nodes": [
+        "head",
+        "worker"
+      ],
+      "power_order": [
+        "worker",
+        "head"
+      ],
+      "protected_services": [],
+      "recovery_policy": "manual",
+      "registry_revision": 1,
+      "registry_sha256": "aa1f9fd388658141ac0ff8be850242b8d2b7559466ecb0a8e4483fcd4cfafc9d",
+      "required_locks": [
+        "entry:managed",
+        "guard:business",
+        "node:head",
+        "node:worker",
+        "service:chat",
+        "service:embedding",
+        "service:pair",
+        "service:replica",
+        "service:route",
+        "service:video"
+      ],
+      "schema_version": 1,
+      "scope": "registered_maintenance_impact",
+      "services": [
+        {
+          "depends_on": [],
+          "id": "chat",
+          "label": "legacy_engine",
+          "managed_stop": true,
+          "members": [
+            "head"
+          ],
+          "protected": false,
+          "state": "running"
+        },
+        {
+          "depends_on": [],
+          "id": "embedding",
+          "label": "legacy_engine",
+          "managed_stop": true,
+          "members": [
+            "worker"
+          ],
+          "protected": false,
+          "state": "stopped"
+        },
+        {
+          "depends_on": [],
+          "id": "pair",
+          "label": "legacy_engine",
+          "managed_stop": true,
+          "members": [
+            "head",
+            "worker"
+          ],
+          "protected": false,
+          "state": "stopped"
+        },
+        {
+          "depends_on": [
+            "embedding"
+          ],
+          "id": "replica",
+          "label": "legacy_engine",
+          "managed_stop": true,
+          "members": [
+            "worker"
+          ],
+          "protected": false,
+          "state": "stopped"
+        },
+        {
+          "depends_on": [
+            "chat",
+            "replica"
+          ],
+          "id": "route",
+          "label": "legacy_route",
+          "managed_stop": true,
+          "members": [
+            "head"
+          ],
+          "protected": false,
+          "state": "stopped"
+        },
+        {
+          "depends_on": [],
+          "id": "video",
+          "label": "legacy_video",
+          "managed_stop": true,
+          "members": [
+            "worker"
+          ],
+          "protected": false,
+          "state": "running"
+        }
+      ],
+      "warnings": []
+    },
+    "nodes": {
+      "head": {
+        "actions": [
+          "reboot"
+        ],
+        "allowed_uid": 501,
+        "component_digest": "d63826f964b31bd758a844706e95b8ce568704555adbb75760b0e7680cfcc932",
+        "component_version": "0.11.0",
+        "control_sha256": "177bcca49e70a71786319283495be204174319dd6ddbdb74d8c5de32aa19642f",
+        "enabled": true,
+        "expected_boot": "00000001-1111-4111-8111-111111111111",
+        "expires_at": 1794686869.1773078,
+        "generation": "owner-one",
+        "helper_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "node_id": "head",
+        "reason": "ready",
+        "sampled_at": 1794686269.2026298,
+        "status": "available",
+        "transport_pin": "df2addf9f7102e7ca1da07233e23f685e9b70e849b1fcd98ca551684e348b705"
+      },
+      "worker": {
+        "actions": [
+          "reboot"
+        ],
+        "allowed_uid": 501,
+        "component_digest": "cc25cfed68468dcd1819a5eb2a81cd23241f192eabd4b475e162cc5247e34f60",
+        "component_version": "0.11.0",
+        "control_sha256": "177bcca49e70a71786319283495be204174319dd6ddbdb74d8c5de32aa19642f",
+        "enabled": true,
+        "expected_boot": "00000002-1111-4111-8111-111111111111",
+        "expires_at": 1794686869.1773078,
+        "generation": "owner-one",
+        "helper_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "node_id": "worker",
+        "reason": "ready",
+        "sampled_at": 1794686269.2021902,
+        "status": "available",
+        "transport_pin": "c9a4922af6fe24c607afb385be637fd008888715bff4e9a860ec75443b199468"
+      }
+    },
+    "coordinator_node": "head",
+    "control_generation": "owner-one",
+    "created_at": 1794686269.207254,
+    "expires_at": 1794686389.207254,
+    "preparation": {
+      "boot_ids": {
+        "business": "00000003-1111-4111-8111-111111111111",
+        "head": "00000001-1111-4111-8111-111111111111",
+        "worker": "00000002-1111-4111-8111-111111111111"
+      },
+      "checked_at": 1794686269.2062562,
+      "control_sha256": "177bcca49e70a71786319283495be204174319dd6ddbdb74d8c5de32aa19642f",
+      "generation": "owner-one",
+      "nodes": {
+        "business": {
+          "component_digest": "4c37e481810dee84a59d6646ad44360a553233e9197b37fed0b8de153750d747",
+          "component_version": "0.11.0",
+          "description": null,
+          "enabled": true,
+          "generation": "owner-one",
+          "node_id": "business",
+          "role": "business",
+          "transport_pin": "6065870218c7233a3946aec88d15f15bf4ea6574810518f64b32ff8eb4e0519e",
+          "writer": {
+            "generation": "owner-one",
+            "owner": "manager",
+            "prepared": true
+          }
+        },
+        "head": {
+          "component_digest": "d63826f964b31bd758a844706e95b8ce568704555adbb75760b0e7680cfcc932",
+          "component_version": "0.11.0",
+          "description": {
+            "auxiliary": {
+              "spark-deepseek-dify-proxy": {
+                "config_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "id": "feb0290f96edda3312c5b1c439c3703c2dc81ccae7a6165f843ac135bc1ae0b3",
+                "image": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "spark-production-router": {
+                "config_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "id": "a967170d22b7da63d062347de06f19178d2fe9ba68e5e5ece755cbd3de33c368",
+                "image": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "spark-vllm-dify-proxy": {
+                "config_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "id": "2c3e62bf087ada70174fafa0f833070b2c4c0dc4b78eb04f0c36387110604cb0",
+                "image": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            },
+            "enabled": true,
+            "generation": "owner-one",
+            "manifest_sha256": "9f2e6d33a3717ee826353a404ba4618d1aeeb6879ad7936bce8ed5f46814924d",
+            "node_id": "head",
+            "operations": [
+              "vector_block",
+              "auxiliary_stop"
+            ],
+            "protocol_version": 1,
+            "reason": "ready",
+            "supported": true
+          },
+          "enabled": true,
+          "generation": "owner-one",
+          "node_id": "head",
+          "role": "head",
+          "transport_pin": "df2addf9f7102e7ca1da07233e23f685e9b70e849b1fcd98ca551684e348b705",
+          "writer": {
+            "generation": "owner-one",
+            "owner": "manager",
+            "prepared": true
+          }
+        },
+        "worker": {
+          "component_digest": "cc25cfed68468dcd1819a5eb2a81cd23241f192eabd4b475e162cc5247e34f60",
+          "component_version": "0.11.0",
+          "description": {
+            "auxiliary": {
+              "spark-production-relay": {
+                "config_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "id": "9b18a8b67226fcdaefedb8c9713d80f33a510b0f9cdeb38bfc433fe127a20f9c",
+                "image": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            },
+            "enabled": true,
+            "generation": "owner-one",
+            "manifest_sha256": "87eba76e7f3164534045ba922e7770fb58bbd14ad732bbf5ba6f11cc56989e6e",
+            "node_id": "worker",
+            "operations": [
+              "auxiliary_stop"
+            ],
+            "protocol_version": 1,
+            "reason": "ready",
+            "supported": true
+          },
+          "enabled": true,
+          "generation": "owner-one",
+          "node_id": "worker",
+          "role": "worker",
+          "transport_pin": "c9a4922af6fe24c607afb385be637fd008888715bff4e9a860ec75443b199468",
+          "writer": {
+            "generation": "owner-one",
+            "owner": "manager",
+            "prepared": true
+          }
+        }
+      },
+      "operations": [
+        {
+          "node_id": "head",
+          "operation": "vector_block"
+        },
+        {
+          "node_id": "worker",
+          "operation": "auxiliary_stop"
+        },
+        {
+          "node_id": "head",
+          "operation": "auxiliary_stop"
+        }
+      ],
+      "power_nodes": [
+        "head",
+        "worker"
+      ],
+      "roles": {
+        "business": "business",
+        "head": "head",
+        "worker": "worker"
+      },
+      "schema_version": 1
+    },
+    "plan_sha256": "bb32b488e81223c96f32227acdcc2bb5a2d6ae085a00370f8c0a1f3659211b77"
+  },
+  "preview": {
+    "schema_version": 1,
+    "preview_id": "7983b3d49609445aa073e229f8d71b84",
+    "actor": "uid:501",
+    "parent_task_id": "1886bc3548a1419d933cee77b3fb5057",
+    "node_id": "worker",
+    "original_action_id": "7b69f0929a41412fb7d2bae22b9ebfdb",
+    "original_plan_sha256": "bb32b488e81223c96f32227acdcc2bb5a2d6ae085a00370f8c0a1f3659211b77",
+    "recovery_boot": "aaaaaaaa-1111-4111-8111-111111111111",
+    "control_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "transport_pin": "c9a4922af6fe24c607afb385be637fd008888715bff4e9a860ec75443b199468",
+    "observation": {
+      "schema_version": 2,
+      "scope": "maintenance_power_observation",
+      "plan_sha256": "bb32b488e81223c96f32227acdcc2bb5a2d6ae085a00370f8c0a1f3659211b77",
+      "nodes": {
+        "head": {
+          "action": "reboot",
+          "action_id": "b2eb87168bc74d9691e024ffaa863fc5",
+          "expected_boot": "00000001-1111-4111-8111-111111111111",
+          "generation": "owner-one",
+          "node_id": "head",
+          "task_id": "1886bc3548a1419d933cee77b3fb5057",
+          "protocol_version": 1,
+          "phase": "sent",
+          "unit": "spark-maint-88cd49ae022df11c66b0b604bfe2d49e750f36ca50873c91651b068e801b12a5",
+          "created_at": 1794686269.3460429,
+          "not_before": 1794686329.3460429,
+          "cancel_before": 1794686324.3460429,
+          "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
+          "execution_revoked": false,
+          "timer_stop_confirmed": false,
+          "power_confirmed": false,
+          "business_verified": false
+        },
+        "worker": {
+          "action": "reboot",
+          "action_id": "7b69f0929a41412fb7d2bae22b9ebfdb",
+          "expected_boot": "00000002-1111-4111-8111-111111111111",
+          "generation": "owner-one",
+          "node_id": "worker",
+          "task_id": "1886bc3548a1419d933cee77b3fb5057",
+          "protocol_version": 1,
+          "phase": "sent",
+          "unit": "spark-maint-bc35e04cfe8ff54d31d7fb329daa8af297baefd7d9057eaea5274ffd90ed01f9",
+          "created_at": 1794686269.3408058,
+          "not_before": 1794686329.3408058,
+          "cancel_before": 1794686324.3408058,
+          "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
+          "execution_revoked": false,
+          "timer_stop_confirmed": false,
+          "power_confirmed": false,
+          "business_verified": false
+        }
+      },
+      "samples": {
+        "worker": [
+          {
+            "received_at": 1794686334.347878,
+            "receipt": {
+              "action": "reboot",
+              "action_id": "7b69f0929a41412fb7d2bae22b9ebfdb",
+              "expected_boot": "00000002-1111-4111-8111-111111111111",
+              "generation": "owner-one",
+              "node_id": "worker",
+              "task_id": "1886bc3548a1419d933cee77b3fb5057",
+              "protocol_version": 1,
+              "phase": "sent",
+              "unit": "spark-maint-bc35e04cfe8ff54d31d7fb329daa8af297baefd7d9057eaea5274ffd90ed01f9",
+              "created_at": 1794686269.3408058,
+              "not_before": 1794686329.3408058,
+              "cancel_before": 1794686324.3408058,
+              "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
+              "execution_revoked": false,
+              "timer_stop_confirmed": false,
+              "power_confirmed": false,
+              "business_verified": false
+            },
+            "issue": null
+          },
+          {
+            "received_at": 1794686334.347878,
+            "receipt": {
+              "action": "reboot",
+              "action_id": "7b69f0929a41412fb7d2bae22b9ebfdb",
+              "expected_boot": "00000002-1111-4111-8111-111111111111",
+              "generation": "owner-one",
+              "node_id": "worker",
+              "task_id": "1886bc3548a1419d933cee77b3fb5057",
+              "protocol_version": 1,
+              "phase": "sent",
+              "unit": "spark-maint-bc35e04cfe8ff54d31d7fb329daa8af297baefd7d9057eaea5274ffd90ed01f9",
+              "created_at": 1794686269.3408058,
+              "not_before": 1794686329.3408058,
+              "cancel_before": 1794686324.3408058,
+              "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
+              "execution_revoked": false,
+              "timer_stop_confirmed": false,
+              "power_confirmed": false,
+              "business_verified": false
+            },
+            "issue": null
+          }
+        ],
+        "head": [
+          {
+            "received_at": 1794686334.347878,
+            "receipt": {
+              "action": "reboot",
+              "action_id": "b2eb87168bc74d9691e024ffaa863fc5",
+              "expected_boot": "00000001-1111-4111-8111-111111111111",
+              "generation": "owner-one",
+              "node_id": "head",
+              "task_id": "1886bc3548a1419d933cee77b3fb5057",
+              "protocol_version": 1,
+              "phase": "sent",
+              "unit": "spark-maint-88cd49ae022df11c66b0b604bfe2d49e750f36ca50873c91651b068e801b12a5",
+              "created_at": 1794686269.3460429,
+              "not_before": 1794686329.3460429,
+              "cancel_before": 1794686324.3460429,
+              "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
+              "execution_revoked": false,
+              "timer_stop_confirmed": false,
+              "power_confirmed": false,
+              "business_verified": false
+            },
+            "issue": null
+          },
+          {
+            "received_at": 1794686334.347878,
+            "receipt": {
+              "action": "reboot",
+              "action_id": "b2eb87168bc74d9691e024ffaa863fc5",
+              "expected_boot": "00000001-1111-4111-8111-111111111111",
+              "generation": "owner-one",
+              "node_id": "head",
+              "task_id": "1886bc3548a1419d933cee77b3fb5057",
+              "protocol_version": 1,
+              "phase": "sent",
+              "unit": "spark-maint-88cd49ae022df11c66b0b604bfe2d49e750f36ca50873c91651b068e801b12a5",
+              "created_at": 1794686269.3460429,
+              "not_before": 1794686329.3460429,
+              "cancel_before": 1794686324.3460429,
+              "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
+              "execution_revoked": false,
+              "timer_stop_confirmed": false,
+              "power_confirmed": false,
+              "business_verified": false
+            },
+            "issue": null
+          }
+        ]
+      },
+      "boots": {
+        "head": {
+          "expected_boot": "00000001-1111-4111-8111-111111111111",
+          "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
+          "status": "reboot_observed",
+          "reboot_observed": true
+        },
+        "worker": {
+          "expected_boot": "00000002-1111-4111-8111-111111111111",
+          "current_boot": "aaaaaaaa-1111-4111-8111-111111111111",
+          "status": "reboot_observed",
+          "reboot_observed": true
+        }
+      },
+      "power_confirmed": true,
+      "causality_confirmed": false,
+      "service_recovery_required": true,
+      "services_restored": false,
+      "business_verified": false
+    },
+    "created_at": 1794686334.347878,
+    "expires_at": 1794686364.347878,
+    "execution_available": false,
+    "plan_sha256": "c908d0d5a26eabc8043d4fb14150c79f036278fbc8ffa811a26820166dcf2ebf"
+  },
+  "task_id": "1886bc3548a1419d933cee77b3fb5057",
+  "intents": {
+    "head": {
+      "recorded_at": 1794686269.34374,
+      "request": {
+        "id": "f6fb9a83afc940c999f1bcb0042b56bd",
+        "method": "power.schedule",
+        "params": {
+          "action": "reboot",
+          "action_id": "b2eb87168bc74d9691e024ffaa863fc5",
+          "expected_boot": "00000001-1111-4111-8111-111111111111",
+          "generation": "owner-one",
+          "node_id": "head",
+          "task_id": "1886bc3548a1419d933cee77b3fb5057"
+        },
+        "version": 1
+      }
+    },
+    "worker": {
+      "recorded_at": 1794686269.338202,
+      "request": {
+        "id": "628a44e5b9504d5bbccdff6b584c2a77",
+        "method": "power.schedule",
+        "params": {
+          "action": "reboot",
+          "action_id": "7b69f0929a41412fb7d2bae22b9ebfdb",
+          "expected_boot": "00000002-1111-4111-8111-111111111111",
+          "generation": "owner-one",
+          "node_id": "worker",
+          "task_id": "1886bc3548a1419d933cee77b3fb5057"
+        },
+        "version": 1
+      }
+    }
+  }
+}

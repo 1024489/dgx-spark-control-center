@@ -294,24 +294,34 @@ func maintenanceChecks() throws {
     let completionData = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: completionURL))
     guard case let .object(completionOriginalRaw)? = completionData["original"], case let .object(completionRaw)? = completionData["preview"], case let .object(replacementRaw)? = completionData["replacement_preview"], case let .object(completionIntent)? = completionData["intent"], case let .object(originalPowerIntent)? = completionData["original_intent"], case let .string(completionTask)? = completionData["task_id"] else { fatalError("原收尾协议夹具缺失") }
     let completionOriginal = try MaintenancePlan(raw: completionOriginalRaw)
-    let completion = try MaintenanceCompletionPreview(raw: completionRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent)
+    let completion = try MaintenanceCompletionPreview(raw: completionRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": originalPowerIntent])
     var differentPowerIntent = originalPowerIntent
     if case var .object(request)? = differentPowerIntent["request"], case var .object(params)? = request["params"] { params["action_id"] = .string(String(repeating: "f", count: 32)); request["params"] = .object(params); differentPowerIntent["request"] = .object(request) }
-    rejects("候选动作必须匹配原任务持久意图") { _ = try MaintenanceCompletionPreview(raw: completionRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: differentPowerIntent) }
+    rejects("候选动作必须匹配原任务持久意图") { _ = try MaintenanceCompletionPreview(raw: completionRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": differentPowerIntent]) }
+    let dualURL = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-completion-dual.json")
+    let dualData = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: dualURL))
+    guard case let .object(dualOriginalRaw)? = dualData["original"], case let .object(dualRaw)? = dualData["preview"], case let .object(dualIntentsRaw)? = dualData["intents"], case let .object(headIntent)? = dualIntentsRaw["head"], case let .object(workerIntent)? = dualIntentsRaw["worker"], case let .string(dualTask)? = dualData["task_id"] else { fatalError("双节点原收尾夹具缺失") }
+    let dualOriginal = try MaintenancePlan(raw: dualOriginalRaw), dualIntents = ["head": headIntent, "worker": workerIntent]
+    _ = try MaintenanceCompletionPreview(raw: dualRaw, original: dualOriginal, taskID: dualTask, identity: "uid:501", nodeID: "worker", originalIntents: dualIntents)
+    var otherIntent = headIntent
+    if case var .object(request)? = otherIntent["request"], case var .object(params)? = request["params"] { params["action_id"] = .string(String(repeating: "e", count: 32)); request["params"] = .object(params); otherIntent["request"] = .object(request) }
+    rejects("其他节点观察也必须绑定各自原电源意图") { _ = try MaintenanceCompletionPreview(raw: dualRaw, original: dualOriginal, taskID: dualTask, identity: "uid:501", nodeID: "worker", originalIntents: ["head": otherIntent, "worker": workerIntent]) }
+    rejects("不能隐去已有另一节点原意图") { _ = try MaintenanceCompletionPreview(raw: dualRaw, original: dualOriginal, taskID: dualTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": workerIntent]) }
     for key in ["actor", "parent_task_id", "node_id", "original_action_id", "original_plan_sha256", "recovery_boot", "transport_pin"] {
         var altered = completionRaw; altered[key] = .string("forged")
-        rejects("收尾候选不能改变原来源：" + key) { _ = try MaintenanceCompletionPreview(raw: altered, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent) }
+        rejects("收尾候选不能改变原来源：" + key) { _ = try MaintenanceCompletionPreview(raw: altered, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": originalPowerIntent]) }
     }
     var incomplete = completionRaw
     if case var .object(observation)? = incomplete["observation"] { observation["samples"] = .object([:]); incomplete["observation"] = .object(observation) }
-    rejects("缺少原节点双读不能用于确认") { _ = try MaintenanceCompletionPreview(raw: incomplete, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent) }
+    rejects("缺少原节点双读不能用于确认") { _ = try MaintenanceCompletionPreview(raw: incomplete, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": originalPowerIntent]) }
     for (field, badValue) in [("nodes", RPCValue.object([:])), ("boots", .object([:])), ("power_confirmed", .string("unknown"))] {
         var bad = completionRaw
         if case var .object(observation)? = bad["observation"] { observation[field] = badValue; bad["observation"] = .object(observation) }
-        rejects("原收尾观察派生字段不能改变：" + field) { _ = try MaintenanceCompletionPreview(raw: bad, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent) }
+        rejects("原收尾观察派生字段不能改变：" + field) { _ = try MaintenanceCompletionPreview(raw: bad, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": originalPowerIntent]) }
     }
     expect(completion.isFresh(at: Date(timeIntervalSince1970: completion.createdAt)) && !completion.isFresh(at: Date(timeIntervalSince1970: completion.expiresAt + 1)), "收尾候选按原时限失效")
-    let completionRequest = try MaintenanceCompletionRequest(preview: completion, identity: "uid:501", controller: node(), key: "request-one")
+    let completionRequest = try MaintenanceCompletionRequest(preview: completion, identity: "uid:501", controller: node(), key: "request-one", createdAt: Date(timeIntervalSince1970: completion.createdAt))
+    rejects("过期候选不能生成待发送请求") { _ = try MaintenanceCompletionRequest(preview: completion, identity: "uid:501", controller: node(), createdAt: Date(timeIntervalSince1970: completion.expiresAt + 1)) }
     let completionReceipt = try MaintenanceCompletionReceipt(raw: completionIntent, request: completionRequest)
     expect(completionReceipt.state == "accepted" && completionReceipt.requestID != nil, "原收尾受理绑定任务、原候选与编号")
     var forgedCompletion = completionIntent
@@ -320,13 +330,17 @@ func maintenanceChecks() throws {
     try journal.saveCompletion(completionRequest)
     let reopenedCompletion = try SubmissionJournal(directory: root).loadCompletion()
     expect(reopenedCompletion == completionRequest, "重开保留原收尾请求与控制来源")
-    let differentCompletion = try MaintenanceCompletionRequest(preview: completion, identity: "uid:501", controller: node(), key: "different")
+    let differentCompletion = try MaintenanceCompletionRequest(preview: completion, identity: "uid:501", controller: node(), key: "different", createdAt: Date(timeIntervalSince1970: completion.createdAt))
     rejects("不能覆盖未确认的原收尾请求") { try journal.saveCompletion(differentCompletion) }
     rejects("不能清除其他原收尾请求") { try journal.clearCompletion(differentCompletion) }
     let nilCompletion = try MaintenanceCompletionReceipt(raw: ["intent": .null], request: completionRequest)
     expect(nilCompletion.state == nil && nilCompletion.requestID == nil, "未找到原请求时不能推断已执行")
-    let replacementPreview = try MaintenanceCompletionPreview(raw: replacementRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent)
+    let replacementPreview = try MaintenanceCompletionPreview(raw: replacementRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": originalPowerIntent])
     let replacementRequest = try MaintenanceCompletionRequest(preview: replacementPreview, identity: "uid:501", controller: node(), key: "request-two", createdAt: Date(timeIntervalSince1970: replacementPreview.createdAt), replaceRequestID: completionReceipt.requestID, replacing: completionRequest)
+    var sendingIntent = completionIntent
+    if case var .object(value)? = sendingIntent["intent"] { value["state"] = .string("sending"); sendingIntent["intent"] = .object(value) }
+    let sendingReceipt = try MaintenanceCompletionReceipt(raw: sendingIntent, request: completionRequest)
+    rejects("已领取的旧请求不能替换") { try journal.replaceCompletion(replacementRequest, replacing: completionRequest, receipt: sendingReceipt, now: Date(timeIntervalSince1970: replacementPreview.createdAt)) }
     let previousState = try replacementRequest.previousState(completionIntent)
     expect(previousState == "accepted", "替换请求能够严格回查原编号和候选")
     var wrongPrevious = completionIntent
