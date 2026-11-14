@@ -121,6 +121,9 @@ func ingressChecks() throws {
     let oldPlan = try IngressMigrationPlan(raw: originalRaw)
     let reconfirmed = try IngressRecoveryPlan(raw: reconfirmedRaw, original: oldPlan, taskID: oldPlan.migrationID)
     expect(reconfirmed.currentBoot != oldPlan.expectedBoot && reconfirmed.nodePlanSHA256 == nil, "明确新来源只撤销未准备旧意图，不重新绑定原计划")
+    expect(!(try capabilities()).allowsIngressRecovery(reconfirmed), "旧能力不能受理新来源确认计划")
+    let v2Caps = try capabilities(["ingress_recovery_plan_versions": .array([.int(1), .int(2)])])
+    expect(v2Caps.allowsIngressRecovery(reconfirmed), "仅明确声明v2的管理员可提交新来源撤销")
     var hadBackup = originalRaw; hadBackup["node_plan_sha256"] = .string(String(repeating: "a", count: 64))
     let backedUp = try IngressMigrationPlan(raw: hadBackup)
     rejects("原确认已有备份时不能以无计划新来源绕过") { _ = try IngressRecoveryPlan(raw: reconfirmedRaw, original: backedUp, taskID: backedUp.migrationID) }
