@@ -22,7 +22,7 @@ CONTROL_FILES = ('agents/__init__.py', 'agents/control_rpc.py', 'agents/writer_g
                  'agents/runtime_control.py', 'agents/runtime_sandbox.py', 'agents/model_runtime.py', 'agents/model_inventory.py',
                  'agents/model_control.py', 'agents/model_sandbox.py', 'agents/model_inference.py', 'agents/weight_files.py',
                  'core/model_validation.py', 'core/model_sources.py', 'core/modes.py', 'core/runtime_requirements.py','agents/ingress_control.py','core/ingress_gates.py',
-                 'agents/download_control.py','agents/download_network.py','agents/download_worker.py','agents/download_staging.py','agents/storage_inventory.py','core/downloads.py','agents/power_control.py','agents/maintenance_control.py')
+                 'agents/download_control.py','agents/download_network.py','agents/download_worker.py','agents/download_staging.py','agents/storage_inventory.py','core/downloads.py','agents/power_control.py','agents/maintenance_control.py','core/ingress_legacy.py','agents/ingress_migration.py')
 
 
 def control_source():
@@ -175,7 +175,7 @@ def provision_controls(config, control, invoke=remote, discover_only=False):
     if discover_only: return {'stage': 'discovered', 'control_enabled': False, 'discoveries': discovered, 'preflight': before}
     installed = {}
     for node in nodes:
-        bundle = {'version': '0.13.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
+        bundle = {'version': '0.14.0', 'files': files, 'digest': digest, 'policy': discovered[node['id']]['policy']}
         receipt = invoke(node, {'action': 'install_control', 'bundle': bundle})
         if receipt.get('node_id') != node['id'] or receipt.get('control_enabled') is not False or receipt.get('digest') != digest or receipt.get('version') != bundle['version']:
             raise ValueError('控制组件安装身份或关闭状态未通过')

@@ -22,7 +22,7 @@ class ConfiguredModeFactory:
         with ThreadPoolExecutor(max_workers=3) as pool:
             capabilities = list(pool.map(client.capabilities, self.control['roles'].values()))
         for caps in capabilities:
-            if caps.get('enabled') is not True or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0','0.12.0','0.13.0') or not isinstance(caps.get('component_digest'), str) or not re.fullmatch(r'[0-9a-f]{64}', caps['component_digest']) or caps.get('writer') != {'prepared': True, 'owner': 'manager', 'generation': self.generation}:
+            if caps.get('enabled') is not True or caps.get('component_version') not in ('0.5.0', '0.6.0', '0.7.0', '0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0','0.12.0','0.13.0','0.14.0') or not isinstance(caps.get('component_digest'), str) or not re.fullmatch(r'[0-9a-f]{64}', caps['component_digest']) or caps.get('writer') != {'prepared': True, 'owner': 'manager', 'generation': self.generation}:
                 raise ValueError('控制节点未完成交接、未启用或组件版本不兼容')
 
     def current_client(self, task_id=None):

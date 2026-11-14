@@ -18,7 +18,7 @@ class ModelControlTransport(RuntimeControlTransport):
         if node!=client.control['roles']['worker']:raise ValueError('此GPU验证协议仅支持已登记的工作节点')
         if write and client.control.get('model_probes') is not True:raise ValueError('协调GPU模型验证尚未启用')
         caps=client.capabilities(node)
-        if caps.get('component_version') not in ('0.7.0','0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0','0.12.0','0.13.0') or type(caps.get('model_probe_protocol')) is not int or caps['model_probe_protocol']!=1 or caps.get('model_validation_bindings')!=['qwen'] or not isinstance(caps.get('component_digest'),str) or not re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']):
+        if caps.get('component_version') not in ('0.7.0','0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0','0.12.0','0.13.0','0.14.0') or type(caps.get('model_probe_protocol')) is not int or caps['model_probe_protocol']!=1 or caps.get('model_validation_bindings')!=['qwen'] or not isinstance(caps.get('component_digest'),str) or not re.fullmatch(r'[0-9a-f]{64}',caps['component_digest']):
             raise ValueError('GPU节点组件、协议或问答绑定不受支持')
         if write and (caps.get('enabled') is not True or caps.get('model_probes') is not True or caps.get('writer')!={'prepared':True,'owner':'manager','generation':client.control['generation']}):
             raise ValueError('GPU节点尚未启用或未交接')
@@ -28,7 +28,7 @@ class ModelControlTransport(RuntimeControlTransport):
         client=self.client();result={}
         for node in nodes:
             caps=self.capabilities(client,node,write)
-            if caps['component_version'] not in ('0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0','0.12.0','0.13.0'):raise ValueError('新GPU验证需要受支持的修正版控制组件；旧组件仅保留原任务查询和清理')
+            if caps['component_version'] not in ('0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0','0.12.0','0.13.0','0.14.0'):raise ValueError('新GPU验证需要受支持的修正版控制组件；旧组件仅保留原任务查询和清理')
             result[node]={'transport_pin':self.pin(client,node),'component_digest':caps['component_digest']}
         return {'generation':client.control['generation'],'nodes':result}
 
@@ -58,7 +58,7 @@ class ModelControlTransport(RuntimeControlTransport):
         if self.pin(client,node)!=spec['transport_pin']:raise ValueError('模型验证的控制连接或密钥身份已变化')
         caps=self.capabilities(client,node,write)
         if caps['component_digest']!=spec['component_digest']:raise ValueError('模型验证节点组件摘要已变化')
-        if request['method']=='model.probe' and caps['component_version'] not in ('0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0','0.12.0','0.13.0'):raise ValueError('旧GPU组件不能接受新的模型验证')
+        if request['method']=='model.probe' and caps['component_version'] not in ('0.8.0','0.9.0','0.10.0','0.10.1','0.10.2','0.10.3','0.11.0','0.12.0','0.13.0','0.14.0'):raise ValueError('旧GPU组件不能接受新的模型验证')
         response=client.exchange(node,request,timeout)
         if self.pin(self.client(),node)!=spec['transport_pin']:raise ValueError('模型回执读取期间控制连接已变化')
         return response
