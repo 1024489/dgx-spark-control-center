@@ -48,5 +48,19 @@ class SuccessorCASTests(unittest.TestCase):
         self.assertEqual(self.current()['migration_id'],self.old)
         with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM resource_locks WHERE task_id=?',(self.task['id'],)).fetchone()[0],0)
 
+    def test_persisted_command_reaches_real_node_with_exact_predecessor(self):
+        self.claim();command=self.issue();wire=self.f.f.f.f
+        result=wire.transport.exchange('prepare',self.spec,self.task['id'],current_boot=command['expected_boot'],command_revision=command['command_revision'],command_key=command['command_key'],predecessor=command['predecessor'],admit=lambda:self.store.admit_successor(self.task['id'],command,self.authority))
+        self.assertEqual(result['command'],command);self.store.observe(self.task['id'],result,self.authority)
+        old=wire.transport.exchange('find',self.f.spec,self.old)
+        self.assertFalse(old['found']);self.assertEqual(old['command'],self.f.fence['command'])
+        self.assertEqual(self.current()['migration_id'],self.task['id'])
+
+    def test_cancel_after_persisted_intent_blocks_admission_and_retains_locks(self):
+        self.claim();command=self.issue();self.store.request_cancel(self.task['id'],'admin',self.authority)
+        with self.assertRaises(ValueError):self.store.admit_successor(self.task['id'],command,self.authority)
+        self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention');self.assertEqual(self.current()['migration_id'],self.task['id'])
+        with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM resource_locks WHERE task_id=?',(self.task['id'],)).fetchone()[0],2)
+
 
 if __name__=='__main__':unittest.main()
