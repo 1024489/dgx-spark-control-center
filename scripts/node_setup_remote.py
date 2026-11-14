@@ -419,7 +419,7 @@ def ownership_preflight(home, control, run=subprocess.run):
 
 def writer_context(home, node_id, generation, *, allow_enabled=False):
     state = home / '.local/state/sparkmanager-control'; path = state / 'policy.json'
-    if any(os.path.lexists(state/name) for name in ('ingress-migration.active.json','ingress-migration.active.json.spark-ingress-next','ingress-migration.plan.json.spark-ingress-next')):raise ValueError('入口迁移未确认，不能变更控制权保护')
+    if any(os.path.lexists(state/name) for name in ('ingress-migration.active.json','ingress-migration.active.json.spark-ingress-next','ingress-migration.plan.json.spark-ingress-next','ingress-migration.command.json.spark-ingress-next')):raise ValueError('入口迁移未确认，不能变更控制权保护')
     info = path.stat()
     if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077: raise ValueError('控制策略身份或权限无效')
     policy = json.loads(path.read_text())

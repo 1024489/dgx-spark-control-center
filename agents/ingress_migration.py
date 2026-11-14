@@ -28,13 +28,37 @@ def sha(value):return isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',val
 
 
 class IngressMigration:
-    def __init__(self,node,component_digest,source_sha256=None):
+    def __init__(self,node,component_digest,source_sha256=None,command=None):
         self.node=node;self.home=node.root.parent;self.expected_component=component_digest;self.fault=lambda stage:None
         if source_sha256 is not None and not sha(source_sha256):raise ValueError('迁移原来源摘要无效')
         self.expected_source=source_sha256
+        self.command=command
         if not sha(component_digest) or node.policy['role']!='head' or node.root!=self.home/'spark-mode' or node.state_dir!=self.home/'.local/state/sparkmanager-control' or self.home.resolve()!=self.home or node.component_root.resolve()!=node.component_root:raise ValueError('迁移只支持固定head布局和确切组件')
         self.paths=dict({label:self.home/path for label,path in CONFIGS.items()},implementation=node.root/'spark_legacy_remote.py',entry=node.root/'remote_agent.py',manifest=node.root/'manifest.json',readonly_policy=self.home/'.local/state/sparkmanager-node/policy.json',control_policy=node.state_dir/'policy.json',takeover=node.state_dir/'takeover.json',writer=node.state_dir/'writer.json')
         self.plan_path=node.state_dir/'ingress-migration.plan.json';self.active=node.state_dir/'ingress-migration.active.json'
+        self.command_path=node.state_dir/'ingress-migration.command.json'
+
+    def validate_command(self,value,migration_id):
+        common={'node_id','generation','component_digest','migration_id','source_sha256','command_revision','command_key','operation','expected_boot'}
+        if not isinstance(value,dict) or value.get('operation') not in ('prepare','apply','rollback') or set(value)!=common|({'plan_sha256'} if value['operation']!='prepare' else set()) or value['node_id']!=self.node.policy['node_id'] or value['generation']!=self.node.policy['generation'] or value['component_digest']!=self.expected_component or value['migration_id']!=migration_id or not isinstance(migration_id,str) or re.fullmatch(r'[0-9a-f]{32}',migration_id) is None or not sha(value['source_sha256']) or self.expected_source is not None and value['source_sha256']!=self.expected_source or type(value['command_revision']) is not int or not 1<=value['command_revision']<=2**31-1 or not isinstance(value['command_key'],str) or re.fullmatch(r'[0-9a-f]{32}',value['command_key']) is None or not boot(value['expected_boot']) or value['operation']!='prepare' and not (sha(value['plan_sha256']) or value['operation']=='rollback' and value['plan_sha256'] is None):raise ValueError('原迁移命令身份、序号或完整参数无效')
+
+    def command_record(self,migration_id,allow_stage=False):
+        raw,_,_=self.read(self.command_path,private=True)
+        if not allow_stage and os.path.lexists(self.command_path.with_name(self.command_path.name+'.spark-ingress-next')):raise ValueError('原迁移命令仍有未确认暂存')
+        if raw is None:return None,None
+        value=json.loads(raw)
+        if not isinstance(value,dict) or set(value)!={'protocol_version','command'} or type(value['protocol_version']) is not int or value['protocol_version']!=1 or canonical(value).encode()!=raw:raise ValueError('原迁移命令记录无效，不能覆盖')
+        self.validate_command(value['command'],migration_id)
+        return value['command'],raw
+
+    def admit_command(self,migration_id,operation):
+        if self.command is None:return
+        self.validate_command(self.command,migration_id)
+        if self.command['operation']!=operation:raise ValueError('原迁移命令动作不匹配')
+        old,raw=self.command_record(migration_id,allow_stage=True)
+        if old is not None and (self.command['command_revision']<old['command_revision'] or self.command['command_revision']==old['command_revision'] and self.command!=old):raise ValueError('原迁移命令已被后续明确操作取代或同序号参数变化')
+        encoded=canonical(dict(protocol_version=1,command=self.command)).encode()
+        self.put(self.command_path,encoded,0o600,(raw,),'command')
 
     @contextmanager
     def directory(self,path):
@@ -196,7 +220,7 @@ class IngressMigration:
 
     def summary(self,plan,plan_sha256,actual):
         try:
-            raw,_,_=self.read(self.active,private=True,empty=True);active=raw is not None or any(self.staged(plan,name) for name in self.paths) or any(os.path.lexists(path.with_name(path.name+'.spark-ingress-next')) for path in (self.active,self.plan_path))
+            raw,_,_=self.read(self.active,private=True,empty=True);active=raw is not None or any(self.staged(plan,name) for name in self.paths) or any(os.path.lexists(path.with_name(path.name+'.spark-ingress-next')) for path in (self.active,self.plan_path,self.command_path))
         except (ValueError,OSError):active=True
         before=actual==plan['before'];after=actual==plan['after'];phase='prepared' if active and before else 'needs_attention' if active else 'installed_closed' if after else 'rolled_back' if before else 'needs_attention'
         return dict(migration_id=plan['migration_id'],plan_sha256=plan_sha256,phase=phase,installed=after and not active,original_boot=plan['original_boot'],current_boot=read_boot_id(),target_hashes={name:digest(content.encode()) for name,content in plan['after'].items()},mutations_available=False,runtime_config_confirmed=False,services_restored=False,business_verified=False)
@@ -208,6 +232,7 @@ class IngressMigration:
             if read_boot_id()!=expected_boot:raise ValueError('迁移准备的当前启动身份未确认')
             if old is not None:
                 if old['source_sha256']!=source_sha256:raise ValueError('迁移原编号已绑定其他来源')
+                self.admit_command(migration_id,'prepare')
                 return self.summary(old,old_sha,self.verify(old))
             if self.read(self.active,private=True,empty=True)[0] is not None:raise ValueError('其他入口迁移仍未核对')
             first=sources(self.node,self.home);deadline=time.monotonic()+10;observed=containers(first[1],self.home,deadline,reader=read_docker_json);last=sources(self.node,self.home)
@@ -229,17 +254,21 @@ class IngressMigration:
             plan=dict(protocol_version=1,migration_id=migration_id,node_id=self.node.policy['node_id'],generation=self.node.policy['generation'],component_digest=self.expected_component,original_boot=expected_boot,source_sha256=source_sha256,before=before,after=self.after(before,modes,gids),modes=modes,gids=gids,owner_uid=os.geteuid(),guards=guards)
             encoded=canonical(plan).encode()
             if len(encoded)>LIMIT:raise ValueError('迁移整组备份超过固定上限')
-            self.verify(plan);self.put(self.plan_path,encoded,0o600,(None,),'plan');plan_sha=digest(encoded);self.ensure_active(plan,plan_sha)
+            self.verify(plan);self.admit_command(migration_id,'prepare');self.put(self.plan_path,encoded,0o600,(None,),'plan');plan_sha=digest(encoded);self.ensure_active(plan,plan_sha)
             return self.summary(plan,plan_sha,before)
 
     def execute(self,migration_id,plan_sha256,expected_boot,direction):
-        if not sha(plan_sha256):raise ValueError('继续原迁移需要确切计划摘要')
+        if not sha(plan_sha256) and not (direction=='before' and self.command is not None and plan_sha256 is None):raise ValueError('继续原迁移需要确切计划摘要')
         if not boot(expected_boot):raise ValueError('继续原迁移需要明确当前boot')
         with self.locks():
             self.component();plan,plan_sha=self.reference(migration_id,plan_sha256)
-            if plan is None:raise ValueError('原迁移备份不存在，不能补造')
+            if plan is None:
+                if direction!='before' or self.command is None or plan_sha256 is not None or read_boot_id()!=expected_boot or self.node.policy['enabled'] is not False or any(self.node.policy.get(key,{}).get('enabled',False) is not False for key in ('downloads','power')) or self.node.writer_state()!=dict(prepared=True,owner='handoff',generation=self.node.policy['generation']) or any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('没有完整原计划，不能执行文件回退或清除未知现场')
+                self.settled();self.admit_command(migration_id,'rollback');return None
+            if not sha(plan_sha256):raise ValueError('已有迁移备份必须绑定确切计划摘要')
             actual=self.verify(plan)
             if read_boot_id()!=expected_boot:raise ValueError('当前启动身份与本次明确确认不符')
+            self.admit_command(migration_id,'apply' if direction=='after' else 'rollback')
             target=plan[direction]
             # 原备份不可改写；仅核对、同步同一字节并清理本事务已知元数据暂存。
             plan_raw,plan_mode,plan_gid=self.read(self.plan_path,private=True)
@@ -266,37 +295,38 @@ class IngressMigration:
     def rollback(self,migration_id,plan_sha256,expected_boot):return self.execute(migration_id,plan_sha256,expected_boot,'before')
     def status(self,migration_id,plan_sha256):
         if not sha(plan_sha256):raise ValueError('查询原迁移需要确切计划摘要')
-        with self.locks(False):
-            self.component();plan,plan_sha=self.reference(migration_id,plan_sha256)
-            if plan is None:raise ValueError('原迁移不存在')
-            # 状态不要求容器仍停止，来源漂移只关闭确认，不执行修复。
-            try:return self.summary(plan,plan_sha,self.verify(plan,stopped=False))
-            except (ValueError,OSError):
-                result=self.summary(plan,plan_sha,{})
-                result.update(phase='needs_attention',installed=False)
-                return result
+        return self.inspect(migration_id,plan_sha256,require_plan=True)[0]
 
     def lookup(self,migration_id):
+        return self.inspect(migration_id)[0]
+
+    def inspect(self,migration_id,plan_sha256=None,require_plan=False):
         with self.locks(False):
-            self.component();plan,plan_sha=self.reference(migration_id)
+            self.component();command,_=self.command_record(migration_id);plan,plan_sha=self.reference(migration_id,plan_sha256)
             if plan is None:
-                if any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('原迁移元数据仍未确认，不能报告不存在')
-                return None
-            try:return self.summary(plan,plan_sha,self.verify(plan,stopped=False))
+                if require_plan or any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('原迁移不存在或元数据仍未确认')
+                return None,command
+            try:return self.summary(plan,plan_sha,self.verify(plan,stopped=False)),command
             except (ValueError,OSError):
                 result=self.summary(plan,plan_sha,{})
                 result.update(phase='needs_attention',installed=False)
-                return result
+                return result,command
 
 
 def handle(node,method,params):
     operation=method.removeprefix('ingress.migration.')
     common={'node_id','generation','component_digest','migration_id','source_sha256'}
     extra={'prepare':{'expected_boot'},'apply':{'plan_sha256','expected_boot'},'rollback':{'plan_sha256','expected_boot'},'status':{'plan_sha256'},'find':set()}
+    for key in ('prepare','apply','rollback'):extra[key]|={'command_revision','command_key'}
     if operation not in extra or not isinstance(params,dict) or set(params)!=common|extra[operation] or params['node_id']!=node.policy['node_id'] or params['generation']!=node.policy['generation'] or not sha(params['source_sha256']):raise ValueError('固定原迁移请求字段、节点或代次无效')
-    migration=IngressMigration(node,params['component_digest'],params['source_sha256'])
+    command=dict(params,operation=operation) if operation in ('prepare','apply','rollback') else None
+    migration=IngressMigration(node,params['component_digest'],params['source_sha256'],command=command)
+    if command is not None:migration.validate_command(command,params['migration_id'])
     if operation=='prepare':status=migration.prepare(params['migration_id'],params['source_sha256'],params['expected_boot'])
-    elif operation=='find':status=migration.lookup(params['migration_id'])
-    elif operation=='status':status=migration.status(params['migration_id'],params['plan_sha256'])
+    elif operation=='find':pass
+    elif operation=='status':
+        if not sha(params['plan_sha256']):raise ValueError('查询原迁移需要确切计划摘要')
     else:status=getattr(migration,operation)(params['migration_id'],params['plan_sha256'],params['expected_boot'])
-    return dict(ok=True,result=dict(protocol_version=1,**{key:params[key] for key in common},found=status is not None,status=status))
+    status,current=migration.inspect(params['migration_id'],params.get('plan_sha256') if operation=='status' else None,require_plan=operation=='status')
+    revoked=status is None and current is not None and current['operation']=='rollback' and current['plan_sha256'] is None
+    return dict(ok=True,result=dict(protocol_version=2,**{key:params[key] for key in common},found=status is not None,status=status,command=current,revoked_without_plan=revoked))

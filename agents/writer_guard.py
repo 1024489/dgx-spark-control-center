@@ -13,7 +13,7 @@ def identifier(value):
 
 
 def ingress_migration_pending(directory):
-    return any(os.path.lexists(Path(directory)/name) for name in ('ingress-migration.active.json','ingress-migration.active.json.spark-ingress-next','ingress-migration.plan.json.spark-ingress-next'))
+    return any(os.path.lexists(Path(directory)/name) for name in ('ingress-migration.active.json','ingress-migration.active.json.spark-ingress-next','ingress-migration.plan.json.spark-ingress-next','ingress-migration.command.json.spark-ingress-next'))
 
 
 def current_owner(directory, node_id):
