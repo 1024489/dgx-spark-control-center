@@ -2,8 +2,11 @@ import Foundation
 import SparkCore
 
 func recoveryModeApprovalChecks() throws {
+    let crossLanguage: [String: RPCValue] = ["id": .string("mode-A.2"), "revision": .int(7), "catalog_revision": .int(3), "name": .string("中文/😀"), "description": .string("换行符号\u{2028}与引号\"和反斜杠\\"), "scope": .array([.string("worker"), .string("head")]), "desired": .object(["service2": .string("running"), "service10": .string("stopped"), "A": .string("running"), "a": .string("stopped"), "x.y": .string("running"), "x:y": .string("stopped")])]
+    let crossLanguageDigest = try recoveryModeDigest(raw: crossLanguage)
+    expect(crossLanguageDigest == "7ed403c875be7458cd7f25bf3bc5c9765acee036148198b7a7bd0902e3f06344", "模式摘要与 Python 规范排序和转义一致")
     let json = """
-    {"mode":{"id":"mode-4","revision":2,"catalog_revision":5,"name":"新增模式","description":"","scope":["head"],"desired":{"chat":"running"}},"mode_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","catalog_revision":5,"approval":null,"approval_version":0,"execution_available":false}
+    {"mode":{"id":"mode-4","revision":2,"catalog_revision":5,"name":"新增模式","description":"","scope":["head"],"desired":{"chat":"running"}},"mode_sha256":"0498f25c06e22fc80171de6a8698fe446d517540e24df5ffdc23bdb83237bcb4","catalog_revision":5,"approval":null,"approval_version":0,"execution_available":false}
     """
     let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
     let preview = try decoder.decode(RecoveryModeApprovalPreview.self, from: Data(json.utf8))
@@ -18,7 +21,7 @@ func recoveryModeApprovalChecks() throws {
     let invalidPreview = try decoder.decode(RecoveryModeApprovalPreview.self, from: Data(invalidState.utf8))
     rejects("不能把未知目标显示为停止") { try invalidPreview.validate(modeID: "mode-4", revision: 2, catalogRevision: 5) }
     let response = """
-    {"receipt":{"approval_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","purpose":"maintenance_recovery","mode_id":"mode-4","revision":2,"mode_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","catalog_revision":5,"approved_by":"uid:501","status":"approved"},"receipt_is_historical":true,"execution_available":false}
+    {"receipt":{"approval_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","purpose":"maintenance_recovery","mode_id":"mode-4","revision":2,"mode_sha256":"0498f25c06e22fc80171de6a8698fe446d517540e24df5ffdc23bdb83237bcb4","catalog_revision":5,"approved_by":"uid:501","status":"approved"},"receipt_is_historical":true,"execution_available":false}
     """
     let receipt = try decoder.decode(RecoveryModeApprovalReceipt.self, from: Data(response.utf8))
     try receipt.validate(preview: preview, status: "approved", identity: "uid:501")

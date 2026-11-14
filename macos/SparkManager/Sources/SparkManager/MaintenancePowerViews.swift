@@ -128,6 +128,10 @@ struct MaintenanceTaskDetailsView: View {
     @PowerState private var events: [TaskEvent] = []
     @PowerState private var recoveryPreflight: MaintenanceRecoveryPreflight?
     @PowerState private var recoveryUptime: Double?
+    @PowerState private var recoveryModes: MaintenanceRecoveryModes?
+    @PowerState private var recoveryModesUptime: Double?
+    @PowerState private var recoveryModesSupported = false
+    @PowerState private var selectedRecoveryMode: String?
     @PowerState private var recoverySupported = false
     @PowerState private var recoveryVersion = 1
     @PowerState private var busy = false
@@ -149,6 +153,33 @@ struct MaintenanceTaskDetailsView: View {
                         if ["needs_attention", "cancelled"].contains(latest.status) {
                             Button("核对服务恢复影响") { Task { await inspectRecovery() } }.disabled(busy || !recoverySupported).accessibilityIdentifier("maintenance.recovery-preflight")
                             if !recoverySupported { Text("当前协调组件未提供恢复影响预检查。服务恢复尚未接通。 ").font(.caption).foregroundStyle(.secondary) }
+                            Button("查看已批准恢复模式") { Task { await inspectRecoveryModes() } }.disabled(busy || !recoveryModesSupported).accessibilityIdentifier("maintenance.recovery-modes")
+                            if !recoveryModesSupported { Text("当前协调组件未提供已批准模式候选；可继续核对原维护影响。 ").font(.caption).foregroundStyle(.secondary) }
+                            if let recoveryModes {
+                                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                    let fresh = recoveryModesUptime.map { (0...30).contains(ProcessInfo.processInfo.systemUptime - $0) } == true
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(fresh ? "已批准模式 · 本次读取" : "已批准模式 · 结果已过期，请重新读取").font(.headline).foregroundStyle(fresh ? Color.primary : Color.orange)
+                                        Text("模式与批准可能随时变化；此处仅供查看，恢复前须重新检查。").font(.caption).foregroundStyle(.secondary)
+                                        if recoveryModes.modes.isEmpty { Text("当前没有符合原登记目录的已批准模式。可在模式管理中查看或单独批准。").font(.caption) }
+                                        ForEach(recoveryModes.modes) { candidate in
+                                            Button((selectedRecoveryMode == candidate.id ? "✓ " : "") + candidate.mode.name + " · 修订 " + String(candidate.mode.revision)) { selectedRecoveryMode = candidate.id }.disabled(!fresh)
+                                                .accessibilityIdentifier("maintenance.recovery-mode." + candidate.id)
+                                        }
+                                        if fresh, let selected = recoveryModes.modes.first(where: { $0.id == selectedRecoveryMode }) {
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text("批准人：" + selected.approvedBy + " · 目录修订 " + String(selected.mode.catalogRevision ?? 0)).font(.caption)
+                                                Text("设备范围：" + selected.mode.scope.joined(separator: "、")).font(.caption)
+                                                ForEach(selected.mode.desired.keys.sorted(), id: \.self) { id in Text(id + " · " + (selected.mode.desired[id] == "running" ? "运行" : "停止")).font(.caption) }
+                                                if !selected.unspecifiedServices.isEmpty { Text("未指定受影响服务：" + selected.unspecifiedServices.joined(separator: "、")).font(.caption).foregroundStyle(.orange) }
+                                                if !selected.additionalServices.isEmpty { Text("模式中额外服务：" + selected.additionalServices.joined(separator: "、")).font(.caption).foregroundStyle(.orange) }
+                                                if !selected.additionalNodes.isEmpty { Text("模式中额外设备：" + selected.additionalNodes.joined(separator: "、")).font(.caption).foregroundStyle(.orange) }
+                                            }.padding(8).frame(maxWidth: .infinity, alignment: .leading).background(.background, in: RoundedRectangle(cornerRadius: 8))
+                                        }
+                                        Text("当前仅查看候选，不会提交恢复或启动服务。").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
                             if let recoveryPreflight {
                                 TimelineView(.periodic(from: .now, by: 1)) { tick in
                                     let fresh = recoveryPreflight.isFresh(at: tick.date) && recoveryUptime.map { (0...30).contains(ProcessInfo.processInfo.systemUptime - $0) } == true
@@ -192,7 +223,9 @@ struct MaintenanceTaskDetailsView: View {
             guard task.id == reference.id, task.actor == reference.actor, task.action == "maintain_power", task.idemKey == reference.idemKey, task.payload == reference.payload, task.payload == original.payload, task.actor == original.actor, caps.identity == reference.actor else { throw ValidationError("维护回执不是原身份和原请求") }
             let context = MaintenanceContext(controller: client.node, identity: caps.identity, generation: session, revision: original.registryRevision)
             guard context.matchesIdentity(store) else { throw ValidationError("原维护连接或认证身份已变化") }
-            if latest?.status != task.status || plan?.sha256 != original.sha256 || source?.matchesIdentity(store) != true { recoveryPreflight = nil; recoveryUptime = nil }
+            if latest?.status != task.status || plan?.sha256 != original.sha256 || source?.matchesIdentity(store) != true { recoveryPreflight = nil; recoveryUptime = nil; recoveryModes = nil; recoveryModesUptime = nil; selectedRecoveryMode = nil }
+            recoveryModesSupported = caps.maintenanceRecoveryModes == true
+            if !recoveryModesSupported { recoveryModes = nil; recoveryModesUptime = nil; selectedRecoveryMode = nil }
             recoverySupported = caps.maintenanceRecoveryPreflight == true && (caps.maintenanceRecoveryPreflightVersions == nil || caps.maintenanceRecoveryPreflightVersions?.contains(1) == true || caps.maintenanceRecoveryPreflightVersions?.contains(2) == true)
             recoveryVersion = caps.maintenanceRecoveryPreflightVersions?.contains(2) == true ? 2 : 1
             source = context; plan = original; latest = task; events = history; error = nil
@@ -212,6 +245,18 @@ struct MaintenanceTaskDetailsView: View {
             recoveryPreflight = result; recoveryUptime = ProcessInfo.processInfo.systemUptime
         } catch is CancellationError { }
         catch { if source.matchesIdentity(store) { self.error = "恢复影响未核对：" + error.localizedDescription } }
+    }
+    private func inspectRecoveryModes() async {
+        guard !busy, recoveryModesSupported, let source, source.matchesIdentity(store), let plan, let latest, ["needs_attention", "cancelled"].contains(latest.status) else { return }
+        busy = true; recoveryModes = nil; recoveryModesUptime = nil; selectedRecoveryMode = nil; error = nil; defer { busy = false }; let started = ProcessInfo.processInfo.systemUptime
+        do {
+            let raw: [String: RPCValue] = try await ManagementClient(node: source.controller).call("maintenance.recovery.modes", ["task_id": .string(latest.id)])
+            try Task.checkCancellation(); guard source.matchesIdentity(store), self.latest?.id == latest.id, self.latest?.status == latest.status, self.plan?.sha256 == plan.sha256, recoveryModesSupported else { return }
+            let result = try MaintenanceRecoveryModes(raw: raw, original: plan, taskID: latest.id)
+            guard result.lockMode == (latest.status == "cancelled" ? "reacquire" : "parent"), (0...30).contains(ProcessInfo.processInfo.systemUptime - started) else { throw ValidationError("恢复候选锁来源或读取时间不符，请重新读取") }
+            recoveryModes = result; recoveryModesUptime = started
+        } catch is CancellationError { }
+        catch { if source.matchesIdentity(store) { self.error = "恢复模式未读取：" + error.localizedDescription } }
     }
     private func cancel() async {
         guard !busy, let latest, latest.canRequestCancel, source?.matchesIdentity(store) == true else { return }

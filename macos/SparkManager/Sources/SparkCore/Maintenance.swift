@@ -194,6 +194,45 @@ public struct MaintenanceRecoveryPreflight {
     public func isFresh(at now: Date) -> Bool { now.timeIntervalSince1970.isFinite && (-5...30).contains(now.timeIntervalSince1970 - checkedAt) && (interlocksCheckedAt.map { (-5...30).contains(now.timeIntervalSince1970 - $0) } ?? true) && nodes.allSatisfy { $0.status != "fresh" || $0.sampledAt.map { (-5...30).contains(now.timeIntervalSince1970 - $0) } == true } }
 }
 
+public struct MaintenanceRecoveryModes {
+    public struct Candidate: Identifiable {
+        public var id: String { mode.id }
+        public let mode: ModeRevision, approvedBy: String, modeSHA: String
+        public let unspecifiedServices: [String], additionalServices: [String], additionalNodes: [String]
+    }
+    public let lockMode: String, modes: [Candidate]
+    public init(raw: [String: RPCValue], original: MaintenancePlan, taskID: String) throws {
+        try mpFields(raw, ["schema_version", "parent_task_id", "original_plan_sha256", "lock_mode", "modes", "execution_available", "services_restored", "business_verified"])
+        try mpRequire(raw["schema_version"] == .int(1) && raw["parent_task_id"] == .string(taskID) && raw["original_plan_sha256"] == .string(original.sha256) && raw["execution_available"] == .bool(false) && raw["services_restored"] == .bool(false) && raw["business_verified"] == .bool(false))
+        _ = try mpText(.string(taskID), pattern: "^[0-9a-f]{32}$")
+        lockMode = try mpText(raw["lock_mode"]); try mpRequire(["parent", "reacquire"].contains(lockMode))
+        guard case let .array(rows)? = raw["modes"], rows.count <= 256 else { throw ValidationError("恢复模式候选无效") }
+        var candidates: [Candidate] = [], seen = Set<String>()
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        for value in rows {
+            let row = try mpObject(value); try mpFields(row, ["mode", "approval", "affected_services_not_specified", "additional_services", "additional_nodes"])
+            let modeRaw = try mpObject(row["mode"]); try mpFields(modeRaw, ["id", "revision", "catalog_revision", "name", "description", "scope", "desired"])
+            let modeID = try mpText(modeRaw["id"], pattern: maintenanceID); try mpRequire(seen.insert(modeID).inserted)
+            guard case let .int(revision)? = modeRaw["revision"], revision > 0, modeRaw["catalog_revision"] == .int(original.registryRevision) else { throw ValidationError("恢复模式修订或目录不符") }
+            let scope = try mpStrings(modeRaw["scope"]), desired = try mpObject(modeRaw["desired"])
+            try mpRequire(!scope.isEmpty && !desired.isEmpty && desired.count <= 256)
+            for (id, state) in desired { _ = try mpText(.string(id), pattern: maintenanceID); try mpRequire(state == .string("running") || state == .string("stopped")) }
+            let mode = try decoder.decode(ModeRevision.self, from: JSONEncoder().encode(RPCValue.object(modeRaw))); try mode.validateEditable()
+            let name = try mpText(modeRaw["name"]); try mpRequire(name.count <= 80 && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mode.description.count <= 2000)
+            let approval = try mpObject(row["approval"]); try mpFields(approval, ["approval_id", "purpose", "mode_id", "revision", "mode_sha256", "catalog_revision", "approved_by", "status"])
+            _ = try mpText(approval["approval_id"], pattern: "^[0-9a-f]{32}$")
+            let sha = try mpText(approval["mode_sha256"], pattern: maintenanceSHA), actor = try mpText(approval["approved_by"])
+            try mpRequire(recoveryModeDigest(raw: modeRaw) == sha)
+            try mpRequire(approval["purpose"] == .string("maintenance_recovery") && approval["mode_id"] == .string(modeID) && approval["revision"] == .int(revision) && approval["catalog_revision"] == .int(original.registryRevision) && approval["status"] == .string("approved"))
+            let unspecified = try mpStrings(row["affected_services_not_specified"]), additional = try mpStrings(row["additional_services"]), extraNodes = try mpStrings(row["additional_nodes"])
+            let affected = Set(original.services.map(\.id)), target = Set(desired.keys)
+            try mpRequire(unspecified == affected.subtracting(target).sorted() && additional == target.subtracting(affected).sorted() && extraNodes == Set(scope).subtracting(original.affectedNodes).sorted())
+            candidates.append(Candidate(mode: mode, approvedBy: actor, modeSHA: sha, unspecifiedServices: unspecified, additionalServices: additional, additionalNodes: extraNodes))
+        }
+        modes = candidates
+    }
+}
+
 extension ControllerCapabilities {
     public var allowsMaintenancePreview: Bool { role == "admin" && maintenancePreviews == true && maintenancePlanVersions?.contains(2) == true }
     public var allowsMaintenanceSubmit: Bool { allowsMaintenancePreview && maintenanceTasks == true && maintenanceActions?.contains("maintain_power") == true }

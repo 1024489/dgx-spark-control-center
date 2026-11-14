@@ -1,4 +1,25 @@
 import Foundation
+import CryptoKit
+
+public func recoveryModeDigest(raw: [String: RPCValue]) throws -> String {
+    let encoder = JSONEncoder(); encoder.outputFormatting = [.withoutEscapingSlashes]
+    func quoted(_ value: String) throws -> String {
+        guard let text = String(data: try encoder.encode(value), encoding: .utf8) else { throw ValidationError("模式摘要编码无效") }
+        return text
+    }
+    func canonical(_ value: RPCValue) throws -> String {
+        switch value {
+        case .string(let text): return try quoted(text)
+        case .int(let number): return String(number)
+        case .array(let values): return "[" + (try values.map { try canonical($0) }).joined(separator: ",") + "]"
+        case .object(let values):
+            let keys = values.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+            return "{" + (try keys.map { try quoted($0) + ":" + canonical(values[$0]!) }).joined(separator: ",") + "}"
+        default: throw ValidationError("模式摘要包含不支持的值")
+        }
+    }
+    return SHA256.hash(data: Data(try canonical(.object(raw)).utf8)).map { String(format: "%02x", $0) }.joined()
+}
 
 public struct RecoveryModeApproval: Decodable {
     public let approvalId: String
@@ -35,6 +56,8 @@ public struct RecoveryModeApprovalPreview: Decodable {
                 throw ValidationError("恢复预览正文与所选模式不一致")
             }
         }
+        let modeRaw: [String: RPCValue] = ["id": .string(mode.id), "revision": .int(mode.revision), "catalog_revision": .int(catalogRevision), "name": .string(mode.name), "description": .string(mode.description), "scope": .array(mode.scope.map(RPCValue.string)), "desired": .object(mode.desired.mapValues(RPCValue.string))]
+        guard try recoveryModeDigest(raw: modeRaw) == modeSha256 else { throw ValidationError("恢复模式正文与批准摘要不符") }
         if let approval {
             guard approval.approvalId.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil,
                   approval.purpose == "maintenance_recovery", approval.modeId == modeID,
