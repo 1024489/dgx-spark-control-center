@@ -458,6 +458,7 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
             if request['status'] not in ('running','needs_attention') or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(request_id,)).fetchone():raise ValueError('原恢复未开始、已结束或已取消')
             command=self.known_observation(db,origin,value)
             if command is None or command['command_revision']!=origin['last_revision'] or command['operation']!=plan['direction'] or (value['status']['current_boot'] if value['found'] else command['expected_boot'])!=plan['current_boot']:raise ValueError('最新原命令或本次明确启动身份未完成')
+            if plan['schema_version']==2 and command.get('unprepared_source_sha256')!=plan['unprepared_spec']['source_sha256']:raise ValueError('原撤销回执未绑定本次明确来源，保留待核查')
             row=db.execute('SELECT task_id,attempt FROM ingress_commands WHERE migration_id=? AND revision=?',(origin['migration_id'],command['command_revision'])).fetchone()
             acknowledged=command['command_revision']==plan['command_revision']==plan['observed_command_revision'] and command==plan['observation']['command']
             if row['task_id']!=plan['parent_task_id'] or row['attempt']!=request_id and not acknowledged:raise ValueError('不是本次恢复命令或已明确确认的原任务完成回执')
