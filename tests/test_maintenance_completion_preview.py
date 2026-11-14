@@ -133,6 +133,20 @@ class CompletionPreviewTests(unittest.TestCase):
             self.assertEqual(version(db),before)
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE lower(name)='maintenance_recovery_schema'").fetchone())
         self.assertEqual(self.preview_count(),0)
+    def test_revocation_or_expiry_during_format_upgrade_rolls_back(self):
+        from controller.ingress_schema import require_maintenance_format,version
+        for mode in ('role','expiry'):
+            with self.subTest(mode=mode):
+                with self.service.tasks.connect() as db:before=version(db)
+                def changed(db):
+                    require_maintenance_format(db)
+                    if mode=='role':self.actor_role='viewer'
+                    else:self.now+=31
+                with patch('controller.maintenance_tasks.require_maintenance_format',side_effect=changed):
+                    with self.assertRaises(ValueError):self.preview()
+                with self.service.tasks.connect() as db:self.assertEqual(version(db),before)
+                self.assertEqual(self.preview_count(),0);self.actor_role='admin'
+                if mode=='expiry':self.now-=31
     def test_actual_process_exit_at_each_format_step_preserves_old_database(self):
         from controller.backups import table_summary
         from controller.ingress_schema import version
