@@ -188,8 +188,8 @@ class MaintenanceStore(TaskStore):
                 mode='reacquire'
             else:raise ValueError('原维护任务不在可核对恢复的状态')
             conflicts={resource:row['task_id'] for resource in required if (row:=db.execute('SELECT task_id FROM resource_locks WHERE resource=?',(resource,)).fetchone()) is not None and row['task_id']!=task_id}
-            if verify is not None:verify(db)
             self.permission(actor,authority)
+            if verify is not None:verify(db)
             return dict(task_id=task_id,plan=plan,lock_mode=mode,required_locks=required,lock_conflicts=conflicts)
 
     @staticmethod
