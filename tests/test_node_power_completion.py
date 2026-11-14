@@ -84,6 +84,14 @@ class NodePowerCompletionTests(unittest.TestCase):
         self.call('power.status',self.ref())
         self.assertFalse(self.complete()['ok']);self.assertEqual(self.completed_rows(),0)
 
+    def test_completion_view_cannot_mark_running_power_as_settled(self):
+        with self.node.journal().connect(write=True) as db:
+            db.execute('DROP TABLE power_completions');db.execute('CREATE VIEW power_completions AS SELECT action_id FROM node_actions')
+        self.assertFalse(self.call('power.status',self.ref())['ok'])
+        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions WHERE action_id=?',(self.params['action_id'],)).fetchone()[0],'running')
+        with self.assertRaises(ValueError):
+            with operation_lock(self.node):pass
+
     def test_replaced_completion_table_cannot_hide_completed_action_from_cancel(self):
         self.sent();self.assertTrue(self.complete()['ok'])
         with self.node.journal().connect(write=True) as db:
