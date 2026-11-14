@@ -98,7 +98,28 @@ public struct MaintenancePlan: Decodable {
             let operations: [RPCValue] = [.object(["node_id": .string(coordinator), "operation": .string("vector_block")])] + powerOrder.map { .object(["node_id": .string($0), "operation": .string("auxiliary_stop")]) }
             try mpRequire(prep["operations"] == .array(operations) && (-5...30).contains(createdAt - (try mpTime(prep["checked_at"]))))
             for (role, nodeValue) in roles {
-                let node = try mpText(nodeValue), spec = try mpObject(specs[node]); try mpRequire(spec["node_id"] == nodeValue && spec["role"] == .string(role) && spec["generation"] == .string(controlGeneration) && spec["enabled"] == .bool(true) && spec["writer"] == .object(["prepared": .bool(true), "owner": .string("manager"), "generation": .string(controlGeneration)]))
+                let node = try mpText(nodeValue), spec = try mpObject(specs[node])
+                try mpFields(spec, ["node_id", "role", "generation", "component_version", "component_digest", "transport_pin", "enabled", "writer", "description"])
+                try mpRequire(registry.nodes[node]?.role == (role == "business" ? "guard" : "spark") && spec["node_id"] == nodeValue && spec["role"] == .string(role) && spec["generation"] == .string(controlGeneration) && spec["enabled"] == .bool(true) && spec["writer"] == .object(["prepared": .bool(true), "owner": .string("manager"), "generation": .string(controlGeneration)]))
+                try mpRequire(["0.11.0", "0.12.0", "0.13.0"].contains(try mpText(spec["component_version"])))
+                for key in ["component_digest", "transport_pin"] { _ = try mpText(spec[key], pattern: maintenanceSHA) }
+                _ = try mpText(boots[node], pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+                if role == "business" { try mpRequire(spec["description"] == .null) }
+                else {
+                    let description = try mpObject(spec["description"])
+                    try mpFields(description, ["protocol_version", "node_id", "generation", "manifest_sha256", "supported", "enabled", "operations", "auxiliary", "reason"])
+                    let expectedOperations = role == "head" ? ["vector_block", "auxiliary_stop"] : ["auxiliary_stop"]
+                    try mpRequire(description["protocol_version"] == .int(1) && description["node_id"] == nodeValue && description["generation"] == .string(controlGeneration) && description["supported"] == .bool(true) && description["enabled"] == .bool(true) && description["operations"] == .array(expectedOperations.map(RPCValue.string)) && description["reason"] == .string("ready"))
+                    _ = try mpText(description["manifest_sha256"], pattern: maintenanceSHA)
+                    let auxiliary = try mpObject(description["auxiliary"])
+                    try mpFields(auxiliary, role == "head" ? ["spark-production-router", "spark-vllm-dify-proxy", "spark-deepseek-dify-proxy"] : ["spark-production-relay"])
+                    var containerIDs = Set<String>()
+                    for container in auxiliary.values {
+                        let identity = try mpObject(container); try mpFields(identity, ["id", "image", "config_sha256"])
+                        let id = try mpText(identity["id"], pattern: maintenanceSHA); try mpRequire(containerIDs.insert(id).inserted)
+                        _ = try mpText(identity["image"], pattern: "^sha256:[0-9a-f]{64}$"); _ = try mpText(identity["config_sha256"], pattern: maintenanceSHA)
+                    }
+                }
                 if let power = nodes[node] { let power = try mpObject(power); for key in ["component_version", "component_digest", "transport_pin"] { try mpRequire(spec[key] == power[key]) }; try mpRequire(boots[node] == power["expected_boot"] && prep["control_sha256"] == power["control_sha256"]) }
             }
         }
