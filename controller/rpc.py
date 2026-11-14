@@ -332,7 +332,7 @@ class RPCService:
             fields(p,('preview_id',));preview_id=text(p['preview_id'],'原迁移预览ID');recovery=method=='ingress.recovery.preview.get'
             with self.ingress_store.connect() as db:
                 row,plan=(self.ingress_store.recovery_preview_db if recovery else self.ingress_store.preview_db)(db,principal.identity,preview_id);available=False;reference='request_id' if recovery else 'task_id'
-                try:self.ingress_store.live(plan,principal.identity,self.ingress_authority);available=row[reference] is None and (recovery or plan['schema_version']==1)
+                try:self.ingress_store.live(plan,principal.identity,self.ingress_authority);available=row[reference] is None and (plan['schema_version'] in (1,2) if recovery else plan['schema_version']==1)
                 except ValueError:pass
             return dict(plan=plan,expired=self.ingress_store.clock()>plan['expires_at'],execution_available=available,**{reference:row[reference]})
         if method=='downloads.catalog':
