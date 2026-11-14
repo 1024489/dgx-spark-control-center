@@ -114,5 +114,29 @@ class InstallIngressSchemaTests(unittest.TestCase):
         with fixture.installer.installation_lock(self.home):fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,run)
         self.assertEqual(observed,['held','released'])
 
+    def test_partial_unit_restore_failure_reports_actual_old_entry_not_candidate(self):
+        fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,self.f.run_command);previous=self.current.readlink()
+        unit=self.home/'.config/systemd/user/spark-manager.service';original=fixture.installer.write_private;writes=[]
+        def write(path,content):
+            if path==unit:
+                writes.append(content)
+                if len(writes)==2:raise OSError('夹具：恢复unit磁盘满')
+            return original(path,content)
+        with patch.object(fixture.installer,'write_private',side_effect=write):
+            with self.assertRaisesRegex(RuntimeError,'回退未完整完成.*已切回原组件入口'):fixture.installer.install_bundle(self.bundle('0.51.1'),self.home,self.failing_start())
+        self.assertEqual(self.current.readlink(),previous);self.assertEqual(self.database.read_bytes(),self.committed)
+
+    def test_first_install_partial_unit_removal_failure_reports_removed_entry(self):
+        unit=self.home/'.config/systemd/user/spark-manager.service';original=type(unit).unlink
+        def unlink(path,*args,**kwargs):
+            if path==unit:raise OSError('夹具：unit删除失败')
+            return original(path,*args,**kwargs)
+        def run(args,**kwargs):
+            if args[-1].endswith('spark_rpc.py'):return subprocess.CompletedProcess(args,0,json.dumps(dict(ok=True,result=dict(component_digest='错误'))),'')
+            return self.f.run_command(args,**kwargs)
+        with patch.object(type(unit),'unlink',unlink):
+            with self.assertRaisesRegex(RuntimeError,'回退未完整完成.*已移除本次组件入口'):fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,run)
+        self.assertFalse(self.current.is_symlink());self.assertTrue(unit.exists())
+
 
 if __name__=='__main__':unittest.main()
