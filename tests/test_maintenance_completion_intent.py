@@ -1,6 +1,13 @@
 """明确收尾意图不可变、同键可查询；本阶段不发送节点命令。"""
 import copy
+import importlib.util
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 from controller.ingress_schema import version
 import test_maintenance_completion_preview as fixture
 
@@ -57,6 +64,39 @@ class CompletionIntentTests(unittest.TestCase):
             return copy.deepcopy(self.source)
         with self.assertRaises(ValueError):self.submit(source=source)
         with self.service.tasks.connect() as db:self.assertEqual(version(db),4)
+    def test_shared_request_keys_cannot_be_reused_by_other_task_types(self):
+        from controller.recipe_runtime import RuntimeStore
+        from controller.model_validation_tasks import ModelValidationStore
+        self.submit()
+        with self.assertRaises(ValueError):self.service.tasks.submit('uid:501','recovery-key','inspect',{})
+        with self.assertRaises(ValueError):self.service.tasks.withdraw('uid:501','recovery-key','inspect',{})
+        with self.service.tasks.connect() as db:
+            with self.assertRaises(ValueError):RuntimeStore._reject_task_key(db,'uid:501','recovery-key')
+            with self.assertRaises(ValueError):ModelValidationStore._model_recovery_lookup(db,self.task['id'],'uid:501','recovery-key',self.plan['control_generation'],{})
+    def test_existing_task_key_cannot_be_used_for_completion(self):
+        self.service.tasks.submit('uid:501','occupied','inspect',{})
+        with self.assertRaises(ValueError):self.submit(key='occupied')
+        with self.service.tasks.connect() as db:self.assertEqual(version(db),4)
+    def test_format5_rejects_old_real_component_and_old_installer(self):
+        import test_install as install
+        self.submit();project=Path(__file__).resolve().parents[1]
+        old=subprocess.run(['git','show','420da01:controller/ingress_schema.py'],cwd=project,check=True,capture_output=True,text=True).stdout
+        with tempfile.TemporaryDirectory(prefix='completion-old-',dir='/private/tmp') as folder:
+            root=Path(folder);module=root/'old_schema.py';module.write_text(old)
+            spec=importlib.util.spec_from_file_location('controller.old_completion_schema',module);old_schema=importlib.util.module_from_spec(spec);spec.loader.exec_module(old_schema)
+            before=self.service.tasks.path.read_bytes()
+            with self.assertRaises(ValueError):old_schema.preflight(self.service.tasks.path)
+            self.assertEqual(before,self.service.tasks.path.read_bytes())
+            target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600);before=target.read_bytes()
+            with self.assertRaisesRegex(ValueError,'格式|兼容'):install.installer.confirm_database_compatible(root,'0.54.0')
+            install.installer.confirm_database_compatible(root,'0.55.0');self.assertEqual(target.read_bytes(),before)
+    def test_failure_after_format5_transition_rolls_back_entire_intent(self):
+        from controller.ingress_schema import require_completion_intent_format
+        def fail(db):require_completion_intent_format(db);raise RuntimeError('注入格式升级后故障')
+        with patch('controller.maintenance_tasks.require_completion_intent_format',side_effect=fail):
+            with self.assertRaises(RuntimeError):self.submit()
+        with self.service.tasks.connect() as db:
+            self.assertEqual(version(db),4);self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='maintenance_completion_intents'").fetchone())
 
 
 if __name__=='__main__':unittest.main()
