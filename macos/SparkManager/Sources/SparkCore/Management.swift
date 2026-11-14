@@ -78,6 +78,10 @@ public struct ControllerCapabilities: Decodable {
     public let scheduledActions: [String]?
     public let scheduleTimezones: [String]?
     public let scheduleMonitor: [String: RPCValue]?
+    public let maintenanceTasks: Bool?
+    public let maintenancePreviews: Bool?
+    public let maintenancePlanVersions: [Int]?
+    public let maintenanceActions: [String]?
 }
 
 public struct ModeRevision: Decodable, Identifiable {
@@ -167,6 +171,7 @@ public struct ManagedTask: Decodable, Identifiable {
 
     public var displayName: String {
         switch action {
+        case "maintain_power": return "计划维护"
         case "download_model": return "下载模型文件"
         case "pause_download": return "申请暂停原下载"
         case "resume_download": return "申请续传原下载"
@@ -195,7 +200,7 @@ public struct ManagedTask: Decodable, Identifiable {
         }
     }
     public var canRequestCancel: Bool {
-        (action == "download_model" && ["queued", "checking", "running", "verifying", "paused", "needs_attention"].contains(status)) || ["queued", "checking", "waiting_drain"].contains(status) || (["verify_model_files", "assess_recipe", "verify_recipe_runtime", "verify_recipe_model"].contains(action) && ["running", "verifying", "needs_attention"].contains(status))
+        (action == "maintain_power" && ["queued", "checking", "waiting_drain", "running", "verifying", "needs_attention"].contains(status)) || (action == "download_model" && ["queued", "checking", "running", "verifying", "paused", "needs_attention"].contains(status)) || ["queued", "checking", "waiting_drain"].contains(status) || (["verify_model_files", "assess_recipe", "verify_recipe_runtime", "verify_recipe_model"].contains(action) && ["running", "verifying", "needs_attention"].contains(status))
     }
 }
 

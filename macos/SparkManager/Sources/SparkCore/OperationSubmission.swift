@@ -1,6 +1,7 @@
 import Foundation
 
 public enum ManagedOperation: String, Codable {
+    case maintainPower = "maintain_power"
     case downloadModel = "download_model"
     case pauseDownload = "pause_download"
     case resumeDownload = "resume_download"
@@ -40,6 +41,7 @@ public enum ManagedOperation: String, Codable {
 
     public var displayName: String {
         switch self {
+        case .maintainPower: return "计划维护"
         case .downloadModel: return "下载模型文件"
         case .pauseDownload: return "申请暂停原下载"
         case .resumeDownload: return "申请续传原下载"
@@ -88,7 +90,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     public let modelPlanVersion: Int?
 
     public init(action: ManagedOperation, payload: [String: RPCValue], identity: String, controller: NodeConnection, now: Date = Date()) throws {
-        guard ![.downloadModel, .resumeDownload, .cleanupBackup, .applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime, .verifyRecipeModel, .recoverRecipeModel].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
+        guard ![.maintainPower, .downloadModel, .resumeDownload, .cleanupBackup, .applyMode, .verifyModelFiles, .assessRecipe, .verifyRecipeRuntime, .recoverRecipeRuntime, .verifyRecipeModel, .recoverRecipeModel].contains(action) else { throw ValidationError("执行或恢复操作须从已核对的原计划创建") }
         self.key = UUID().uuidString; self.action = action
         // 固定与落盘、网络传输及服务端回执一致的数值表示。
         self.payload = try JSONDecoder().decode([String: RPCValue].self, from: JSONEncoder().encode(payload))
@@ -124,6 +126,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
 
     public func permitsSubmit(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
+        if action == .maintainPower { return capabilities.allowsMaintenanceSubmit }
         if action == .inspect { return capabilities.inspect && ["admin", "operator"].contains(capabilities.role) }
         if action.isDownloadOperation { return capabilities.allowsDownload(action) }
         if action == .cleanupBackup { return capabilities.allowsStorageCleanup }
@@ -156,6 +159,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
 
     public func permitsWithdrawal(_ capabilities: ControllerCapabilities) -> Bool {
         guard capabilities.identity == identity else { return false }
+        if action == .maintainPower { return capabilities.role == "admin" && capabilities.maintenanceTasks == true }
         if action == .inspect { return false }
         if action.isDownloadOperation { return capabilities.allowsDownload(action, withdrawal: true) }
         if action == .cleanupBackup { return capabilities.allowsStorageCleanup }
@@ -174,6 +178,7 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
     }
 
     public func validateCatalogRevision(_ current: Int?) throws {
+        if action == .maintainPower { guard current != nil, catalogRevision == current else { throw ValidationError("维护登记范围已变化，请查询原请求或重新预览") } }
         if action == .alertRuleSave { guard payload["catalog_revision"] == current.map(RPCValue.int) else { throw ValidationError("告警规则绑定目录已变化，请重新核对") } }
         if action == .registrySave { guard payload["expected_revision"] == .int(current ?? 0) else { throw ValidationError("登记目录已变化，请重新读取原目录") } }
         if action == .modeSave {
@@ -209,6 +214,11 @@ public struct OperationSubmission: Codable, Equatable, Identifiable {
         guard action == .verifyRecipeRuntime ? runtimePlanVersion.map({ [1, 2].contains($0) }) == true : runtimePlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带运行时计划版本") }
         guard action == .verifyRecipeModel ? modelPlanVersion == 1 : modelPlanVersion == nil else { throw ValidationError("提交记录缺少或错误携带GPU计划版本") }
         switch action {
+        case .maintainPower:
+            try fields(payload, required: ["preview_id", "plan_sha256", "control_generation"])
+            let id = try text(payload["preview_id"], maximum: 32), digest = try text(payload["plan_sha256"], maximum: 64)
+            try identifier(payload["control_generation"])
+            guard id.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil, digest.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil, let catalogRevision, catalogRevision > 0 else { throw ValidationError("维护原计划或目录修订无效") }
         case .downloadModel, .pauseDownload, .resumeDownload:
             try checkDownloadPayload(action, payload)
             guard catalogRevision == nil else { throw ValidationError("下载确认不能另外携带目录修订") }

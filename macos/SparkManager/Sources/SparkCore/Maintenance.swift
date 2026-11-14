@@ -1,0 +1,139 @@
+import Foundation
+
+private let maintenanceID = "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", maintenanceSHA = "^[0-9a-f]{64}$"
+private func mpRequire(_ condition: Bool) throws { guard condition else { throw ValidationError("维护原计划的字段、范围或来源不一致") } }
+private func mpObject(_ value: RPCValue?) throws -> [String: RPCValue] { guard case let .object(raw)? = value else { throw ValidationError("维护计划缺少完整对象") }; return raw }
+private func mpFields(_ raw: [String: RPCValue], _ keys: Set<String>) throws { try mpRequire(Set(raw.keys) == keys) }
+private func mpText(_ value: RPCValue?, pattern: String? = nil) throws -> String {
+    guard case let .string(text)? = value, !text.isEmpty, text.count <= 200, !text.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }), pattern == nil || text.range(of: pattern!, options: .regularExpression) != nil else { throw ValidationError("维护计划文本或身份无效") }; return text
+}
+private func mpStrings(_ value: RPCValue?) throws -> [String] {
+    guard case let .array(values)? = value, values.count <= 256 else { throw ValidationError("维护范围列表无效") }
+    let strings = try values.map { try mpText($0, pattern: maintenanceID) }; try mpRequire(Set(strings).count == strings.count); return strings
+}
+private func mpTime(_ value: RPCValue?) throws -> Double {
+    let number: Double
+    switch value { case let .int(n)?: number = Double(n); case let .number(n)?: number = n; default: throw ValidationError("维护计划时间无效") }
+    try mpRequire(number.isFinite && (0...253402300799).contains(number)); return number
+}
+
+public struct MaintenanceSelection: Equatable {
+    public let action: String, nodes: [String], registryRevision: Int
+    public var parameters: [String: RPCValue] { ["action": .string(action), "nodes": .array(nodes.map(RPCValue.string)), "registry_revision": .int(registryRevision)] }
+    public init(action: String, nodes: [String], catalog: ServiceCatalog) throws {
+        guard ["reboot", "poweroff"].contains(action), !nodes.isEmpty, nodes.count <= 32, Set(nodes).count == nodes.count,
+              nodes.allSatisfy({ catalog.nodes[$0]?.role == "spark" }), let revision = catalog.registryRevision, (1...Int(Int32.max)).contains(revision) else { throw ValidationError("请选择已登记Spark设备及维护动作，并刷新登记目录") }
+        self.action = action; self.nodes = nodes.sorted(); self.registryRevision = revision
+    }
+}
+
+public struct MaintenancePlan: Decodable {
+    public struct Service: Identifiable {
+        public let id: String, label: String, state: String, members: [String], isProtected: Bool, managedStop: Bool
+    }
+    public let raw: [String: RPCValue], schemaVersion: Int, previewID: String, actor: String, action: String, controlGeneration: String, sha256: String
+    public let registryRevision: Int, powerNodes: [String], powerOrder: [String], affectedNodes: [String], guardNodes: [String], requiredLocks: [String], stopOrder: [String], coordinatorTargeted: Bool
+    public let createdAt: Double, expiresAt: Double, services: [Service]
+    public var recoveryPolicy: String { "manual" }
+    public var powerConfirmed: Bool { false }
+    public var businessVerified: Bool { false }
+    public var payload: [String: RPCValue] { ["preview_id": .string(previewID), "plan_sha256": .string(sha256), "control_generation": .string(controlGeneration)] }
+    public init(from decoder: Decoder) throws { try self.init(raw: decoder.singleValueContainer().decode([String: RPCValue].self)) }
+    public init(raw: [String: RPCValue]) throws {
+        guard case let .int(version)? = raw["schema_version"], [1, 2].contains(version) else { throw ValidationError("维护计划版本未支持") }; schemaVersion = version
+        var fields: Set<String> = ["schema_version", "preview_id", "actor", "request", "registry", "impact", "nodes", "coordinator_node", "control_generation", "created_at", "expires_at", "plan_sha256"]
+        if version == 2 { fields.insert("preparation") }; try mpFields(raw, fields)
+        previewID = try mpText(raw["preview_id"], pattern: "^[0-9a-f]{32}$"); sha256 = try mpText(raw["plan_sha256"], pattern: maintenanceSHA)
+        actor = try mpText(raw["actor"]); controlGeneration = try mpText(raw["control_generation"], pattern: maintenanceID)
+        createdAt = try mpTime(raw["created_at"]); expiresAt = try mpTime(raw["expires_at"]); try mpRequire(expiresAt > createdAt && expiresAt <= createdAt + 120)
+        let registryRaw = try mpObject(raw["registry"]), registry = try RegistryDraft(snapshot: RegistrySnapshot(document: registryRaw))
+        registryRevision = registry.revision
+        let request = try mpObject(raw["request"]); try mpFields(request, ["action", "nodes", "registry_revision"])
+        action = try mpText(request["action"]); powerNodes = try mpStrings(request["nodes"]).sorted()
+        try mpRequire(["reboot", "poweroff"].contains(action) && !powerNodes.isEmpty && powerNodes.count <= 32 && request["registry_revision"] == .int(registryRevision) && powerNodes.allSatisfy { registry.nodes[$0]?.role == "spark" })
+        let coordinator = try mpText(raw["coordinator_node"], pattern: maintenanceID); try mpRequire(registry.nodes[coordinator]?.role == "spark")
+        powerOrder = powerNodes.filter { $0 != coordinator } + (powerNodes.contains(coordinator) ? [coordinator] : [])
+        coordinatorTargeted = powerNodes.contains(coordinator)
+        let selectedPower = powerNodes
+        var affected = Set(registry.services.filter { !Set($0.value.members.keys).isDisjoint(with: selectedPower) }.keys)
+        while true {
+            let expanded = affected.union(registry.services.filter { !Set($0.value.dependsOn).isDisjoint(with: affected) }.keys)
+            if expanded == affected { break }; affected = expanded
+        }
+        affectedNodes = Set(powerNodes).union(affected.flatMap { registry.services[$0]!.members.keys }).sorted()
+        guardNodes = registry.nodes.filter { $0.value.role == "guard" }.keys.sorted()
+        var visited = Set<String>(), order: [String] = []
+        func visit(_ key: String) { if visited.contains(key) { return }; visited.insert(key); for dependency in registry.services[key]!.dependsOn.sorted() where affected.contains(dependency) { visit(dependency) }; order.append(key) }
+        for key in affected.sorted() { visit(key) }; stopOrder = order.reversed()
+        requiredLocks = Set(affectedNodes.map { "node:" + $0 }).union(guardNodes.map { "guard:" + $0 }).union(affected.map { "service:" + $0 }).union(["entry:managed"]).union(affected.flatMap { registry.services[$0]!.claims.keys.map { "profile:" + $0 } }).sorted()
+        let impact = try mpObject(raw["impact"])
+        // 来源摘要由服务端保存和复核；客户端不把Python浮点JSON重编码当作授权摘要。
+        try mpRequire(impact["schema_version"] == .int(1) && impact["scope"] == .string("registered_maintenance_impact") && impact["action"] == .string(action) && impact["registry_revision"] == .int(registryRevision))
+        for (key, expected) in [("power_nodes", powerNodes), ("power_order", powerOrder), ("affected_nodes", affectedNodes), ("guard_nodes", guardNodes), ("required_locks", requiredLocks), ("dependency_stop_order", stopOrder), ("protected_services", affected.filter { registry.services[$0]!.isProtected }.sorted())] { try mpRequire(impact[key] == .array(expected.map(RPCValue.string))) }
+        try mpRequire(impact["coordinator_targeted"] == .bool(coordinatorTargeted) && impact["recovery_policy"] == .string("manual") && ["execution_available", "drain_verified", "power_confirmed", "business_verified"].allSatisfy { impact[$0] == .bool(false) })
+        _ = try mpText(impact["registry_sha256"], pattern: maintenanceSHA); try mpRequire((-5...30).contains(createdAt - (try mpTime(impact["checked_at"]))))
+        guard case let .array(rows)? = impact["services"], rows.count == affected.count else { throw ValidationError("维护服务影响清单不完整") }
+        var parsed: [Service] = []
+        for (key, value) in zip(affected.sorted(), rows) {
+            let row = try mpObject(value), spec = registry.services[key]!; try mpFields(row, ["id", "label", "members", "depends_on", "protected", "state", "managed_stop"])
+            let managed = spec.driver != "observe" && spec.actions.contains("stop"), state = try mpText(row["state"])
+            try mpRequire(row["id"] == .string(key) && row["label"] == .string(spec.label) && row["members"] == .array(spec.members.keys.sorted().map(RPCValue.string)) && row["depends_on"] == .array(spec.dependsOn.sorted().map(RPCValue.string)) && row["protected"] == .bool(spec.isProtected) && row["managed_stop"] == .bool(managed) && ["running", "stopped", "loading", "unknown"].contains(state))
+            parsed.append(Service(id: key, label: spec.label, state: state, members: spec.members.keys.sorted(), isProtected: spec.isProtected, managedStop: managed))
+        }; services = parsed
+        let nodes = try mpObject(raw["nodes"]); try mpRequire(Set(nodes.keys) == Set(powerNodes))
+        for (node, value) in nodes {
+            let spec = try mpObject(value); try mpFields(spec, ["node_id", "generation", "component_version", "component_digest", "transport_pin", "control_sha256", "helper_sha256", "allowed_uid", "expected_boot", "expires_at", "sampled_at", "enabled", "actions", "reason", "status"])
+            try mpRequire(spec["node_id"] == .string(node) && spec["generation"] == .string(controlGeneration) && spec["enabled"] == .bool(true) && spec["status"] == .string("available") && spec["reason"] == .string("ready"))
+            try mpRequire(["0.10.3", "0.11.0", "0.12.0", "0.13.0"].contains(try mpText(spec["component_version"])) && (try mpStrings(spec["actions"])).contains(action))
+            for key in ["component_digest", "transport_pin", "control_sha256", "helper_sha256"] { _ = try mpText(spec[key], pattern: maintenanceSHA) }
+            _ = try mpText(spec["expected_boot"], pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+            guard case let .int(uid)? = spec["allowed_uid"], (1...Int(Int32.max)).contains(uid) else { throw ValidationError("维护节点原权限身份无效") }
+            try mpRequire((-5...30).contains(createdAt - (try mpTime(spec["sampled_at"]))) && expiresAt <= (try mpTime(spec["expires_at"])) - 90)
+        }
+        if version == 2 {
+            let prep = try mpObject(raw["preparation"]); try mpFields(prep, ["schema_version", "generation", "roles", "control_sha256", "boot_ids", "power_nodes", "operations", "nodes", "checked_at"])
+            let roles = try mpObject(prep["roles"]); try mpFields(roles, ["head", "worker", "business"])
+            let allNodes = try Set(roles.values.map { try mpText($0, pattern: maintenanceID) }), boots = try mpObject(prep["boot_ids"]), specs = try mpObject(prep["nodes"])
+            try mpRequire(allNodes.count == 3 && allNodes == Set(affectedNodes + guardNodes) && Set(boots.keys) == allNodes && Set(specs.keys) == allNodes && roles["head"] == .string(coordinator) && prep["generation"] == .string(controlGeneration) && prep["schema_version"] == .int(1) && prep["power_nodes"] == .array(powerNodes.map(RPCValue.string)) && impact["node_boot_ids"] == prep["boot_ids"])
+            let operations: [RPCValue] = [.object(["node_id": .string(coordinator), "operation": .string("vector_block")])] + powerOrder.map { .object(["node_id": .string($0), "operation": .string("auxiliary_stop")]) }
+            try mpRequire(prep["operations"] == .array(operations) && (-5...30).contains(createdAt - (try mpTime(prep["checked_at"]))))
+            for (role, nodeValue) in roles {
+                let node = try mpText(nodeValue), spec = try mpObject(specs[node]); try mpRequire(spec["node_id"] == nodeValue && spec["role"] == .string(role) && spec["generation"] == .string(controlGeneration) && spec["enabled"] == .bool(true) && spec["writer"] == .object(["prepared": .bool(true), "owner": .string("manager"), "generation": .string(controlGeneration)]))
+                if let power = nodes[node] { let power = try mpObject(power); for key in ["component_version", "component_digest", "transport_pin"] { try mpRequire(spec[key] == power[key]) }; try mpRequire(boots[node] == power["expected_boot"] && prep["control_sha256"] == power["control_sha256"]) }
+            }
+        }
+        self.raw = raw
+    }
+    public func validate(selection: MaintenanceSelection, identity: String, now: Date = Date()) throws {
+        try mpRequire(actor == identity && raw["request"] == .object(selection.parameters) && isFresh(at: now))
+    }
+    public func isFresh(at now: Date) -> Bool { now.timeIntervalSince1970.isFinite && now.timeIntervalSince1970 >= createdAt - 5 && now.timeIntervalSince1970 <= expiresAt }
+}
+
+public struct MaintenancePreviewStatus: Decodable {
+    public let plan: MaintenancePlan, expired: Bool, executionAvailable: Bool, taskID: String?
+    public init(from decoder: Decoder) throws { try self.init(raw: decoder.singleValueContainer().decode([String: RPCValue].self)) }
+    public init(raw: [String: RPCValue]) throws {
+        try mpFields(raw, ["plan", "expired", "execution_available", "task_id"]); plan = try MaintenancePlan(raw: mpObject(raw["plan"]))
+        guard case let .bool(expired)? = raw["expired"], case let .bool(available)? = raw["execution_available"] else { throw ValidationError("维护当前准入状态无效") }; self.expired = expired; executionAvailable = available
+        taskID = raw["task_id"] == .null ? nil : try mpText(raw["task_id"], pattern: maintenanceID)
+    }
+}
+
+extension ControllerCapabilities {
+    public var allowsMaintenancePreview: Bool { role == "admin" && maintenancePreviews == true && maintenancePlanVersions?.contains(2) == true }
+    public var allowsMaintenanceSubmit: Bool { allowsMaintenancePreview && maintenanceTasks == true && maintenanceActions?.contains("maintain_power") == true }
+}
+
+extension OperationSubmission {
+    public init(maintenance plan: MaintenancePlan, selection: MaintenanceSelection, identity: String, controller: NodeConnection, receivedAt: Date, now: Date = Date()) throws {
+        try plan.validate(selection: selection, identity: identity, now: now)
+        try mpRequire(plan.schemaVersion == 2 && (0...120).contains(now.timeIntervalSince(receivedAt)))
+        self.key = UUID().uuidString; action = .maintainPower; payload = plan.payload; self.identity = identity; self.controller = controller; createdAt = now
+        catalogRevision = plan.registryRevision; runtimePlanVersion = nil; modelPlanVersion = nil; try validate()
+    }
+    public func validateMaintenancePreview(_ status: MaintenancePreviewStatus, now: Date = Date()) throws {
+        try validate(); let plan = status.plan
+        try mpRequire(action == .maintainPower && payload == plan.payload && identity == plan.actor && catalogRevision == plan.registryRevision && plan.schemaVersion == 2 && plan.isFresh(at: now) && !status.expired && status.executionAvailable && status.taskID == nil)
+    }
+}
