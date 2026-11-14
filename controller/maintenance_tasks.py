@@ -169,6 +169,27 @@ class MaintenanceStore(TaskStore):
         if task['actor']!=plan['actor'] or json.loads(task['payload'])!={key:plan[key] for key in ('preview_id','plan_sha256','control_generation')}:raise ValueError('维护原任务与计划不符')
         return task,plan
 
+    def recovery_parent(self,task_id,actor,authority):
+        """只读核对原维护和锁；返回值不授权恢复、取锁或节点动作。"""
+        with self.connect() as db:
+            self.permission(actor,authority);task,plan=self.task_plan(db,task_id);saved=self.checkpoints_db(db,task_id)
+            if 'maintenance-drain-intent' not in saved:raise ValueError('原维护没有需要核对的排空意图')
+            required=plan['impact']['required_locks']
+            if task['status']=='needs_attention':
+                self.holds(db,task_id,plan);mode='parent'
+            elif task['status']=='cancelled':
+                report=saved.get('maintenance-result');fields(report,('schema_version','scope','plan_sha256','nodes','service_recovery_required','services_restored','power_confirmed','business_verified'))
+                if report['schema_version']!=1 or type(report['schema_version']) is not int or report['scope']!='power_arrangements_only' or report['plan_sha256']!=plan['plan_sha256'] or report['service_recovery_required'] is not True or any(report[k] is not False for k in ('services_restored','power_confirmed','business_verified')) or saved.get('maintenance-drain-result',{}).get('changes_confirmed') is not True:raise ValueError('原取消结果未确认需要恢复')
+                intents={node:saved['maintenance-intent:'+node]['request']['params'] for node in plan['nodes'] if 'maintenance-intent:'+node in saved}
+                if not isinstance(report['nodes'],dict) or set(report['nodes'])!=set(intents):raise ValueError('原取消节点范围不符')
+                for node,value in report['nodes'].items():
+                    checked_receipt(value,intents[node])
+                    if not closed(value):raise ValueError('原电源安排未确认关闭')
+                mode='reacquire'
+            else:raise ValueError('原维护任务不在可核对恢复的状态')
+            conflicts={resource:row['task_id'] for resource in required if (row:=db.execute('SELECT task_id FROM resource_locks WHERE resource=?',(resource,)).fetchone()) is not None and row['task_id']!=task_id}
+            return dict(task_id=task_id,plan=plan,lock_mode=mode,required_locks=required,lock_conflicts=conflicts)
+
     @staticmethod
     def holds(db,task_id,plan):
         actual={row[0] for row in db.execute('SELECT resource FROM resource_locks WHERE task_id=?',(task_id,))}
