@@ -73,7 +73,7 @@ class RPCService:
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact','maintenance.power.preflight'}
-    READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight'}
+    READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight','maintenance.recovery.preflight'}
     WRITES=WRITES|{'maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview','ingress.successor.recovery.preview'}
     READS=READS|{'ingress.preflight','ingress.preview.get','ingress.recovery.preview.get'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
@@ -268,7 +268,7 @@ class RPCService:
             download_admin=principal.role=='admin' and self.role_lookup(principal.identity)=='admin'
             if method.startswith('ingress.') and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复需要当前管理员权限')
             if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in INGRESS_RESERVED_ACTIONS and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复任务需要当前管理员权限')
-            if method in ('maintenance.preview','maintenance.preview.get') and not download_admin:return self.error(request_id,'forbidden','持久维护确认计划需要当前管理员权限')
+            if method in ('maintenance.preview','maintenance.preview.get','maintenance.recovery.preflight') and not download_admin:return self.error(request_id,'forbidden','持久维护确认计划需要当前管理员权限')
             if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action')==MAINTENANCE_ACTION and not download_admin:return self.error(request_id,'forbidden','维护任务需要当前管理员权限')
             if (method.startswith('downloads.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS))) and not download_admin:return self.error(request_id,'forbidden','模型下载及控制申请需要管理员权限')
             if not download_admin and method in ('tasks.get','tasks.result','tasks.events','tasks.cancel','tasks.find'):
@@ -295,7 +295,7 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
             # 读取可能等库；维护详情与缓存回执交付前重新核当前身份。
-            sensitive=method.startswith('ingress.') or method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
+            sensitive=method.startswith('ingress.') or method=='maintenance.recovery.preflight' or method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
             if method in ('tasks.get','tasks.result','tasks.events','tasks.cancel'):
                 sensitive=self.tasks.get(request['params']['task_id'])['action'] in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
             elif method=='tasks.find':sensitive=result['task'] is not None and result['task']['action'] in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
@@ -444,6 +444,13 @@ class RPCService:
             result=dict(plan=plan,expired=self.maintenance_store.clock()>plan['expires_at'],execution_available=available,task_id=row['task_id'])
             if self.role_lookup(principal.identity)!='admin':raise ValueError('持久维护确认计划需要当前管理员权限')
             return result
+        if method=='maintenance.recovery.preflight':
+            fields(p,('task_id',));task_id=text(p['task_id'],'原维护任务ID',128)
+            original=self.maintenance_store.recovery_parent(task_id,principal.identity,self.maintenance_authority);plan=original['plan']
+            impact=self.dispatch('maintenance.impact',plan['request'],principal)
+            if any(impact[key]!=plan['impact'][key] for key in ('registry_sha256','connection_sha256','power_nodes','affected_nodes','guard_nodes','required_locks')):raise ValueError('恢复预检查期间原登记、连接或影响范围已变化')
+            if self.maintenance_store.recovery_parent(task_id,principal.identity,self.maintenance_authority)!=original:raise ValueError('恢复预检查期间原任务或资源锁已变化')
+            return dict(schema_version=1,scope='maintenance_recovery_preflight',parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],lock_mode=original['lock_mode'],lock_conflicts=original['lock_conflicts'],current_impact=impact,execution_available=False,reason='recovery_protocol_unavailable',services_restored=False,business_verified=False)
         if method=='maintenance.preparation.preflight':
             if self.preparation_transport is None:raise NotImplementedError()
             report=self.dispatch('maintenance.power.preflight',p,principal);impact=report['impact']
