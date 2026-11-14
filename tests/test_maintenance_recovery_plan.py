@@ -106,7 +106,7 @@ class RecoveryPlanTests(unittest.TestCase):
         draft,_,_,_,_=self.candidate();before=self.service.tasks.checkpoints(self.task['id']);locks=list(self.locks());effects=list(self.power_effects)
         result=self.call('maintenance.recovery.plan',dict(task_id=self.task['id'],draft_id=draft['draft_id']))
         self.assertTrue(result['ok'],result);plan=result['result']
-        self.assertEqual(plan['draft_id'],draft['draft_id']);self.assertEqual([row['service'] for row in plan['steps']],['embedding','replica','route'])
+        self.assertEqual(plan['schema_version'],1);self.assertEqual(plan['draft_id'],draft['draft_id']);self.assertEqual([row['service'] for row in plan['steps']],['embedding','replica','route'])
         self.assertIn('pending_power:worker',plan['blockers']);self.assertFalse(plan['execution_available'])
         self.assertEqual(self.service.tasks.checkpoints(self.task['id']),before);self.assertEqual(self.locks(),locks);self.assertEqual(self.power_effects,effects)
 

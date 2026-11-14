@@ -13,6 +13,25 @@ func maintenanceChecks() throws {
     let draftDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: draftFixture))
     guard case let .object(draftPlanRaw)? = draftDocument["plan"], case let .object(envelope)? = draftDocument["response"], case let .object(receiptRaw)? = envelope["result"], case let .string(draftTask)? = draftDocument["task_id"] else { fatalError("隔离草案回执夹具缺失") }
     let draftPlan = try MaintenancePlan(raw: draftPlanRaw)
+    let candidateFixture = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-recovery-plan.json")
+    let candidateDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: candidateFixture))
+    guard case let .object(candidateOriginalRaw)? = candidateDocument["original"], case let .object(candidateDraft)? = candidateDocument["draft"], case let .object(candidateHistoryRaw)? = candidateDocument["history"], case let .object(candidateRaw)? = candidateDocument["candidate"], case let .string(candidateTask)? = candidateDocument["task_id"], case let .object(candidateChoice)? = candidateDraft["choice"], case let .string(candidateKey)? = candidateDraft["request_key"] else { fatalError("隔离恢复候选夹具缺失") }
+    let candidateOriginal = try MaintenancePlan(raw: candidateOriginalRaw)
+    let candidateRequest = try RecoveryDraftRequest(taskID: candidateTask, originalPlanSHA: candidateOriginal.sha256, identity: "uid:501", controller: node(), choice: candidateChoice, key: candidateKey)
+    let draftHistory = try MaintenanceRecoveryDraftHistory(raw: candidateHistoryRaw, original: candidateOriginal, taskID: candidateTask)
+    expect(draftHistory.drafts.count == 1 && draftHistory.drafts[0].modeName == "第四种模式", "原生读取原任务的已保存草案摘要")
+    let candidateResult = try MaintenanceRecoveryCandidate(raw: candidateRaw, original: candidateOriginal, request: candidateRequest, draft: candidateDraft)
+    expect(candidateResult.steps.map(\.service) == ["embedding", "replica", "route"] && !candidateResult.executionAvailable, "原生候选展示受批准模式约束的步骤，不授权执行")
+    for key in ["parent_task_id", "original_plan_sha256", "draft_id", "mode_id"] {
+        var bad = candidateRaw; bad[key] = .string("forged")
+        rejects("恢复候选不能切换原任务、草案或模式：" + key) { _ = try MaintenanceRecoveryCandidate(raw: bad, original: candidateOriginal, request: candidateRequest, draft: candidateDraft) }
+    }
+    var badCandidate = candidateRaw; badCandidate["execution_available"] = .bool(true)
+    rejects("候选不能授予恢复执行") { _ = try MaintenanceRecoveryCandidate(raw: badCandidate, original: candidateOriginal, request: candidateRequest, draft: candidateDraft) }
+    badCandidate = candidateRaw; badCandidate["additional_locks"] = .array([])
+    rejects("候选不能隐去新增资源锁") { _ = try MaintenanceRecoveryCandidate(raw: badCandidate, original: candidateOriginal, request: candidateRequest, draft: candidateDraft) }
+    var badHistory = candidateHistoryRaw; badHistory["parent_task_id"] = .string(String(repeating: "f", count: 32))
+    rejects("草案历史不能指向其他原任务") { _ = try MaintenanceRecoveryDraftHistory(raw: badHistory, original: candidateOriginal, taskID: candidateTask) }
     let draftWireRequest = try RecoveryDraftRequest(taskID: draftTask, originalPlanSHA: draftPlan.sha256, identity: "uid:501", controller: node(), choice: ["policy": .string("manual")], key: "wire-fixture")
     expect(draftWireRequest.parameters["expected_actor"] == .string("uid:501"), "草案写入在服务端绑定原管理员身份")
     var renamed = node(); renamed.label = "新名称"
