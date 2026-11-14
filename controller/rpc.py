@@ -74,7 +74,7 @@ class RPCService:
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact','maintenance.power.preflight'}
     READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight'}
-    WRITES=WRITES|{'maintenance.preview','ingress.preview','ingress.recovery.preview'}
+    WRITES=WRITES|{'maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview'}
     READS=READS|{'ingress.preflight','ingress.preview.get','ingress.recovery.preview.get'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -324,13 +324,15 @@ class RPCService:
             return dict(spec=value,execution_available=all(authority.get(k) is True for k in ('ingress_migration','execution_ready')) and authority['role']=='admin')
         if method=='ingress.preview':
             fields(p,(),('direction',));return self.ingress_jobs().preview(principal.identity,direction=p.get('direction','apply'))
+        if method=='ingress.successor.preview':
+            fields(p);return self.ingress_jobs().successor_preview(principal.identity)
         if method=='ingress.recovery.preview':
             fields(p,('task_id','direction'));return self.ingress_jobs().recovery_preview(principal.identity,text(p['task_id'],'原迁移任务ID'),direction=p['direction'])
         if method in ('ingress.preview.get','ingress.recovery.preview.get'):
             fields(p,('preview_id',));preview_id=text(p['preview_id'],'原迁移预览ID');recovery=method=='ingress.recovery.preview.get'
             with self.ingress_store.connect() as db:
                 row,plan=(self.ingress_store.recovery_preview_db if recovery else self.ingress_store.preview_db)(db,principal.identity,preview_id);available=False;reference='request_id' if recovery else 'task_id'
-                try:self.ingress_store.live(plan,principal.identity,self.ingress_authority);available=row[reference] is None
+                try:self.ingress_store.live(plan,principal.identity,self.ingress_authority);available=row[reference] is None and (recovery or plan['schema_version']==1)
                 except ValueError:pass
             return dict(plan=plan,expired=self.ingress_store.clock()>plan['expires_at'],execution_available=available,**{reference:row[reference]})
         if method=='downloads.catalog':

@@ -99,8 +99,8 @@ class IngressStore(TaskStore):
         checked_source(spec['source']);checked_predecessor(predecessor)
         if any(spec[k]!=origin['spec'][k] for k in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256')) or any(spec[k]!=spec['source'][k] for k in ('node_id','generation','component_version','component_digest','source_sha256')) or spec['expected_boot']!=spec['source']['boot_id'] or predecessor['migration_id']!=origin['migration_id'] or predecessor['source_sha256']!=origin['spec']['source_sha256'] or predecessor['command_revision']!=origin['last_revision'] or not finite(now) or not -5<=now-spec['source']['checked_at']<=30:raise ValueError('继任来源、控制身份或新鲜度不符')
 
-    def create_successor_preview(self,actor,spec,fence,authority):
-        text(actor);spec=json.loads(canonical(spec));fence=json.loads(canonical(fence));observed_at=self.clock()
+    def create_successor_preview(self,actor,spec,fence,authority,*,observed_at=None):
+        text(actor);spec=json.loads(canonical(spec));fence=json.loads(canonical(fence));observed_at=self.clock() if observed_at is None else observed_at
         with self.connect(write=True,exclusive=True) as db:
             self.permission(actor,authority,mutate=True);now=self.clock()
             if not finite(now) or not finite(observed_at) or not -5<=now-observed_at<=30:raise ValueError('前驱屏障观测已过期')
@@ -389,6 +389,13 @@ class IngressJobs:
         if origin['last_revision']==0 and origin['node_plan_sha256'] is None and direction=='apply':return self.store.create_preview(actor,self.transport.catalog(),self.authority,direction=direction,migration_id=origin['migration_id'])
         observation=self.transport.exchange('find',origin['spec'],origin['migration_id'])
         return self.store.create_preview(actor,origin['spec'],self.authority,direction=direction,migration_id=origin['migration_id'],observed=observation)
+
+    def successor_preview(self,actor):
+        self.store.permission(actor,self.authority,mutate=True);sampled=self.store.clock();roles=self.transport.topology['roles']
+        origin=self.store.origin(roles['head'],self.transport.topology['generation'])
+        if origin is None:raise ValueError('没有可接续的原迁移记录')
+        fence=self.transport.fence(origin['spec'],origin['migration_id']);fresh=self.transport.catalog()
+        return self.store.create_successor_preview(actor,fresh,fence,self.authority,observed_at=sampled)
 
     def plan(self,task_id):
         with self.store.connect() as db:return self.store.task_plan(db,task_id)
