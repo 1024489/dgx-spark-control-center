@@ -192,6 +192,8 @@ class RecoveryDraftTests(unittest.TestCase):
         self.assertTrue(read['ok'],read);self.assertEqual(read['result'],value);self.assertEqual(self.locks(),locks);self.assertEqual(self.power_effects,effects)
 
     def test_draft_history_lists_original_identity_without_fences_or_preflight(self):
+        self.assertTrue(self.call('system.capabilities',{})['result']['maintenance_recovery_draft_history'])
+        self.assertFalse(self.call('system.capabilities',{},role='viewer')['result']['maintenance_recovery_draft_history'])
         first=self.draft(dict(policy='manual'),key='history-one')['result']
         second=self.draft(dict(policy='manual'),key='history-two')['result']
         self.call('maintenance.recovery.draft.withdraw',dict(task_id=self.task['id'],key='history-fence',expected_actor='uid:501'))

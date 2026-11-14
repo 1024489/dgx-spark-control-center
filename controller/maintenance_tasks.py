@@ -338,6 +338,33 @@ class MaintenanceStore(TaskStore):
             if draft.get('draft_id')!=draft_id or draft.get('parent_task_id')!=task_id or draft.get('actor')!=actor or draft.get('original_plan_sha256')!=plan['plan_sha256'] or draft.get('complete') is not False or any(draft.get(k) is not False for k in ('execution_available','services_restored','business_verified')) or draft.get('draft_sha256')!=fingerprint({k:v for k,v in draft.items() if k!='draft_sha256'}):raise ValueError('恢复草案记录不一致或身份不符')
             permission();return draft
 
+    def recovery_drafts(self,task_id,actor,authority):
+        """按原身份返回有界历史摘要，不返回预检查快照。"""
+        with self.connect() as db:
+            self._history_permission(actor,authority);_,plan=self.task_plan(db,task_id)
+            rows=db.execute("SELECT name,payload FROM task_checkpoints WHERE task_id=? AND substr(name,1,27)='maintenance-recovery-draft:' AND substr(name,28,6)!='fence:' ORDER BY name",(task_id,)).fetchall()
+            if len(rows)>MAX_RECOVERY_DRAFT_COUNT:raise ValueError('原任务恢复草案超出历史读取上限')
+            result=[]
+            for row in rows:
+                draft=json.loads(row['payload'])
+                if not isinstance(draft,dict):raise ValueError('恢复草案历史记录无效')
+                if draft.get('actor')!=actor:continue
+                draft_id=row['name'][27:]
+                if re.fullmatch(r'[0-9a-f]{32}',draft_id) is None or draft.get('draft_id')!=draft_id or draft.get('parent_task_id')!=task_id or draft.get('original_plan_sha256')!=plan['plan_sha256'] or draft.get('complete') is not False or any(draft.get(k) is not False for k in ('execution_available','services_restored','business_verified')) or draft.get('draft_sha256')!=fingerprint({k:v for k,v in draft.items() if k!='draft_sha256'}):raise ValueError('原恢复草案历史不一致')
+                key=draft.get('request_key')
+                if key is not None and self._find_recovery_draft_db(db,task_id,key,actor)!=draft:raise ValueError('原恢复草案编号不一致')
+                choice=draft.get('choice');mode=draft.get('mode')
+                if not isinstance(choice,dict) or choice.get('policy') not in ('manual','approved_mode') or not finite(draft.get('created_at')) or not finite(draft.get('expires_at')):raise ValueError('原恢复草案摘要字段无效')
+                if choice['policy']=='manual':
+                    if mode is not None:raise ValueError('人工草案不能含模式')
+                    mode_name=None
+                else:
+                    if not isinstance(mode,dict) or not isinstance(mode.get('name'),str) or not 1<=len(mode['name'])<=80:raise ValueError('原恢复模式名称无效')
+                    mode_name=mode['name']
+                result.append(dict(draft_id=draft_id,request_key=key,policy=choice['policy'],created_at=draft['created_at'],expires_at=draft['expires_at'],mode_name=mode_name))
+            self._history_permission(actor,authority)
+            return dict(parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],drafts=sorted(result,key=lambda value:(-value['created_at'],value['draft_id'])))
+
     def create_completion_preview(self,task_id,node,actor,report,authority,source,*,daemon_lock=None):
         """保存只读核对的收尾候选；此记录不允许发命令或释放维护锁。"""
         text(actor,200)
