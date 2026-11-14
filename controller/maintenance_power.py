@@ -10,7 +10,7 @@ from .maintenance_preparation import MaintenancePreparations
 from .maintenance_tasks import closed
 from .ingress_schema import require_daemon_lock
 from .power_transport import REFERENCES, checked_completion, checked_receipt, fingerprint
-from .recipes import fields
+from .recipes import fields, text
 from .maintenance_evidence import power_observation
 
 
@@ -36,6 +36,42 @@ class MaintenancePower(MaintenancePreparations):
             if time.monotonic()>=deadline or self.power.pin(latest,node)!=pin or fingerprint(latest.control)!=control:raise ValueError('收尾来源或采样期限已变化')
             return dict(control_sha256=control,transport_pin=pin,current_boot=sampled_boot)
         return self.store.create_completion_preview(task_id,node,actor,report,self.authority,source,daemon_lock=daemon_lock)
+
+    def accept_power_completion(self,actor,key,preview_id,plan_sha256):
+        """重新观察原电源状态后，在服务守卫中持久受理；不发送节点动作。"""
+        text(actor,200);text(key,200)
+        guard=self.service.recovery_control_guard;daemon_lock=getattr(self.store,'daemon_lock',None)
+        if not callable(guard):raise ValueError('收尾控制来源保护不可用')
+        require_daemon_lock(self.store.path.parent,daemon_lock)
+        candidate=self.store.get_completion_preview(actor,preview_id)
+        if candidate['plan_sha256']!=plan_sha256:raise ValueError('收尾候选摘要不符')
+        node=candidate['node_id'];authority=lambda current:self.service.completion_authority(current,node)
+        self.store.permission(actor,authority)
+        def existing():
+            with self.store.connect() as db:
+                table=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_completion_intents'").fetchone()
+                prior=table and db.execute('SELECT 1 FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+            if not prior:return None
+            def unavailable(plan,current_node):raise ValueError('原收尾意图已存在，不重新采样')
+            return self.store.record_completion_intent(actor,key,preview_id,plan_sha256,authority,unavailable,daemon_lock=daemon_lock,guard=guard)
+        prior=existing()
+        if prior is not None:return prior
+        try:
+            context=self.store.recovery_parent(candidate['parent_task_id'],actor,authority);plan=context['plan'];saved=self.store.checkpoints(candidate['parent_task_id']);intent=saved.get('maintenance-intent:'+node)
+            if context['lock_mode']!='parent' or node not in plan['nodes'] or intent is None:raise ValueError('原收尾节点、任务或资源锁已变化')
+            original=intent['request']['params'];deadline=time.monotonic()+30
+            for _ in range(2):
+                status=self.exchange_original(node,'power.status',plan,intent,deadline);checked_receipt(status,original)
+                if status['phase'] not in ('firing','sent') or status['current_boot']!=candidate['recovery_boot']:raise ValueError('原收尾节点阶段或启动身份已变化')
+            def source(current_plan,current_node):
+                if current_plan!=plan or current_node!=node or time.monotonic()>=deadline:raise ValueError('原收尾节点、计划或采样期限已变化')
+                client=self.power.client()
+                return dict(control_sha256=fingerprint(client.control),transport_pin=self.power.pin(client,node),current_boot=status['current_boot'])
+            return self.store.record_completion_intent(actor,key,preview_id,plan_sha256,authority,source,daemon_lock=daemon_lock,guard=guard)
+        except (ValueError,OSError,subprocess.SubprocessError,UnconfirmedNodeAction):
+            prior=existing()
+            if prior is not None:return prior
+            raise
 
     def query_completion_intent(self,actor,key,*,daemon_lock=None,persist=False,guard=None):
         """只查询已领取的原收尾回执；结果未知时不重新发送。"""
