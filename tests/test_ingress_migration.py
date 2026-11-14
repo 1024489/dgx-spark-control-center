@@ -201,3 +201,17 @@ class IngressMigrationTests(unittest.TestCase):
         with self.fixture.node.journal().connect(write=True) as connection:
             connection.execute('CREATE TABLE historical_notes(body TEXT)');connection.execute('INSERT INTO historical_notes VALUES (?)',('x'*(1024*1024),))
         self.assertTrue(self.prepare()['phase']=='prepared')
+    def test_before_bytes_cannot_adopt_a_late_edit_after_the_approved_source_snapshot(self):
+        preview=self.preview();path=self.fixture.paths['qwen'];before=path.read_bytes();original=self.migration.read;changed=[]
+        def read(target,**kwargs):
+            if target==path and not changed:path.write_bytes(before+b'# late external edit\n');changed.append(True)
+            return original(target,**kwargs)
+        with patch.object(self.migration,'read',side_effect=read):
+            with self.assertRaises(ValueError):self.migration.prepare(ID,preview['source_sha256'],self.boot)
+        self.assertEqual(changed,[True]);self.assertFalse(self.plan_path.exists());self.assertFalse(self.active.exists());self.assertEqual(path.read_bytes(),before+b'# late external edit\n')
+    def test_original_group_read_boundary_is_saved_and_preserved_in_both_directions(self):
+        path=self.fixture.paths['qwen'];groups=[gid for gid in os.getgroups() if gid!=path.parent.stat().st_gid];gid=groups[0] if groups else os.getegid();os.chown(path,-1,gid);path.chmod(0o640)
+        self.prepare();self.assertEqual(self.saved()['gids']['qwen'],gid);original=os.fchown
+        with patch('os.fchown',wraps=original) as chown:
+            self.apply();self.assertEqual(path.stat().st_gid,gid);self.assertEqual(path.stat().st_mode&0o777,0o640)
+            self.migration.rollback(ID,self.prepared['plan_sha256'],self.boot);self.assertEqual(path.stat().st_gid,gid);self.assertTrue(any(call.args[1:]==(-1,gid) for call in chown.call_args_list))
