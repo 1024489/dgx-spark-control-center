@@ -453,10 +453,11 @@ def writer_snapshot(paths):
     return result
 
 
-def write_writer_snapshot(paths, snapshot, modes, reverse=False):
+def write_writer_snapshot(paths, snapshot, modes, reverse=False, gids=None):
     for name in reversed(list(paths)) if reverse else paths:
         path = paths[name]; content = snapshot[name]
         if content is None: path.unlink(missing_ok=True)
+        elif gids is not None and name in gids:write_durable_private(path,content,mode=modes.get(name,0o600),gid=gids[name])
         else:
             write_private(path, content); path.chmod(modes.get(name, 0o600))
 
@@ -474,6 +475,7 @@ def load_takeover(state, policy, paths):
         if not isinstance(value, dict) or set(value) != set(paths) or not all(item is None or isinstance(item, str) for item in value.values()): raise ValueError('保护恢复快照无效')
     modes = record.get('modes')
     if not isinstance(modes, dict) or not set(modes) <= set(paths) or not all(type(value) is int and 0 <= value <= 0o777 for value in modes.values()): raise ValueError('保护恢复权限无效')
+    if 'gids' in record and (not isinstance(record['gids'],dict) or not set(record['gids'])<=set(paths) or any(type(gid) is not int or not 0<=gid<=2**31-1 for gid in record['gids'].values()) or type(record.get('owner_uid')) is not int or record['owner_uid']!=os.geteuid()):raise ValueError('保护恢复的原账号或组归属无效')
     return record
 
 
@@ -501,7 +503,7 @@ def restore_writer_record(state, paths, record):
     if any(actual[name] not in (record['before'][name], record['after'][name]) for name in paths):
         raise ValueError('保护文件或控制权有外部变化，拒绝覆盖恢复')
     clear_known_writer_pending(state, paths, record)
-    write_writer_snapshot(paths, record['before'], record['modes'], reverse=True)
+    write_writer_snapshot(paths, record['before'], record['modes'], reverse=True,gids=record.get('gids'))
     if writer_snapshot(paths) != record['before']: raise RuntimeError('保护文件恢复未确认')
     record['phase'] = 'restored'; write_private(state / 'takeover.json', json.dumps(record, ensure_ascii=False, sort_keys=True))
 
@@ -601,12 +603,14 @@ def restore_writer(home, node_id, generation):
     return {'node_id': node_id, 'restored': True, 'generation': generation}
 
 
-def write_durable_private(path, text):
+def write_durable_private(path, text, *, mode=0o600, gid=None):
     """交接文件逐个落盘，保证写入归属与启用开关的顺序。"""
     if path.is_symlink() or (path.exists() and not path.is_file()): raise ValueError('交接文件不是普通文件')
     temporary = path.with_name(path.name + '.next')
     with open(temporary, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
-        stream.write(text); stream.flush(); os.fsync(stream.fileno())
+        stream.write(text); stream.flush()
+        if gid is not None:os.fchown(stream.fileno(),-1,gid)
+        os.fchmod(stream.fileno(),mode);os.fsync(stream.fileno())
     os.replace(temporary, path)
     descriptor = os.open(path.parent, os.O_RDONLY)
     try: os.fsync(descriptor)
@@ -661,7 +665,7 @@ def transition_writer(home, node_id, generation, component_digest, expected_owne
         for path in pending: path.unlink()
         # 已加载旧启用策略的进程也必须被writer阻止；所有中间态保持handoff。
         order = ('writer', 'control_policy') if owner == 'handoff' else ('control_policy', 'writer')
-        for name in order: write_durable_private(paths[name], after[name])
+        for name in order: write_durable_private(paths[name], after[name],gid=record.get('gids',{}).get(name))
         if writer_snapshot(paths) != after: raise RuntimeError('交接文件写入未确认，请保持协调执行关闭')
         caps = control_caps(home, node_id, generation, component_digest, run, enabled=owner == 'manager')
         if caps.get('writer') != {'prepared': True, 'owner': owner, 'generation': generation}: raise RuntimeError('交接能力未确认，请保持协调执行关闭')

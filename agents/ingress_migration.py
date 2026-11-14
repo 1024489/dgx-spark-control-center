@@ -103,7 +103,7 @@ class IngressMigration:
         runtime=self.node.state_dir/'runtime'
         if runtime.exists() or runtime.is_symlink():require_settled(runtime)
 
-    def after(self,before):
+    def after(self,before,modes,gids):
         configs={label:prepare_gate_config('embedding' if label.startswith('embedding') else label,before[label].encode(),digest(before[label].encode()))['after'] for label in CONFIGS}
         implementation=prepare_legacy_gate_source(before['implementation'].encode(),digest(before['implementation'].encode()))['after']
         record=json.loads(before['takeover']);base=record['after'];original=record['before']
@@ -125,7 +125,7 @@ class IngressMigration:
             for label in ('entry','implementation') if wrapped else ('entry',):manifest['files'][str(self.paths[label])]=digest(updated[label].encode());policy['files'][self.paths[label].name]=digest(updated[label].encode())
             updated['manifest']=text(manifest);updated['control_policy']=text(dict(policy,enabled=False,manifest_sha256=digest(updated['manifest'].encode())));updated['readonly_policy']=text(dict(reader,files=policy['files']))
             return updated
-        rebased=dict(record,before=rebase(original,False),after=rebase(base,True))
+        rebased=dict(record,before=rebase(original,False),after=rebase(base,True),modes={name:modes[name] for name in base},gids={name:gids[name] for name in base},owner_uid=os.geteuid())
         current=dict(configs,**{label:rebased['after'][label] for label in ('implementation','entry','manifest','readonly_policy','control_policy')},takeover=text(rebased),writer=text(dict(json.loads(base['writer']),owner='handoff')))
         return current
 
@@ -164,7 +164,7 @@ class IngressMigration:
         if raw is None:return None,None
         value=json.loads(raw)
         if not isinstance(value,dict) or set(value)!={'protocol_version','migration_id','node_id','generation','component_digest','original_boot','source_sha256','before','after','modes','gids','owner_uid','guards'} or type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['migration_id']!=migration_id or value['node_id']!=self.node.policy['node_id'] or value['generation']!=self.node.policy['generation'] or value['component_digest']!=self.expected_component or type(value['owner_uid']) is not int or value['owner_uid']!=os.geteuid() or not boot(value['original_boot']) or not sha(value['source_sha256']) or canonical(value).encode()!=raw or plan_sha256 is not None and digest(raw)!=plan_sha256:raise ValueError('原迁移备份身份或完整摘要不匹配')
-        if any(not isinstance(value[key],dict) or set(value[key])!=set(self.paths) for key in ('before','after','modes','gids')) or any(not isinstance(content,str) or not 0<len(content.encode())<=LIMIT for key in ('before','after') for content in value[key].values()) or any(type(mode) is not int or not 0<=mode<=0o777 or mode&0o022 for mode in value['modes'].values()) or any(type(gid) is not int or not 0<=gid<=2**31-1 for gid in value['gids'].values()) or value['after']!=self.after(value['before']):raise ValueError('原迁移文件组或确定性目标不一致')
+        if any(not isinstance(value[key],dict) or set(value[key])!=set(self.paths) for key in ('before','after','modes','gids')) or any(not isinstance(content,str) or not 0<len(content.encode())<=LIMIT for key in ('before','after') for content in value[key].values()) or any(type(mode) is not int or not 0<=mode<=0o777 or mode&0o022 for mode in value['modes'].values()) or any(type(gid) is not int or not 0<=gid<=2**31-1 for gid in value['gids'].values()) or value['after']!=self.after(value['before'],value['modes'],value['gids']):raise ValueError('原迁移文件组或确定性目标不一致')
         if not isinstance(value['guards'],dict) or not all(isinstance(name,str) and not Path(name).is_absolute() and '..' not in Path(name).parts and isinstance(spec,dict) and set(spec)=={'sha256','mode','gid'} and sha(spec['sha256']) and type(spec['mode']) is int and not spec['mode']&0o022 and type(spec['gid']) is int and 0<=spec['gid']<=2**31-1 for name,spec in value['guards'].items()):raise ValueError('迁移原保护来源无效')
         return value,digest(raw)
 
@@ -222,7 +222,7 @@ class IngressMigration:
                 if path in self.paths.values():continue
                 info=evidence['file:'+str(path.relative_to(self.home))]
                 guards[str(path.relative_to(self.home))]=dict(sha256=expected,mode=info['mode'],gid=info['gid'])
-            plan=dict(protocol_version=1,migration_id=migration_id,node_id=self.node.policy['node_id'],generation=self.node.policy['generation'],component_digest=self.expected_component,original_boot=expected_boot,source_sha256=source_sha256,before=before,after=self.after(before),modes=modes,gids=gids,owner_uid=os.geteuid(),guards=guards)
+            plan=dict(protocol_version=1,migration_id=migration_id,node_id=self.node.policy['node_id'],generation=self.node.policy['generation'],component_digest=self.expected_component,original_boot=expected_boot,source_sha256=source_sha256,before=before,after=self.after(before,modes,gids),modes=modes,gids=gids,owner_uid=os.geteuid(),guards=guards)
             encoded=canonical(plan).encode()
             if len(encoded)>LIMIT:raise ValueError('迁移整组备份超过固定上限')
             self.verify(plan);self.put(self.plan_path,encoded,0o600,(None,),'plan');plan_sha=digest(encoded);self.ensure_active(plan,plan_sha)
