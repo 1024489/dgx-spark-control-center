@@ -14,14 +14,12 @@ from .maintenance_transport import validate_context, checked_preparation, PARAMS
 from .recipes import fields, text
 from .store import TaskStore, TERMINAL
 from .maintenance_evidence import validate_observation
+from .ingress_schema import require_maintenance_format
 
 ACTION='maintain_power'
 SCHEMA='''CREATE TABLE IF NOT EXISTS maintenance_previews(
 id TEXT PRIMARY KEY,actor TEXT NOT NULL,plan TEXT NOT NULL,sha256 TEXT NOT NULL,
 expires_at REAL NOT NULL,task_id TEXT UNIQUE REFERENCES tasks(id));'''
-COMPLETION_PREVIEWS='''CREATE TABLE IF NOT EXISTS maintenance_completion_previews(
-id TEXT PRIMARY KEY,actor TEXT NOT NULL,parent_task_id TEXT NOT NULL REFERENCES tasks(id),
-plan TEXT NOT NULL,sha256 TEXT NOT NULL,expires_at REAL NOT NULL);'''
 
 
 def check_payload(payload):
@@ -35,7 +33,7 @@ def closed(value):return value['phase']=='rejected' or value['phase']=='cancelle
 class MaintenanceStore(TaskStore):
     def __init__(self,path,*,clock=time.time):
         super().__init__(path);self.clock=clock
-        with self.connect() as db:db.execute(SCHEMA);db.execute(COMPLETION_PREVIEWS)
+        with self.connect() as db:db.execute(SCHEMA)
 
     @staticmethod
     def permission(actor,authority,*,generation=None,write=False):
@@ -214,11 +212,13 @@ class MaintenanceStore(TaskStore):
             self.permission(actor,authority)
             current=self.clock();validate_observation(plan,task_id,intents,report,current)
             if current>value['expires_at']:raise ValueError('收尾候选采样已过期')
+            require_maintenance_format(db)
             db.execute('INSERT INTO maintenance_completion_previews VALUES (?,?,?,?,?,?)',(value['preview_id'],actor,task_id,canonical(value),value['plan_sha256'],value['expires_at']))
         return value
 
     def get_completion_preview(self,actor,preview_id):
         with self.connect() as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_completion_previews'").fetchone() is None:raise ValueError('原收尾候选不存在')
             row=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(preview_id,actor)).fetchone()
             if row is None:raise ValueError('原收尾候选不存在或不属于当前身份')
             plan=json.loads(row['plan'])
