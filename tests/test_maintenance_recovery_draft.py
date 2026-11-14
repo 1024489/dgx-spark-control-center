@@ -17,8 +17,22 @@ class RecoveryDraftTests(unittest.TestCase):
     def setUp(self):
         from contextlib import nullcontext
         fixture.RecoveryModeCandidatesTests.setUp(self);self.service.recovery_draft_guard=nullcontext
-    def draft(self,choice,role='admin'):
-        return self.call('maintenance.recovery.draft',dict(task_id=self.task['id'],choice=choice),role=role)
+    def draft(self,choice,role='admin',key=None):
+        import uuid
+        return self.call('maintenance.recovery.draft',dict(task_id=self.task['id'],choice=choice,key=key or uuid.uuid4().hex),role=role)
+    def test_same_key_replays_original_after_disconnect_and_rejects_changed_choice(self):
+        from unittest.mock import patch
+        first=self.draft(dict(policy='manual'),key='request-1');self.assertTrue(first['ok'],first)
+        with patch.object(self.service.fleet,'collect',side_effect=AssertionError('重放不应重新采样')):
+            retry=self.draft(dict(policy='manual'),key='request-1')
+        self.assertTrue(retry['ok'],retry);self.assertEqual(retry['result'],first['result'])
+        found=self.call('maintenance.recovery.draft.find',dict(task_id=self.task['id'],key='request-1'))
+        self.assertTrue(found['ok'],found);self.assertEqual(found['result']['draft'],first['result'])
+        bad=dict(policy='approved_mode',mode_id='wrong',revision=1,approval_id='a'*32,mode_sha256='b'*64)
+        self.assertFalse(self.draft(bad,key='request-1')['ok'])
+        records=self.service.tasks.checkpoints(self.task['id'])
+        self.assertEqual(sum(name.startswith('maintenance-recovery-draft:') for name in records),1)
+
     def test_manual_draft_is_bound_and_read_back_without_device_action(self):
         locks=list(self.locks());effects=list(self.power_effects)
         result=self.draft(dict(policy='manual'));self.assertTrue(result['ok'],result);value=result['result']
