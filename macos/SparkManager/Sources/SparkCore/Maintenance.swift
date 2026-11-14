@@ -186,6 +186,7 @@ public struct MaintenanceRecoveryPreflight {
                 let state = try mpText(item["state"]); try mpRequire(["no_intent", "pending_power", "closed", "completion_required", "released", "unknown"].contains(state))
                 let boot = item["current_boot"] == .null ? nil : try mpText(item["current_boot"], pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
                 try mpRequire(["unknown", "no_intent"].contains(state) ? boot == nil : boot != nil)
+                if ["completion_required", "released"].contains(state) { let originalNodes = try mpObject(original.raw["nodes"]), originalNode = try mpObject(originalNodes[id]); try mpRequire(item["current_boot"] != originalNode["expected_boot"]) }
                 parsedInterlocks.append(Interlock(id: id, state: state, boot: boot))
             }; interlocks = parsedInterlocks
         } else { interlocks = nil; interlocksCheckedAt = nil }
