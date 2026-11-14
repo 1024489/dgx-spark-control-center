@@ -29,5 +29,25 @@ class SuccessorRecoveryTests(unittest.TestCase):
         payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
         with self.assertRaises(ValueError):self.f.store.submit_recovery('admin','unsupported',payload,self.f.f.authority)
 
+    def test_explicit_revoke_of_undelivered_successor_fences_late_prepare(self):
+        original=self.f.store.new_successor_command
+        def stop(*args,**kwargs):result=original(*args,**kwargs);self.f.stopped=True;return result
+        from unittest.mock import patch
+        with patch.object(self.f.store,'new_successor_command',side_effect=stop),self.assertRaises(ValueError):self.f.jobs.run_successor(self.f.f.task['id'])
+        plan=self.jobs.successor_recovery_preview('admin',self.f.f.task['id'],direction='rollback');payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        request=self.f.store.submit_successor_recovery('admin','revoke',payload,self.f.f.authority)
+        self.assertEqual(self.jobs.run_recovery(request['id'])['status'],'succeeded');self.assertEqual(self.f.store.get(self.f.f.task['id'])['status'],'cancelled')
+        original_command=self.f.store.command(self.f.f.task['id'],self.f.f.plan['command_revision']+1)
+        with self.assertRaises(ValueError):self.f.wire.transport.exchange('prepare',self.f.f.spec,self.f.f.task['id'],current_boot=original_command['expected_boot'],command_revision=original_command['command_revision'],command_key=original_command['command_key'],predecessor=original_command['predecessor'])
+        with self.f.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM resource_locks WHERE task_id=?',(self.f.f.task['id'],)).fetchone()[0],0)
+
+    def test_explicit_continue_after_lost_prepare_applies_original_plan(self):
+        original=self.f.lose('ingress.migration.prepare')
+        with self.assertRaises(subprocess.TimeoutExpired):self.f.jobs.run_successor(self.f.f.task['id'])
+        self.f.wire.transport.runner=original;plan=self.jobs.successor_recovery_preview('admin',self.f.f.task['id'],direction='apply');payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        request=self.f.store.submit_successor_recovery('admin','continue',payload,self.f.f.authority)
+        self.assertEqual(self.jobs.run_recovery(request['id'])['status'],'succeeded');self.assertEqual(self.f.store.get(self.f.f.task['id'])['status'],'succeeded')
+        self.assertEqual([r['method'] for r in self.f.writes()],['ingress.migration.prepare','ingress.migration.apply'])
+
 
 if __name__=='__main__':unittest.main()
