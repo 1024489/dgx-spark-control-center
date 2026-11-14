@@ -20,6 +20,20 @@ func maintenanceChecks() throws {
     let candidateRequest = try RecoveryDraftRequest(taskID: candidateTask, originalPlanSHA: candidateOriginal.sha256, identity: "uid:501", controller: node(), choice: candidateChoice, key: candidateKey)
     let draftHistory = try MaintenanceRecoveryDraftHistory(raw: candidateHistoryRaw, original: candidateOriginal, taskID: candidateTask)
     expect(draftHistory.drafts.count == 1 && draftHistory.drafts[0].modeName == "第四种模式", "原生读取原任务的已保存草案摘要")
+    var unicodeHistory = candidateHistoryRaw
+    if case let .array(rows)? = unicodeHistory["drafts"], case var .object(row) = rows[0] { row["request_key"] = .string("请求 1"); unicodeHistory["drafts"] = .array([.object(row)]) }
+    let unicodeDrafts = try MaintenanceRecoveryDraftHistory(raw: unicodeHistory, original: candidateOriginal, taskID: candidateTask)
+    expect(unicodeDrafts.drafts[0].requestKey == "请求 1", "草案历史兼容服务端允许的中文编号")
+    _ = try RecoveryDraftRequest(taskID: candidateTask, originalPlanSHA: candidateOriginal.sha256, identity: "uid:501", controller: node(), choice: candidateChoice, key: "请求 1")
+    let composed = try RecoveryDraftRequest(taskID: candidateTask, originalPlanSHA: candidateOriginal.sha256, identity: "uid:501", controller: node(), choice: candidateChoice, key: "é", createdAt: now)
+    let decomposed = try RecoveryDraftRequest(taskID: candidateTask, originalPlanSHA: candidateOriginal.sha256, identity: "uid:501", controller: node(), choice: candidateChoice, key: "e\u{301}", createdAt: now)
+    expect(composed != decomposed, "服务端字节不同的原请求编号不能合并")
+    if case let .array(rows)? = candidateHistoryRaw["drafts"], case var .object(first) = rows[0] {
+        var second = first; first["request_key"] = .string("é"); second["request_key"] = .string("e\u{301}"); second["draft_id"] = .string(String(repeating: "a", count: 32))
+        var two = candidateHistoryRaw; two["drafts"] = .array([.object(first), .object(second)])
+        let both = try MaintenanceRecoveryDraftHistory(raw: two, original: candidateOriginal, taskID: candidateTask)
+        expect(both.drafts.count == 2, "规范等价但原字节不同的草案编号均可查询")
+    }
     let candidateResult = try MaintenanceRecoveryCandidate(raw: candidateRaw, original: candidateOriginal, request: candidateRequest, draft: candidateDraft)
     expect(candidateResult.steps.map(\.service) == ["embedding", "replica", "route"] && !candidateResult.executionAvailable, "原生候选展示受批准模式约束的步骤，不授权执行")
     for key in ["parent_task_id", "original_plan_sha256", "draft_id", "mode_id"] {
@@ -30,6 +44,22 @@ func maintenanceChecks() throws {
     rejects("候选不能授予恢复执行") { _ = try MaintenanceRecoveryCandidate(raw: badCandidate, original: candidateOriginal, request: candidateRequest, draft: candidateDraft) }
     badCandidate = candidateRaw; badCandidate["additional_locks"] = .array([])
     rejects("候选不能隐去新增资源锁") { _ = try MaintenanceRecoveryCandidate(raw: badCandidate, original: candidateOriginal, request: candidateRequest, draft: candidateDraft) }
+    badCandidate = candidateRaw; badCandidate["steps"] = .array([])
+    rejects("候选不能隐去同次采样中有差异的服务步骤") { _ = try MaintenanceRecoveryCandidate(raw: badCandidate, original: candidateOriginal, request: candidateRequest, draft: candidateDraft) }
+    badCandidate = candidateRaw
+    if case let .array(blockers)? = badCandidate["blockers"] { badCandidate["blockers"] = .array(blockers.filter { $0 != .string("pending_power:worker") }) }
+    rejects("候选不能隐去本次电源联锁阻断") { _ = try MaintenanceRecoveryCandidate(raw: badCandidate, original: candidateOriginal, request: candidateRequest, draft: candidateDraft) }
+    if case var .object(preflight)? = candidateRaw["preflight"], case var .object(interlocks)? = preflight["power_interlocks"], case var .object(nodes)? = interlocks["nodes"], case var .object(worker)? = nodes["worker"] {
+        worker["state"] = .string("released"); worker["current_boot"] = .string("99999999-1111-4111-8111-111111111111"); nodes["worker"] = .object(worker); interlocks["nodes"] = .object(nodes); preflight["power_interlocks"] = .object(interlocks)
+        badCandidate = candidateRaw; badCandidate["preflight"] = .object(preflight)
+        if case let .array(blockers)? = badCandidate["blockers"] { badCandidate["blockers"] = .array(blockers.filter { $0 != .string("pending_power:worker") }) }
+        rejects("联锁启动身份必须匹配本次节点观察") { _ = try MaintenanceRecoveryCandidate(raw: badCandidate, original: candidateOriginal, request: candidateRequest, draft: candidateDraft) }
+    }
+    badCandidate = candidateRaw
+    if case let .array(locks)? = badCandidate["required_locks"] { badCandidate["required_locks"] = .array(locks.filter { $0 != .string("service:chat") }) }
+    badCandidate["additional_locks"] = .array([]); badCandidate["outside_impact_services"] = .array([])
+    if case let .array(blockers)? = badCandidate["blockers"] { badCandidate["blockers"] = .array(blockers.filter { $0 != .string("additional_locks_required") && $0 != .string("outside_impact_recheck_required") }) }
+    rejects("候选不能联动隐去目标依赖的锁与阻断") { _ = try MaintenanceRecoveryCandidate(raw: badCandidate, original: candidateOriginal, request: candidateRequest, draft: candidateDraft) }
     var badHistory = candidateHistoryRaw; badHistory["parent_task_id"] = .string(String(repeating: "f", count: 32))
     rejects("草案历史不能指向其他原任务") { _ = try MaintenanceRecoveryDraftHistory(raw: badHistory, original: candidateOriginal, taskID: candidateTask) }
     let draftWireRequest = try RecoveryDraftRequest(taskID: draftTask, originalPlanSHA: draftPlan.sha256, identity: "uid:501", controller: node(), choice: ["policy": .string("manual")], key: "wire-fixture")
@@ -112,7 +142,7 @@ func maintenanceChecks() throws {
     rejects("草案回执不能替换已批准模式正文") { _ = try MaintenanceRecoveryDraftReceipt(raw: forgedReceipt, original: draftPlan, request: approvedRequest) }
     var badModes = modesRaw; badModes["parent_task_id"] = .string(String(repeating: "f", count: 32))
     rejects("恢复模式不能换原任务") { _ = try MaintenanceRecoveryModes(raw: badModes, original: recoveryPlan, taskID: parentID) }
-    var badCandidate = candidate; badCandidate["additional_services"] = .array([.string("forged")]); badModes = modesRaw; badModes["modes"] = .array([.object(badCandidate)])
+    badCandidate = candidate; badCandidate["additional_services"] = .array([.string("forged")]); badModes = modesRaw; badModes["modes"] = .array([.object(badCandidate)])
     rejects("恢复范围差异不能伪造") { _ = try MaintenanceRecoveryModes(raw: badModes, original: recoveryPlan, taskID: parentID) }
     var alteredMode = modeRaw, alteredDesired = desired
     if let service = desired.keys.sorted().first { alteredDesired[service] = .string("stopped") }
@@ -186,6 +216,8 @@ func maintenanceChecks() throws {
         value.merge(extra) { _, new in new }; return try decoder.decode(ControllerCapabilities.self, from: JSONEncoder().encode(value))
     }
     let allowed = try caps(), closed = try caps(extra: ["maintenance_actions": .array([])])
+    let historyCaps = try caps(extra: ["maintenance_recovery_draft_history": .bool(true), "maintenance_recovery_plans": .bool(true)])
+    expect(historyCaps.maintenanceRecoveryDraftHistory == true && historyCaps.maintenanceRecoveryPlans == true && allowed.maintenanceRecoveryDraftHistory == nil, "草案历史与候选能力按版本协商")
     let recoveryCaps = try caps(extra: ["maintenance_recovery_preflight": .bool(true), "maintenance_recovery_preflight_versions": .array([.int(1), .int(2)])])
     expect(recoveryCaps.maintenanceRecoveryPreflightVersions == [1, 2] && allowed.maintenanceRecoveryPreflightVersions == nil, "恢复预检查协议显式协商并兼容旧版")
     let selection = try MaintenanceSelection(action: "reboot", nodes: ["worker"], catalog: catalog)

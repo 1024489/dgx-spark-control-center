@@ -107,6 +107,7 @@ class RecoveryPlanTests(unittest.TestCase):
         result=self.call('maintenance.recovery.plan',dict(task_id=self.task['id'],draft_id=draft['draft_id']))
         self.assertTrue(result['ok'],result);plan=result['result']
         self.assertEqual(plan['schema_version'],1);self.assertEqual(plan['draft_id'],draft['draft_id']);self.assertEqual([row['service'] for row in plan['steps']],['embedding','replica','route'])
+        self.assertEqual(plan['preflight']['parent_task_id'],self.task['id']);self.assertEqual(plan['preflight']['power_interlocks']['nodes']['worker']['state'],'pending_power')
         self.assertIn('pending_power:worker',plan['blockers']);self.assertFalse(plan['execution_available'])
         self.assertEqual(self.service.tasks.checkpoints(self.task['id']),before);self.assertEqual(self.locks(),locks);self.assertEqual(self.power_effects,effects)
 
@@ -127,6 +128,14 @@ class RecoveryPlanTests(unittest.TestCase):
             self.service.recovery_mode_approvals.revoke('uid:501','late-revoke-plan',approval['approval_id'],lambda _:dict(role='admin',read_only=False),expected_approval_version=1)
             return value
         with patch.object(self.service,'maintenance_impact_with_catalog',side_effect=revoke):self.assertFalse(self.call('maintenance.recovery.plan',params)['ok'])
+
+    def test_rpc_returns_current_interlock_not_old_draft_snapshot(self):
+        draft,_,_,_,_=self.candidate();self.assertEqual(draft['preflight']['power_interlocks']['nodes']['worker']['state'],'pending_power')
+        intent=self.service.tasks.checkpoints(self.task['id'])['maintenance-intent:worker']['request']['params']
+        self.power_values[intent['action_id']].update(phase='cancelled',execution_revoked=True,timer_stop_confirmed=True)
+        result=self.call('maintenance.recovery.plan',dict(task_id=self.task['id'],draft_id=draft['draft_id']))
+        self.assertTrue(result['ok'],result);self.assertEqual(result['result']['preflight']['power_interlocks']['nodes']['worker']['state'],'closed')
+        self.assertNotIn('pending_power:worker',result['result']['blockers'])
 
     def test_rpc_does_not_expose_raw_catalog_or_connection_data(self):
         draft,_,_,_,_=self.candidate();value=self.call('maintenance.recovery.plan',dict(task_id=self.task['id'],draft_id=draft['draft_id']))

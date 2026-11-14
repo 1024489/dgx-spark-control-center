@@ -91,6 +91,8 @@ public struct ControllerCapabilities: Decodable {
     public let maintenanceTasks: Bool?
     public let maintenancePreviews: Bool?
     public let maintenanceRecoveryModes: Bool?
+    public let maintenanceRecoveryDraftHistory: Bool?
+    public let maintenanceRecoveryPlans: Bool?
     public let maintenanceRecoveryDrafts: Bool?
     public let maintenanceRecoveryDraftProtocol: Int?
     public let maintenanceRecoveryDraftWithdraw: Bool?

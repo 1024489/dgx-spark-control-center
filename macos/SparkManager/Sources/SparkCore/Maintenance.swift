@@ -242,7 +242,8 @@ public struct MaintenanceRecoveryDraftReceipt {
     public init(raw: [String: RPCValue], original: MaintenancePlan, request: RecoveryDraftRequest) throws {
         try request.validate()
         try mpFields(raw, ["schema_version", "draft_id", "parent_task_id", "original_plan_sha256", "actor", "request_key", "choice", "mode", "approval", "preflight", "created_at", "expires_at", "complete", "execution_available", "services_restored", "business_verified", "draft_sha256"])
-        try mpRequire(raw["schema_version"] == .int(1) && original.sha256 == request.originalPlanSHA && raw["parent_task_id"] == .string(request.taskID) && raw["original_plan_sha256"] == .string(request.originalPlanSHA) && raw["actor"] == .string(request.identity) && raw["request_key"] == .string(request.key) && raw["choice"] == .object(request.choice))
+        guard case let .string(returnedKey)? = raw["request_key"], returnedKey.utf8.elementsEqual(request.key.utf8) else { throw ValidationError("恢复草案原请求编号不符") }
+        try mpRequire(raw["schema_version"] == .int(1) && original.sha256 == request.originalPlanSHA && raw["parent_task_id"] == .string(request.taskID) && raw["original_plan_sha256"] == .string(request.originalPlanSHA) && raw["actor"] == .string(request.identity) && raw["choice"] == .object(request.choice))
         try mpRequire(["complete", "execution_available", "services_restored", "business_verified"].allSatisfy { raw[$0] == .bool(false) })
         draftID = try mpText(raw["draft_id"], pattern: "^[0-9a-f]{32}$")
         let expectedID = try recoveryModeDigest(raw: ["actor": .string(request.identity), "key": .string(request.key)])
@@ -274,11 +275,125 @@ public struct MaintenanceRecoveryDraftWithdrawal {
     public init(raw: [String: RPCValue], original: MaintenancePlan, request: RecoveryDraftRequest) throws {
         try request.validate()
         try mpFields(raw, ["task_id", "key", "actor", "withdrawn", "draft"])
-        try mpRequire(raw["task_id"] == .string(request.taskID) && raw["key"] == .string(request.key) && raw["actor"] == .string(request.identity) && original.sha256 == request.originalPlanSHA)
+        guard case let .string(returnedKey)? = raw["key"], returnedKey.utf8.elementsEqual(request.key.utf8) else { throw ValidationError("封存原请求编号不符") }
+        try mpRequire(raw["task_id"] == .string(request.taskID) && raw["actor"] == .string(request.identity) && original.sha256 == request.originalPlanSHA)
         guard case let .bool(value)? = raw["withdrawn"] else { throw ValidationError("封存回执状态无效") }
         withdrawn = value
         if value { try mpRequire(raw["draft"] == .null); receipt = nil }
         else { receipt = try MaintenanceRecoveryDraftReceipt(raw: mpObject(raw["draft"]), original: original, request: request) }
+    }
+}
+
+public struct MaintenanceRecoveryDraftHistory {
+    public struct Draft: Identifiable {
+        public let id: String, requestKey: String?, policy: String, modeName: String?, createdAt: Double, expiresAt: Double
+    }
+    public let drafts: [Draft]
+    public init(raw: [String: RPCValue], original: MaintenancePlan, taskID: String) throws {
+        try mpFields(raw, ["parent_task_id", "original_plan_sha256", "drafts"])
+        _ = try mpText(.string(taskID), pattern: "^[0-9a-f]{32}$")
+        try mpRequire(raw["parent_task_id"] == .string(taskID) && raw["original_plan_sha256"] == .string(original.sha256))
+        guard case let .array(rows)? = raw["drafts"], rows.count <= 32 else { throw ValidationError("恢复草案历史超出支持范围") }
+        var parsed: [Draft] = [], ids = Set<String>(), keys = Set<Data>()
+        for item in rows {
+            let row = try mpObject(item); try mpFields(row, ["draft_id", "request_key", "policy", "created_at", "expires_at", "mode_name"])
+            let id = try mpText(row["draft_id"], pattern: "^[0-9a-f]{32}$"), policy = try mpText(row["policy"])
+            try mpRequire(ids.insert(id).inserted && ["manual", "approved_mode"].contains(policy))
+            let key: String?
+            if row["request_key"] == .null { key = nil }
+            else if case let .string(value)? = row["request_key"], !value.isEmpty, value.unicodeScalars.count <= 200, !value.unicodeScalars.contains(where: { $0.value < 32 }) { key = value }
+            else { throw ValidationError("恢复草案原请求编号无效") }
+            if let key { try mpRequire(keys.insert(Data(key.utf8)).inserted) }
+            let name = row["mode_name"] == .null ? nil : try mpText(row["mode_name"])
+            try mpRequire(policy == "manual" ? name == nil : name != nil && name!.count <= 80)
+            let created = try mpTime(row["created_at"]), expires = try mpTime(row["expires_at"])
+            try mpRequire(expires >= created && expires <= created + 30)
+            parsed.append(Draft(id: id, requestKey: key, policy: policy, modeName: name, createdAt: created, expiresAt: expires))
+        }
+        drafts = parsed
+    }
+}
+
+public struct MaintenanceRecoveryCandidate {
+    public struct Step: Identifiable {
+        public var id: String { service }
+        public let service: String, node: String, action: String
+    }
+    public let steps: [Step], requiredLocks: [String], additionalLocks: [String], unspecifiedServices: [String], additionalServices: [String], additionalNodes: [String], outsideImpactServices: [String], blockers: [String]
+    public let checkedAt: Double, expiresAt: Double
+    public let preflight: MaintenanceRecoveryPreflight
+    public var executionAvailable: Bool { false }
+    public func isFresh(at date: Date) -> Bool { date.timeIntervalSince1970.isFinite && date.timeIntervalSince1970 >= checkedAt - 5 && date.timeIntervalSince1970 <= expiresAt }
+    public init(raw: [String: RPCValue], original: MaintenancePlan, request: RecoveryDraftRequest, draft: [String: RPCValue]) throws {
+        let receipt = try MaintenanceRecoveryDraftReceipt(raw: draft, original: original, request: request)
+        try mpFields(raw, ["schema_version", "parent_task_id", "original_plan_sha256", "draft_id", "mode_id", "mode_revision", "steps", "required_locks", "additional_locks", "unspecified_affected_services", "additional_services", "additional_nodes", "outside_impact_services", "blockers", "execution_available", "services_restored", "business_verified", "preflight", "checked_at", "expires_at"])
+        try mpRequire(raw["schema_version"] == .int(1) && raw["parent_task_id"] == .string(request.taskID) && raw["original_plan_sha256"] == .string(original.sha256) && raw["draft_id"] == .string(receipt.draftID) && raw["mode_id"] == request.choice["mode_id"] && raw["mode_revision"] == request.choice["revision"] && request.choice["policy"] == .string("approved_mode"))
+        try mpRequire(["execution_available", "services_restored", "business_verified"].allSatisfy { raw[$0] == .bool(false) })
+        let modeRaw = try mpObject(draft["mode"]), desired = try mpObject(modeRaw["desired"]), scope = try mpStrings(modeRaw["scope"])
+        let registry = try RegistryDraft(snapshot: RegistrySnapshot(document: mpObject(original.raw["registry"])))
+        requiredLocks = try mpStrings(raw["required_locks"]); additionalLocks = try mpStrings(raw["additional_locks"])
+        try mpRequire(requiredLocks == requiredLocks.sorted() && additionalLocks == Set(requiredLocks).subtracting(original.requiredLocks).sorted() && Set(original.requiredLocks).isSubset(of: Set(requiredLocks)))
+        var dependencies = Set<String>()
+        func include(_ id: String) throws {
+            if dependencies.contains(id) { return }
+            guard let spec = registry.services[id] else { throw ValidationError("恢复模式依赖未登记") }
+            dependencies.insert(id)
+            for dependency in spec.dependsOn { try include(dependency) }
+        }
+        for id in desired.keys { try include(id) }
+        var necessary = Set(dependencies.map { "service:" + $0 })
+        for id in dependencies { necessary.formUnion(registry.services[id]!.members.keys.map { "node:" + $0 }) }
+        for (id,spec) in registry.services where dependencies.contains(id) || !Set(spec.members.keys).isDisjoint(with: scope) { necessary.formUnion(spec.claims.keys.map { "profile:" + $0 }) }
+        try mpRequire(necessary.isSubset(of: Set(requiredLocks)))
+        let affected = Set(original.services.map(\.id)), targets = Set(desired.keys)
+        unspecifiedServices = try mpStrings(raw["unspecified_affected_services"]); additionalServices = try mpStrings(raw["additional_services"]); additionalNodes = try mpStrings(raw["additional_nodes"]); outsideImpactServices = try mpStrings(raw["outside_impact_services"])
+        try mpRequire(unspecifiedServices == affected.subtracting(targets).sorted() && additionalServices == targets.subtracting(affected).sorted() && additionalNodes == Set(scope).subtracting(original.affectedNodes).sorted())
+        let outside = Set(requiredLocks.filter { $0.hasPrefix("service:") }.map { String($0.dropFirst(8)) }).subtracting(affected).sorted()
+        try mpRequire(outsideImpactServices == outside)
+        guard case let .array(rows)? = raw["steps"], rows.count <= 256 else { throw ValidationError("恢复候选步骤无效") }
+        var parsed: [Step] = [], seen = Set<String>()
+        for value in rows {
+            let row = try mpObject(value); try mpFields(row, ["service", "node", "action"])
+            let id = try mpText(row["service"], pattern: maintenanceID), node = try mpText(row["node"], pattern: maintenanceID), action = try mpText(row["action"])
+            guard let spec = registry.services[id] else { throw ValidationError("恢复候选包含未登记服务") }
+            try mpRequire(seen.insert(id).inserted && node == spec.node && ["start", "stop"].contains(action) && !(action == "stop" && spec.isProtected) && desired[id] == .string(action == "start" ? "running" : "stopped") && spec.actions.contains(action) && Set(spec.members.keys).isSubset(of: Set(scope)) && Set(spec.members.keys.map { "node:" + $0 }).isSubset(of: Set(requiredLocks)) && requiredLocks.contains("service:" + id))
+            parsed.append(Step(service: id, node: node, action: action))
+        }
+        for (index,step) in parsed.enumerated() {
+            if step.action == "stop" { try mpRequire(!parsed.prefix(index).contains { $0.action == "start" }) }
+            for dependency in registry.services[step.service]!.dependsOn {
+                if let other = parsed.firstIndex(where: { $0.service == dependency && $0.action == step.action }) { try mpRequire(step.action == "start" ? other < index : other > index) }
+            }
+        }
+        steps = parsed; blockers = try mpStrings(raw["blockers"])
+        checkedAt = try mpTime(raw["checked_at"]); expiresAt = try mpTime(raw["expires_at"])
+        let preflightRaw = try mpObject(raw["preflight"])
+        try mpRequire(preflightRaw["schema_version"] == .int(2))
+        preflight = try MaintenanceRecoveryPreflight(raw: preflightRaw, original: original, taskID: request.taskID)
+        let currentImpact = try mpObject(preflightRaw["current_impact"])
+        guard case let .array(serviceRows)? = currentImpact["services"] else { throw ValidationError("恢复候选缺少本次服务观察") }
+        var observed = Set<String>()
+        for value in serviceRows {
+            let row = try mpObject(value), id = try mpText(row["id"], pattern: maintenanceID), state = try mpText(row["state"])
+            try mpRequire(affected.contains(id) && observed.insert(id).inserted)
+            if let target = desired[id] {
+                try mpRequire(["running", "stopped"].contains(state) && (target == .string("running") || target == .string("stopped")))
+                let step = parsed.first { $0.service == id }
+                try mpRequire(state == (target == .string("running") ? "running" : "stopped") ? step == nil : step != nil)
+            }
+        }
+        try mpRequire(observed == affected)
+        guard let interlocks = preflight.interlocks else { throw ValidationError("恢复候选缺少本次电源联锁") }
+        try mpRequire(expiresAt >= checkedAt && expiresAt <= checkedAt + 30 && preflight.nodes.allSatisfy { $0.status == "fresh" && $0.boot != nil } && preflight.isFresh(at: Date(timeIntervalSince1970: checkedAt)) && preflight.isFresh(at: Date(timeIntervalSince1970: expiresAt)))
+        for item in interlocks where !["no_intent", "unknown"].contains(item.state) { try mpRequire(item.boot == preflight.nodes.first(where: { $0.id == item.id })?.boot) }
+        var expected = Set<String>()
+        if !preflight.conflicts.isEmpty { expected.insert("resource_conflict") }
+        if preflight.lockMode == "reacquire" { expected.insert("parent_locks_reacquire_required") }
+        if !additionalLocks.isEmpty { expected.insert("additional_locks_required") }
+        if !unspecifiedServices.isEmpty { expected.insert("affected_services_unspecified") }
+        if !outsideImpactServices.isEmpty { expected.insert("outside_impact_recheck_required") }
+        for item in interlocks where ["pending_power", "completion_required", "unknown"].contains(item.state) { expected.insert(item.state + ":" + item.id) }
+        try mpRequire(Set(blockers) == expected)
     }
 }
 

@@ -200,7 +200,7 @@ class RPCService:
         if not required_nodes.issubset(catalog['nodes']):raise ValueError('恢复计划节点范围不完整')
         now=time.time();stamps=[impact['checked_at'],interlocks['checked_at']]+[item['sampled_at'] for item in impact['node_observations'].values()]+[catalog['nodes'][node].get('sampled_at') for node in required_nodes]
         if not finite(now) or any(not finite(value) or not -5<=now-value<=30 for value in stamps):raise ValueError('恢复计划采样已过期')
-        result.update(checked_at=now,expires_at=min(value+30 for value in stamps))
+        result.update(preflight=preflight,checked_at=now,expires_at=min(value+30 for value in stamps))
         return result
 
     @property

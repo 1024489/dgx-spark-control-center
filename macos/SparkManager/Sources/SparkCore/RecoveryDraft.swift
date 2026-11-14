@@ -6,6 +6,10 @@ public struct RecoveryDraftRequest: Codable, Equatable {
     public let choice: [String: RPCValue]
     public let createdAt: Date
 
+    public static func == (left: Self, right: Self) -> Bool {
+        left.key.utf8.elementsEqual(right.key.utf8) && left.taskID == right.taskID && left.originalPlanSHA == right.originalPlanSHA && left.identity.utf8.elementsEqual(right.identity.utf8) && left.controller == right.controller && left.choice == right.choice && left.createdAt == right.createdAt
+    }
+
     public init(taskID: String, originalPlanSHA: String, identity: String, controller: NodeConnection, choice: [String: RPCValue], key: String = UUID().uuidString, createdAt: Date = Date()) throws {
         self.key = key; self.taskID = taskID; self.originalPlanSHA = originalPlanSHA
         self.identity = identity; self.controller = controller; self.choice = choice; self.createdAt = createdAt
@@ -21,7 +25,7 @@ public struct RecoveryDraftRequest: Codable, Equatable {
         try controller.validate()
         func matches(_ value: String, _ pattern: String) -> Bool { value.range(of: pattern, options: .regularExpression) != nil }
         guard matches(taskID, "^[0-9a-f]{32}$"), matches(originalPlanSHA, "^[0-9a-f]{64}$"),
-              matches(key, "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"), !identity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !key.isEmpty, key.unicodeScalars.count <= 200, !key.unicodeScalars.contains(where: { $0.value < 32 }), !identity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               identity.count <= 200, !identity.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }),
               createdAt.timeIntervalSince1970.isFinite, createdAt.timeIntervalSince1970 >= 0 else { throw ValidationError("待确认恢复草案身份或来源无效") }
         switch choice["policy"] {
