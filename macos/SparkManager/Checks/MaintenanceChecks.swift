@@ -292,9 +292,12 @@ func maintenanceChecks() throws {
     let journal = SubmissionJournal(directory: root); try journal.saveOperation(op)
     let completionURL = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-completion.json")
     let completionData = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: completionURL))
-    guard case let .object(completionOriginalRaw)? = completionData["original"], case let .object(completionRaw)? = completionData["preview"], case let .object(completionIntent)? = completionData["intent"], case let .object(originalPowerIntent)? = completionData["original_intent"], case let .string(completionTask)? = completionData["task_id"] else { fatalError("原收尾协议夹具缺失") }
+    guard case let .object(completionOriginalRaw)? = completionData["original"], case let .object(completionRaw)? = completionData["preview"], case let .object(replacementRaw)? = completionData["replacement_preview"], case let .object(completionIntent)? = completionData["intent"], case let .object(originalPowerIntent)? = completionData["original_intent"], case let .string(completionTask)? = completionData["task_id"] else { fatalError("原收尾协议夹具缺失") }
     let completionOriginal = try MaintenancePlan(raw: completionOriginalRaw)
     let completion = try MaintenanceCompletionPreview(raw: completionRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent)
+    var differentPowerIntent = originalPowerIntent
+    if case var .object(request)? = differentPowerIntent["request"], case var .object(params)? = request["params"] { params["action_id"] = .string(String(repeating: "f", count: 32)); request["params"] = .object(params); differentPowerIntent["request"] = .object(request) }
+    rejects("候选动作必须匹配原任务持久意图") { _ = try MaintenanceCompletionPreview(raw: completionRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: differentPowerIntent) }
     for key in ["actor", "parent_task_id", "node_id", "original_action_id", "original_plan_sha256", "recovery_boot", "transport_pin"] {
         var altered = completionRaw; altered[key] = .string("forged")
         rejects("收尾候选不能改变原来源：" + key) { _ = try MaintenanceCompletionPreview(raw: altered, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent) }
@@ -322,6 +325,14 @@ func maintenanceChecks() throws {
     rejects("不能清除其他原收尾请求") { try journal.clearCompletion(differentCompletion) }
     let nilCompletion = try MaintenanceCompletionReceipt(raw: ["intent": .null], request: completionRequest)
     expect(nilCompletion.state == nil && nilCompletion.requestID == nil, "未找到原请求时不能推断已执行")
+    let replacementPreview = try MaintenanceCompletionPreview(raw: replacementRaw, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntent: originalPowerIntent)
+    let replacementRequest = try MaintenanceCompletionRequest(preview: replacementPreview, identity: "uid:501", controller: node(), key: "request-two", createdAt: Date(timeIntervalSince1970: replacementPreview.createdAt), replaceRequestID: completionReceipt.requestID, replacing: completionRequest)
+    try journal.replaceCompletion(replacementRequest, replacing: completionRequest, receipt: completionReceipt, now: Date(timeIntervalSince1970: replacementPreview.createdAt))
+    let reloadedReplacement = try SubmissionJournal(directory: root).loadCompletion()
+    expect(reloadedReplacement == replacementRequest && reloadedReplacement?.replacedPreviewID == completion.previewID && reloadedReplacement?.replacedPlanSHA == completion.sha256, "替换后重开仍保留原请求候选和摘要")
+    rejects("旧请求不能清除新的替换记录") { try journal.clearCompletion(completionRequest) }
+    try journal.clearCompletion(replacementRequest)
+    try journal.saveCompletion(completionRequest)
     try journal.clearCompletion(completionRequest)
     let clearedCompletion = try journal.loadCompletion()
     expect(clearedCompletion == nil, "原收尾记录可按同一请求清除")
