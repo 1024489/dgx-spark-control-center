@@ -65,5 +65,28 @@ class SuccessorStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority)
         with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM ingress_previews').fetchone()[0],before)
 
+    def test_successor_submission_saves_separate_task_and_link_without_switching_slot(self):
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';fresh=self.f.f.f.spec()
+        plan=self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority);payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        task=self.store.submit_successor('admin','successor',payload,self.fence,self.f.f.authority)
+        self.assertEqual(task['id'],plan['migration_id']);self.assertEqual(task['status'],'queued')
+        self.assertEqual(self.store.submit_successor('admin','successor',payload,self.fence,self.f.f.authority),task)
+        self.assertEqual(self.store.origin(self.spec['node_id'],self.spec['generation'])['migration_id'],self.identity)
+        with self.store.connect() as db:
+            link=db.execute('SELECT predecessor_id,predecessor FROM ingress_successor_links WHERE migration_id=?',(task['id'],)).fetchone()
+            self.assertEqual(link['predecessor_id'],self.identity)
+            import json
+            self.assertEqual(json.loads(link['predecessor']),plan['predecessor'])
+            self.assertEqual(self.store.task_plan(db,task['id'])[1],plan)
+        self.store.request_cancel(task['id'],'admin',self.f.f.authority)
+        self.assertEqual(self.store.get(task['id'])['status'],'cancelled');self.assertEqual(self.store.origin(self.spec['node_id'],self.spec['generation'])['migration_id'],self.identity)
+
+    def test_successor_submission_rejects_changed_fence_without_new_task(self):
+        self.f.f.f.m.boot='22222222-2222-4222-8222-222222222222';fresh=self.f.f.f.spec()
+        plan=self.store.create_successor_preview('admin',fresh,self.fence,self.f.f.authority);payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+        bad=copy.deepcopy(self.fence);bad['predecessor']['ledger_sha256']='f'*64
+        with self.assertRaises(ValueError):self.store.submit_successor('admin','successor',payload,bad,self.f.f.authority)
+        self.assertIsNone(self.store.find('admin','successor'));self.assertEqual(self.store.origin(self.spec['node_id'],self.spec['generation'])['migration_id'],self.identity)
+
 
 if __name__=='__main__':unittest.main()
