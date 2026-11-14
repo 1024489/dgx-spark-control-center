@@ -1,5 +1,6 @@
 """协调固定通道传递继任屏障，查询与首个撤销共享原身份。"""
 import unittest
+import copy
 import test_ingress_successor_commands as commands
 
 
@@ -25,6 +26,13 @@ class SuccessorTransportTests(unittest.TestCase):
             before=len(self.wire.remote_calls)
             with self.subTest(predecessor=predecessor),self.assertRaises(ValueError):self.wire.transport.exchange('find',self.spec,'b'*32,predecessor=predecessor)
             self.assertEqual(len(self.wire.remote_calls),before)
+
+    def test_find_reply_cannot_replace_original_predecessor_with_other_valid_digest(self):
+        self.wire.transport.exchange('rollback',self.spec,'b'*32,plan_sha256=None,current_boot=self.spec['expected_boot'],command_revision=4,command_key='4'*32,predecessor=self.predecessor)
+        def tamper(response):
+            value=copy.deepcopy(response);value['result']['command']['predecessor']['ledger_sha256']='f'*64;return value
+        self.wire.bad=tamper
+        with self.assertRaises(ValueError):self.wire.transport.exchange('find',self.spec,'b'*32,predecessor=self.predecessor)
 
 
 if __name__=='__main__':unittest.main()
