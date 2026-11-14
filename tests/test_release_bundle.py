@@ -27,7 +27,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command,0,'{}','')
             with patch('sys.argv',['deploy','--config',str(config),'--node','head']),patch.object(deploy.subprocess,'run',side_effect=run),contextlib.redirect_stdout(io.StringIO()):
                 deploy.main()
-            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.46.0')
+            bundle=calls[0][1]; self.assertEqual(bundle['version'],'0.47.0')
             self.assertIn('core/ingress_gates.py',bundle['files'])
             self.assertIn('core/ingress_legacy.py',bundle['files'])
             self.assertIn('controller/ingress_transport.py',bundle['files'])
@@ -54,11 +54,11 @@ class ReleaseBundleTests(unittest.TestCase):
                 release=Path(isolated)
                 for name,content in bundle['files'].items():
                     path=release/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content)
-                result=subprocess.run(['python3','-I','-B','-c','import sys;sys.path.insert(0,sys.argv[1]);from controller.ingress_tasks import IngressStore,IngressJobs;from controller.ingress_transport import IngressMigrationTransport;from controller.maintenance_power import MaintenancePower;from controller.maintenance_preparation import MaintenancePreparations;from controller.maintenance_transport import MaintenanceControlTransport;from controller.maintenance_drain import MaintenanceDrainAdapter;from controller.maintenance_tasks import MaintenanceStore;from controller.model_validation_tasks import ModelValidationStore,ModelValidations;from controller.configuration_tasks import ConfigurationStore;from controller.alerts import AlertStore;from controller.daemon import ControllerServer',str(release)],cwd=release,capture_output=True,text=True,timeout=10)
+                result=subprocess.run(['python3','-I','-B','-c','import sys;sys.path.insert(0,sys.argv[1]);from controller.ingress_tasks import IngressStore,IngressJobs,IngressRecoveryStore,IngressRecoveryJobs;from controller.ingress_transport import IngressMigrationTransport;from controller.maintenance_power import MaintenancePower;from controller.maintenance_preparation import MaintenancePreparations;from controller.maintenance_transport import MaintenanceControlTransport;from controller.maintenance_drain import MaintenanceDrainAdapter;from controller.maintenance_tasks import MaintenanceStore;from controller.model_validation_tasks import ModelValidationStore,ModelValidations;from controller.configuration_tasks import ConfigurationStore;from controller.alerts import AlertStore;from controller.daemon import ControllerServer',str(release)],cwd=release,capture_output=True,text=True,timeout=10)
                 self.assertEqual(result.returncode,0,result.stderr)
 
     def test_development_fallback_version_matches_release(self):
-        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.46.0')
+        with tempfile.TemporaryDirectory() as folder: self.assertEqual(RPCService(folder).server_version,'0.47.0')
 
     def test_maintenance_observation_protocol_advertises_boot_evidence_without_recovery_claim(self):
         from controller.rpc import Principal
