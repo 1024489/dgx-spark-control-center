@@ -49,8 +49,10 @@ class IngressPrecheckTests(unittest.TestCase):
         for name in ('operation.lock','writer.lock'):(self.state/name).touch(mode=0o600)
         self.node=ControlNode(self.policy,self.state,runner=lambda *_a,**_k:self.fail('预检查不应启动子进程'))
         self.node.component_root=self.home/'component';self.node.component_root.mkdir();(self.node.component_root/'release.json').write_text(text(dict(version='0.13.0',digest='c'*64)))
+        (self.node.component_root/'release.json').chmod(0o600)
         from agents import writer_guard
         (self.node.component_root/'agents').mkdir();(self.node.component_root/'agents/writer_guard.py').write_bytes(Path(writer_guard.__file__).read_bytes())
+        (self.node.component_root/'agents/writer_guard.py').chmod(0o600)
 
     def sync(self):
         self.policy['enabled']=self.owner=='manager'
@@ -193,3 +195,25 @@ class IngressPrecheckTests(unittest.TestCase):
         path=self.state/'takeover.json';record=json.loads(path.read_text());owner=json.loads(record['after']['writer']);owner['version']=True;record['after']['writer']=text(owner);path.write_text(text(record))
         (self.state/'writer.json').write_text(text(dict(owner,owner='manager')))
         self.assertFalse(self.call()['ok'])
+
+    def test_existing_group_writable_business_source_is_reported_without_permission_change(self):
+        path=self.root/'manifest.json';path.chmod(0o664);value=self.call();self.assertTrue(value['ok'],value)
+        self.assertIs(value['result']['permission_review_required'],True);self.assertIs(value['result']['source_write_guards_satisfied'],False)
+        self.assertFalse(value['result']['migration_ready']);self.assertEqual(path.stat().st_mode&0o777,0o664)
+
+    def test_group_writable_business_directory_is_reported_without_becoming_ready(self):
+        self.paths['qwen'].parent.chmod(0o775);value=self.call();self.assertTrue(value['ok'],value)
+        self.assertTrue(value['result']['permission_review_required']);self.assertFalse(value['result']['mutations_available'])
+
+    def test_permission_evidence_changes_source_fingerprint_even_with_same_bytes(self):
+        path=self.paths['qwen'];path.chmod(0o600);first=self.call();self.assertTrue(first['ok'],first)
+        path.chmod(0o644);second=self.call();self.assertTrue(second['ok'],second)
+        self.assertNotEqual(first['result']['source_sha256'],second['result']['source_sha256'])
+        self.assertFalse(second['result']['permission_review_required']);self.assertTrue(second['result']['source_write_guards_satisfied'])
+
+    def test_component_guard_and_release_metadata_still_require_private_files(self):
+        for path in (self.node.component_root/'release.json',self.node.component_root/'agents/writer_guard.py'):
+            path.chmod(0o644)
+            try:
+                with self.subTest(path=path.name):self.assertFalse(self.call()['ok'])
+            finally:path.chmod(0o600)
