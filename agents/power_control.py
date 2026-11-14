@@ -137,12 +137,37 @@ def original(node,params):
     return store,row,request
 
 
+def checked_stored_completion(row,original):
+    """只认可与原电源意图及唯一恢复编号完整绑定的收尾记录。"""
+    params=json.loads(row['request']);value=json.loads(row['result'])
+    required=REFERENCES|{'recovery_id','recovery_boot'}
+    if not isinstance(params,dict) or set(params)!=required or any(params[key]!=original[key] for key in REFERENCES) or not isinstance(params['recovery_id'],str) or re.fullmatch(r'[0-9a-f]{32}',params['recovery_id']) is None or not boot(params['recovery_boot']) or params['recovery_boot']==original['expected_boot']:raise ValueError('节点原收尾请求无效')
+    keys=required|{'protocol_version','scope','original_expected_boot','root_receipt','interlock_released','completed_at','power_confirmed','services_restored','business_verified'}
+    if not isinstance(value,dict) or set(value)!=keys or type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['scope']!='power_interlock_release' or any(value[key]!=params[key] for key in required) or value['original_expected_boot']!=original['expected_boot'] or value['interlock_released'] is not True or not number(value['completed_at']) or any(value[key] is not False for key in ('power_confirmed','services_restored','business_verified')):raise ValueError('节点原收尾回执无效')
+    receipt=checked_receipt(value['root_receipt'],original)
+    if receipt['phase'] not in ('firing','sent') or receipt['current_boot']!=params['recovery_boot']:raise ValueError('节点原收尾启动或电源阶段无效')
+    return value
+
+
 def save(store,action_id,value):
     settled=value['phase']=='rejected' or value['phase']=='cancelled' and value['timer_stop_confirmed']
     result=dict(ok=True,result=value)
     with store.connect(write=True) as db:
-        completed=db.execute('SELECT 1 FROM power_completions WHERE action_id=?',(action_id,)).fetchone() is not None
-        db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?',('succeeded' if settled or completed else 'running',canonical(result),action_id))
+        completion_table=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='power_completions'").fetchone()
+        if completion_table is None or completion_table['type']!='table':raise ValueError('原电源收尾记录格式无效')
+        completion=db.execute('SELECT request,result FROM power_completions WHERE action_id=?',(action_id,)).fetchone()
+        row=db.execute('SELECT status,result,request FROM node_actions WHERE action_id=?',(action_id,)).fetchone()
+        if row is None:raise ValueError('原节点电源意图已丢失')
+        completed=completion is not None
+        if completed:checked_stored_completion(completion,json.loads(row['request'])['params'])
+        if row['status']=='succeeded' and not completed:
+            previous=json.loads(row['result']) if row['result'] is not None else None
+            if not isinstance(previous,dict) or previous.get('ok') is not True:raise ValueError('原电源已结束但回执记录不完整')
+            old=checked_receipt(previous.get('result'),json.loads(row['request'])['params'])
+            if old['phase']!='rejected' and not (old['phase']=='cancelled' and old['timer_stop_confirmed']):raise ValueError('原电源收尾记录缺失，不能覆盖历史状态')
+            if not settled:raise ValueError('原电源已关闭，不能回退为未完成状态')
+        status='succeeded' if settled or completed else 'cancel_pending' if row['status']=='cancel_pending' else 'running'
+        db.execute('UPDATE node_actions SET status=?,result=? WHERE action_id=?',(status,canonical(result),action_id))
     return result
 
 
@@ -164,8 +189,11 @@ def completion(node,params):
     validate(node,params)
     with operation_lock(node,closing_power=True):
         read_policy(node);store,row,request=original(node,params)
-        with store.connect() as db:marker=db.execute('SELECT result FROM power_completions WHERE action_id=?',(params['action_id'],)).fetchone()
-        return dict(ok=True,result=dict(protocol_version=1,scope='power_interlock_status',**params,completion=json.loads(marker[0]) if marker else None))
+        with store.connect() as db:
+            table=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='power_completions'").fetchone()
+            if table is None or table['type']!='table':raise ValueError('原电源收尾记录格式无效')
+            marker=db.execute('SELECT request,result FROM power_completions WHERE action_id=?',(params['action_id'],)).fetchone()
+        return dict(ok=True,result=dict(protocol_version=1,scope='power_interlock_status',**params,completion=checked_stored_completion(marker,request['params']) if marker else None))
 
 
 def complete(node,params):
@@ -173,10 +201,19 @@ def complete(node,params):
     refs={key:params[key] for key in REFERENCES};validate(node,refs);encoded=canonical(params)
     with operation_lock(node,closing_power=True):
         read_policy(node);store,row,request=original(node,refs)
-        with store.connect() as db:prior=db.execute('SELECT request,result FROM power_completions WHERE action_id=?',(params['action_id'],)).fetchone()
+        with store.connect() as db:
+            table=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='power_completions'").fetchone()
+            if table is None or table['type']!='table':raise ValueError('原电源收尾记录格式无效')
+            prior=db.execute('SELECT request,result FROM power_completions WHERE action_id=?',(params['action_id'],)).fetchone()
         if prior is not None:
             if prior['request']!=encoded:raise ValueError('原电源保护已经绑定另一收尾请求')
-            return dict(ok=True,result=json.loads(prior['result']))
+            return dict(ok=True,result=checked_stored_completion(prior,request['params']))
+        if row['status']=='succeeded':raise ValueError('原电源已结束但收尾记录缺失，不能重建')
+        if row['status']=='cancel_pending':raise ValueError('原电源取消已登记，不能解除保护')
+        with store.connect() as db:
+            cancellation=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='power_cancellations'").fetchone()
+            if cancellation is not None:
+                if cancellation['type']!='table' or db.execute('SELECT 1 FROM power_cancellations WHERE action_id=?',(params['action_id'],)).fetchone():raise ValueError('原电源取消已登记或取消记录无效，不能解除保护')
         if params['recovery_boot']==request['params']['expected_boot']:raise ValueError('仍为原启动，不能关闭电源保护')
         completion_guard(node,request,params['recovery_boot'])
         receipts=[checked_receipt(root_call(node,'status',refs),request['params']) for _ in range(2)]
@@ -237,8 +274,19 @@ def reference(node,params,cancel=False):
         store,row,request=original(node,params)
         if node.power_identity(request['helper_pin']['sha256'])!=request['helper_pin']:raise ValueError('原root程序身份已变化')
         if cancel:
-            with store.connect() as db:db.execute('CREATE TABLE IF NOT EXISTS power_cancellations(action_id TEXT PRIMARY KEY REFERENCES node_actions(action_id),request TEXT NOT NULL)')
-            with store.connect(write=True) as db:db.execute('INSERT OR IGNORE INTO power_cancellations VALUES (?,?)',(params['action_id'],canonical({key:params[key] for key in REFERENCES})))
+            with store.connect() as db:
+                completion_table=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='power_completions'").fetchone()
+                if completion_table is None or completion_table['type']!='table':raise ValueError('原电源收尾记录格式无效，不能发送取消')
+                if db.execute('SELECT 1 FROM power_completions WHERE action_id=?',(params['action_id'],)).fetchone():raise ValueError('原电源保护已收尾，不再发送原取消')
+                if row['status']=='succeeded':
+                    previous=json.loads(row['result']) if row['result'] is not None else None
+                    if not isinstance(previous,dict) or previous.get('ok') is not True:raise ValueError('原电源已结束但回执记录不完整')
+                    closed=checked_receipt(previous.get('result'),request['params'])
+                    if closed['phase']!='rejected' and not (closed['phase']=='cancelled' and closed['timer_stop_confirmed']):raise ValueError('原电源收尾记录缺失，不能发送取消')
+                db.execute('CREATE TABLE IF NOT EXISTS power_cancellations(action_id TEXT PRIMARY KEY REFERENCES node_actions(action_id),request TEXT NOT NULL)')
+            with store.connect(write=True) as db:
+                db.execute('INSERT OR IGNORE INTO power_cancellations VALUES (?,?)',(params['action_id'],canonical({key:params[key] for key in REFERENCES})))
+                db.execute("UPDATE node_actions SET status='cancel_pending' WHERE action_id=?",(params['action_id'],))
             read_policy(node)
             if node.power_identity(request['helper_pin']['sha256'])!=request['helper_pin']:raise ValueError('原root程序身份已变化')
             value=checked_receipt(root_call(node,'cancel',request['params']),request['params'])

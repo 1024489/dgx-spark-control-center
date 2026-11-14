@@ -112,7 +112,7 @@ class NodeCancellationFenceTests(unittest.TestCase):
     def test_original_cancelled_but_unconfirmed_stop_is_retained_then_recovered(self):
         self.assertTrue(self.call()['ok']);self.os.fail='systemctl'
         first=self.call('power.cancel',self.ref());self.assertTrue(first['ok'],first);self.assertFalse(first['result']['timer_stop_confirmed'])
-        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions').fetchone()[0],'running')
+        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions').fetchone()[0],'cancel_pending')
         self.os.fail=None;self.now+=70;self.mono+=70
         second=self.call('power.cancel',self.ref());self.assertTrue(second['ok'],second);self.assertTrue(second['result']['timer_stop_confirmed'])
         with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions').fetchone()[0],'succeeded')

@@ -47,7 +47,7 @@ class NodePowerCancelFenceTests(unittest.TestCase):
     def test_unknown_same_named_root_timer_is_not_stopped_or_marked_settled(self):
         unit='spark-maint-'+hashlib.sha256(b'worker:action-one').hexdigest();self.os.timer=unit+'.timer'
         value=self.call('power.cancel',self.params);self.assertTrue(value['ok'],value);self.assertFalse(value['result']['timer_stop_confirmed'])
-        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions').fetchone()[0],'running')
+        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions').fetchone()[0],'cancel_pending')
         self.assertFalse(any(args[1]=='stop' for args in self.os.calls));self.assertEqual(self.call()['result']['phase'],'cancelled')
         self.os.timer=None;self.assertTrue(self.call('power.cancel',self.params)['result']['timer_stop_confirmed'])
     def test_complete_cancel_of_known_arrangement_keeps_legacy_reference_compatible(self):
