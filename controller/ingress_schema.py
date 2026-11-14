@@ -23,7 +23,9 @@ def normalized(sql):
 
 def version(db):
     expected={'ingress_origins':ORIGINS,'ingress_origin_slots':SLOTS,'ingress_origin_schema':MARKER}
-    definitions=dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' AND name IN ('ingress_origins','ingress_origins_next','ingress_origin_slots','ingress_origin_schema')"))
+    objects=db.execute("SELECT name,type,sql FROM sqlite_master WHERE name IN ('ingress_origins','ingress_origins_next','ingress_origin_slots','ingress_origin_schema')").fetchall()
+    if any(row[1]!='table' for row in objects):raise ValueError('入口数据库保留名称被未知对象占用')
+    definitions={row[0]:row[2] for row in objects}
     if not definitions:return 0
     if 'ingress_origins_next' in definitions:raise ValueError('入口升级存在未知临时表，保持原现场')
     if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND tbl_name IN ('ingress_origins','ingress_origin_slots','ingress_origin_schema')").fetchone():raise ValueError('入口表结构存在未知索引或触发器')
@@ -45,7 +47,7 @@ def preflight(path):
     path=Path(path)
     if not path.exists() and not path.is_symlink():return
     private_database(path)
-    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+    with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True)) as db:
         db.execute('BEGIN')
         if version(db)==1:raise ValueError('旧入口数据库需在服务单实例锁下离线升级')
 
