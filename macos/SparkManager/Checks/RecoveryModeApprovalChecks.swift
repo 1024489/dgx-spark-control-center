@@ -28,6 +28,18 @@ func recoveryModeApprovalChecks() throws {
     try fence.validate(preview: preview)
     let badFence = try decoder.decode(RecoveryModeApprovalFence.self, from: Data("{\"mode_id\":\"mode-4\",\"revision\":2,\"approval_version\":2}".utf8))
     rejects("屏障不能跳过原审批状态") { try badFence.validate(preview: preview) }
+    if let path = ProcessInfo.processInfo.environment["SPARK_RECOVERY_APPROVAL_WIRE"] {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        guard let wrapper = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let envelope = wrapper["envelope"], let modeID = wrapper["mode_id"] as? String,
+              let revision = wrapper["revision"] as? Int, let catalog = wrapper["catalog_revision"] as? Int else {
+            throw ValidationError("隔离协调回执夹具无效")
+        }
+        let wire = try JSONSerialization.data(withJSONObject: envelope)
+        let real: RecoveryModeApprovalPreview = try RPCCodec.decode(wire, requestID: "swift-wire")
+        try real.validate(modeID: modeID, revision: revision, catalogRevision: catalog)
+        expect(real.mode.name == "隔离模式5" && real.approvalVersion == 3 && real.approval == nil && !real.executionAvailable, "原生协议读取隔离协调服务的真实审批回执")
+    }
     let bad = json.replacingOccurrences(of: "\"execution_available\":false", with: "\"execution_available\":true")
     let invalid = try decoder.decode(RecoveryModeApprovalPreview.self, from: Data(bad.utf8))
     rejects("审批预览不能授权执行") { try invalid.validate(modeID: "mode-4", revision: 2, catalogRevision: 5) }
