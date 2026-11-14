@@ -164,3 +164,40 @@ class IngressMigrationTests(unittest.TestCase):
                 fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 with self.assertRaises(ValueError):self.migration.prepare(ID,preview['source_sha256'],self.boot)
         self.assertEqual(self.contents(),before);self.assertFalse(self.plan_path.exists())
+    def test_reopen_must_retry_directory_fsync_after_rename_before_clearing_fence(self):
+        self.prepare();directory=self.fixture.paths['qwen'].parent.stat();original=os.fsync;seen=[]
+        def fail(descriptor):
+            info=os.fstat(descriptor)
+            if (info.st_dev,info.st_ino)==(directory.st_dev,directory.st_ino):seen.append(True);raise OSError('隔离目录落盘失败')
+            return original(descriptor)
+        with patch('os.fsync',side_effect=fail):
+            with self.assertRaises(OSError):self.apply()
+            self.assertTrue(self.active.exists());self.migration=self.cls(self.fixture.node,self.component_digest)
+            with self.assertRaises(OSError):self.apply()
+            self.assertTrue(self.active.exists());self.assertGreaterEqual(len(seen),2)
+        self.assertTrue(self.apply()['installed'])
+    def test_reverse_rollback_cleans_known_forward_stage_before_releasing_fence(self):
+        self.prepare();self.migration.fault=lambda stage:(_ for _ in ()).throw(InterruptedError()) if stage=='before_replace:qwen' else None
+        with self.assertRaises(InterruptedError):self.apply()
+        stage=self.fixture.paths['qwen'].with_name('dify-nginx.conf.spark-ingress-next');self.assertTrue(stage.exists())
+        self.migration=self.cls(self.fixture.node,self.component_digest);self.migration.rollback(ID,self.prepared['plan_sha256'],self.boot);self.assertFalse(stage.exists());self.assertFalse(self.active.exists())
+    def test_unknown_stage_beside_already_completed_destination_is_never_ignored(self):
+        self.prepare();self.apply();stage=self.fixture.paths['qwen'].with_name('dify-nginx.conf.spark-ingress-next');stage.write_text('外部暂存');stage.chmod(0o600)
+        with self.assertRaises(ValueError):self.apply()
+        self.assertEqual(stage.read_text(),'外部暂存')
+    def test_failed_active_unlink_directory_sync_keeps_original_fence_for_explicit_retry(self):
+        self.prepare();original=os.fsync;state=self.fixture.state.stat()
+        def fail(descriptor):
+            info=os.fstat(descriptor)
+            if (info.st_dev,info.st_ino)==(state.st_dev,state.st_ino) and not self.active.exists():raise OSError('隔离取消fence目录同步失败')
+            return original(descriptor)
+        with patch('os.fsync',side_effect=fail):
+            with self.assertRaises(OSError):self.apply()
+        self.assertTrue(self.active.exists());self.migration=self.cls(self.fixture.node,self.component_digest);self.assertTrue(self.apply()['installed'])
+    def test_status_does_not_claim_verified_current_group_after_permission_drift(self):
+        self.prepare();self.apply();self.fixture.paths['qwen'].chmod(0o664)
+        self.assertFalse(self.migration.status(ID,self.prepared['plan_sha256'])['installed'])
+    def test_large_settled_node_history_is_not_loaded_as_a_small_configuration_file(self):
+        with self.fixture.node.journal().connect(write=True) as connection:
+            connection.execute('CREATE TABLE historical_notes(body TEXT)');connection.execute('INSERT INTO historical_notes VALUES (?)',('x'*(1024*1024),))
+        self.assertTrue(self.prepare()['phase']=='prepared')
