@@ -48,6 +48,14 @@ class RecoveryPreflightTests(unittest.TestCase):
             return value
         with patch('time.time',side_effect=lambda:now[0]),patch.object(self.service.maintenance_store,'recovery_parent',side_effect=delayed):
             self.assertFalse(self.preflight()['ok'])
+    def test_connection_change_before_final_parent_read_is_rejected(self):
+        self.perform();self.service.tasks.reconcile_interrupted();original=self.service.maintenance_store.recovery_parent;calls=[0]
+        def changed(*args,**kwargs):
+            calls[0]+=1
+            if calls[0]==2:
+                self.fleet['peers']['worker']['host']='192.0.2.99';self.write('fleet.json',self.fleet)
+            return original(*args,**kwargs)
+        with patch.object(self.service.maintenance_store,'recovery_parent',side_effect=changed):self.assertFalse(self.preflight()['ok'])
 
 
 if __name__=='__main__':unittest.main()
