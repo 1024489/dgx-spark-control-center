@@ -118,7 +118,7 @@ def provision(config, invoke=remote, discover_only=False):
 def validate_control(config, control):
     nodes, head = validate_config(config)
     identifier = lambda value: isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value)
-    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes','model_probes','downloads','power_maintenance'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or any(control.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads','power_maintenance')) or not identifier(control['generation']):
+    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes','model_probes','downloads','power_maintenance','ingress_migration'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or any(control.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads','power_maintenance','ingress_migration')) or not identifier(control['generation']):
         raise ValueError('控制引导必须提供关闭状态和控制权版本')
     roles = control['roles']; by_id = {node['id']: node for node in nodes}
     if not isinstance(roles, dict) or set(roles) != {'head', 'worker', 'business'} or not all(identifier(value) and value in by_id for value in roles.values()) or len(set(roles.values())) != 3 or roles['head'] != head['id']:
@@ -129,7 +129,7 @@ def validate_control(config, control):
 
 
 def check_controller(status, nodes, head):
-    if status.get('execute_modes') is not False or status.get('verify_recipe_runtime', False) is not False or status.get('verify_recipe_model',False) is not False or status.get('download_models',False) is not False or status.get('power_maintenance',False) is not False or type(status.get('nonterminal_tasks')) is not int or status['nonterminal_tasks'] != 0 or status.get('worker_alive') is not True:
+    if status.get('execute_modes') is not False or status.get('verify_recipe_runtime', False) is not False or status.get('verify_recipe_model',False) is not False or status.get('download_models',False) is not False or status.get('power_maintenance',False) is not False or status.get('ingress_migration',False) is not False or type(status.get('nonterminal_tasks')) is not int or status['nonterminal_tasks'] != 0 or status.get('worker_alive') is not True:
         raise ValueError('协调服务未保持关闭、存在未完成任务或工作线程未就绪')
     fleet = status.get('fleet', {})
     if fleet.get('local_node') != head['id'] or not isinstance(fleet.get('peers'), dict):
@@ -252,7 +252,7 @@ def transition_writers(config, control, legacy_root, expected_owner, owner, invo
         status = check_controller(invoke(head, {'action': 'ownership_preflight', 'control': control}), nodes, head)
         actual = status.get('control')
         validate_control(config, actual)
-        if dict(actual, runtime_probes=False, model_probes=False,downloads=False,power_maintenance=False) != dict(control, runtime_probes=False, model_probes=False,downloads=False,power_maintenance=False):
+        if dict(actual, runtime_probes=False, model_probes=False,downloads=False,power_maintenance=False,ingress_migration=False) != dict(control, runtime_probes=False, model_probes=False,downloads=False,power_maintenance=False,ingress_migration=False):
             raise ValueError('协调端实际控制配置未关闭或身份不匹配')
         return status
     with legacy_switch_lock(legacy_root) as legacy_sources:

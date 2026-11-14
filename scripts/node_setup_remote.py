@@ -340,12 +340,12 @@ def _prepare_identity(home, filename, label, run):
 
 def closed_control(control):
     valid_id = lambda value: isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value)
-    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes','model_probes','downloads','power_maintenance'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or any(control.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads','power_maintenance')) or not valid_id(control['generation']):
+    if not isinstance(control, dict) or not {'version', 'enabled', 'generation', 'roles'} <= set(control) or set(control) - {'version', 'enabled', 'generation', 'roles', 'runtime_probes','model_probes','downloads','power_maintenance','ingress_migration'} or type(control['version']) is not int or control['version'] != 1 or control['enabled'] is not False or any(control.get(field,False) is not False for field in ('runtime_probes','model_probes','downloads','power_maintenance','ingress_migration')) or not valid_id(control['generation']):
         raise ValueError('控制引导配置必须明确关闭')
     roles = control['roles']
     if not isinstance(roles, dict) or set(roles) != {'head', 'worker', 'business'} or not all(valid_id(value) for value in roles.values()) or len(set(roles.values())) != 3:
         raise ValueError('控制引导角色无效')
-    return dict(control, runtime_probes=False, model_probes=False,downloads=False,power_maintenance=False)
+    return dict(control, runtime_probes=False, model_probes=False,downloads=False,power_maintenance=False,ingress_migration=False)
 
 
 def configure_control(control, home):
@@ -378,7 +378,7 @@ def control_preflight(home, run=subprocess.run):
     response = run([sys.executable, '-B', str(home / '.local/share/sparkmanager/current/spark_rpc.py')], input=json.dumps(request), capture_output=True, text=True, timeout=20)
     if response.returncode or len(response.stdout.encode()) > 4 * 1024 * 1024: raise ValueError('协调服务未返回有效能力')
     value = json.loads(response.stdout); caps = value.get('result', {})
-    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('execute_modes') is not False or caps.get('verify_recipe_runtime', False) is not False or caps.get('verify_recipe_model',False) is not False or caps.get('download_models',False) is not False or caps.get('maintenance_transport_enabled',False) is not False or caps.get('worker', {}).get('alive') is not True:
+    if value.get('version') != 1 or value.get('id') != request['id'] or value.get('ok') is not True or caps.get('execute_modes') is not False or caps.get('verify_recipe_runtime', False) is not False or caps.get('verify_recipe_model',False) is not False or caps.get('download_models',False) is not False or caps.get('maintenance_transport_enabled',False) is not False or caps.get('ingress_migration',False) is not False or caps.get('worker', {}).get('alive') is not True:
         raise ValueError('协调服务执行能力未关闭或工作线程未就绪')
     try:
         with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=1) as db:
@@ -389,7 +389,7 @@ def control_preflight(home, run=subprocess.run):
     fleet = json.loads(fleet_path.read_text())
     if not isinstance(fleet, dict) or set(fleet) != {'version', 'local_node', 'peers'} or type(fleet['version']) is not int or fleet['version'] != 1 or not isinstance(fleet['peers'], dict):
         raise ValueError('协调端连接目录格式无效')
-    return {'execute_modes': False, 'verify_recipe_runtime': False, 'download_models':False,'power_maintenance':False, 'nonterminal_tasks': count, 'worker_alive': True, 'fleet': fleet,
+    return {'execute_modes': False, 'verify_recipe_runtime': False, 'download_models':False,'power_maintenance':False,'ingress_migration':False, 'nonterminal_tasks': count, 'worker_alive': True, 'fleet': fleet,
             'component_digest': caps.get('component_digest'), 'server_version': caps.get('server_version')}
 
 
