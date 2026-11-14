@@ -31,6 +31,20 @@ func maintenanceChecks() throws {
     rejects("未来计划不能发送") { try plan.validate(selection: selection, identity: "admin", now: Date(timeIntervalSince1970: 990)) }
     let op = try OperationSubmission(maintenance: plan, selection: selection, identity: "admin", controller: node(), receivedAt: now, now: now)
     expect(op.action == .maintainPower && op.payload == plan.payload && op.catalogRevision == 1, "维护绑定持久预览ID摘要代次")
+    for change in ["missing-description", "description-disabled", "bad-component", "future-spec", "bad-boot", "swapped-role", "future-description"] {
+        var bad = raw
+        if case var .object(prep)? = bad["preparation"], case var .object(specs)? = prep["nodes"], case var .object(head)? = specs["head"] {
+            if change == "missing-description" { head.removeValue(forKey: "description") }
+            if change == "bad-component" { head["component_digest"] = .string("bad") }
+            if change == "future-spec" { head["extra"] = .bool(true) }
+            if change == "description-disabled", case var .object(description)? = head["description"] { description["enabled"] = .bool(false); head["description"] = .object(description) }
+            if change == "future-description", case var .object(description)? = head["description"] { description["extra"] = .bool(true); head["description"] = .object(description) }
+            if change == "bad-boot", case var .object(boots)? = prep["boot_ids"] { boots["head"] = .string("bad"); prep["boot_ids"] = .object(boots); if case var .object(impact)? = bad["impact"] { impact["node_boot_ids"] = .object(boots); bad["impact"] = .object(impact) } }
+            if change == "swapped-role", case var .object(roles)? = prep["roles"] { roles["worker"] = .string("business"); roles["business"] = .string("worker"); prep["roles"] = .object(roles) }
+            specs["head"] = .object(head); prep["nodes"] = .object(specs); bad["preparation"] = .object(prep)
+        }
+        rejects("完整三角色准备来源不能损坏：" + change) { _ = try MaintenancePlan(raw: bad) }
+    }
     expect(op.permitsSubmit(allowed) && !op.permitsSubmit(closed) && op.permitsWithdrawal(closed), "关闭后可撤原未受理请求，不能新增维护")
     rejects("任意正文不能构造电源提交") { _ = try OperationSubmission(action: .maintainPower, payload: plan.payload, identity: "admin", controller: node(), now: now) }
     func current(_ changes: [String: RPCValue] = [:]) throws -> MaintenancePreviewStatus {
