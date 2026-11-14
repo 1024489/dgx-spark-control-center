@@ -174,11 +174,23 @@ class IngressSchemaTests(unittest.TestCase):
 
     def test_even_empty_or_view_child_object_cannot_initialize_missing_origin_domain(self):
         TaskStore(self.path)
-        for sql in ('CREATE TABLE ingress_tasks(task_id TEXT)','CREATE VIEW ingress_recovery_previews AS SELECT 1 AS id'):
+        for sql,drop in (('CREATE TABLE ingress_tasks(task_id TEXT)','DROP TABLE ingress_tasks'),('CREATE VIEW ingress_recovery_previews AS SELECT 1 AS id','DROP VIEW ingress_recovery_previews')):
             with sqlite3.connect(self.path) as db:db.execute(sql)
             before=self.path.read_bytes()
             with self.subTest(sql=sql),self.assertRaisesRegex(ValueError,'缺损|残缺'):self.upgrade()
             self.assertEqual(self.path.read_bytes(),before)
+            with sqlite3.connect(self.path) as db:db.execute(drop)
+
+    def test_sqlite_case_insensitive_child_names_cannot_bypass_missing_domain_guard(self):
+        TaskStore(self.path)
+        for sql,drop in (('CREATE TABLE INGRESS_TASKS(task_id TEXT)','DROP TABLE INGRESS_TASKS'),('CREATE VIEW INGRESS_RECOVERIES AS SELECT 1 AS id','DROP VIEW INGRESS_RECOVERIES')):
+            with sqlite3.connect(self.path) as db:db.execute(sql)
+            before=self.path.read_bytes()
+            try:
+                with self.subTest(sql=sql),self.assertRaisesRegex(ValueError,'缺损|残缺'):self.upgrade()
+                self.assertEqual(self.path.read_bytes(),before)
+            finally:
+                with sqlite3.connect(self.path) as db:db.execute(drop)
 
 
 if __name__=='__main__':unittest.main()

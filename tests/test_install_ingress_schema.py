@@ -169,5 +169,14 @@ class InstallIngressSchemaTests(unittest.TestCase):
             with self.subTest(version=version),self.assertRaisesRegex(ValueError,'缺损|残缺'):fixture.installer.install_bundle(self.bundle(version),self.home,self.f.run_command)
             self.assertEqual(self.database.read_bytes(),before);self.assertEqual(self.f.calls,[]);self.assertFalse(self.current.exists())
 
+    def test_uppercase_child_table_and_view_are_independently_rejected(self):
+        from controller.store import TaskStore
+        for index,sql in enumerate(('CREATE TABLE INGRESS_TASKS(task_id TEXT)','CREATE VIEW INGRESS_RECOVERIES AS SELECT 1 AS id')):
+            home=self.home/str(index);database=home/'.local/state/sparkmanager/control.sqlite';TaskStore(database)
+            with sqlite3.connect(database) as db:db.execute(sql)
+            before=database.read_bytes()
+            with self.subTest(sql=sql),self.assertRaisesRegex(ValueError,'缺损|残缺'):fixture.installer.install_bundle(self.bundle('0.51.0'),home,self.f.run_command)
+            self.assertEqual(database.read_bytes(),before);self.assertFalse((home/'.local/share/sparkmanager').exists())
+
 
 if __name__=='__main__':unittest.main()
