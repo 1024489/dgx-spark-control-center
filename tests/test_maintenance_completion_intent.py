@@ -109,6 +109,14 @@ class CompletionIntentTests(unittest.TestCase):
         def source(plan,node):self.actor_role='viewer';return copy.deepcopy(self.source)
         with self.assertRaises(ValueError):self.submit(source=source)
         with self.service.tasks.connect() as db:self.assertEqual(version(db),4)
+    def test_connection_change_during_final_authority_cannot_persist_intent(self):
+        calls=[]
+        def authority(actor):
+            calls.append(True)
+            if len(calls)==3:self.source['transport_pin']='f'*64
+            return self.permission(actor)
+        with self.assertRaises(ValueError):self.service.maintenance_store.record_completion_intent('uid:501','recovery-key',self.value['preview_id'],self.value['plan_sha256'],authority,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock)
+        with self.service.tasks.connect() as db:self.assertEqual(version(db),4)
 
 
 if __name__=='__main__':unittest.main()
