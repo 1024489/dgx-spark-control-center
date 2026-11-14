@@ -224,9 +224,8 @@ class RPCService:
         except (OSError,ValueError):return False
 
     def ingress_authority(self,actor):
-        health=self.ingress_health();transport=self.ingress_transport
-        value=dict(read_only=self.read_only,ingress_migration=not self.read_only and transport is not None and transport.ready(),execution_ready=not self.read_only and health.get('alive') is True and health.get('status')=='ready',generation=transport.topology['generation'] if transport is not None else None)
-        value['role']=self.role_lookup(actor);return value
+        transport=self.ingress_transport;enabled=transport is not None and transport.ready();health=self.ingress_health();role=self.role_lookup(actor)
+        return dict(role=role,read_only=self.read_only,ingress_migration=not self.read_only and enabled,execution_ready=not self.read_only and health.get('alive') is True and health.get('status')=='ready',generation=transport.topology['generation'] if transport is not None else None)
 
     def ingress_jobs(self,*,stopping=lambda:False):
         if self.ingress_transport is None:raise NotImplementedError()
@@ -250,6 +249,7 @@ class RPCService:
 
     def handle(self, request, principal):
         request_id = request.get('id') if isinstance(request, dict) else None
+        method=None
         if not isinstance(request_id, str) or len(request_id) > 100:
             request_id = None
         try:
@@ -305,6 +305,7 @@ class RPCService:
         except NotImplementedError:
             return self.error(request_id, 'unsupported', '该能力尚未接管或未配置，服务器拒绝执行')
         except (ValueError, TypeError, KeyError) as exc:
+            if method in self.WRITES and self.read_only:return self.error(request_id,'forbidden','当前只读服务禁止写操作')
             message = str(exc) if isinstance(exc, ValueError) else '请求参数类型无效'
             return self.error(request_id, 'invalid_request', message)
         except Exception:
