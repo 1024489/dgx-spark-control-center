@@ -398,6 +398,14 @@ class IngressJobs:
         fence=self.transport.fence(origin['spec'],origin['migration_id']);fresh=self.transport.catalog()
         return self.store.create_successor_preview(actor,fresh,fence,self.authority,observed_at=sampled)
 
+    def submit_successor(self,actor,key,payload):
+        plan=self.store.get_preview(actor,payload['preview_id']);self.store.live(plan,actor,self.authority)
+        if plan['schema_version']!=2:raise ValueError('继任提交需要原schema2确认')
+        with self.store.connect() as db:previous=self.store.origin_row(db.execute('SELECT * FROM ingress_origins WHERE migration_id=?',(plan['predecessor']['migration_id'],)).fetchone())
+        if previous is None:raise ValueError('继任原前驱不存在')
+        fence=self.transport.fence(previous['spec'],previous['migration_id'])
+        return self.store.submit_successor(actor,key,payload,fence,self.authority)
+
     def plan(self,task_id):
         with self.store.connect() as db:return self.store.task_plan(db,task_id)
 

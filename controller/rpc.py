@@ -74,7 +74,7 @@ class RPCService:
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact','maintenance.power.preflight'}
     READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight'}
-    WRITES=WRITES|{'maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview'}
+    WRITES=WRITES|{'maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview','ingress.successor.recovery.preview'}
     READS=READS|{'ingress.preflight','ingress.preview.get','ingress.recovery.preview.get'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -328,11 +328,13 @@ class RPCService:
             fields(p);return self.ingress_jobs().successor_preview(principal.identity)
         if method=='ingress.recovery.preview':
             fields(p,('task_id','direction'));return self.ingress_jobs().recovery_preview(principal.identity,text(p['task_id'],'原迁移任务ID'),direction=p['direction'])
+        if method=='ingress.successor.recovery.preview':
+            fields(p,('task_id','direction'));return self.ingress_jobs().successor_recovery_preview(principal.identity,text(p['task_id'],'原迁移任务ID'),direction=p['direction'])
         if method in ('ingress.preview.get','ingress.recovery.preview.get'):
             fields(p,('preview_id',));preview_id=text(p['preview_id'],'原迁移预览ID');recovery=method=='ingress.recovery.preview.get'
             with self.ingress_store.connect() as db:
                 row,plan=(self.ingress_store.recovery_preview_db if recovery else self.ingress_store.preview_db)(db,principal.identity,preview_id);available=False;reference='request_id' if recovery else 'task_id'
-                try:self.ingress_store.live(plan,principal.identity,self.ingress_authority);available=row[reference] is None and (plan['schema_version'] in (1,2) if recovery else plan['schema_version']==1)
+                try:self.ingress_store.live(plan,principal.identity,self.ingress_authority);available=row[reference] is None
                 except ValueError:pass
             return dict(plan=plan,expired=self.ingress_store.clock()>plan['expires_at'],execution_available=available,**{reference:row[reference]})
         if method=='downloads.catalog':
@@ -395,8 +397,8 @@ class RPCService:
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
                     'system_snapshots':True,'system_snapshot_versions':[2],
                     'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':([MAINTENANCE_ACTION] if principal.role=='admin' and all(maintenance.get(key) is True for key in ('execution_ready','power_maintenance')) and self.role_lookup(principal.identity)=='admin' else []),
-                    'ingress_tasks':True,'ingress_history_plans':True,'ingress_migration_protocol':2,'ingress_plan_versions':[1],'ingress_recovery_plan_versions':[1,2],
-                    'ingress_migration':self.ingress_flag,'ingress_monitor':self.ingress_health(),'ingress_actions':list(INGRESS_ACTIONS) if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and all(ingress.get(k) is True for k in ('ingress_migration','execution_ready')) else [],
+                    'ingress_tasks':True,'ingress_history_plans':True,'ingress_migration_protocol':2,'ingress_plan_versions':[1,2],'ingress_recovery_plan_versions':[1,2,3],
+                    'ingress_migration':self.ingress_flag,'ingress_monitor':self.ingress_health(),'ingress_actions':list(INGRESS_RESERVED_ACTIONS) if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and all(ingress.get(k) is True for k in ('ingress_migration','execution_ready')) else [],
                     'maintenance_tasks':True,'maintenance_monitor':self.maintenance_health(),
                     'maintenance_observation_versions':[1,2],'maintenance_boot_evidence':True,
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
@@ -626,7 +628,7 @@ class RPCService:
             action = p['action']
             if action == 'inspect':
                 fields(p['payload'])
-            elif action in INGRESS_ACTIONS:ingress_payload(p['payload'])
+            elif action in INGRESS_RESERVED_ACTIONS:ingress_payload(p['payload'])
             elif action==MAINTENANCE_ACTION:maintenance_payload(p['payload'])
             elif action==DOWNLOAD_ACTION:download_payload(p['payload'])
             elif action=='resume_download':check_resume_payload(p['payload'])
@@ -661,8 +663,13 @@ class RPCService:
                 if prior['action'] != action or canonical(prior['payload']) != canonical(p['payload']): raise ValueError('幂等键已被不同请求使用')
                 return prior
             if action in INGRESS_ACTIONS:
-                operation=self.ingress_store.submit_migration if action==INGRESS_ACTION else self.ingress_store.submit_recovery
+                if action==INGRESS_ACTION:operation=self.ingress_store.submit_migration
+                else:
+                    plan=self.ingress_store.get_recovery_preview(principal.identity,p['payload']['preview_id'])
+                    operation=self.ingress_store.submit_successor_recovery if plan['schema_version']==3 else self.ingress_store.submit_recovery
                 task=operation(principal.identity,key,p['payload'],self.ingress_authority);self.ingress_wakeup.set();return task
+            if action==SUCCESSOR_ACTION:
+                task=self.ingress_jobs().submit_successor(principal.identity,key,p['payload']);self.ingress_wakeup.set();return task
             if action==MAINTENANCE_ACTION:
                 plan=self.maintenance_store.get_preview(principal.identity,p['payload']['preview_id'])
                 if plan['schema_version']!=2:raise ValueError('公开维护需要完整v2原计划，请重新预检查')
@@ -721,6 +728,9 @@ class RPCService:
                     plan_mode(document, self.snapshot())
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
+            if p.get('action')==SUCCESSOR_ACTION:
+                fields(p,('key','action','payload'));ingress_payload(p['payload'])
+                return self.ingress_store.withdraw(principal.identity,text(p['key'],'幂等键'),SUCCESSOR_ACTION,p['payload'],before_write=lambda:self.ingress_store.permission(principal.identity,self.ingress_authority,mutate=True))
             if p.get('action') in INGRESS_ACTIONS:
                 fields(p,('key','action','payload'));operation=self.ingress_store.withdraw_migration if p['action']==INGRESS_ACTION else self.ingress_store.withdraw_recovery
                 return operation(principal.identity,text(p['key'],'幂等键'),p['payload'],self.ingress_authority)

@@ -40,7 +40,7 @@ class SuccessorRPCTests(unittest.TestCase):
         self.f.f.f.f.transport.runner=runner
         response=self.call('ingress.successor.recovery.preview',dict(task_id=task['id'],direction='apply'));self.assertTrue(response['ok'],response);recovery=response['result'];self.assertEqual(recovery['schema_version'],3)
         self.assertTrue(self.call('ingress.recovery.preview.get',dict(preview_id=recovery['preview_id']))['result']['execution_available'])
-        request=self.call('tasks.submit',dict(action='recover_ingress',key='recovery',payload={k:recovery[k] for k in ('preview_id','plan_sha256','control_generation')}));self.assertTrue(request['ok'],request)
+        request=self.call('tasks.submit',dict(action='recover_ingress',key='successor-recovery',payload={k:recovery[k] for k in ('preview_id','plan_sha256','control_generation')}));self.assertTrue(request['ok'],request)
         self.assertEqual(self.service.ingress_jobs().run_recovery(request['result']['id'])['status'],'succeeded')
         self.assertEqual(self.f.store.get(task['id'])['status'],'succeeded')
 
