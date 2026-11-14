@@ -158,6 +158,13 @@ class MaintenancePower(MaintenancePreparations):
     def reconcile_completion_intent(self,actor,key,*,daemon_lock,guard=None):
         return self.query_completion_intent(actor,key,daemon_lock=daemon_lock,persist=True,guard=guard)
 
+    def reconcile_power_completion(self,actor,key):
+        """经服务来源守卫保存原回执；结果未知时只查询，不补发。"""
+        guard=self.service.recovery_control_guard;daemon_lock=getattr(self.store,'daemon_lock',None)
+        if not callable(guard):raise ValueError('收尾控制来源保护不可用')
+        require_daemon_lock(self.store.path.parent,daemon_lock)
+        return self.reconcile_completion_intent(actor,key,daemon_lock=daemon_lock,guard=guard)
+
     def inspect_recovery_interlocks(self,task_id,actor):
         """查询原电源与收尾状态；不发新动作，不授权启动或释放锁。"""
         started=time.monotonic();sampled_at=self.store.clock();context=self.store.recovery_parent(task_id,actor,self.authority);plan=context['plan'];saved=self.store.checkpoints(task_id);nodes={}

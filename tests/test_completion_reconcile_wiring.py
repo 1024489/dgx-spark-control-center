@@ -38,9 +38,25 @@ class CompletionReconcileWiringTests(unittest.TestCase):
         self.assertEqual(self.service.tasks.checkpoints(self.task['id'])['maintenance-completion:worker'],self.marker)
         self.assertEqual(self.locks(),before);self.assertFalse(result['services_restored']);self.assertFalse(result['business_verified'])
         self.assertEqual([request['method'] for _,request,_ in self.calls if request['method'].startswith('power.')],['power.status','power.completion','power.status'])
-    def test_pending_and_changed_receipt_never_create_checkpoint(self):
+    def test_pending_receipt_never_creates_checkpoint(self):
         self.marker=None;self.assertEqual(self.reconcile()['state'],'pending')
         self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
+    def test_wrong_recovery_identifier_is_rejected_without_checkpoint(self):
+        self.marker['recovery_id']='f'*32
+        with self.assertRaises(ValueError):self.reconcile()
+        self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
+        self.assertTrue(self.locks())
+    def test_revocation_during_observation_rejects_without_checkpoint(self):
+        def revoke(node,method):
+            if method=='power.status':self.server.roles={501:'viewer'}
+        self.after=revoke
+        with self.assertRaises(ValueError):self.reconcile()
+        self.assertNotIn('maintenance-completion:worker',self.service.tasks.checkpoints(self.task['id']))
+        self.assertTrue(self.locks())
+    def test_existing_original_receipt_is_idempotent(self):
+        first=self.reconcile();self.assertEqual(self.reconcile(),first)
+        with self.service.tasks.connect() as db:self.assertEqual(db.execute("SELECT count(*) FROM task_checkpoints WHERE task_id=? AND name='maintenance-completion:worker'",(self.task['id'],)).fetchone()[0],1)
+
     def test_guard_unavailable_refuses_before_any_query(self):
         self.service.recovery_control_guard=None
         with self.assertRaises(ValueError):self.reconcile()
