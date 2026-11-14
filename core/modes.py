@@ -125,6 +125,93 @@ class ModeStore(Database):
                 raise ValueError('模式不存在')
 
 
+class ModeRecoveryApprovals(ModeStore):
+    """内部可信审批账本；调用方负责认证身份，不直接接收客户端审批对象。"""
+    APPROVALS="CREATE TABLE mode_recovery_approvals(id TEXT PRIMARY KEY,mode_id TEXT NOT NULL,revision INTEGER NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,approved_at REAL NOT NULL,FOREIGN KEY(mode_id,revision) REFERENCES mode_revisions(mode_id,revision))"
+    REQUESTS="CREATE TABLE mode_recovery_approval_requests(actor TEXT NOT NULL,request_key TEXT NOT NULL,operation TEXT NOT NULL,body TEXT NOT NULL,result TEXT NOT NULL,created_at REAL NOT NULL,PRIMARY KEY(actor,request_key))"
+
+    @classmethod
+    def schema(cls,db,create=False):
+        names={'mode_recovery_approvals':cls.APPROVALS,'mode_recovery_approval_requests':cls.REQUESTS}
+        objects=db.execute("SELECT name,type,sql FROM sqlite_master WHERE lower(name) IN ('mode_recovery_approvals','mode_recovery_approval_requests')").fetchall()
+        if not objects and create:
+            for sql in names.values():db.execute(sql)
+            objects=db.execute("SELECT name,type,sql FROM sqlite_master WHERE lower(name) IN ('mode_recovery_approvals','mode_recovery_approval_requests')").fetchall()
+        if not objects:return False
+        normalize=lambda sql:re.sub(r'[\s"`\[\];]','',sql.lower())
+        if len(objects)!=2 or any(row['name'] not in names or row['type']!='table' or normalize(row['sql'])!=normalize(names[row['name']]) for row in objects) or db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND lower(tbl_name) IN ('mode_recovery_approvals','mode_recovery_approval_requests')").fetchone():raise ValueError('恢复审批账本结构未知')
+        return True
+
+    @staticmethod
+    def authorize(actor,authority):
+        if not isinstance(actor,str) or not actor.strip() or len(actor)>200 or any(ord(c)<32 for c in actor):raise ValueError('审批身份无效')
+        value=authority(actor)
+        if not isinstance(value,dict) or value.get('role')!='admin' or value.get('read_only') is not False:raise ValueError('恢复审批需要当前管理员')
+
+    @staticmethod
+    def current(db,mode_id,revision):
+        if not identifier(mode_id) or type(revision) is not int or revision<1:raise ValueError('模式身份或修订无效')
+        row=db.execute('SELECT m.latest,m.archived,r.payload FROM modes m JOIN mode_revisions r ON r.mode_id=m.id AND r.revision=? WHERE m.id=?',(revision,mode_id)).fetchone()
+        catalog=db.execute('SELECT MAX(revision) FROM registry_revisions').fetchone() if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_revisions'").fetchone() else None
+        if row is None or row['latest']!=revision or row['archived']!=0 or catalog is None or catalog[0] is None:raise ValueError('模式修订、归档或登记目录不可用于恢复')
+        mode=json.loads(row['payload']);digest=recovery_mode_fingerprint(mode)
+        if mode['id']!=mode_id or mode['revision']!=revision or mode['catalog_revision']!=catalog[0]:raise ValueError('模式与当前登记目录不符')
+        return mode,digest,catalog[0]
+
+    @staticmethod
+    def request(db,actor,key,operation,body):
+        if not isinstance(key,str) or not key.strip() or len(key)>200 or any(ord(c)<32 for c in key):raise ValueError('审批请求编号无效')
+        row=db.execute('SELECT operation,body,result FROM mode_recovery_approval_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+        if row is None:return None
+        if row['operation']!=operation or row['body']!=canonical(body):raise ValueError('审批请求编号已用于其他操作')
+        return json.loads(row['result'])
+
+    def approve(self,actor,key,mode_id,revision,authority):
+        body=dict(mode_id=mode_id,revision=revision)
+        with self.connect(write=True,exclusive=True) as db:
+            self.authorize(actor,authority);self.schema(db,create=True);prior=self.request(db,actor,key,'approve',body)
+            if prior is not None:self.authorize(actor,authority);return prior
+            mode,digest,catalog=self.current(db,mode_id,revision)
+            if db.execute("SELECT 1 FROM mode_recovery_approvals WHERE mode_id=? AND revision=? AND status='approved'",(mode_id,revision)).fetchone():raise ValueError('该模式修订已有有效批准')
+            result=dict(approval_id=uuid.uuid4().hex,purpose='maintenance_recovery',mode_id=mode_id,revision=revision,mode_sha256=digest,catalog_revision=catalog,approved_by=actor,status='approved')
+            self.authorize(actor,authority);now=time.time()
+            db.execute('INSERT INTO mode_recovery_approvals VALUES (?,?,?,?,?,?)',(result['approval_id'],mode_id,revision,canonical(result),'approved',now))
+            db.execute('INSERT INTO mode_recovery_approval_requests VALUES (?,?,?,?,?,?)',(actor,key,'approve',canonical(body),canonical(result),now))
+            db.execute('INSERT OR IGNORE INTO mode_refs VALUES (?,?,?,?)',(mode_id,revision,'recovery-approval',result['approval_id']))
+        return result
+
+    def revoke(self,actor,key,approval_id,authority):
+        if not identifier(approval_id):raise ValueError('审批编号无效')
+        body=dict(approval_id=approval_id)
+        with self.connect(write=True,exclusive=True) as db:
+            self.authorize(actor,authority)
+            if not self.schema(db):raise ValueError('恢复审批记录不存在')
+            prior=self.request(db,actor,key,'revoke',body)
+            if prior is not None:self.authorize(actor,authority);return prior
+            row=db.execute('SELECT * FROM mode_recovery_approvals WHERE id=?',(approval_id,)).fetchone()
+            if row is None or row['status']!='approved':raise ValueError('恢复批准不存在或已撤销')
+            result=json.loads(row['payload']);result['status']='revoked';self.authorize(actor,authority);now=time.time()
+            db.execute("UPDATE mode_recovery_approvals SET status='revoked',payload=? WHERE id=?",(canonical(result),approval_id))
+            db.execute('INSERT INTO mode_recovery_approval_requests VALUES (?,?,?,?,?,?)',(actor,key,'revoke',canonical(body),canonical(result),now))
+        return result
+
+    @classmethod
+    def active_db(cls,db,mode_id,revision):
+        """由调用方在同一事务中核对审批与后续受理。"""
+        if not db.in_transaction:raise ValueError('恢复审批核对需要调用方事务')
+        if not cls.schema(db):raise ValueError('恢复审批记录不存在')
+        mode,digest,catalog=cls.current(db,mode_id,revision)
+        rows=db.execute("SELECT * FROM mode_recovery_approvals WHERE mode_id=? AND revision=? AND status='approved'",(mode_id,revision)).fetchall()
+        if len(rows)!=1:raise ValueError('恢复模式没有唯一有效批准')
+        result=json.loads(rows[0]['payload'])
+        if result.get('approval_id')!=rows[0]['id']:raise ValueError('恢复批准记录不一致')
+        require_recovery_mode_approval(mode,latest_revision=revision,archived=False,catalog_revision=catalog,approval=result)
+        return result
+
+    def active(self,mode_id,revision):
+        with self.connect() as db:return self.active_db(db,mode_id,revision)
+
+
 def plan_mode(data, catalog):
     validate_mode({k: v for k, v in data.items() if k not in ('id', 'revision', 'catalog_revision')})
     if catalog.get('registry_revision') is not None and data.get('catalog_revision') is None:

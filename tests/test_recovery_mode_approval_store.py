@@ -38,4 +38,55 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
         self.approve();other=self.modes.save({k:mode(2)[k] for k in ('name','description','scope','desired')},catalog_revision=4)
         with self.assertRaises(ValueError):self.store.approve('uid:501','approval-key',other['id'],1,self.authority)
 
+
+    def test_concurrent_approvals_allow_only_one_active_record(self):
+        from concurrent.futures import ThreadPoolExecutor
+        def run(key):
+            try:return self.approve(key)
+            except ValueError:return None
+        with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(run,('first','second')))
+        self.assertEqual(sum(value is not None for value in results),1)
+        self.assertEqual(self.store.active(self.mode['id'],1),next(value for value in results if value is not None))
+    def test_permission_revoked_before_insert_rolls_back_schema(self):
+        calls=[]
+        def authority(actor):
+            calls.append(actor)
+            if len(calls)==2:self.role='viewer'
+            return self.authority(actor)
+        with self.assertRaises(ValueError):self.store.approve('uid:501','key',self.mode['id'],1,authority)
+        with self.modes.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='mode_recovery_approvals'").fetchone())
+            self.assertFalse(db.execute('SELECT 1 FROM mode_refs').fetchone())
+    def test_new_mode_revision_or_catalog_change_invalidates_stored_approval(self):
+        self.approve()
+        with self.modes.connect(write=True) as db:db.execute('INSERT INTO registry_revisions VALUES (?,?)',(5,'{"revision":5}'))
+        with self.assertRaises(ValueError):self.store.active(self.mode['id'],1)
+    def test_active_can_be_checked_in_the_callers_transaction(self):
+        first=self.approve()
+        with self.store.connect(write=True,exclusive=True) as db:
+            self.assertEqual(self.store.active_db(db,self.mode['id'],1),first)
+        self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority)
+        with self.store.connect(write=True,exclusive=True) as db:
+            with self.assertRaises(ValueError):self.store.active_db(db,self.mode['id'],1)
+    def test_original_approval_replay_is_historical_not_current_authority(self):
+        first=self.approve();self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority)
+        self.assertEqual(self.approve(),first)
+        with self.assertRaises(ValueError):self.store.active(self.mode['id'],1)
+    def test_database_backup_contains_approval_and_revocation_records(self):
+        import sqlite3
+        from controller.backups import table_summary
+        first=self.approve();self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority)
+        with self.store.connect() as source:
+            expected=table_summary(source)
+        copy=sqlite3.connect(':memory:')
+        try:
+            with self.store.connect() as source:source.backup(copy)
+            self.assertEqual(table_summary(copy),expected)
+            self.assertEqual(expected['mode_recovery_approvals']['rows'],1)
+            self.assertEqual(expected['mode_recovery_approval_requests']['rows'],2)
+        finally:copy.close()
+    def test_revoke_key_cannot_be_reused_for_other_operation(self):
+        first=self.approve();self.store.revoke('uid:501','revoke-key',first['approval_id'],self.authority)
+        with self.assertRaises(ValueError):self.store.approve('uid:501','revoke-key',self.mode['id'],1,self.authority)
+
 if __name__=='__main__':unittest.main()
