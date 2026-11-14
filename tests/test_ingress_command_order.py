@@ -1,6 +1,10 @@
 """原迁移命令持久排序；明确回退后，迟到旧应用不能再次生效。"""
 import copy
 import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -68,3 +72,43 @@ class IngressCommandOrderTests(unittest.TestCase):
         self.journal.write_text('{}');self.journal.chmod(0o600);before=self.journal.read_bytes()
         self.assertFalse(self.send(self.wire('rollback',2,plan_sha256=None,expected_boot=fixture.fixture.BOOT))['ok'])
         self.assertFalse(self.send(self.wire('find'))['ok']);self.assertEqual(self.journal.read_bytes(),before)
+
+    def test_empty_or_ambiguous_command_stage_never_allows_old_apply_to_clean_it(self):
+        sha=self.prepare();old=self.wire('apply',2,plan_sha256=sha,expected_boot=fixture.fixture.BOOT);self.assertTrue(self.send(old)['ok'])
+        stage=self.journal.with_name(self.journal.name+'.spark-ingress-next');before=self.f.f.contents()
+        for raw in (b'',b'{"command":{'):
+            stage.write_bytes(raw);stage.chmod(0o600)
+            with self.subTest(raw=raw):self.assertFalse(self.send(old)['ok']);self.assertEqual(stage.read_bytes(),raw);self.assertEqual(self.f.f.contents(),before)
+
+    def test_complete_higher_command_stage_rejects_old_but_original_new_request_can_resume(self):
+        sha=self.prepare();old=self.wire('apply',2,plan_sha256=sha,expected_boot=fixture.fixture.BOOT);self.assertTrue(self.send(old)['ok'])
+        request=self.wire('rollback',3,plan_sha256=sha,expected_boot=fixture.fixture.BOOT)
+        from core.database import canonical
+        raw=canonical(dict(protocol_version=1,command=dict(request['params'],operation='rollback'))).encode()
+        stage=self.journal.with_name(self.journal.name+'.spark-ingress-next');stage.write_bytes(raw);stage.chmod(0o600)
+        self.assertFalse(self.send(old)['ok']);self.assertEqual(stage.read_bytes(),raw)
+        value=self.send(request);self.assertTrue(value['ok'],value);self.assertEqual(value['result']['status']['phase'],'rolled_back');self.assertFalse(stage.exists())
+
+    def test_unprepared_rollback_rejects_real_fifo_promptly_without_record_or_held_locks(self):
+        project=Path(__file__).resolve().parents[1]
+        program='''import json,os,sys,tempfile,fcntl
+from pathlib import Path
+sys.path[:0]=[sys.argv[1],str(Path(sys.argv[1])/'tests')];tempfile.tempdir=sys.argv[2]
+from test_ingress_command_order import IngressCommandOrderTests
+from test_ingress_migration import BOOT
+f=IngressCommandOrderTests();f.setUp()
+try:
+ path=f.f.f.fixture.state/'writer.json';path.unlink();os.mkfifo(path,0o600)
+ print('fifo-ready',flush=True)
+ result=f.send(f.wire('rollback',2,plan_sha256=None,expected_boot=BOOT))
+ assert result['ok'] is False and not f.journal.exists() and not f.f.f.plan_path.exists()
+ for name in ('operation.lock','writer.lock'):
+  with (f.f.f.fixture.state/name).open('r') as stream:fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+ print('bounded-rejection')
+finally:f.doCleanups()
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            try:result=subprocess.run([sys.executable,'-I','-B','-c',program,str(project),directory],capture_output=True,text=True,timeout=2)
+            except subprocess.TimeoutExpired as error:
+                self.assertIn(b'fifo-ready',error.stdout or b'');self.fail('进入目标路径后，无计划撤销被真实FIFO阻塞超过2秒')
+        self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stdout.strip(),'fifo-ready\nbounded-rejection')
