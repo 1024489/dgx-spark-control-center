@@ -138,5 +138,27 @@ class InstallIngressSchemaTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'回退未完整完成.*已移除本次组件入口'):fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,run)
         self.assertFalse(self.current.is_symlink());self.assertTrue(unit.exists())
 
+    def test_unmodified_new_origins_without_both_metadata_tables_still_refuse_old_and_new(self):
+        self.create_new_database()
+        with sqlite3.connect(self.database) as db:
+            db.execute('DROP TABLE ingress_origin_slots');db.execute('DROP TABLE ingress_origin_schema')
+        before=self.database.read_bytes()
+        for version in ('0.50.0','0.51.0'):
+            with self.subTest(version=version),self.assertRaises(ValueError):fixture.installer.install_bundle(self.bundle(version),self.home,self.f.run_command)
+            self.assertEqual(self.database.read_bytes(),before);self.assertEqual(self.f.calls,[]);self.assertFalse(self.current.exists())
+
+    def test_new_unfinished_task_prevents_even_format_compatible_rollback(self):
+        from controller.store import TaskStore
+        fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,self.f.run_command);previous=self.current.readlink();fail=self.failing_start()
+        def run(args,**kwargs):
+            result=fail(args,**kwargs)
+            if 'enable' in args:
+                self.accepted=TaskStore(self.database).submit('admin','新受理任务','inspect',{})
+                self.committed=self.database.read_bytes()
+            return result
+        with self.assertRaisesRegex(RuntimeError,'保留.*未切回'):fixture.installer.install_bundle(self.bundle('0.51.1'),self.home,run)
+        self.assertNotEqual(self.current.readlink(),previous);self.assertEqual(self.database.read_bytes(),self.committed)
+        self.assertEqual(TaskStore(self.database).find('admin','新受理任务'),self.accepted)
+
 
 if __name__=='__main__':unittest.main()
