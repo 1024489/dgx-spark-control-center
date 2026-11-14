@@ -181,3 +181,15 @@ class IngressPrecheckTests(unittest.TestCase):
         self.manifest['containers']['spark-vllm-dify-proxy']['image']=None;self.sync();self.assertFalse(self.call()['ok'])
         self.items[identity]['Image']='sha256:'+'a'*64;self.manifest['containers']['spark-vllm-dify-proxy']['image']=self.items[identity]['Image'];self.sync()
         path=self.state/'takeover.json';value=json.loads(path.read_text());value['version']=True;path.write_text(text(value));self.assertFalse(self.call()['ok'])
+
+    def test_writer_and_guard_metadata_keep_the_real_private_permission_contract(self):
+        for path,mode in ((self.state/'writer.json',0o644),(self.state,0o755),(self.reader,0o644),(self.state/'takeover.json',0o644)):
+            previous=path.stat().st_mode&0o777;path.chmod(mode)
+            try:
+                with self.subTest(path=path.name):self.assertFalse(self.call()['ok'])
+            finally:path.chmod(previous)
+
+    def test_boolean_writer_version_cannot_become_prepared_by_matching_baseline(self):
+        path=self.state/'takeover.json';record=json.loads(path.read_text());owner=json.loads(record['after']['writer']);owner['version']=True;record['after']['writer']=text(owner);path.write_text(text(record))
+        (self.state/'writer.json').write_text(text(dict(owner,owner='manager')))
+        self.assertFalse(self.call()['ok'])
