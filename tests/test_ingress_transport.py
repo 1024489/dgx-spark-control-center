@@ -3,7 +3,6 @@ import copy
 import json
 import subprocess
 import unittest
-from unittest.mock import patch
 
 from agents.control_rpc import ControlNode
 from core.database import canonical
@@ -16,6 +15,7 @@ class IngressTransportTests(unittest.TestCase):
     def setUp(self):
         connections.NodeClientTests.setUp(self);self.control.update(enabled=False,ingress_migration=True);self.write('control.json',self.control)
         self.m=migration.IngressMigrationTests();self.m.setUp();self.addCleanup(self.m.doCleanups)
+        self.control['generation']=self.m.fixture.policy['generation'];self.write('control.json',self.control)
         self.remote_calls=[];self.bad=lambda value:value
         from controller.ingress_transport import IngressMigrationTransport
         self.transport=IngressMigrationTransport(self.root,home=self.home,runner=self.runner)
