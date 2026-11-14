@@ -383,6 +383,7 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
                 if db.execute("SELECT 1 FROM ingress_recoveries r JOIN tasks t ON t.id=r.request_id WHERE r.task_id=? AND t.status IN ('queued','checking','running','verifying')",(plan['parent_task_id'],)).fetchone():raise ValueError('已有明确恢复申请正在排队或执行')
                 request_id=uuid.uuid4().hex;db.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)',(request_id,actor,key,'recover_ingress',encoded,'queued',self.clock()))
                 db.execute('INSERT INTO ingress_recoveries(request_id,task_id,preview_id) VALUES (?,?,?)',(request_id,plan['parent_task_id'],plan['preview_id']));db.execute('UPDATE ingress_recovery_previews SET request_id=? WHERE id=?',(request_id,row['id']));self._event(db,request_id,'queued','明确恢复申请已持久受理；原任务和影响锁保持')
+                db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(request_id,'ingress-recovery-plan',canonical(plan)))
         return self.get(request_id)
 
     def withdraw_recovery(self,actor,key,payload,authority):
