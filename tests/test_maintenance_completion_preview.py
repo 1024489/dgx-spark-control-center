@@ -92,6 +92,20 @@ class CompletionPreviewTests(unittest.TestCase):
             target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600);before=target.read_bytes()
             with self.assertRaisesRegex(ValueError,'格式|兼容'):install.installer.confirm_database_compatible(root,'0.53.0')
             install.installer.confirm_database_compatible(root,'0.54.0');self.assertEqual(target.read_bytes(),before)
+    def test_format_upgrade_preserves_existing_successor_slot_and_history(self):
+        from controller.ingress_schema import require_successor_format,version
+        with self.service.tasks.connect(write=True) as db:
+            require_successor_format(db)
+            for migration in ('a'*32,'b'*32):db.execute('INSERT INTO ingress_origins VALUES (?,?,?,?,?,NULL)',(migration,'fixture-node','fixture-gen','{}',3))
+            db.execute('INSERT INTO ingress_origin_slots VALUES (?,?,?)',('fixture-node','fixture-gen','b'*32))
+            db.execute('INSERT INTO ingress_successor_links VALUES (?,?,?)',('b'*32,'a'*32,'{}'))
+        with self.service.tasks.connect() as db:
+            before={name:[tuple(row) for row in db.execute('SELECT * FROM '+name+' ORDER BY 1')] for name in ('ingress_origins','ingress_origin_slots','ingress_successor_links')}
+            self.assertEqual(version(db),3)
+        self.preview()
+        with self.service.tasks.connect(write=True) as db:
+            self.assertEqual(version(db),4);require_successor_format(db);self.assertEqual(version(db),4)
+            self.assertEqual({name:[tuple(row) for row in db.execute('SELECT * FROM '+name+' ORDER BY 1')] for name in before},before)
     def test_orphan_maintenance_marker_cannot_be_treated_as_empty_database(self):
         from controller.ingress_schema import RECOVERY_MARKER,version
         with sqlite3.connect(':memory:') as db:
