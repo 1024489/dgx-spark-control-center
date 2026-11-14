@@ -11,6 +11,17 @@ func ingressChecks() throws {
     let successorFixture = fixture.deletingLastPathComponent().appendingPathComponent("ingress-successor.json")
     let successorDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: successorFixture))
     guard case let .object(successorRaw)? = successorDocument["plan"], case let .object(successorRecoveryRaw)? = successorDocument["recovery"], case let .object(predecessor)? = successorRaw["predecessor"] else { fatalError("继任真实协议夹具不完整") }
+    func nodeVersion(_ raw: [String: RPCValue], _ version: String) -> [String: RPCValue] {
+        var result = raw
+        if case var .object(spec)? = result["spec"], case var .object(source)? = spec["source"] {
+            spec["component_version"] = .string(version); source["component_version"] = .string(version)
+            spec["source"] = .object(source); result["spec"] = .object(spec)
+        } else { fatalError("迁移节点夹具缺失") }
+        return result
+    }
+    _ = try IngressMigrationPlan(raw: nodeVersion(raw, "0.15.0"))
+    _ = try IngressMigrationPlan(raw: nodeVersion(successorRaw, "0.15.0"))
+    rejects("未知迁移节点版本仍拒绝") { _ = try IngressMigrationPlan(raw: nodeVersion(raw, "0.16.0")) }
     let successor = try IngressMigrationPlan(raw: successorRaw)
     let successorRecovery = try IngressRecoveryPlan(raw: successorRecoveryRaw, original: successor, taskID: successor.migrationID)
     expect(successorRecovery.schemaVersion == 3 && successor.commandRevision > 0, "继任恢复沿原任务和前驱确认")

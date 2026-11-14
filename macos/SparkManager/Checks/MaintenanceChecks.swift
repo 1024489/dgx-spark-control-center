@@ -216,7 +216,7 @@ func maintenanceChecks() throws {
     }
     do { let current = try MaintenancePlan(raw: sourceVersion("0.14.0")); expect(current.schemaVersion == 2 && current.recoveryPolicy == "manual", "0.14完整三角色计划沿用手动恢复边界") }
     catch { expect(false, "0.14完整三角色计划应被接受：\(error)") }
-    for version in ["0.14.1", "0.15.0", "99.0.0"] {
+    for version in ["0.14.1", "0.16.0", "99.0.0"] {
         rejects("未登记Node版本仍拒绝：" + version) { _ = try MaintenancePlan(raw: sourceVersion(version)) }
     }
     let catalogData = Data(#"{"nodes":{"head":{"label":"Spark-1","role":"spark","online":true},"worker":{"label":"Spark-2","role":"spark","online":true},"business":{"label":"业务保护","role":"guard","online":true}},"services":{},"registry_revision":1}"#.utf8)
