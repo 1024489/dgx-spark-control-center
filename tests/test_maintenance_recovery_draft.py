@@ -14,7 +14,9 @@ class RecoveryDraftTests(unittest.TestCase):
     both=fixture.RecoveryModeCandidatesTests.both
     locks=fixture.RecoveryModeCandidatesTests.locks
     add_mode=fixture.RecoveryModeCandidatesTests.add_mode
-    def setUp(self):fixture.RecoveryModeCandidatesTests.setUp(self)
+    def setUp(self):
+        from contextlib import nullcontext
+        fixture.RecoveryModeCandidatesTests.setUp(self);self.service.recovery_draft_guard=nullcontext
     def draft(self,choice,role='admin'):
         return self.call('maintenance.recovery.draft',dict(task_id=self.task['id'],choice=choice),role=role)
     def test_manual_draft_is_bound_and_read_back_without_device_action(self):
@@ -35,9 +37,9 @@ class RecoveryDraftTests(unittest.TestCase):
         mode=self.add_mode('审批切换',approved=True);approval=self.service.recovery_mode_approvals.active(mode['id'],1)
         choice=dict(policy='approved_mode',mode_id=mode['id'],revision=1,approval_id=approval['approval_id'],mode_sha256=approval['mode_sha256'])
         original=self.service.maintenance_store.create_recovery_draft
-        def create(*args):
+        def create(*args,**kwargs):
             self.service.recovery_mode_approvals.revoke('uid:501','change-after-read',approval['approval_id'],lambda _:dict(role='admin',read_only=False),expected_approval_version=1)
-            return original(*args)
+            return original(*args,**kwargs)
         with patch.object(self.service.maintenance_store,'create_recovery_draft',side_effect=create):self.assertFalse(self.draft(choice)['ok'])
         self.assertFalse(any(k.startswith('maintenance-recovery-draft:') for k in self.service.tasks.checkpoints(self.task['id'])))
     def test_other_administrator_cannot_read_original_actors_draft(self):
@@ -66,24 +68,96 @@ class RecoveryDraftTests(unittest.TestCase):
     def test_connection_changed_during_final_authority_cannot_save_draft(self):
         from unittest.mock import patch
         original=self.service.maintenance_store.create_recovery_draft
-        def create(task,actor,choice,preflight,authority,source):
+        def create(task,actor,choice,preflight,authority,source,**kwargs):
             calls=[]
             def changing(who):
                 calls.append(True)
                 if len(calls)==4:
                     self.fleet['peers']['worker']['host']='192.0.2.99';self.write('fleet.json',self.fleet)
                 return authority(who)
-            return original(task,actor,choice,preflight,changing,source)
+            return original(task,actor,choice,preflight,changing,source,**kwargs)
+        with patch.object(self.service.maintenance_store,'create_recovery_draft',side_effect=create):self.assertFalse(self.draft(dict(policy='manual'))['ok'])
+        self.assertFalse(any(key.startswith('maintenance-recovery-draft:') for key in self.service.tasks.checkpoints(self.task['id'])))
+
+    def test_database_writer_and_draft_do_not_deadlock_on_authority(self):
+        import threading
+        import time
+        from unittest.mock import patch
+        from controller.daemon import ControllerServer
+        self.daemon_lock.close();server=ControllerServer(self.root,self.service,roles={501:'admin'})
+        original=self.service.maintenance_store.create_recovery_draft;ready=threading.Event();proceed=threading.Event();done=threading.Event();errors=[];threads=[]
+        def writer():
+            try:
+                with self.service.tasks.connect(write=True,exclusive=True):
+                    ready.set();proceed.wait(3);self.service.maintenance_authority('uid:501')
+                done.set()
+            except Exception as error:errors.append(error)
+        def create(*args,**kwargs):
+            thread=threading.Thread(target=writer);threads.append(thread);thread.start();self.assertTrue(ready.wait(2))
+            timer=threading.Timer(.15,proceed.set);timer.start();threads.append(timer)
+            return original(*args,**kwargs)
+        try:
+            started=time.monotonic()
+            with patch.object(self.service.maintenance_store,'create_recovery_draft',side_effect=create):result=self.draft(dict(policy='manual'))
+            self.assertTrue(result['ok'],result);self.assertLess(time.monotonic()-started,2);self.assertTrue(done.wait(2));self.assertFalse(errors)
+        finally:
+            proceed.set()
+            for thread in threads:thread.join(6)
+            server.server.server_close();server.lock.close()
+
+    def test_actual_draft_serializes_role_revocation_until_after_commit(self):
+        import threading
+        from unittest.mock import patch
+        from controller.daemon import ControllerServer
+        self.daemon_lock.close();server=ControllerServer(self.root,self.service,roles={501:'admin'})
+        started=threading.Event();finished=threading.Event();threads=[];original=self.service.maintenance_store.create_recovery_draft
+        def revoke():started.set();server.roles[501]='viewer';finished.set()
+        def create(task,actor,choice,preflight,authority,source,**kwargs):
+            def watched(plan,checked):
+                source(plan,checked)
+                if not threads:
+                    thread=threading.Thread(target=revoke);threads.append(thread);thread.start();self.assertTrue(started.wait(2));self.assertFalse(finished.wait(.1))
+            return original(task,actor,choice,preflight,authority,watched,**kwargs)
+        try:
+            with patch.object(self.service.maintenance_store,'create_recovery_draft',side_effect=create):self.draft(dict(policy='manual'))
+            self.assertTrue(finished.wait(2));self.assertEqual(server.roles[501],'viewer')
+            self.assertEqual(sum(k.startswith('maintenance-recovery-draft:') for k in self.service.tasks.checkpoints(self.task['id'])),1)
+        finally:
+            for thread in threads:thread.join(3)
+            server.server.server_close();server.lock.close()
+
+    def test_capability_does_not_advertise_draft_without_guard(self):
+        self.service.recovery_draft_guard=None
+        self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_drafts'])
+        from contextlib import nullcontext
+        self.service.recovery_draft_guard=nullcontext
+        self.assertTrue(self.call('system.capabilities',{})['result']['maintenance_recovery_drafts'])
+        self.service.read_only=True
+        self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_drafts'])
+
+    def test_missing_guard_rejects_draft_without_writes(self):
+        self.service.recovery_draft_guard=None
+        self.assertFalse(self.draft(dict(policy='manual'))['ok'])
+        self.assertFalse(any(key.startswith('maintenance-recovery-draft:') for key in self.service.tasks.checkpoints(self.task['id'])))
+    def test_revoked_during_second_source_check_cannot_save_draft(self):
+        from unittest.mock import patch
+        original=self.service.maintenance_store.create_recovery_draft
+        def create(task,actor,choice,preflight,authority,source,**kwargs):
+            calls=[]
+            def changing(plan,checked):
+                source(plan,checked);calls.append(True)
+                if len(calls)==2:self.service.role_lookup=lambda _: 'viewer'
+            return original(task,actor,choice,preflight,authority,changing,**kwargs)
         with patch.object(self.service.maintenance_store,'create_recovery_draft',side_effect=create):self.assertFalse(self.draft(dict(policy='manual'))['ok'])
         self.assertFalse(any(key.startswith('maintenance-recovery-draft:') for key in self.service.tasks.checkpoints(self.task['id'])))
 
     def test_revoked_during_source_check_cannot_save_draft(self):
         from unittest.mock import patch
         original=self.service.maintenance_store.create_recovery_draft
-        def create(task,actor,choice,preflight,authority,source):
+        def create(task,actor,choice,preflight,authority,source,**kwargs):
             def changing(plan,checked):
                 source(plan,checked);self.service.role_lookup=lambda _: 'viewer'
-            return original(task,actor,choice,preflight,authority,changing)
+            return original(task,actor,choice,preflight,authority,changing,**kwargs)
         with patch.object(self.service.maintenance_store,'create_recovery_draft',side_effect=create):self.assertFalse(self.draft(dict(policy='manual'))['ok'])
         self.assertFalse(any(key.startswith('maintenance-recovery-draft:') for key in self.service.tasks.checkpoints(self.task['id'])))
 

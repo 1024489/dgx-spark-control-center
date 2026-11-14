@@ -1,5 +1,6 @@
 """维护的持久预览和原意图；接线执行器前不开放电源任务入口。"""
 import json
+from contextlib import nullcontext
 import re
 import time
 import uuid
@@ -172,29 +173,36 @@ class MaintenanceStore(TaskStore):
         if task['actor']!=plan['actor'] or json.loads(task['payload'])!={key:plan[key] for key in ('preview_id','plan_sha256','control_generation')}:raise ValueError('维护原任务与计划不符')
         return task,plan
 
-    def recovery_parent(self,task_id,actor,authority,*,verify=None,write=False):
+    def recovery_parent(self,task_id,actor,authority,*,verify=None,write=False,guard=None):
         """核对原维护和锁；默认只读，内部草案可在同一事务保存。"""
+        if guard is not None and (not write or not callable(guard)):raise ValueError('恢复保护必须在写事务中使用')
         with self.connect(write=write,exclusive=write) as db:
-            self.permission(actor,authority);task,plan=self.task_plan(db,task_id);saved=self.checkpoints_db(db,task_id)
-            if 'maintenance-drain-intent' not in saved:raise ValueError('原维护没有需要核对的排空意图')
-            required=plan['impact']['required_locks']
-            if task['status']=='needs_attention':
-                self.holds(db,task_id,plan);mode='parent'
-            elif task['status']=='cancelled':
-                report=saved.get('maintenance-result');fields(report,('schema_version','scope','plan_sha256','nodes','service_recovery_required','services_restored','power_confirmed','business_verified'))
-                if report['schema_version']!=1 or type(report['schema_version']) is not int or report['scope']!='power_arrangements_only' or report['plan_sha256']!=plan['plan_sha256'] or report['service_recovery_required'] is not True or any(report[k] is not False for k in ('services_restored','power_confirmed','business_verified')) or saved.get('maintenance-drain-result',{}).get('changes_confirmed') is not True:raise ValueError('原取消结果未确认需要恢复')
-                intents={node:saved['maintenance-intent:'+node]['request']['params'] for node in plan['nodes'] if 'maintenance-intent:'+node in saved}
-                if not isinstance(report['nodes'],dict) or set(report['nodes'])!=set(intents):raise ValueError('原取消节点范围不符')
-                for node,value in report['nodes'].items():
-                    checked_receipt(value,intents[node])
-                    if not closed(value):raise ValueError('原电源安排未确认关闭')
-                mode='reacquire'
-            else:raise ValueError('原维护任务不在可核对恢复的状态')
-            conflicts={resource:row['task_id'] for resource in required if (row:=db.execute('SELECT task_id FROM resource_locks WHERE resource=?',(resource,)).fetchone()) is not None and row['task_id']!=task_id}
-            self.permission(actor,authority)
-            if verify is not None:verify(db)
-            return dict(task_id=task_id,plan=plan,lock_mode=mode,required_locks=required,lock_conflicts=conflicts)
-
+            with (guard() if guard is not None else nullcontext(None)) as guard_check:
+                self.permission(actor,authority);task,plan=self.task_plan(db,task_id);saved=self.checkpoints_db(db,task_id)
+                if 'maintenance-drain-intent' not in saved:raise ValueError('原维护没有需要核对的排空意图')
+                required=plan['impact']['required_locks']
+                if task['status']=='needs_attention':
+                    self.holds(db,task_id,plan);mode='parent'
+                elif task['status']=='cancelled':
+                    report=saved.get('maintenance-result');fields(report,('schema_version','scope','plan_sha256','nodes','service_recovery_required','services_restored','power_confirmed','business_verified'))
+                    if report['schema_version']!=1 or type(report['schema_version']) is not int or report['scope']!='power_arrangements_only' or report['plan_sha256']!=plan['plan_sha256'] or report['service_recovery_required'] is not True or any(report[k] is not False for k in ('services_restored','power_confirmed','business_verified')) or saved.get('maintenance-drain-result',{}).get('changes_confirmed') is not True:raise ValueError('原取消结果未确认需要恢复')
+                    intents={node:saved['maintenance-intent:'+node]['request']['params'] for node in plan['nodes'] if 'maintenance-intent:'+node in saved}
+                    if not isinstance(report['nodes'],dict) or set(report['nodes'])!=set(intents):raise ValueError('原取消节点范围不符')
+                    for node,value in report['nodes'].items():
+                        checked_receipt(value,intents[node])
+                        if not closed(value):raise ValueError('原电源安排未确认关闭')
+                    mode='reacquire'
+                else:raise ValueError('原维护任务不在可核对恢复的状态')
+                conflicts={resource:row['task_id'] for resource in required if (row:=db.execute('SELECT task_id FROM resource_locks WHERE resource=?',(resource,)).fetchone()) is not None and row['task_id']!=task_id}
+                self.permission(actor,authority)
+                if verify is not None:
+                    if guard is None:verify(db)
+                    else:verify(db,guard_check)
+                result=dict(task_id=task_id,plan=plan,lock_mode=mode,required_locks=required,lock_conflicts=conflicts)
+                if guard is not None:
+                    if guard_check is not None:guard_check()
+                    db.commit()
+                return result
     def recovery_modes(self,task_id,actor,authority):
         """列出已批准且仍有效的当前模式；只说明范围，不授权恢复。"""
         from core.modes import ModeRecoveryApprovals
@@ -217,7 +225,7 @@ class MaintenanceStore(TaskStore):
         context=self.recovery_parent(task_id,actor,authority,verify=collect)
         return dict(schema_version=1,parent_task_id=task_id,original_plan_sha256=context['plan']['plan_sha256'],lock_mode=context['lock_mode'],modes=candidates,execution_available=False,services_restored=False,business_verified=False)
 
-    def create_recovery_draft(self,task_id,actor,choice,preflight,authority,source):
+    def create_recovery_draft(self,task_id,actor,choice,preflight,authority,source,*,guard):
         """只保存原维护恢复选择和当时证据；不能作为执行授权。"""
         from core.modes import ModeRecoveryApprovals
         text(actor,200)
@@ -228,7 +236,11 @@ class MaintenanceStore(TaskStore):
         fields(preflight,('schema_version','scope','parent_task_id','original_plan_sha256','lock_mode','lock_conflicts','current_impact','execution_available','reason','services_restored','business_verified','power_interlocks'))
         if preflight['schema_version']!=2 or type(preflight['schema_version']) is not int or preflight['scope']!='maintenance_recovery_preflight' or preflight['parent_task_id']!=task_id or preflight['execution_available'] is not False or preflight['reason']!='recovery_protocol_unavailable' or preflight['services_restored'] is not False or preflight['business_verified'] is not False:raise ValueError('原恢复预检查范围无效')
         saved=[]
-        def persist(db):
+        def persist(db,guard_check):
+            def check_source(plan,checked):
+                if guard_check is not None:guard_check()
+                source(plan,checked)
+                if guard_check is not None:guard_check()
             task,plan=self.task_plan(db,task_id);impact=preflight['current_impact']
             if not isinstance(impact,dict) or self.registry(db)!=plan['registry'] or preflight['original_plan_sha256']!=plan['plan_sha256'] or any(impact.get(k)!=plan['impact'][k] for k in ('registry_sha256','connection_sha256','power_nodes','affected_nodes','guard_nodes','required_locks')):raise ValueError('原维护登记、来源或影响已变化')
             lock_mode='parent' if task['status']=='needs_attention' else 'reacquire' if task['status']=='cancelled' else None
@@ -248,14 +260,14 @@ class MaintenanceStore(TaskStore):
             if not finite(now) or any(not finite(stamp) or not -5<=now-stamp<=30 for stamp in times):raise ValueError('恢复预检查采样已过期')
             draft=dict(schema_version=1,draft_id=uuid.uuid4().hex,parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],actor=actor,choice=choice,mode=mode,approval=approval,preflight=preflight,created_at=now,expires_at=min(now+30,*(stamp+30 for stamp in times)),complete=False,execution_available=False,services_restored=False,business_verified=False)
             draft['draft_sha256']=fingerprint(draft)
-            self.permission(actor,authority);source(plan,preflight);self.permission(actor,authority);source(plan,preflight)
+            self.permission(actor,authority);check_source(plan,preflight);self.permission(actor,authority);check_source(plan,preflight);self.permission(actor,authority)
             current=time.time()
             if not finite(current) or not now-5<=current<=draft['expires_at']:raise ValueError('恢复草案采样在保存前过期')
             encoded=canonical(draft);size=len(encoded.encode('utf-8'))
             existing=db.execute("SELECT count(*),COALESCE(sum(length(CAST(payload AS BLOB))),0) FROM task_checkpoints WHERE task_id=? AND substr(name,1,27)='maintenance-recovery-draft:'",(task_id,)).fetchone()
             if existing[0]>=MAX_RECOVERY_DRAFT_COUNT or size>MAX_RECOVERY_DRAFT_BYTES or existing[1]+size>MAX_RECOVERY_DRAFT_BYTES:raise ValueError('原任务恢复草案已达保存上限')
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'maintenance-recovery-draft:'+draft['draft_id'],encoded));saved.append(draft)
-        self.recovery_parent(task_id,actor,authority,verify=persist,write=True)
+        self.recovery_parent(task_id,actor,authority,verify=persist,write=True,guard=guard)
         return saved[0]
 
     def get_recovery_draft(self,task_id,draft_id,actor,authority):

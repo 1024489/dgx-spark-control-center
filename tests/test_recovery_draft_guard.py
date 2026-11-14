@@ -25,4 +25,17 @@ class RecoveryDraftGuardTests(unittest.TestCase):
                 thread.join(2);self.assertTrue(finished.is_set());self.assertEqual(server.roles[os.geteuid()],'viewer')
             finally:server.server.server_close();server.lock.close()
 
+
+    def test_readonly_change_waits_and_replaced_lock_is_detected(self):
+        with tempfile.TemporaryDirectory(prefix='recovery-guard-',dir='/private/tmp') as folder:
+            root=Path(folder);service=RPCService(root);server=ControllerServer(root,service);started=threading.Event();finished=threading.Event()
+            def restrict():started.set();service.read_only=True;finished.set()
+            try:
+                with server.recovery_draft_guard() as check:
+                    thread=threading.Thread(target=restrict);thread.start();self.assertTrue(started.wait(2));self.assertFalse(finished.wait(.1))
+                    (root/'reader-setup.lock').rename(root/'old-lock');(root/'reader-setup.lock').touch(mode=0o600)
+                    with self.assertRaises(ValueError):check()
+                thread.join(2);self.assertTrue(finished.is_set());self.assertTrue(service.read_only)
+            finally:server.server.server_close();server.lock.close()
+
 if __name__=='__main__':unittest.main()

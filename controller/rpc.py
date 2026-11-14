@@ -79,6 +79,7 @@ class RPCService:
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
+        self._state_lock=threading.RLock()
         if (Path(root)/'RESTORE_OFFLINE.json').exists() or (Path(root)/'RESTORE_OFFLINE.json').is_symlink():
             raise ValueError('离线恢复目录禁止启动协调服务，请先独立核验并重新纳管')
         if mode_adapter_factory is not None and not callable(mode_adapter_factory):
@@ -90,6 +91,7 @@ class RPCService:
         self.backup_store=BackupStore(root/'control.sqlite')
         self.storage_store=StorageStore(root/'control.sqlite');self.storage_jobs=StorageJobs(self.storage_store)
         self.diagnostic_access = DiagnosticAccessStore(root / 'control.sqlite')
+        self.recovery_draft_guard=None
         self.modes = ModeStore(root / 'control.sqlite')
         self.recovery_mode_approvals=ModeRecoveryApprovals(root/'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
@@ -122,12 +124,28 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.60.0')
+        self.server_version = metadata.get('version', '0.61.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
         registry = self.registry.get()
         return build_catalog(registry, self.fleet.collect(registry['nodes'])) if registry else {'nodes': {}, 'services': {}}
+
+    @property
+    def read_only(self):
+        with self._state_lock:return self._read_only
+
+    @read_only.setter
+    def read_only(self,value):
+        with self._state_lock:self._read_only=value
+
+    @property
+    def role_lookup(self):
+        with self._state_lock:return self._role_lookup
+
+    @role_lookup.setter
+    def role_lookup(self,value):
+        with self._state_lock:self._role_lookup=value
 
     def poll_schedules(self, roles, *, now=None):
         return self.schedules.tick(roles,read_only=self.read_only,execute_modes=self.execute_modes,generation=self.control_generation,now=now)
@@ -407,7 +425,7 @@ class RPCService:
                     'maintenance_tasks':True,'maintenance_monitor':self.maintenance_health(),
                     'maintenance_observation_versions':[1,2],'maintenance_boot_evidence':True,
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
-                    'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,'maintenance_recovery_preflight':True,'maintenance_recovery_preflight_versions':[1,2],'maintenance_recovery_modes':True,'maintenance_recovery_drafts':True,
+                    'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,'maintenance_recovery_preflight':True,'maintenance_recovery_preflight_versions':[1,2],'maintenance_recovery_modes':True,'maintenance_recovery_drafts':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and callable(self.recovery_draft_guard),
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
@@ -451,13 +469,14 @@ class RPCService:
             return result
         if method=='maintenance.recovery.draft':
             fields(p,('task_id','choice'));task_id=text(p['task_id'],'原维护任务ID',128)
+            if not callable(self.recovery_draft_guard):raise NotImplementedError('恢复草案缺少受控来源保护')
             preflight=self.dispatch('maintenance.recovery.preflight',dict(task_id=task_id,version=2),principal)
             def source(plan,checked):
                 path=self.fleet.root/'fleet.json'
                 try:private_file(path);config=json.loads(path.read_text());validate_fleet(config)
                 except (OSError,ValueError) as error:raise ValueError('恢复草案连接来源无效') from error
                 if hashlib.sha256(canonical(config).encode()).hexdigest()!=checked['current_impact']['connection_sha256']:raise ValueError('恢复草案连接来源已变化')
-            return self.maintenance_store.create_recovery_draft(task_id,principal.identity,p['choice'],preflight,self.maintenance_authority,source)
+            return self.maintenance_store.create_recovery_draft(task_id,principal.identity,p['choice'],preflight,self.maintenance_authority,source,guard=self.recovery_draft_guard)
         if method=='maintenance.recovery.draft.get':
             fields(p,('task_id','draft_id'))
             return self.maintenance_store.get_recovery_draft(text(p['task_id'],'原维护任务ID',128),text(p['draft_id'],'草案ID',128),principal.identity,self.maintenance_authority)
@@ -846,7 +865,7 @@ class RPCService:
             if method == 'tasks.result':
                 if task['action'] == 'inspect':
                     return self.diagnostic_access.release_result(principal.identity, principal.role, task_id)
-                records=self.tasks.checkpoints(task_id,exclude_prefix='maintenance-recovery-draft:' if task['action']==MAINTENANCE_ACTION else None)
+                records=self.tasks.checkpoints(task_id,exclude_prefix='maintenance-recovery-draft:') if task['action']==MAINTENANCE_ACTION else self.tasks.checkpoints(task_id)
                 if task['action']=='recover_ingress':
                     plan=self.ingress_store.recovery_history(task_id)
                     if 'ingress-recovery-plan' in records and records['ingress-recovery-plan']!=plan:raise ValueError('原恢复历史计划与持久引用不符')

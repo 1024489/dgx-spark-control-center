@@ -1,12 +1,15 @@
 """单实例 Unix socket 管理服务；后台任务独立于 SSH 客户端。"""
 import argparse
 import ctypes
+from collections.abc import MutableMapping
+from contextlib import contextmanager
 import fcntl
 import json
 import os
 import signal
 import socket
 import socketserver
+import stat
 import sqlite3
 import struct
 import sys
@@ -57,6 +60,22 @@ def rpc_exchange(path, request):
         return json.loads(response)
 
 
+class GuardedRoles(MutableMapping):
+    """角色读取与修改共享进程锁，不暴露未受保护的原字典。"""
+    def __init__(self,lock,values):self.lock=lock;self._data=dict(values)
+    def __getitem__(self,key):
+        with self.lock:return self._data[key]
+    def __setitem__(self,key,value):
+        with self.lock:self._data[key]=value
+    def __delitem__(self,key):
+        with self.lock:del self._data[key]
+    def __iter__(self):
+        with self.lock:return iter(tuple(self._data))
+    def __len__(self):
+        with self.lock:return len(self._data)
+
+
+
 class ControllerServer:
     def __init__(self, root, service=None, roles=None, *, service_factory=None):
         if (service is None)==(service_factory is None) or service_factory is not None and not callable(service_factory):raise ValueError('现有服务和延后构造函数必须且只能提供一个')
@@ -65,6 +84,7 @@ class ControllerServer:
         stat = self.root.stat()
         if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
             raise ValueError('管理数据目录须归当前账号所有且权限为 0700')
+        self._roles_lock=threading.RLock()
         self.roles = roles if roles is not None else {os.geteuid(): 'admin'}
         self.stopping = threading.Event()
         self._closed = False
@@ -142,9 +162,35 @@ class ControllerServer:
             self.service.ingress_health=lambda:dict(self.ingress_worker_state,alive=self.ingress_worker.is_alive() and not self.stopping.is_set())
             self.service.role_lookup=lambda actor:self.schedule_roles().get(actor)
             self.service.recovery_mode_approvals.daemon_lock=self.lock
+            self.service.recovery_draft_guard=self.recovery_draft_guard
         except BaseException:
             self.lock.close()
             raise
+
+    @property
+    def roles(self):return self._roles
+
+    @roles.setter
+    def roles(self,values):
+        with self._roles_lock:self._roles=GuardedRoles(self._roles_lock,values)
+
+    @contextmanager
+    def recovery_draft_guard(self):
+        """与受控连接配置写入及角色修改互斥，覆盖最终本地事务。"""
+        path=self.root/'reader-setup.lock'
+        try:fd=os.open(path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+        except OSError as error:raise ValueError('恢复草案连接锁不可用') from error
+        try:
+            def check():
+                try:info=os.fstat(fd);named=path.lstat()
+                except OSError as error:raise ValueError('恢复草案连接锁已变化') from error
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1 or info.st_mode&0o077 or (info.st_dev,info.st_ino)!=(named.st_dev,named.st_ino):raise ValueError('恢复草案连接锁身份无效')
+            check()
+            try:fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            except BlockingIOError as error:raise ValueError('连接配置正在调整，请稍后重试') from error
+            check()
+            with self._roles_lock, self.service._state_lock:yield check
+        finally:os.close(fd)
 
     def serve_forever(self):
         self.worker.start()
@@ -156,7 +202,7 @@ class ControllerServer:
         self.server.serve_forever(poll_interval=.1)
 
     def schedule_roles(self):
-        return {'uid:'+str(uid):role for uid,role in self.roles.items() if type(uid) is int and uid>=0}
+        with self._roles_lock:return {'uid:'+str(uid):role for uid,role in self.roles.items() if type(uid) is int and uid>=0}
 
     def download_health(self):
         nodes={str(node):dict(self.download_worker_states[node],alive=worker.is_alive()) for node,worker in self.download_workers.items()}
