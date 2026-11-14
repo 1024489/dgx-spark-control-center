@@ -160,3 +160,19 @@ extension OperationSubmission {
         try validate(); let plan = status.plan; try imRequire(action == .recoverIngress && payload == plan.payload && identity == plan.actor && imFresh(plan.createdAt, plan.expiresAt, now) && !status.expired && status.executionAvailable && status.requestID == nil)
     }
 }
+
+private func imTask(_ task: ManagedTask, action: String, actor: String, payload: [String: RPCValue], reference: ManagedTask?) throws {
+    _ = try imText(.string(task.id), ingressID); _ = try imText(task.idemKey.map(RPCValue.string))
+    try imRequire(task.action == action && task.actor == actor && task.payload == payload)
+    if let reference { try imRequire(task.id == reference.id && task.actor == reference.actor && task.action == reference.action && task.idemKey == reference.idemKey && task.payload == reference.payload) }
+}
+
+extension IngressMigrationPlan {
+    public func validateTask(_ task: ManagedTask, reference: ManagedTask? = nil) throws { try imTask(task, action: "migrate_ingress", actor: actor, payload: payload, reference: reference) }
+}
+
+extension IngressRecoveryPlan {
+    public func validateTask(_ task: ManagedTask, reference: ManagedTask? = nil) throws {
+        try imTask(task, action: "recover_ingress", actor: actor, payload: payload, reference: reference); try imRequire(task.id != parentTaskID)
+    }
+}
