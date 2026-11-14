@@ -184,6 +184,10 @@ class NodeRecoveryInterlockTests(unittest.TestCase):
                     db.execute('INSERT INTO runtime_probes VALUES (?,?,?,?,NULL)',('orphan','{}',None,None))
                 path.chmod(0o600)
                 with self.assertRaises(ValueError):inspect_original_interlocks(case.node,request)
+                with sqlite3.connect(path) as db:
+                    db.execute('ALTER TABLE runtime_probes RENAME TO hidden_runtime_probes')
+                    db.execute('CREATE VIEW runtime_probes AS SELECT result FROM hidden_runtime_probes WHERE 0')
+                with self.assertRaises(ValueError):inspect_original_interlocks(case.node,request)
             with patch('agents.maintenance_recovery.read_boot_id',return_value='aaaaaaaa-1111-4111-8111-111111111111'):
                 with self.assertRaises(ValueError):inspect_original_interlocks(case.node,request)
         finally:case.doCleanups()
