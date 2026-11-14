@@ -143,10 +143,10 @@ class ModeRecoveryApprovals(ModeStore):
         return True
 
     @staticmethod
-    def authorize(actor,authority):
+    def authorize(actor,authority,*,write=True):
         if not isinstance(actor,str) or not actor.strip() or len(actor)>200 or any(ord(c)<32 for c in actor):raise ValueError('审批身份无效')
         value=authority(actor)
-        if not isinstance(value,dict) or value.get('role')!='admin' or value.get('read_only') is not False:raise ValueError('恢复审批需要当前管理员')
+        if not isinstance(value,dict) or value.get('role')!='admin' or type(value.get('read_only')) is not bool or write and value['read_only'] is not False:raise ValueError('恢复审批需要当前管理员')
 
     @staticmethod
     def current(db,mode_id,revision):
@@ -166,12 +166,14 @@ class ModeRecoveryApprovals(ModeStore):
         if row['operation']!=operation or row['body']!=canonical(body):raise ValueError('审批请求编号已用于其他操作')
         return json.loads(row['result'])
 
-    def approve(self,actor,key,mode_id,revision,authority):
-        body=dict(mode_id=mode_id,revision=revision)
+    def approve(self,actor,key,mode_id,revision,authority,*,expected_sha256,expected_catalog_revision):
+        if not isinstance(expected_sha256,str) or re.fullmatch(r'[0-9a-f]{64}',expected_sha256) is None or type(expected_catalog_revision) is not int or expected_catalog_revision<1:raise ValueError('审批需要明确模式摘要及登记目录')
+        body=dict(mode_id=mode_id,revision=revision,mode_sha256=expected_sha256,catalog_revision=expected_catalog_revision)
         with self.connect(write=True,exclusive=True) as db:
             self.authorize(actor,authority);self.schema(db,create=True);prior=self.request(db,actor,key,'approve',body)
             if prior is not None:self.authorize(actor,authority);return prior
             mode,digest,catalog=self.current(db,mode_id,revision)
+            if digest!=expected_sha256 or catalog!=expected_catalog_revision:raise ValueError('审批前模式内容或登记目录已变化')
             if db.execute("SELECT 1 FROM mode_recovery_approvals WHERE mode_id=? AND revision=? AND status='approved'",(mode_id,revision)).fetchone():raise ValueError('该模式修订已有有效批准')
             result=dict(approval_id=uuid.uuid4().hex,purpose='maintenance_recovery',mode_id=mode_id,revision=revision,mode_sha256=digest,catalog_revision=catalog,approved_by=actor,status='approved')
             self.authorize(actor,authority);now=time.time()
@@ -194,6 +196,17 @@ class ModeRecoveryApprovals(ModeStore):
             db.execute("UPDATE mode_recovery_approvals SET status='revoked',payload=? WHERE id=?",(canonical(result),approval_id))
             db.execute('INSERT INTO mode_recovery_approval_requests VALUES (?,?,?,?,?,?)',(actor,key,'revoke',canonical(body),canonical(result),now))
         return result
+
+    def preview(self,actor,mode_id,revision,authority):
+        """只读取当前模式及当前批准，不创建批准或执行计划。"""
+        with self.connect() as db:
+            self.authorize(actor,authority,write=False);mode,digest,catalog=self.current(db,mode_id,revision)
+            approval=None
+            if self.schema(db):
+                rows=db.execute("SELECT id FROM mode_recovery_approvals WHERE mode_id=? AND revision=? AND status='approved'",(mode_id,revision)).fetchall()
+                if rows:approval=self.active_db(db,mode_id,revision)
+            self.authorize(actor,authority,write=False)
+            return dict(mode=mode,mode_sha256=digest,catalog_revision=catalog,approval=approval,execution_available=False)
 
     @classmethod
     def active_db(cls,db,mode_id,revision):

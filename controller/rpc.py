@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agents.readonly_probe import sample
-from core.modes import ModeStore, plan_mode
+from core.modes import ModeStore, ModeRecoveryApprovals, plan_mode
 from core.registry import RegistryStore, build_catalog
 from core.database import canonical
 from core.system_versions import make_snapshot, finite
@@ -73,8 +73,8 @@ class RPCService:
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact','maintenance.power.preflight'}
-    READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight','maintenance.recovery.preflight'}
-    WRITES=WRITES|{'maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview','ingress.successor.recovery.preview'}
+    READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight','maintenance.recovery.preflight','modes.recovery.approval.preview'}
+    WRITES=WRITES|{'modes.recovery.approval.approve','modes.recovery.approval.revoke','maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview','ingress.successor.recovery.preview'}
     READS=READS|{'ingress.preflight','ingress.preview.get','ingress.recovery.preview.get'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -91,6 +91,7 @@ class RPCService:
         self.storage_store=StorageStore(root/'control.sqlite');self.storage_jobs=StorageJobs(self.storage_store)
         self.diagnostic_access = DiagnosticAccessStore(root / 'control.sqlite')
         self.modes = ModeStore(root / 'control.sqlite')
+        self.recovery_mode_approvals=ModeRecoveryApprovals(root/'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
         self.maintenance_store=MaintenanceStore(root/'control.sqlite')
         self.ingress_store=IngressRecoveryStore(root/'control.sqlite');self.ingress_transport=None
@@ -121,7 +122,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.56.0')
+        self.server_version = metadata.get('version', '0.57.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -266,6 +267,7 @@ class RPCService:
             if principal.role not in ('admin', 'operator', 'viewer'):
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
             download_admin=principal.role=='admin' and self.role_lookup(principal.identity)=='admin'
+            if method.startswith('modes.recovery.approval.') and not download_admin:return self.error(request_id,'forbidden','恢复模式审批需要当前管理员权限')
             if method.startswith('ingress.') and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复需要当前管理员权限')
             if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in INGRESS_RESERVED_ACTIONS and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复任务需要当前管理员权限')
             if method in ('maintenance.preview','maintenance.preview.get','maintenance.recovery.preflight') and not download_admin:return self.error(request_id,'forbidden','持久维护确认计划需要当前管理员权限')
@@ -295,7 +297,7 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
             # 读取可能等库；维护详情与缓存回执交付前重新核当前身份。
-            sensitive=method.startswith('ingress.') or method=='maintenance.recovery.preflight' or method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
+            sensitive=method.startswith(('ingress.','modes.recovery.approval.')) or method=='maintenance.recovery.preflight' or method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
             if method in ('tasks.get','tasks.result','tasks.events','tasks.cancel'):
                 sensitive=self.tasks.get(request['params']['task_id'])['action'] in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
             elif method=='tasks.find':sensitive=result['task'] is not None and result['task']['action'] in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
@@ -393,6 +395,8 @@ class RPCService:
                     'model_verifications':True,'verify_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'model_recovery_requests':True,'recover_recipe_model':principal.role=='admin' and self.verify_recipe_model,
                     'recipe_execution_backends': ['uni','mp','ray'], 'runtime_plan_versions': [1,2],
+                    'recovery_mode_approval_read':principal.role=='admin' and self.role_lookup(principal.identity)=='admin',
+                    'recovery_mode_approval_write':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only,
                     'configuration_task_actions': sorted(CONFIGURATION_ACTIONS),
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
                     'system_snapshots':True,'system_snapshot_versions':[2],
@@ -621,6 +625,19 @@ class RPCService:
             fields(p, ('document', 'expected_revision'))
             task = self.configurations.perform(principal.identity, uuid.uuid4().hex, 'registry_save', p)
             return self.tasks.checkpoints(task['id'])['configuration']['after']
+        if method.startswith('modes.recovery.approval.'):
+            authority=lambda actor:dict(role=self.role_lookup(actor),read_only=self.read_only)
+            if method=='modes.recovery.approval.preview':
+                fields(p,('mode_id','revision'))
+                return self.recovery_mode_approvals.preview(principal.identity,text(p['mode_id'],'模式 ID'),positive(p['revision'],'修订'),authority)
+            if method=='modes.recovery.approval.approve':
+                fields(p,('mode_id','revision','key','mode_sha256','catalog_revision'))
+                receipt=self.recovery_mode_approvals.approve(principal.identity,text(p['key'],'请求编号'),text(p['mode_id'],'模式 ID'),positive(p['revision'],'修订'),authority,expected_sha256=p['mode_sha256'],expected_catalog_revision=positive(p['catalog_revision'],'登记目录修订'))
+                return dict(receipt=receipt,receipt_is_historical=True,execution_available=False)
+            if method=='modes.recovery.approval.revoke':
+                fields(p,('approval_id','key'))
+                receipt=self.recovery_mode_approvals.revoke(principal.identity,text(p['key'],'请求编号'),text(p['approval_id'],'批准编号'),authority)
+                return dict(receipt=receipt,receipt_is_historical=True,execution_available=False)
         if method == 'modes.list':
             fields(p)
             return self.modes.list()
