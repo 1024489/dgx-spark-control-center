@@ -9,6 +9,23 @@ func maintenanceChecks() throws {
     let recoveryDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: recoveryFixture))
     guard case let .object(recoveryPlanRaw)? = recoveryDocument["plan"], case let .object(preflightRaw)? = recoveryDocument["preflight"], case let .string(parentID)? = recoveryDocument["task_id"] else { fatalError("维护恢复真实协议夹具缺失") }
     let recoveryPlan = try MaintenancePlan(raw: recoveryPlanRaw)
+    let draftFixture = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-recovery-draft.json")
+    let draftDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: draftFixture))
+    guard case let .object(draftPlanRaw)? = draftDocument["plan"], case let .object(envelope)? = draftDocument["response"], case let .object(receiptRaw)? = envelope["result"], case let .string(draftTask)? = draftDocument["task_id"] else { fatalError("隔离草案回执夹具缺失") }
+    let draftPlan = try MaintenancePlan(raw: draftPlanRaw)
+    let draftWireRequest = try RecoveryDraftRequest(taskID: draftTask, originalPlanSHA: draftPlan.sha256, identity: "uid:501", controller: node(), choice: ["policy": .string("manual")], key: "wire-fixture")
+    let receipt = try MaintenanceRecoveryDraftReceipt(raw: receiptRaw, original: draftPlan, request: draftWireRequest)
+    expect(!receipt.executionAvailable && !receipt.complete, "历史草案回执绑定原请求，且不代表恢复完成")
+    for key in ["actor", "request_key", "parent_task_id", "original_plan_sha256", "draft_id"] {
+        var altered = receiptRaw; altered[key] = .string("forged")
+        rejects("草案回执不能替换原身份、请求或任务：" + key) { _ = try MaintenanceRecoveryDraftReceipt(raw: altered, original: draftPlan, request: draftWireRequest) }
+    }
+    for key in ["complete", "execution_available", "services_restored", "business_verified"] {
+        var altered = receiptRaw; altered[key] = .bool(true)
+        rejects("草案回执不能伪称执行或恢复：" + key) { _ = try MaintenanceRecoveryDraftReceipt(raw: altered, original: draftPlan, request: draftWireRequest) }
+    }
+    var wrongChoice = receiptRaw; wrongChoice["choice"] = .object(["policy": .string("other")])
+    rejects("草案回执不能替换原选择") { _ = try MaintenanceRecoveryDraftReceipt(raw: wrongChoice, original: draftPlan, request: draftWireRequest) }
     if let path = ProcessInfo.processInfo.environment["SPARK_RECOVERY_MODES_WIRE"] {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         guard let wrapper = try JSONSerialization.jsonObject(with: data) as? [String: Any],
