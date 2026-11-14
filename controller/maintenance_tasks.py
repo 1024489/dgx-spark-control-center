@@ -17,6 +17,8 @@ from .maintenance_evidence import validate_observation
 from .ingress_schema import require_maintenance_format, require_completion_intent_format, require_completion_sending_format, require_daemon_lock
 
 ACTION='maintain_power'
+MAX_RECOVERY_DRAFT_COUNT=32
+MAX_RECOVERY_DRAFT_BYTES=512*1024
 SCHEMA='''CREATE TABLE IF NOT EXISTS maintenance_previews(
 id TEXT PRIMARY KEY,actor TEXT NOT NULL,plan TEXT NOT NULL,sha256 TEXT NOT NULL,
 expires_at REAL NOT NULL,task_id TEXT UNIQUE REFERENCES tasks(id));'''
@@ -170,9 +172,9 @@ class MaintenanceStore(TaskStore):
         if task['actor']!=plan['actor'] or json.loads(task['payload'])!={key:plan[key] for key in ('preview_id','plan_sha256','control_generation')}:raise ValueError('维护原任务与计划不符')
         return task,plan
 
-    def recovery_parent(self,task_id,actor,authority,*,verify=None):
-        """只读核对原维护和锁；返回值不授权恢复、取锁或节点动作。"""
-        with self.connect() as db:
+    def recovery_parent(self,task_id,actor,authority,*,verify=None,write=False):
+        """核对原维护和锁；默认只读，内部草案可在同一事务保存。"""
+        with self.connect(write=write,exclusive=write) as db:
             self.permission(actor,authority);task,plan=self.task_plan(db,task_id);saved=self.checkpoints_db(db,task_id)
             if 'maintenance-drain-intent' not in saved:raise ValueError('原维护没有需要核对的排空意图')
             required=plan['impact']['required_locks']
@@ -214,6 +216,60 @@ class MaintenanceStore(TaskStore):
             self.permission(actor,authority)
         context=self.recovery_parent(task_id,actor,authority,verify=collect)
         return dict(schema_version=1,parent_task_id=task_id,original_plan_sha256=context['plan']['plan_sha256'],lock_mode=context['lock_mode'],modes=candidates,execution_available=False,services_restored=False,business_verified=False)
+
+    def create_recovery_draft(self,task_id,actor,choice,preflight,authority,source):
+        """只保存原维护恢复选择和当时证据；不能作为执行授权。"""
+        from core.modes import ModeRecoveryApprovals
+        text(actor,200)
+        if not isinstance(choice,dict) or choice.get('policy') not in ('manual','approved_mode') or not callable(source):raise ValueError('恢复方式或来源无效')
+        choice=json.loads(canonical(choice));preflight=json.loads(canonical(preflight))
+        fields(choice,('policy',) if choice['policy']=='manual' else ('policy','mode_id','revision','approval_id','mode_sha256'))
+        if choice['policy']=='approved_mode' and (not identifier(choice['mode_id']) or type(choice['revision']) is not int or choice['revision']<1 or not isinstance(choice['approval_id'],str) or re.fullmatch(r'[0-9a-f]{32}',choice['approval_id']) is None or not isinstance(choice['mode_sha256'],str) or re.fullmatch(r'[0-9a-f]{64}',choice['mode_sha256']) is None):raise ValueError('恢复模式确认无效')
+        fields(preflight,('schema_version','scope','parent_task_id','original_plan_sha256','lock_mode','lock_conflicts','current_impact','execution_available','reason','services_restored','business_verified','power_interlocks'))
+        if preflight['schema_version']!=2 or type(preflight['schema_version']) is not int or preflight['scope']!='maintenance_recovery_preflight' or preflight['parent_task_id']!=task_id or preflight['execution_available'] is not False or preflight['reason']!='recovery_protocol_unavailable' or preflight['services_restored'] is not False or preflight['business_verified'] is not False:raise ValueError('原恢复预检查范围无效')
+        saved=[]
+        def persist(db):
+            task,plan=self.task_plan(db,task_id);impact=preflight['current_impact']
+            if not isinstance(impact,dict) or self.registry(db)!=plan['registry'] or preflight['original_plan_sha256']!=plan['plan_sha256'] or any(impact.get(k)!=plan['impact'][k] for k in ('registry_sha256','connection_sha256','power_nodes','affected_nodes','guard_nodes','required_locks')):raise ValueError('原维护登记、来源或影响已变化')
+            lock_mode='parent' if task['status']=='needs_attention' else 'reacquire' if task['status']=='cancelled' else None
+            required=plan['impact']['required_locks'];conflicts={r:row['task_id'] for r in required if (row:=db.execute('SELECT task_id FROM resource_locks WHERE resource=?',(r,)).fetchone()) is not None and row['task_id']!=task_id}
+            if preflight['lock_mode']!=lock_mode or preflight['lock_conflicts']!=conflicts:raise ValueError('原维护状态或锁持有人已变化')
+            mode=None;approval=None
+            if choice['policy']=='approved_mode':
+                approval=ModeRecoveryApprovals.active_db(db,choice['mode_id'],choice['revision'])
+                if approval['approval_id']!=choice['approval_id'] or approval['mode_sha256']!=choice['mode_sha256']:raise ValueError('原模式批准已变化')
+                mode,mode_sha,catalog=ModeRecoveryApprovals.current(db,choice['mode_id'],choice['revision'])
+                if mode_sha!=choice['mode_sha256'] or catalog!=plan['registry']['revision']:raise ValueError('原模式或目录已变化')
+            now=time.time();times=[impact.get('checked_at')]
+            if preflight['power_interlocks'] is not None:times.append(preflight['power_interlocks'].get('checked_at'))
+            observations=impact.get('node_observations')
+            if not isinstance(observations,dict):raise ValueError('恢复节点观察无效')
+            times.extend(value.get('sampled_at') for value in observations.values() if isinstance(value,dict) and value.get('status')=='fresh')
+            if not finite(now) or any(not finite(stamp) or not -5<=now-stamp<=30 for stamp in times):raise ValueError('恢复预检查采样已过期')
+            draft=dict(schema_version=1,draft_id=uuid.uuid4().hex,parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],actor=actor,choice=choice,mode=mode,approval=approval,preflight=preflight,created_at=now,expires_at=min(now+30,*(stamp+30 for stamp in times)),complete=False,execution_available=False,services_restored=False,business_verified=False)
+            draft['draft_sha256']=fingerprint(draft)
+            self.permission(actor,authority);source(plan,preflight);self.permission(actor,authority);source(plan,preflight)
+            current=time.time()
+            if not finite(current) or not now-5<=current<=draft['expires_at']:raise ValueError('恢复草案采样在保存前过期')
+            encoded=canonical(draft);size=len(encoded.encode('utf-8'))
+            existing=db.execute("SELECT count(*),COALESCE(sum(length(CAST(payload AS BLOB))),0) FROM task_checkpoints WHERE task_id=? AND substr(name,1,27)='maintenance-recovery-draft:'",(task_id,)).fetchone()
+            if existing[0]>=MAX_RECOVERY_DRAFT_COUNT or size>MAX_RECOVERY_DRAFT_BYTES or existing[1]+size>MAX_RECOVERY_DRAFT_BYTES:raise ValueError('原任务恢复草案已达保存上限')
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(task_id,'maintenance-recovery-draft:'+draft['draft_id'],encoded));saved.append(draft)
+        self.recovery_parent(task_id,actor,authority,verify=persist,write=True)
+        return saved[0]
+
+    def get_recovery_draft(self,task_id,draft_id,actor,authority):
+        if not isinstance(draft_id,str) or re.fullmatch(r'[0-9a-f]{32}',draft_id) is None:raise ValueError('恢复草案编号无效')
+        def permission():
+            value=authority(actor)
+            if not isinstance(value,dict) or value.get('role')!='admin' or type(value.get('read_only')) is not bool:raise ValueError('恢复草案需要当前管理员')
+        with self.connect() as db:
+            permission();task,plan=self.task_plan(db,task_id)
+            row=db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(task_id,'maintenance-recovery-draft:'+draft_id)).fetchone()
+            if row is None:raise ValueError('恢复草案不存在')
+            draft=json.loads(row['payload'])
+            if draft.get('draft_id')!=draft_id or draft.get('parent_task_id')!=task_id or draft.get('actor')!=actor or draft.get('original_plan_sha256')!=plan['plan_sha256'] or draft.get('complete') is not False or any(draft.get(k) is not False for k in ('execution_available','services_restored','business_verified')) or draft.get('draft_sha256')!=fingerprint({k:v for k,v in draft.items() if k!='draft_sha256'}):raise ValueError('恢复草案记录不一致或身份不符')
+            permission();return draft
 
     def create_completion_preview(self,task_id,node,actor,report,authority,source,*,daemon_lock=None):
         """保存只读核对的收尾候选；此记录不允许发命令或释放维护锁。"""

@@ -73,8 +73,8 @@ class RPCService:
              'schedules.list', 'schedules.get', 'schedules.runs', 'backups.list','backups.get','backups.chunk','backups.access','storage.summary','storage.list','storage.cleanup.preview','storage.node'}
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact','maintenance.power.preflight'}
-    READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight','maintenance.recovery.preflight','maintenance.recovery.modes','modes.recovery.approval.preview'}
-    WRITES=WRITES|{'modes.recovery.approval.approve','modes.recovery.approval.revoke','modes.recovery.approval.fence','maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview','ingress.successor.recovery.preview'}
+    READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight','maintenance.recovery.preflight','maintenance.recovery.modes','maintenance.recovery.draft.get','modes.recovery.approval.preview'}
+    WRITES=WRITES|{'modes.recovery.approval.approve','modes.recovery.approval.revoke','modes.recovery.approval.fence','maintenance.recovery.draft','maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview','ingress.successor.recovery.preview'}
     READS=READS|{'ingress.preflight','ingress.preview.get','ingress.recovery.preview.get'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
@@ -122,7 +122,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.59.0')
+        self.server_version = metadata.get('version', '0.60.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -270,7 +270,7 @@ class RPCService:
             if method.startswith('modes.recovery.approval.') and not download_admin:return self.error(request_id,'forbidden','恢复模式审批需要当前管理员权限')
             if method.startswith('ingress.') and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复需要当前管理员权限')
             if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in INGRESS_RESERVED_ACTIONS and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复任务需要当前管理员权限')
-            if method in ('maintenance.preview','maintenance.preview.get','maintenance.recovery.preflight','maintenance.recovery.modes') and not download_admin:return self.error(request_id,'forbidden','持久维护确认计划需要当前管理员权限')
+            if method in ('maintenance.preview','maintenance.preview.get','maintenance.recovery.preflight','maintenance.recovery.modes','maintenance.recovery.draft','maintenance.recovery.draft.get') and not download_admin:return self.error(request_id,'forbidden','持久维护确认计划需要当前管理员权限')
             if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action')==MAINTENANCE_ACTION and not download_admin:return self.error(request_id,'forbidden','维护任务需要当前管理员权限')
             if (method.startswith('downloads.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS))) and not download_admin:return self.error(request_id,'forbidden','模型下载及控制申请需要管理员权限')
             if not download_admin and method in ('tasks.get','tasks.result','tasks.events','tasks.cancel','tasks.find'):
@@ -297,7 +297,7 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
             # 读取可能等库；维护详情与缓存回执交付前重新核当前身份。
-            sensitive=method.startswith(('ingress.','modes.recovery.approval.')) or method in ('maintenance.recovery.preflight','maintenance.recovery.modes') or method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
+            sensitive=method.startswith(('ingress.','modes.recovery.approval.')) or method in ('maintenance.recovery.preflight','maintenance.recovery.modes','maintenance.recovery.draft','maintenance.recovery.draft.get') or method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
             if method in ('tasks.get','tasks.result','tasks.events','tasks.cancel'):
                 sensitive=self.tasks.get(request['params']['task_id'])['action'] in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
             elif method=='tasks.find':sensitive=result['task'] is not None and result['task']['action'] in (MAINTENANCE_ACTION,*INGRESS_RESERVED_ACTIONS)
@@ -407,7 +407,7 @@ class RPCService:
                     'maintenance_tasks':True,'maintenance_monitor':self.maintenance_health(),
                     'maintenance_observation_versions':[1,2],'maintenance_boot_evidence':True,
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
-                    'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,'maintenance_recovery_preflight':True,'maintenance_recovery_preflight_versions':[1,2],'maintenance_recovery_modes':True,
+                    'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,'maintenance_recovery_preflight':True,'maintenance_recovery_preflight_versions':[1,2],'maintenance_recovery_modes':True,'maintenance_recovery_drafts':True,
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
@@ -449,6 +449,18 @@ class RPCService:
             result=dict(plan=plan,expired=self.maintenance_store.clock()>plan['expires_at'],execution_available=available,task_id=row['task_id'])
             if self.role_lookup(principal.identity)!='admin':raise ValueError('持久维护确认计划需要当前管理员权限')
             return result
+        if method=='maintenance.recovery.draft':
+            fields(p,('task_id','choice'));task_id=text(p['task_id'],'原维护任务ID',128)
+            preflight=self.dispatch('maintenance.recovery.preflight',dict(task_id=task_id,version=2),principal)
+            def source(plan,checked):
+                path=self.fleet.root/'fleet.json'
+                try:private_file(path);config=json.loads(path.read_text());validate_fleet(config)
+                except (OSError,ValueError) as error:raise ValueError('恢复草案连接来源无效') from error
+                if hashlib.sha256(canonical(config).encode()).hexdigest()!=checked['current_impact']['connection_sha256']:raise ValueError('恢复草案连接来源已变化')
+            return self.maintenance_store.create_recovery_draft(task_id,principal.identity,p['choice'],preflight,self.maintenance_authority,source)
+        if method=='maintenance.recovery.draft.get':
+            fields(p,('task_id','draft_id'))
+            return self.maintenance_store.get_recovery_draft(text(p['task_id'],'原维护任务ID',128),text(p['draft_id'],'草案ID',128),principal.identity,self.maintenance_authority)
         if method=='maintenance.recovery.modes':
             fields(p,('task_id',))
             return self.maintenance_store.recovery_modes(text(p['task_id'],'原维护任务ID',128),principal.identity,self.maintenance_authority)
@@ -834,7 +846,7 @@ class RPCService:
             if method == 'tasks.result':
                 if task['action'] == 'inspect':
                     return self.diagnostic_access.release_result(principal.identity, principal.role, task_id)
-                records=self.tasks.checkpoints(task_id)
+                records=self.tasks.checkpoints(task_id,exclude_prefix='maintenance-recovery-draft:' if task['action']==MAINTENANCE_ACTION else None)
                 if task['action']=='recover_ingress':
                     plan=self.ingress_store.recovery_history(task_id)
                     if 'ingress-recovery-plan' in records and records['ingress-recovery-plan']!=plan:raise ValueError('原恢复历史计划与持久引用不符')

@@ -213,10 +213,13 @@ class TaskStore(Database):
                 raise ValueError('节点动作意图与任务不匹配')
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)', (task_id, 'node-intent:' + action_id, canonical(request)))
 
-    def checkpoints(self, task_id):
+    def checkpoints(self, task_id, *, exclude_prefix=None):
         with self.connect() as db:
-            return {row['name']: json.loads(row['payload']) for row in
-                    db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?', (task_id,))}
+            if exclude_prefix is None:
+                rows=db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=?', (task_id,))
+            else:
+                rows=db.execute('SELECT name,payload FROM task_checkpoints WHERE task_id=? AND substr(name,1,?)!=?', (task_id,len(exclude_prefix),exclude_prefix))
+            return {row['name']:json.loads(row['payload']) for row in rows}
 
     def fail_if_queued(self, task_id, message):
         with self.connect(write=True) as db:
