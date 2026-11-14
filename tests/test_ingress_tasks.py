@@ -120,3 +120,23 @@ class IngressTaskTests(unittest.TestCase):
             self.assertFalse(thread.is_alive());self.assertTrue(errors);self.assertIsInstance(errors[0],ValueError)
         finally:locker.close()
         with self.store.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM tasks').fetchone()[0],0)
+
+    def test_preview_waiting_sql_never_reuses_source_freshness_from_before_the_lock(self):
+        waiting=threading.Event();errors=[];original=sqlite3.connect;locker=original(self.store.path,isolation_level=None);locker.execute('BEGIN IMMEDIATE')
+        def connect(*args,**kwargs):
+            db=original(*args,**kwargs);db.set_trace_callback(lambda sql:waiting.set() if sql=='BEGIN EXCLUSIVE' else None);return db
+        def create():
+            try:self.preview()
+            except Exception as error:errors.append(error)
+        try:
+            with patch('core.database.sqlite3.connect',side_effect=connect):
+                thread=threading.Thread(target=create);thread.start();self.assertTrue(waiting.wait(2));self.now[0]+=40;locker.rollback();thread.join(3)
+            self.assertFalse(thread.is_alive());self.assertTrue(errors);self.assertIsInstance(errors[0],ValueError)
+        finally:locker.close()
+        with self.store.connect() as db:
+            for table in ('ingress_previews','ingress_origins','tasks'):self.assertEqual(db.execute('SELECT count(*) FROM '+table).fetchone()[0],0)
+
+    def test_slow_authority_cannot_mint_a_new_preview_from_expired_source(self):
+        def slow(actor):self.now[0]+=40;return self.authority(actor)
+        with self.assertRaises(ValueError):self.store.create_preview('admin',self.spec,slow)
+        with self.store.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM ingress_previews').fetchone()[0],0)
