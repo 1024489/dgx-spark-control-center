@@ -24,6 +24,8 @@ from .download_transport import configure_download_transport
 from .power_transport import configure_power_transport
 from .maintenance_transport import configure_maintenance_transport
 from .maintenance_tasks import ACTION as MAINTENANCE_ACTION
+from .ingress_transport import configure_ingress_transport
+from .rpc import INGRESS_ACTIONS
 
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -130,6 +132,9 @@ class ControllerServer:
             self.maintenance_worker=threading.Thread(target=self.work_maintenance,name='spark-maintenance',daemon=False)
             self.maintenance_worker_state=dict(status='starting')
             self.service.maintenance_health=lambda:dict(self.maintenance_worker_state,alive=self.maintenance_worker.is_alive() and not self.stopping.is_set())
+            self.ingress_worker=threading.Thread(target=self.work_ingress,name='spark-ingress',daemon=False)
+            self.ingress_worker_state=dict(status='starting')
+            self.service.ingress_health=lambda:dict(self.ingress_worker_state,alive=self.ingress_worker.is_alive() and not self.stopping.is_set())
             self.service.role_lookup=lambda actor:self.schedule_roles().get(actor)
         except BaseException:
             self.lock.close()
@@ -140,6 +145,7 @@ class ControllerServer:
         self.alert_worker.start()
         self.schedule_worker.start()
         self.maintenance_worker.start()
+        self.ingress_worker.start()
         for worker in self.download_workers.values():worker.start()
         self.server.serve_forever(poll_interval=.1)
 
@@ -246,6 +252,36 @@ class ControllerServer:
                 print('维护后台发生异常，请核对原任务记录',file=sys.stderr,flush=True)
             self.service.maintenance_wakeup.wait(.2);self.service.maintenance_wakeup.clear()
 
+    def work_ingress(self):
+        cursor=None;observed_cursor=None;observed_at=0
+        while not self.stopping.is_set():
+            try:
+                if self.service.read_only or self.service.ingress_transport is None:
+                    self.ingress_worker_state=dict(status='unavailable',at=time.time())
+                else:
+                    self.ingress_worker_state=dict(status='ready',at=time.time());jobs=self.service.ingress_jobs(stopping=self.stopping.is_set)
+                    batch=self.service.ingress_store.ingress_candidates(after=cursor)
+                    if not batch:cursor=None
+                    for task in batch:
+                        if self.stopping.is_set():break
+                        cursor=(task['created_at'],task['id']);self.ingress_worker_state=dict(status='ready',at=time.time(),active_task_id=task['id'])
+                        try:(jobs.run if task['action']==INGRESS_ACTIONS[0] else jobs.run_recovery)(task['id'])
+                        except Exception:print('入口迁移执行或原回执未确认，保留原任务记录',file=sys.stderr,flush=True)
+                    # 每轮至多观察一项；新排队任务优先，旧原任务已有恢复申请时不另行完成。
+                    if not self.stopping.is_set() and time.monotonic()-observed_at>=3:
+                        pending=self.service.ingress_store.ingress_candidates(pending=True,after=observed_cursor)
+                        if not pending:observed_cursor=None
+                        else:
+                            task=pending[0];observed_cursor=(task['created_at'],task['id']);self.ingress_worker_state=dict(status='ready',at=time.time(),active_task_id=task['id'])
+                            try:(jobs.reconcile if task['action']==INGRESS_ACTIONS[0] else jobs.reconcile_recovery)(task['id'])
+                            except Exception:print('入口迁移原状态查询未确认，未重发写命令',file=sys.stderr,flush=True)
+                        observed_at=time.monotonic()
+                    self.ingress_worker_state=dict(status='ready',at=time.time())
+            except Exception:
+                self.ingress_worker_state=dict(status='degraded',at=time.time(),message='入口迁移后台未完成核对，原意图和影响锁保持')
+                print('入口迁移后台发生异常，请核对原任务',file=sys.stderr,flush=True)
+            self.service.ingress_wakeup.wait(.2);self.service.ingress_wakeup.clear()
+
     def work(self):
         cursor = None
         reconciled_at = 0
@@ -279,7 +315,7 @@ class ControllerServer:
                     elif task['status'] not in ('failed', 'cancelled', 'succeeded'):
                         self.service.tasks.fail_inspection(task_id)
                     self.pending_inspection_cleanup.discard(task_id)
-                batch = self.service.tasks.list(status='queued', after=cursor,exclude_actions=(MAINTENANCE_ACTION,))
+                batch = self.service.tasks.list(status='queued', after=cursor,exclude_actions=(MAINTENANCE_ACTION,*INGRESS_ACTIONS))
                 if not batch:
                     cursor = None
                 self.worker_state = {'status': 'ready', 'at': time.time()}
@@ -374,13 +410,15 @@ class ControllerServer:
         self.service.schedule_wakeup.set()
         self.service.download_wakeup.set()
         self.service.maintenance_wakeup.set()
+        self.service.ingress_wakeup.set()
         self.server.shutdown()
         self.worker.join(timeout=10)
         self.alert_worker.join(timeout=15)
         self.schedule_worker.join(timeout=10)
         self.maintenance_worker.join(timeout=35)
+        self.ingress_worker.join(timeout=35)
         for worker in self.download_workers.values():worker.join(timeout=15)
-        if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive() or self.maintenance_worker.is_alive() or any(worker.is_alive() for worker in self.download_workers.values()):
+        if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive() or self.maintenance_worker.is_alive() or self.ingress_worker.is_alive() or any(worker.is_alive() for worker in self.download_workers.values()):
             raise RuntimeError('后台任务尚未结束，保留服务锁等待进程退出')
         self.server.server_close()
         self.path.unlink(missing_ok=True)
@@ -401,6 +439,7 @@ def main():
     configure_download_transport(service,args.data_dir)
     configure_power_transport(service,args.data_dir)
     configure_maintenance_transport(service,args.data_dir)
+    configure_ingress_transport(service,args.data_dir)
     server = ControllerServer(args.data_dir, service)
     stopped = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):

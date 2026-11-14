@@ -1,6 +1,7 @@
 """原迁移固定通道；混合文件组查询不依赖普通能力或旧业务摘要。"""
 import re
 import time
+from pathlib import Path
 
 from core.system_versions import finite
 from .power_transport import boot, fingerprint
@@ -109,3 +110,10 @@ class IngressMigrationTransport(RuntimeControlTransport):
             return value
         if plan_sha256 is not None and value['status']['plan_sha256']!=plan_sha256 or write and value['status']['current_boot']!=current_boot:raise ValueError('原迁移计划或本次启动身份不符')
         return value
+
+
+def configure_ingress_transport(service,root,*,home=None,runner=None):
+    service.ingress_transport=None
+    if service.read_only or not (Path(root)/'control.json').exists():return
+    try:service.ingress_transport=IngressMigrationTransport(root,home=home,**({} if runner is None else {'runner':runner}))
+    except (OSError,ValueError):return
