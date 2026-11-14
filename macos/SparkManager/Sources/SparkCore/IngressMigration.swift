@@ -20,15 +20,22 @@ private func imFresh(_ created: Double, _ expires: Double, _ now: Date) -> Bool 
 
 public struct IngressMigrationPlan: Decodable {
     public let raw: [String: RPCValue], spec: [String: RPCValue], previewID: String, migrationID: String, actor: String, direction: String, nodeID: String, controlGeneration: String, sha256: String, expectedBoot: String, currentBoot: String
-    public let nodePlanSHA256: String?, commandRevision: Int, createdAt: Double, expiresAt: Double, requiredLocks: [String], configurationNames: [String]
+    public let nodePlanSHA256: String?, schemaVersion: Int, commandRevision: Int, createdAt: Double, expiresAt: Double, requiredLocks: [String], configurationNames: [String]
     public var payload: [String: RPCValue] { ["preview_id": .string(previewID), "plan_sha256": .string(sha256), "control_generation": .string(controlGeneration)] }
     public init(from decoder: Decoder) throws { try self.init(raw: decoder.singleValueContainer().decode([String: RPCValue].self)) }
     public init(raw: [String: RPCValue]) throws {
-        try imFields(raw, ["schema_version", "preview_id", "actor", "spec", "direction", "migration_id", "current_boot", "node_plan_sha256", "command_revision", "origin_spec_sha256", "required_locks", "control_generation", "created_at", "expires_at", "plan_sha256"])
-        try imRequire(raw["schema_version"] == .int(1)); previewID = try imText(raw["preview_id"], ingressID); migrationID = try imText(raw["migration_id"], ingressID)
+        schemaVersion = try imInt(raw["schema_version"]); try imRequire([1, 2].contains(schemaVersion))
+        var fields: Set<String> = ["schema_version", "preview_id", "actor", "spec", "direction", "migration_id", "current_boot", "node_plan_sha256", "command_revision", "origin_spec_sha256", "required_locks", "control_generation", "created_at", "expires_at", "plan_sha256"]
+        if schemaVersion == 2 { fields.formUnion(["predecessor", "predecessor_spec_sha256"]) }; try imFields(raw, fields)
+        previewID = try imText(raw["preview_id"], ingressID); migrationID = try imText(raw["migration_id"], ingressID)
         actor = try imText(raw["actor"]); direction = try imText(raw["direction"]); try imRequire(["apply", "rollback"].contains(direction))
         controlGeneration = try imText(raw["control_generation"], ingressNode); sha256 = try imText(raw["plan_sha256"], ingressSHA); _ = try imText(raw["origin_spec_sha256"], ingressSHA)
         currentBoot = try imText(raw["current_boot"], ingressBoot); nodePlanSHA256 = try imNullableSHA(raw["node_plan_sha256"]); commandRevision = try imInt(raw["command_revision"])
+        if schemaVersion == 2 {
+            let predecessor = try imObject(raw["predecessor"]); try imFields(predecessor, ["migration_id", "source_sha256", "command_revision", "ledger_sha256"])
+            try imRequire(try imText(predecessor["migration_id"], ingressID) != migrationID && imInt(predecessor["command_revision"]) == commandRevision && commandRevision > 0 && direction == "apply" && nodePlanSHA256 == nil)
+            for key in ["source_sha256", "ledger_sha256"] { _ = try imText(predecessor[key], ingressSHA) }; _ = try imText(raw["predecessor_spec_sha256"], ingressSHA)
+        }
         createdAt = try imTime(raw["created_at"]); expiresAt = try imTime(raw["expires_at"]); try imRequire(expiresAt == createdAt + 120)
         spec = try imObject(raw["spec"]); try imFields(spec, ["node_id", "generation", "component_version", "component_digest", "transport_pin", "control_sha256", "source_sha256", "expected_boot", "source"])
         nodeID = try imText(spec["node_id"], ingressNode); expectedBoot = try imText(spec["expected_boot"], ingressBoot)
@@ -44,7 +51,7 @@ public struct IngressMigrationPlan: Decodable {
         for key in ["host_sources_verified", "legacy_adapter_update_required", "source_write_guards_satisfied"] { try imRequire(source[key] == .bool(true)) }
         for key in ingressFalse.union(["permission_review_required", "migration_ready", "installed"]) { try imRequire(source[key] == .bool(false)) }
         try imRequire(source["permission_findings_count"] == .int(0)); let sampled = try imTime(source["checked_at"])
-        if direction == "apply" && nodePlanSHA256 == nil { try imRequire(currentBoot == expectedBoot); if commandRevision == 0 { try imRequire((-5...30).contains(createdAt - sampled)) } }
+        if direction == "apply" && nodePlanSHA256 == nil { try imRequire(currentBoot == expectedBoot); if commandRevision == 0 || schemaVersion == 2 { try imRequire((-5...30).contains(createdAt - sampled)) } }
         let containers = try imObject(source["containers"]); try imFields(containers, ["qwen", "deepseek", "embedding"]); var ids = Set<String>()
         for (name, value) in containers {
             let item = try imObject(value); try imFields(item, ["id", "image", "config_sha256", "running", "bind_sha256", "bind_kind"])
@@ -80,10 +87,14 @@ public struct IngressMigrationObservation {
                 fields.insert("unprepared_source_sha256"); _ = try imText(value["unprepared_source_sha256"], ingressSHA)
                 try imRequire(operation == "rollback" && value["plan_sha256"] == .null && !found)
             }
+            if value["predecessor"] != nil {
+                fields.insert("predecessor")
+                try imRequire(original.schemaVersion == 2 && value["predecessor"] == original.raw["predecessor"] && (operation == "prepare" || operation == "rollback" && value["plan_sha256"] == .null))
+            }
             if operation != "prepare" { fields.insert("plan_sha256") }; try imFields(value, fields)
             for key in ["node_id", "generation", "component_digest", "source_sha256"] { try imRequire(value[key] == original.spec[key]) }
             try imRequire(value["migration_id"] == .string(original.migrationID)); _ = try imText(value["command_key"], ingressID); _ = try imText(value["expected_boot"], ingressBoot)
-            commandRevision = try imInt(value["command_revision"]); try imRequire(commandRevision > 0)
+            commandRevision = try imInt(value["command_revision"]); try imRequire(commandRevision > 0 && (original.schemaVersion != 2 || commandRevision > original.commandRevision))
             if operation != "prepare" { let sha = try imNullableSHA(value["plan_sha256"]); try imRequire(sha != nil || operation == "rollback") }; command = value
         }
         let revoked = !found && command?["operation"] == .string("rollback") && command?["plan_sha256"] == .null
@@ -112,21 +123,23 @@ public struct IngressRecoveryPlan {
     public let schemaVersion: Int, commandRevision: Int, createdAt: Double, expiresAt: Double, unpreparedSourceSHA256: String?
     public var payload: [String: RPCValue] { ["preview_id": .string(previewID), "plan_sha256": .string(sha256), "control_generation": .string(controlGeneration)] }
     public init(raw: [String: RPCValue], original: IngressMigrationPlan, taskID: String) throws {
-        schemaVersion = try imInt(raw["schema_version"]); try imRequire([1, 2].contains(schemaVersion))
+        schemaVersion = try imInt(raw["schema_version"]); try imRequire([1, 2, 3].contains(schemaVersion) && (original.schemaVersion == 2 ? schemaVersion == 3 : schemaVersion != 3))
         var fields: Set<String> = ["schema_version", "preview_id", "actor", "parent_task_id", "migration_id", "direction", "current_boot", "node_plan_sha256", "command_revision", "observed_command_revision", "observation", "origin_spec_sha256", "control_generation", "created_at", "expires_at", "plan_sha256"]
-        if schemaVersion == 2 { fields.insert("unprepared_spec") }; try imFields(raw, fields)
+        if schemaVersion == 2 { fields.insert("unprepared_spec") }; if schemaVersion == 3 { fields.formUnion(["unprepared_spec", "predecessor"]) }; try imFields(raw, fields)
+        if schemaVersion == 3 { try imRequire(raw["predecessor"] == original.raw["predecessor"]) }
         previewID = try imText(raw["preview_id"], ingressID); actor = try imText(raw["actor"]); parentTaskID = try imText(raw["parent_task_id"], ingressID); migrationID = try imText(raw["migration_id"], ingressID)
         direction = try imText(raw["direction"]); currentBoot = try imText(raw["current_boot"], ingressBoot); controlGeneration = try imText(raw["control_generation"], ingressNode); sha256 = try imText(raw["plan_sha256"], ingressSHA); _ = try imText(raw["origin_spec_sha256"], ingressSHA)
         nodePlanSHA256 = try imNullableSHA(raw["node_plan_sha256"]); commandRevision = try imInt(raw["command_revision"]); let observedRevision = try imInt(raw["observed_command_revision"])
         createdAt = try imTime(raw["created_at"]); expiresAt = try imTime(raw["expires_at"])
         let observation = try IngressMigrationObservation(raw: imObject(raw["observation"]), original: original)
         try imRequire(parentTaskID == taskID && migrationID == original.migrationID && controlGeneration == original.controlGeneration && ["apply", "rollback"].contains(direction) && commandRevision >= original.commandRevision && observedRevision <= commandRevision && observedRevision == observation.commandRevision && nodePlanSHA256 == observation.planSHA256 && expiresAt == createdAt + 120)
-        if schemaVersion == 2 {
+        if schemaVersion == 2 || schemaVersion == 3 && raw["unprepared_spec"] != .null {
             try imRequire(direction == "rollback" && !observation.found && nodePlanSHA256 == nil && original.nodePlanSHA256 == nil)
             let spec = try imObject(raw["unprepared_spec"])
             for key in ["node_id", "generation", "component_version", "component_digest", "transport_pin", "control_sha256"] { try imRequire(spec[key] == original.spec[key]) }
             // 复用完整来源校验；此临时对象只校验数据，不产生迁移授权或替换原计划。
             var validation = original.raw; validation["spec"] = .object(spec); validation["direction"] = .string("rollback"); validation["current_boot"] = .string(currentBoot); validation["node_plan_sha256"] = .null
+            if original.schemaVersion == 2 { validation["schema_version"] = .int(1); validation.removeValue(forKey: "predecessor"); validation.removeValue(forKey: "predecessor_spec_sha256") }
             validation["created_at"] = raw["created_at"]; validation["expires_at"] = raw["expires_at"]
             let checked = try IngressMigrationPlan(raw: validation)
             let source = try imObject(spec["source"]), sampled = try imTime(source["checked_at"])
