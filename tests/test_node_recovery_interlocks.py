@@ -158,3 +158,32 @@ class NodeRecoveryInterlockTests(unittest.TestCase):
                 db.execute('UPDATE node_actions SET result=? WHERE action_id=?',(canonical(dict(ok=True,result=value)),action))
                 with self.assertRaises(ValueError):verify_original_interlocks(db,**args)
         finally:case.doCleanups()
+    def test_live_snapshot_uses_node_lock_and_checks_boot_and_runtime_ledger(self):
+        import fcntl
+        from pathlib import Path
+        from unittest.mock import patch
+        import test_control_node as fixture
+        from agents.maintenance_recovery import inspect_original_interlocks
+        case=fixture.ControlNodeTests('test_enabled_policy_without_writer_handoff_does_not_run_a_command');case.setUp()
+        try:
+            case.enable();case.state['boot_id']=self.boot
+            (case.root/'state'/'policy.json').write_text(canonical(case.policy));(case.root/'state'/'policy.json').chmod(0o600)
+            params=dict(case.params(),task_id=self.task,action_id='8'*32,expected_boot=self.boot)
+            self.assertTrue(case.call(params=params)['ok'])
+            request=dict(task_id=self.task,expected_boot=self.boot,actions=[dict(kind='action',params=params)])
+            with patch('agents.maintenance_recovery.read_boot_id',return_value=self.boot):
+                value=inspect_original_interlocks(case.node,request)
+                self.assertTrue(value['runtime_ledger_checked']);self.assertFalse(value['execution_available']);self.assertFalse(value['current_services_verified'])
+                with (case.root/'state'/'operation.lock').open('r+') as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    with self.assertRaises(ValueError):inspect_original_interlocks(case.node,request)
+                runtime=case.root/'state'/'runtime';runtime.mkdir(mode=0o700)
+                path=runtime/'runtime.sqlite'
+                with sqlite3.connect(path) as db:
+                    db.execute('CREATE TABLE runtime_probes(action_id TEXT PRIMARY KEY,request TEXT,container_id TEXT,candidate TEXT,result TEXT)')
+                    db.execute('INSERT INTO runtime_probes VALUES (?,?,?,?,NULL)',('orphan','{}',None,None))
+                path.chmod(0o600)
+                with self.assertRaises(ValueError):inspect_original_interlocks(case.node,request)
+            with patch('agents.maintenance_recovery.read_boot_id',return_value='aaaaaaaa-1111-4111-8111-111111111111'):
+                with self.assertRaises(ValueError):inspect_original_interlocks(case.node,request)
+        finally:case.doCleanups()
