@@ -146,12 +146,16 @@ public struct MaintenanceRecoveryPreflight {
         public let id: String, status: String, boot: String?, sampledAt: Double?
         public func status(at now: Date) -> String { status == "fresh" && sampledAt.map { now.timeIntervalSince1970.isFinite && (-5...30).contains(now.timeIntervalSince1970 - $0) } != true ? "stale" : status }
     }
+    public struct Interlock: Identifiable { public let id: String, state: String, boot: String? }
     public let lockMode: String, checkedAt: Double, nodes: [Node], conflicts: [String]
+    public let interlocks: [Interlock]?, interlocksCheckedAt: Double?
     public var executionAvailable: Bool { false }
     public init(raw: [String: RPCValue], original: MaintenancePlan, taskID: String) throws {
-        try mpFields(raw, ["schema_version", "scope", "parent_task_id", "original_plan_sha256", "lock_mode", "lock_conflicts", "current_impact", "execution_available", "reason", "services_restored", "business_verified"])
+        guard case let .int(version)? = raw["schema_version"], [1, 2].contains(version) else { throw ValidationError("维护恢复预检查版本未支持") }
+        var fields: Set<String> = ["schema_version", "scope", "parent_task_id", "original_plan_sha256", "lock_mode", "lock_conflicts", "current_impact", "execution_available", "reason", "services_restored", "business_verified"]
+        if version == 2 { fields.insert("power_interlocks") }; try mpFields(raw, fields)
         _ = try mpText(.string(taskID), pattern: "^[0-9a-f]{32}$")
-        try mpRequire(raw["schema_version"] == .int(1) && raw["scope"] == .string("maintenance_recovery_preflight") && raw["parent_task_id"] == .string(taskID) && raw["original_plan_sha256"] == .string(original.sha256) && raw["execution_available"] == .bool(false) && raw["reason"] == .string("recovery_protocol_unavailable") && raw["services_restored"] == .bool(false) && raw["business_verified"] == .bool(false))
+        try mpRequire(raw["scope"] == .string("maintenance_recovery_preflight") && raw["parent_task_id"] == .string(taskID) && raw["original_plan_sha256"] == .string(original.sha256) && raw["execution_available"] == .bool(false) && raw["reason"] == .string("recovery_protocol_unavailable") && raw["services_restored"] == .bool(false) && raw["business_verified"] == .bool(false))
         lockMode = try mpText(raw["lock_mode"]); try mpRequire(["parent", "reacquire"].contains(lockMode))
         let conflictValues = try mpObject(raw["lock_conflicts"]); try mpRequire(Set(conflictValues.keys).isSubset(of: Set(original.requiredLocks)))
         for value in conflictValues.values { _ = try mpText(value, pattern: "^[0-9a-f]{32}$") }; conflicts = conflictValues.keys.sorted()
@@ -172,8 +176,21 @@ public struct MaintenanceRecoveryPreflight {
             parsed.append(Node(id: id, status: status, boot: boot, sampledAt: sampled))
         }
         nodes = parsed
+        if version == 2 && raw["power_interlocks"] != .null {
+            let value = try mpObject(raw["power_interlocks"]); try mpFields(value, ["schema_version", "parent_task_id", "plan_sha256", "checked_at", "nodes", "services_restored", "business_verified"])
+            try mpRequire(value["schema_version"] == .int(1) && value["parent_task_id"] == .string(taskID) && value["plan_sha256"] == .string(original.sha256) && value["services_restored"] == .bool(false) && value["business_verified"] == .bool(false))
+            let at = try mpTime(value["checked_at"]), entries = try mpObject(value["nodes"]); try mpRequire((-5...30).contains(checkedAt - at) && Set(entries.keys) == Set(original.powerNodes))
+            interlocksCheckedAt = at; var parsedInterlocks: [Interlock] = []
+            for id in entries.keys.sorted() {
+                let item = try mpObject(entries[id]); try mpFields(item, ["state", "current_boot"])
+                let state = try mpText(item["state"]); try mpRequire(["no_intent", "pending_power", "closed", "completion_required", "released", "unknown"].contains(state))
+                let boot = item["current_boot"] == .null ? nil : try mpText(item["current_boot"], pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+                try mpRequire(["unknown", "no_intent"].contains(state) ? boot == nil : boot != nil)
+                parsedInterlocks.append(Interlock(id: id, state: state, boot: boot))
+            }; interlocks = parsedInterlocks
+        } else { interlocks = nil; interlocksCheckedAt = nil }
     }
-    public func isFresh(at now: Date) -> Bool { now.timeIntervalSince1970.isFinite && (-5...30).contains(now.timeIntervalSince1970 - checkedAt) && nodes.allSatisfy { $0.status != "fresh" || $0.sampledAt.map { (-5...30).contains(now.timeIntervalSince1970 - $0) } == true } }
+    public func isFresh(at now: Date) -> Bool { now.timeIntervalSince1970.isFinite && (-5...30).contains(now.timeIntervalSince1970 - checkedAt) && (interlocksCheckedAt.map { (-5...30).contains(now.timeIntervalSince1970 - $0) } ?? true) && nodes.allSatisfy { $0.status != "fresh" || $0.sampledAt.map { (-5...30).contains(now.timeIntervalSince1970 - $0) } == true } }
 }
 
 extension ControllerCapabilities {
