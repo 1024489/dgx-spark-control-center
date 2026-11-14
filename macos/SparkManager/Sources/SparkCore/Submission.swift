@@ -260,6 +260,25 @@ public struct SubmissionJournal {
             try FileManager.default.removeItem(at: completionURL); try syncDirectory()
         }
     }
+    public func finishCompletionWithdrawal(_ expected: MaintenanceCompletionRequest, receipt: MaintenanceCompletionWithdrawal) throws {
+        guard receipt.matches(expected), receipt.withdrawn else { throw ValidationError("原收尾尚未取得撤回屏障") }
+        let previous = try expected.previousRequest(), encoded = try previous.map { try JSONEncoder().encode($0) }
+        try withLock {
+            let saved = try loadCompletionUnlocked()
+            if let previous, saved == previous { try syncFile(completionURL); try syncDirectory(); return }
+            if saved == nil && previous == nil { try syncDirectory(); return }
+            guard saved == expected else { throw ValidationError("原收尾记录已变化，不能完成撤回") }
+            if let encoded {
+                let temporary = directory.appendingPathComponent("pending-completion-" + UUID().uuidString + ".tmp")
+                defer { try? FileManager.default.removeItem(at: temporary) }
+                try encoded.write(to: temporary, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+                try syncFile(temporary)
+                guard rename(temporary.path, completionURL.path) == 0 else { throw ValidationError("原收尾恢复记录保存未确认") }
+            } else { try FileManager.default.removeItem(at: completionURL) }
+            try syncDirectory()
+        }
+    }
 
     public func loadPending() throws -> PendingSubmission? { try withLock { try loadUnlocked() } }
     public func loadPending(expected: PendingSubmission) throws -> PendingSubmission {

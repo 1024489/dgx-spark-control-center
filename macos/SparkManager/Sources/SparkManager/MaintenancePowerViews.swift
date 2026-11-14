@@ -150,6 +150,15 @@ struct MaintenanceTaskDetailsView: View {
     @PowerState private var confirmingCancel = false
     @PowerState private var confirmingWithdrawDraft = false
     @PowerState private var confirmedWithdrawRequest: RecoveryDraftRequest?
+    @PowerState private var completionPreview: MaintenanceCompletionPreview?
+    @PowerState private var completionPreviewUptime: Double?
+    @PowerState private var completionReplacement: MaintenanceCompletionRequest?
+    @PowerState private var completionReplacementID: String?
+    @PowerState private var completionConfirmed = false
+    @PowerState private var completionIntents: [String: [String: RPCValue]] = [:]
+    @PowerState private var completionPreviewSupported = false
+    @PowerState private var confirmingCompletionWithdrawal = false
+    @PowerState private var completionWithdrawalRequest: MaintenanceCompletionRequest?
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -163,6 +172,50 @@ struct MaintenanceTaskDetailsView: View {
                         MaintenancePlanSummary(plan: plan)
                         ForEach(events) { event in Text(Date(timeIntervalSince1970: event.at).formatted(date: .omitted, time: .standard) + " · " + event.message).font(.caption).textSelection(.enabled) }
                         Text("重启观察、电源回执、服务恢复和业务验证分别核对。待核查会保留影响锁；断线不能确认关机。当前页面不执行服务恢复。").font(.caption).foregroundStyle(.secondary)
+                        if latest.status == "needs_attention" || store.pendingCompletion?.taskID == latest.id || store.completionStorageError != nil {
+                            GroupBox("原电源联锁收尾") {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("仅核对已发送电源安排和新的启动身份。收尾不启动服务，也不代表业务恢复。 ").font(.caption)
+                                    if let pending = store.pendingCompletion, pending.taskID == latest.id {
+                                        Text("原请求：" + pending.key + " · 节点 " + pending.nodeID).font(.caption.monospaced()).textSelection(.enabled)
+                                        HStack {
+                                            Button("查询原请求") { Task { await store.resolveCompletion(pending) } }
+                                            Button("按原编号重试") { Task { await store.resolveCompletion(pending, allowSubmit: true) } }
+                                            Button("核对原回执") { Task { await store.resolveCompletion(pending, reconcile: true) } }.disabled(store.completionReceipt?.state != "sending")
+                                            Button("撤回未受理请求") { completionWithdrawalRequest = pending; confirmingCompletionWithdrawal = true }.disabled(store.capabilities?.maintenanceCompletionWithdraw != true)
+                                        }.disabled(busy || store.completionInFlight)
+                                    } else if store.pendingCompletion != nil {
+                                        Text("另有原收尾请求待确认，请先打开其原维护任务。 ").font(.caption).foregroundStyle(.orange)
+                                    }
+                                    if let storageError = store.completionStorageError {
+                                        Text(storageError).font(.caption).foregroundStyle(.orange)
+                                        Button("重新读取本机收尾记录") { store.reloadCompletion() }.disabled(store.completionInFlight)
+                                    }
+                                    if let notice = store.completionNotice, store.completionNoticeTask == latest.id, let noticeNode = store.completionNoticeNode, plan.powerNodes.contains(noticeNode), let noticeIdentity = store.completionNoticeIdentity, noticeIdentity.utf8.elementsEqual(source.identity.utf8), let noticeController = store.completionNoticeController, sameController(noticeController, source.controller) { Text(noticeNode + " · " + notice).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
+                                    ForEach(plan.powerNodes.filter { latest.status == "needs_attention" && completionIntents[$0] != nil }, id: \.self) { node in
+                                        Button("核对 " + node + " 的原电源收尾") { Task { await inspectCompletion(node) } }
+                                            .disabled(busy || store.completionInFlight || !completionPreviewSupported || store.completionStorageError != nil || (store.pendingCompletion != nil && (store.pendingCompletion?.taskID != latest.id || store.pendingCompletion?.nodeID != node || store.completionReceipt?.state != "accepted" || Date().timeIntervalSince1970 <= (store.pendingCompletion?.previewExpiresAt ?? .infinity))))
+                                            .accessibilityIdentifier("maintenance.completion.preview." + node)
+                                    }
+                                    if let candidate = completionPreview, let uptime = completionPreviewUptime {
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            Text("节点 " + candidate.nodeID + " · 原动作 " + candidate.originalActionID).font(.caption.monospaced()).textSelection(.enabled)
+                                            Text("当前启动身份：" + candidate.recoveryBoot + "；截止 " + Date(timeIntervalSince1970: candidate.expiresAt).formatted(date: .omitted, time: .standard)).font(.caption)
+                                            let fresh = candidate.isFresh(at: Date()) && (0...30).contains(ProcessInfo.processInfo.systemUptime - uptime)
+                                            if !fresh { Text("观察已过期，请重新核对。 ").font(.caption).foregroundStyle(.orange) }
+                                            Toggle("我已核对原节点、启动身份和服务恢复边界", isOn: $completionConfirmed).disabled(busy || store.completionInFlight || !fresh)
+                                            Button(completionReplacement == nil ? "确认原电源收尾" : "确认替换过期的未领取请求", role: .destructive) {
+                                                guard store.pendingCompletion == completionReplacement, completionReplacement == nil || (store.completionReceipt?.state == "accepted" && store.completionReceipt?.requestID == completionReplacementID) else { completionPreview = nil; completionConfirmed = false; return }
+                                                completionConfirmed = false
+                                                let old = completionReplacement
+                                                Task { await store.prepareCompletion(candidate, controller: source.controller, identity: source.identity, generation: source.generation, receivedUptime: uptime, replacing: old); completionPreview = nil; completionPreviewUptime = nil }
+                                            }.disabled(busy || store.completionInFlight || !fresh || !completionConfirmed || store.pendingCompletion != completionReplacement || (completionReplacement != nil && (store.completionReceipt?.state != "accepted" || store.completionReceipt?.requestID != completionReplacementID)) || (completionReplacement == nil ? store.capabilities?.maintenanceCompletionAccept != true : store.capabilities?.maintenanceCompletionReplace != true))
+                                                .accessibilityIdentifier("maintenance.completion.confirm")
+                                        }.padding(8).background(.background, in: RoundedRectangle(cornerRadius: 6))
+                                    }
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
                         if let pending = store.pendingRecoveryDraft, pending.taskID == latest.id {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("恢复草案结果待确认 · 请求编号 " + pending.key).font(.caption).textSelection(.enabled)
@@ -272,6 +325,14 @@ struct MaintenanceTaskDetailsView: View {
             }
             HStack { Button("刷新原任务") { Task { await load() } }.disabled(busy); if busy { ProgressView().controlSize(.small) } }
         }.padding(24).frame(width: 760, height: 650).task { await load() }.onReceive(timer) { _ in Task { await load() } }
+            .onChange(of: store.pendingCompletion) { _, _ in completionPreview = nil; completionPreviewUptime = nil; completionConfirmed = false }
+            .onChange(of: store.completionReceipt?.state) { _, _ in completionPreview = nil; completionPreviewUptime = nil; completionConfirmed = false }
+            .confirmationDialog("撤回原收尾请求？", isPresented: $confirmingCompletionWithdrawal, titleVisibility: .visible) {
+                Button("撤回未受理请求", role: .destructive) {
+                    if let pending = completionWithdrawalRequest, store.pendingCompletion == pending, pending.taskID == reference.id { Task { await store.withdrawCompletion(pending) } }
+                }
+                Button("返回", role: .cancel) { }
+            } message: { Text("未受理时将封存原编号，防止迟到确认；若已受理，则保留原请求并继续查询，不会取消已安排的节点动作。") }
             .confirmationDialog("申请取消原电源安排？", isPresented: $confirmingCancel, titleVisibility: .visible) {
                 Button("申请取消", role: .destructive) { Task { await cancel() } }; Button("返回", role: .cancel) { }
             } message: { Text("安排可能已进入发送阶段，取消不保证及时阻止重启或关机。应用将查询原动作；已停服务不会自动恢复。") }
@@ -291,10 +352,18 @@ struct MaintenanceTaskDetailsView: View {
             let records: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(reference.id)])
             guard case let .object(raw)? = records["maintenance-plan"] else { throw ValidationError("原维护任务缺少持久计划") }
             let original = try MaintenancePlan(raw: raw), history: [TaskEvent] = try await client.call("tasks.events", ["task_id": .string(reference.id)])
+            var intents: [String: [String: RPCValue]] = [:]
+            for (key, value) in records where key.hasPrefix("maintenance-intent:") {
+                let node = String(key.dropFirst("maintenance-intent:".count))
+                guard original.powerNodes.contains(node), case let .object(intent) = value else { throw ValidationError("原电源意图范围或格式无效") }
+                intents[node] = intent
+            }
             try Task.checkCancellation()
             guard task.id == reference.id, task.actor == reference.actor, task.action == "maintain_power", task.idemKey == reference.idemKey, task.payload == reference.payload, task.payload == original.payload, task.actor == original.actor, caps.identity == reference.actor else { throw ValidationError("维护回执不是原身份和原请求") }
             let context = MaintenanceContext(controller: client.node, identity: caps.identity, generation: session, revision: original.registryRevision)
             guard context.matchesIdentity(store) else { throw ValidationError("原维护连接或认证身份已变化") }
+            if completionIntents != intents || latest?.status != task.status || plan?.sha256 != original.sha256 || source?.matchesIdentity(store) != true { completionPreview = nil; completionPreviewUptime = nil; completionConfirmed = false }
+            completionIntents = intents; completionPreviewSupported = caps.maintenanceCompletionPreviews == true
             if latest?.status != task.status || plan?.sha256 != original.sha256 || source?.matchesIdentity(store) != true { recoveryPreflight = nil; recoveryUptime = nil; recoveryModes = nil; recoveryModesUptime = nil; selectedRecoveryMode = nil; recoveryHistory = nil; recoveryCandidate = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil }
             recoveryModesSupported = caps.maintenanceRecoveryModes == true
             recoveryHistorySupported = caps.maintenanceRecoveryDraftHistory == true
@@ -314,6 +383,28 @@ struct MaintenanceTaskDetailsView: View {
         let parts = blocker.split(separator: ":", maxSplits: 1).map(String.init)
         guard parts.count == 2 else { return blocker }
         return parts[1] + " · " + (["pending_power": "原电源安排仍待处理", "completion_required": "电源联锁等待收尾", "unknown": "电源联锁未知"][parts[0]] ?? "状态未知")
+    }
+    private func inspectCompletion(_ node: String) async {
+        guard !busy, completionPreviewSupported, let source, source.matchesIdentity(store), let plan, let latest, latest.status == "needs_attention", completionIntents[node] != nil else { return }
+        busy = true; completionPreview = nil; completionPreviewUptime = nil; completionConfirmed = false; error = nil; defer { busy = false }
+        let started = ProcessInfo.processInfo.systemUptime, originalIntents = completionIntents, old = store.pendingCompletion, oldID = store.completionReceipt?.requestID, oldState = store.completionReceipt?.state
+        do {
+            let client = ManagementClient(node: source.controller)
+            let raw: [String: RPCValue] = try await client.call("maintenance.completion.preview", ["task_id": .string(latest.id), "node_id": .string(node), "expected_actor": .string(source.identity)])
+            let records: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(latest.id)])
+            var current: [String: [String: RPCValue]] = [:]
+            for (key, value) in records where key.hasPrefix("maintenance-intent:") {
+                let id = String(key.dropFirst("maintenance-intent:".count))
+                guard plan.powerNodes.contains(id), case let .object(intent) = value else { throw ValidationError("原电源意图范围或格式已变化") }
+                current[id] = intent
+            }
+            try Task.checkCancellation()
+            guard source.matchesIdentity(store), self.latest?.id == latest.id, self.latest?.status == latest.status, self.plan?.sha256 == plan.sha256, current == originalIntents, current == completionIntents, old == store.pendingCompletion, oldID == store.completionReceipt?.requestID, oldState == store.completionReceipt?.state, (0...30).contains(ProcessInfo.processInfo.systemUptime - started) else { throw ValidationError("原维护任务、连接或电源意图在核对期间已变化") }
+            let candidate = try MaintenanceCompletionPreview(raw: raw, original: plan, taskID: latest.id, identity: source.identity, nodeID: node, originalIntents: current)
+            guard candidate.isFresh(at: Date()) else { throw ValidationError("原收尾候选已过期") }
+            completionPreview = candidate; completionPreviewUptime = started; completionReplacement = old; completionReplacementID = oldID
+        } catch is CancellationError { }
+        catch { if source.matchesIdentity(store) { self.error = "原电源收尾未能核对：" + error.localizedDescription } }
     }
     private func inspectRecoveryHistory() async {
         guard !busy, recoveryHistorySupported, let source, source.matchesIdentity(store), let plan, let latest else { return }

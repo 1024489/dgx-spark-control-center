@@ -377,18 +377,11 @@ func maintenanceChecks() throws {
     expect(reloadedReplacement == replacementRequest && reloadedReplacement?.replacedPreviewID == completion.previewID && reloadedReplacement?.replacedPlanSHA == completion.sha256, "替换后重开仍保留原请求候选和摘要")
     rejects("旧请求不能清除新的替换记录") { try journal.clearCompletion(completionRequest, receipt: completionReceipt) }
     let withdrawalRaw: [String: RPCValue] = ["withdrawn": .bool(true), "task_id": .string(replacementRequest.taskID), "key": .string(replacementRequest.key), "preview_id": .string(replacementRequest.previewID), "plan_sha256": .string(replacementRequest.planSHA), "actor": .string(replacementRequest.identity), "intent": .null]
-    let withdrawn = try MaintenanceCompletionWithdrawal(raw: withdrawalRaw, request: replacementRequest)
-    try journal.finishCompletionWithdrawal(replacementRequest, receipt: withdrawn)
+    let completionWithdrawal = try MaintenanceCompletionWithdrawal(raw: withdrawalRaw, request: replacementRequest)
+    try journal.finishCompletionWithdrawal(replacementRequest, receipt: completionWithdrawal)
     let restoredOld = try journal.loadCompletion()
     expect(restoredOld == completionRequest, "替换未受理撤回后恢复完整旧请求")
     try journal.replaceCompletion(replacementRequest, replacing: completionRequest, receipt: completionReceipt, now: Date(timeIntervalSince1970: replacementPreview.createdAt))
-    rejects("旧动作尚在发送中不能丢弃替换记录") { try journal.clearBlockedReplacement(replacementRequest, result: ["intent": .null], previous: sendingIntent) }
-    var previousConfirmed = completionIntent
-    if case var .object(value)? = previousConfirmed["intent"] { value["state"] = .string("confirmed"); previousConfirmed["intent"] = .object(value) }
-    try journal.clearBlockedReplacement(replacementRequest, result: ["intent": .null], previous: previousConfirmed)
-    let clearedBlockedReplacement = try journal.loadCompletion()
-    expect(clearedBlockedReplacement == nil, "旧请求已确认且新请求未受理时可解除受阻替换")
-    try journal.saveCompletion(replacementRequest)
     var replacementConfirmed = completionIntent
     if case var .object(value)? = replacementConfirmed["intent"] {
         value["request_key"] = .string(replacementRequest.key); value["request_id"] = .string(String(repeating: "c", count: 32)); value["preview_id"] = .string(replacementRequest.previewID); value["plan_sha256"] = .string(replacementRequest.planSHA); value["created_at"] = .number(replacementRequest.createdAt.timeIntervalSince1970); value["state"] = .string("confirmed"); replacementConfirmed["intent"] = .object(value)

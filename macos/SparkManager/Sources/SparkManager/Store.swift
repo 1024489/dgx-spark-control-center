@@ -49,6 +49,15 @@ final class AppStore: ObservableObject {
     @Published private(set) var lastInspection: InspectionReference?
     @Published var submissionNotice: String?
     @Published private(set) var pendingRecoveryDraft: RecoveryDraftRequest?
+    @Published private(set) var pendingCompletion: MaintenanceCompletionRequest?
+    @Published private(set) var completionStorageError: String?
+    @Published private(set) var completionInFlight = false
+    @Published private(set) var completionReceipt: MaintenanceCompletionReceipt?
+    @Published var completionNotice: String?
+    private(set) var completionNoticeTask: String?
+    private(set) var completionNoticeNode: String?
+    private(set) var completionNoticeIdentity: String?
+    private(set) var completionNoticeController: NodeConnection?
     @Published private(set) var recoveryDraftStorageError: String?
     @Published private(set) var recoveryDraftInFlight = false
     @Published var recoveryDraftNotice: String?
@@ -95,6 +104,7 @@ final class AppStore: ObservableObject {
         catch { diagnosticAuditError = error.localizedDescription }
         reloadPendingSubmission()
         reloadRecoveryDraft()
+        reloadCompletion()
         do { try samplingSchedule.synchronize(config.nodes) }
         catch { message = error.localizedDescription }
     }
@@ -530,6 +540,126 @@ final class AppStore: ObservableObject {
     func reloadRecoveryDraft() {
         do { pendingRecoveryDraft = try submissionJournal.loadRecoveryDraft(); recoveryDraftStorageError = nil }
         catch { recoveryDraftStorageError = "恢复草案原请求无法读取：" + error.localizedDescription }
+    }
+
+    func reloadCompletion() {
+        do {
+            let saved = try submissionJournal.loadCompletion()
+            if pendingCompletion != saved { completionReceipt = nil; completionNotice = nil }
+            pendingCompletion = saved; completionStorageError = nil
+        }
+        catch { completionStorageError = "原收尾记录无法读取，已阻止新确认：" + error.localizedDescription }
+    }
+
+    private func completionScopeMatches(_ request: MaintenanceCompletionRequest, generation: UUID) -> Bool {
+        guard generation == controlGeneration, let current = try? management().node, request.matchesController(current),
+              let identity = capabilities?.identity, identity.utf8.elementsEqual(request.identity.utf8), capabilities?.role == "admin" else { return false }
+        return true
+    }
+
+    func prepareCompletion(_ preview: MaintenanceCompletionPreview, controller: NodeConnection, identity: String, generation: UUID, receivedUptime: Double, replacing: MaintenanceCompletionRequest? = nil) async {
+        guard !completionInFlight else { return }; completionInFlight = true; defer { completionInFlight = false }; completionNotice = nil
+        completionNoticeTask = preview.taskID; completionNoticeNode = preview.nodeID; completionNoticeIdentity = identity; completionNoticeController = controller
+        do {
+            reloadCompletion()
+            guard completionStorageError == nil, generation == controlGeneration, controller == (try management().node),
+                  capabilities?.role == "admin", let currentIdentity = capabilities?.identity, currentIdentity.utf8.elementsEqual(identity.utf8),
+                  (0...30).contains(ProcessInfo.processInfo.systemUptime - receivedUptime), preview.isFresh(at: Date()) else { throw ValidationError("连接、管理员身份或收尾候选已变化") }
+            let request: MaintenanceCompletionRequest
+            if let old = replacing {
+                guard pendingCompletion == old, let receipt = completionReceipt, receipt.matches(old), receipt.state == "accepted", let oldID = receipt.requestID, capabilities?.maintenanceCompletionReplace == true else { throw ValidationError("原请求尚未查询为可替换的未领取状态") }
+                request = try MaintenanceCompletionRequest(preview: preview, identity: identity, controller: controller, replaceRequestID: oldID, replacing: old)
+                try submissionJournal.replaceCompletion(request, replacing: old, receipt: receipt)
+            } else {
+                guard pendingCompletion == nil, capabilities?.maintenanceCompletionAccept == true else { throw ValidationError("存在原收尾待确认或收尾能力未启用") }
+                request = try MaintenanceCompletionRequest(preview: preview, identity: identity, controller: controller)
+                try submissionJournal.saveCompletion(request)
+            }
+            pendingCompletion = request; completionReceipt = nil
+            try submissionJournal.confirmCompletionDurable(request)
+            completionInFlight = false
+            await resolveCompletion(request, allowSubmit: true)
+        } catch {
+            reloadCompletion(); completionNotice = "原收尾未确认，请查询持久记录：" + error.localizedDescription
+        }
+    }
+
+    func resolveCompletion(_ request: MaintenanceCompletionRequest, allowSubmit: Bool = false, reconcile: Bool = false) async {
+        guard !completionInFlight else { return }; completionInFlight = true; defer { completionInFlight = false }
+        completionNotice = nil; let generation = controlGeneration
+        completionNoticeTask = request.taskID; completionNoticeNode = request.nodeID; completionNoticeIdentity = request.identity; completionNoticeController = request.controller
+        do {
+            guard pendingCompletion == request, completionScopeMatches(request, generation: generation), capabilities?.maintenanceCompletionFind == true else { throw ValidationError("请切回原管理连接和管理员身份，查询原请求") }
+            let client = ManagementClient(node: request.controller), fresh: ControllerCapabilities = try await client.call("system.capabilities")
+            guard fresh.identity.utf8.elementsEqual(request.identity.utf8), fresh.role == "admin", fresh.maintenanceCompletionFind == true else { throw ValidationError("远端管理员身份或查询能力已变化") }
+            var found: [String: RPCValue] = try await client.call("maintenance.completion.find", request.findParameters)
+            try Task.checkCancellation()
+            guard pendingCompletion == request, completionScopeMatches(request, generation: generation) else { throw ValidationError("原收尾查询期间连接或身份已变化") }
+            var receipt = try MaintenanceCompletionReceipt(raw: found, request: request)
+            if reconcile && receipt.state == "sending" {
+                guard fresh.maintenanceCompletionReconcile == true, capabilities?.maintenanceCompletionReconcile == true, let id = receipt.requestID else { throw ValidationError("原回执查询能力未就绪") }
+                let result: [String: RPCValue] = try await client.call("maintenance.completion.reconcile", request.findParameters)
+                guard result["parent_task_id"] == .string(request.taskID), result["node_id"] == .string(request.nodeID), result["recovery_id"] == .string(id), result["services_restored"] == .bool(false), result["business_verified"] == .bool(false), [RPCValue.string("pending"), .string("confirmed")].contains(result["state"] ?? .null) else { throw ValidationError("原收尾对账回执不一致") }
+                found = try await client.call("maintenance.completion.find", request.findParameters)
+                try Task.checkCancellation()
+                guard pendingCompletion == request, completionScopeMatches(request, generation: generation) else { throw ValidationError("原回执核对期间连接或身份已变化") }
+                receipt = try MaintenanceCompletionReceipt(raw: found, request: request)
+            }
+            var previous: [String: RPCValue]?
+            if receipt.state == nil, allowSubmit, let parameters = request.previousFindParameters {
+                previous = try await client.call("maintenance.completion.find", parameters)
+                try Task.checkCancellation()
+                guard pendingCompletion == request, completionScopeMatches(request, generation: generation) else { throw ValidationError("旧请求查询期间连接或身份已变化") }
+            }
+            let canWrite = request.replaceRequestID == nil ? fresh.maintenanceCompletionAccept == true && capabilities?.maintenanceCompletionAccept == true : fresh.maintenanceCompletionReplace == true && capabilities?.maintenanceCompletionReplace == true
+            var decision = try MaintenanceCompletionResolution.decide(request: request, result: found, previous: previous, allowSubmit: allowSubmit, writeAvailable: canWrite)
+            if decision == .submit {
+                try submissionJournal.confirmCompletionDurable(request)
+                guard pendingCompletion == request, completionScopeMatches(request, generation: generation) else { throw ValidationError("发送前原连接或身份已变化") }
+                found = try await client.call(request.method, request.parameters)
+                try Task.checkCancellation()
+                guard pendingCompletion == request, completionScopeMatches(request, generation: generation) else { throw ValidationError("原收尾受理回执到达时连接或身份已变化") }
+                receipt = try MaintenanceCompletionReceipt(raw: found, request: request)
+                decision = try MaintenanceCompletionResolution.decide(request: request, result: found, previous: nil, allowSubmit: false, writeAvailable: false)
+            }
+            try submissionJournal.confirmCompletionDurable(request)
+            completionReceipt = receipt
+            switch decision {
+            case .notFound: completionNotice = "尚未找到原请求；记录保留，可按原编号重试。"
+            case .accepted: completionNotice = "原请求已受理，尚未确认节点收尾；原任务锁继续保留。"
+            case .sending: completionNotice = "原请求已领取，结果尚未确认；只能查询原回执，不能重发。"
+            case .confirmed:
+                try submissionJournal.clearCompletion(request, receipt: receipt); pendingCompletion = nil; completionReceipt = nil
+                completionNotice = "原电源联锁收尾已核对；服务恢复与业务验证仍需单独处理。"
+            case .replaced: completionNotice = "原请求已被替换；请核对替换请求，原记录继续保留。"
+            case .submit: throw ValidationError("原收尾结果尚未确认")
+            }
+        } catch is CancellationError { completionNotice = "查询中断，原收尾请求继续保留。" }
+        catch { reloadCompletion(); completionNotice = "原收尾结果未确认，请核对本机记录：" + error.localizedDescription }
+    }
+
+    func withdrawCompletion(_ request: MaintenanceCompletionRequest) async {
+        guard !completionInFlight else { return }; completionInFlight = true; defer { completionInFlight = false }
+        completionNotice = nil; completionNoticeTask = request.taskID; completionNoticeNode = request.nodeID; completionNoticeIdentity = request.identity; completionNoticeController = request.controller
+        let generation = controlGeneration
+        do {
+            guard pendingCompletion == request, completionScopeMatches(request, generation: generation), capabilities?.maintenanceCompletionWithdraw == true else { throw ValidationError("原连接、管理员身份或撤回能力已变化") }
+            let client = ManagementClient(node: request.controller), fresh: ControllerCapabilities = try await client.call("system.capabilities")
+            guard fresh.identity.utf8.elementsEqual(request.identity.utf8), fresh.role == "admin", fresh.maintenanceCompletionWithdraw == true, pendingCompletion == request, completionScopeMatches(request, generation: generation) else { throw ValidationError("远端管理员身份或撤回能力已变化") }
+            try submissionJournal.confirmCompletionDurable(request)
+            let raw: [String: RPCValue] = try await client.call("maintenance.completion.withdraw", request.withdrawalParameters)
+            try Task.checkCancellation()
+            guard pendingCompletion == request, completionScopeMatches(request, generation: generation) else { throw ValidationError("撤回回执到达时原连接或身份已变化") }
+            let receipt = try MaintenanceCompletionWithdrawal(raw: raw, request: request)
+            if receipt.withdrawn {
+                try submissionJournal.finishCompletionWithdrawal(request, receipt: receipt); reloadCompletion()
+                completionNotice = pendingCompletion == nil ? "未受理的原请求已封存；迟到确认不会执行。" : "替换请求已封存，已恢复上一条原请求，请继续查询。"
+            } else {
+                completionReceipt = receipt.intent
+                completionNotice = "原请求已受理，不能撤回；请查询原状态或原回执。"
+            }
+        } catch is CancellationError { completionNotice = "撤回中断，原收尾请求继续保留。" }
+        catch { reloadCompletion(); completionNotice = "撤回未确认，请核对本机记录：" + error.localizedDescription }
     }
 
     func prepareRecoveryDraft(plan: MaintenancePlan, taskID: String, choice: [String: RPCValue], controller: NodeConnection, identity: String, generation: UUID) async {

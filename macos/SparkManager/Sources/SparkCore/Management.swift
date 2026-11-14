@@ -89,6 +89,12 @@ public struct ControllerCapabilities: Decodable {
     public let ingressMigration: Bool?
     public let ingressActions: [String]?
     public let maintenanceTasks: Bool?
+    public let maintenanceCompletionPreviews: Bool?
+    public let maintenanceCompletionFind: Bool?
+    public let maintenanceCompletionAccept: Bool?
+    public let maintenanceCompletionReplace: Bool?
+    public let maintenanceCompletionReconcile: Bool?
+    public let maintenanceCompletionWithdraw: Bool?
     public let maintenancePreviews: Bool?
     public let maintenanceRecoveryModes: Bool?
     public let maintenanceRecoveryDraftHistory: Bool?
