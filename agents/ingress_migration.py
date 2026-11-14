@@ -397,6 +397,14 @@ class IngressMigration:
     def lookup(self,migration_id):
         return self.inspect(migration_id)[0]
 
+    def fence(self,migration_id):
+        with self.locks(False):
+            self.component();command,raw,_,sealed,_=self.selected_command(migration_id)
+            if sealed or command is None or command['operation']!='rollback' or command['plan_sha256'] is not None or self.node.policy['enabled'] is not False or any(self.node.policy.get(key,{}).get('enabled',False) is not False for key in ('downloads','power')):raise ValueError('只有当前未准备且关闭的原意图可提供接续屏障')
+            if self.read(self.plan_path,private=True)[0] is not None or any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('原备份或未知元数据仍存在，不能提供未准备屏障')
+            self.closed_handoff();self.settled()
+            return dict(protocol_version=1,scope='ingress_successor_fence',node_id=self.node.policy['node_id'],generation=self.node.policy['generation'],component_digest=self.expected_component,predecessor=self.predecessor_reference(dict(command=command,ledger_sha256=digest(raw))),command=command,revoked_without_plan=True)
+
     def inspect(self,migration_id,plan_sha256=None,require_plan=False):
         with self.locks(False):
             self.component();command,_,_,sealed,_=self.selected_command(migration_id)
@@ -417,7 +425,7 @@ class IngressMigration:
 def handle(node,method,params):
     operation=method.removeprefix('ingress.migration.')
     common={'node_id','generation','component_digest','migration_id','source_sha256'}
-    extra={'prepare':{'expected_boot'},'apply':{'plan_sha256','expected_boot'},'rollback':{'plan_sha256','expected_boot'},'status':{'plan_sha256'},'find':set()}
+    extra={'prepare':{'expected_boot'},'apply':{'plan_sha256','expected_boot'},'rollback':{'plan_sha256','expected_boot'},'status':{'plan_sha256'},'find':set(),'fence':set()}
     for key in ('prepare','apply','rollback'):extra[key]|={'command_revision','command_key'}
     if operation in ('prepare','rollback','find','status') and isinstance(params,dict) and 'predecessor' in params:extra[operation].add('predecessor')
     if operation=='rollback' and isinstance(params,dict) and 'unprepared_source_sha256' in params:extra[operation].add('unprepared_source_sha256')
@@ -426,6 +434,7 @@ def handle(node,method,params):
     migration=IngressMigration(node,params['component_digest'],params['source_sha256'],command=command,predecessor=params.get('predecessor'))
     if command is not None:migration.validate_command(command,params['migration_id'])
     if operation=='prepare':status=migration.prepare(params['migration_id'],params['source_sha256'],params['expected_boot'])
+    elif operation=='fence':return dict(ok=True,result=migration.fence(params['migration_id']))
     elif operation=='find':pass
     elif operation=='status':
         if not sha(params['plan_sha256']):raise ValueError('查询原迁移需要确切计划摘要')

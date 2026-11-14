@@ -18,12 +18,21 @@ def sha(value):return isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',val
 def migration_id(value):return isinstance(value,str) and re.fullmatch(r'[0-9a-f]{32}',value) is not None
 
 
+def checked_predecessor(value):
+    fields(value,('migration_id','source_sha256','command_revision','ledger_sha256'))
+    if not migration_id(value['migration_id']) or not sha(value['source_sha256']) or not sha(value['ledger_sha256']) or type(value['command_revision']) is not int or not 1<=value['command_revision']<=2**31-1:raise ValueError('前驱屏障的身份、来源、序号或账本摘要无效')
+
+
 def checked_command(value,spec,original_id):
     if not isinstance(value,dict) or value.get('operation') not in ('prepare','apply','rollback'):raise ValueError('原迁移命令元数据无效')
     reconfirmed=('unprepared_source_sha256',) if 'unprepared_source_sha256' in value else ()
-    fields(value,('node_id','generation','component_digest','migration_id','source_sha256','command_revision','command_key','operation','expected_boot')+(('plan_sha256',) if value['operation']!='prepare' else ())+reconfirmed)
+    predecessor=('predecessor',) if 'predecessor' in value else ()
+    fields(value,('node_id','generation','component_digest','migration_id','source_sha256','command_revision','command_key','operation','expected_boot')+(('plan_sha256',) if value['operation']!='prepare' else ())+reconfirmed+predecessor)
     if reconfirmed and (value['operation']!='rollback' or value.get('plan_sha256') is not None or not sha(value['unprepared_source_sha256'])):raise ValueError('本次来源重新确认只允许无计划撤销')
     if any(value[k]!=spec[k] for k in ('node_id','generation','component_digest','source_sha256')) or value['migration_id']!=original_id or type(value['command_revision']) is not int or not 1<=value['command_revision']<=2**31-1 or not migration_id(value['command_key']) or not boot(value['expected_boot']) or value['operation']!='prepare' and not (sha(value['plan_sha256']) or value['operation']=='rollback' and value['plan_sha256'] is None):raise ValueError('原迁移命令来源、序号或参数不符')
+    if predecessor:
+        checked_predecessor(value['predecessor'])
+        if value['predecessor']['migration_id']==original_id or value['predecessor']['command_revision']>=value['command_revision'] or value['operation'] not in ('prepare','rollback') or value['operation']=='rollback' and value['plan_sha256'] is not None:raise ValueError('继任命令不能更换前驱或绕过原关闭序号')
 
 
 def checked_observation(value,spec,original_id):
@@ -87,6 +96,16 @@ class IngressMigrationTransport(RuntimeControlTransport):
         if spec['node_id']!=client.control['roles']['head'] or spec['generation']!=client.control['generation'] or any(spec[k]!=spec['source'][k] for k in ('node_id','generation','component_version','component_digest','source_sha256')) or spec['expected_boot']!=spec['source']['boot_id'] or not sha(spec['transport_pin']) or not sha(spec['control_sha256']) or self.pin(client,spec['node_id'])!=spec['transport_pin']:raise ValueError('原迁移完整来源、节点或连接身份变化')
         if write and (not self.enabled(client) or fingerprint(client.control)!=spec['control_sha256']):raise ValueError('原迁移控制配置或独立开关变化，未发送写入')
         return client
+
+    def fence(self,spec,original_id):
+        if not migration_id(original_id):raise ValueError('读取原接续屏障需要确切编号')
+        client=self.local_source(spec,False);params={k:spec[k] for k in ('node_id','generation','component_digest','source_sha256')};params['migration_id']=original_id
+        response=client.exchange(spec['node_id'],client.request('ingress.migration.fence',params),30);self.local_source(spec,False)
+        if response['ok'] is not True:raise ValueError('当前原撤销屏障未确认，不能推定可接续')
+        value=response['result'];fields(value,('protocol_version','scope','node_id','generation','component_digest','predecessor','command','revoked_without_plan'))
+        checked_command(value['command'],spec,original_id);checked_predecessor(value['predecessor']);command=value['command'];predecessor=value['predecessor']
+        if type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['scope']!='ingress_successor_fence' or any(value[k]!=spec[k] for k in ('node_id','generation','component_digest')) or value['revoked_without_plan'] is not True or command['operation']!='rollback' or command['plan_sha256'] is not None or any(predecessor[k]!=command[k] for k in ('migration_id','source_sha256','command_revision')):raise ValueError('原接续屏障范围、命令或来源不符')
+        return value
 
     def exchange(self,operation,spec,original_id,*,plan_sha256=None,current_boot=None,command_revision=None,command_key=None,admit=None,unprepared_source_sha256=None):
         if operation not in ('prepare','apply','rollback','status','find') or not migration_id(original_id):raise ValueError('只允许固定原迁移操作和编号')

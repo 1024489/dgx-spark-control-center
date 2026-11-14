@@ -273,7 +273,7 @@ class ControlNode:
             elif request['method']=='ingress.describe' and request['params']=={}:
                 from .ingress_control import describe
                 result=describe(self)
-            elif request['method'] in ('ingress.migration.prepare','ingress.migration.apply','ingress.migration.rollback','ingress.migration.status','ingress.migration.find'):
+            elif request['method'] in ('ingress.migration.prepare','ingress.migration.apply','ingress.migration.rollback','ingress.migration.status','ingress.migration.find','ingress.migration.fence'):
                 from .ingress_migration import handle
                 result=handle(self,request['method'],request['params'])
             elif request['method']=='maintenance.describe' and request['params']=={}:

@@ -1,7 +1,6 @@
 """读取确切当前撤销屏障，原封存历史不能用于分叉接续。"""
 import copy
 import hashlib
-import json
 import unittest
 
 import test_ingress_successor_commands as commands
