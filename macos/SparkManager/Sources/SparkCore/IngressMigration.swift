@@ -76,6 +76,10 @@ public struct IngressMigrationObservation {
         else {
             let value = try imObject(raw["command"]), operation = try imText(value["operation"]); try imRequire(["prepare", "apply", "rollback"].contains(operation))
             var fields: Set<String> = ["node_id", "generation", "component_digest", "migration_id", "source_sha256", "command_revision", "command_key", "operation", "expected_boot"]
+            if value["unprepared_source_sha256"] != nil {
+                fields.insert("unprepared_source_sha256"); _ = try imText(value["unprepared_source_sha256"], ingressSHA)
+                try imRequire(operation == "rollback" && value["plan_sha256"] == .null && !found)
+            }
             if operation != "prepare" { fields.insert("plan_sha256") }; try imFields(value, fields)
             for key in ["node_id", "generation", "component_digest", "source_sha256"] { try imRequire(value[key] == original.spec[key]) }
             try imRequire(value["migration_id"] == .string(original.migrationID)); _ = try imText(value["command_key"], ingressID); _ = try imText(value["expected_boot"], ingressBoot)
@@ -105,17 +109,31 @@ public struct IngressMigrationObservation {
 
 public struct IngressRecoveryPlan {
     public let raw: [String: RPCValue], previewID: String, actor: String, parentTaskID: String, migrationID: String, direction: String, currentBoot: String, controlGeneration: String, sha256: String, nodePlanSHA256: String?
-    public let commandRevision: Int, createdAt: Double, expiresAt: Double
+    public let schemaVersion: Int, commandRevision: Int, createdAt: Double, expiresAt: Double, unpreparedSourceSHA256: String?
     public var payload: [String: RPCValue] { ["preview_id": .string(previewID), "plan_sha256": .string(sha256), "control_generation": .string(controlGeneration)] }
     public init(raw: [String: RPCValue], original: IngressMigrationPlan, taskID: String) throws {
-        try imFields(raw, ["schema_version", "preview_id", "actor", "parent_task_id", "migration_id", "direction", "current_boot", "node_plan_sha256", "command_revision", "observed_command_revision", "observation", "origin_spec_sha256", "control_generation", "created_at", "expires_at", "plan_sha256"])
-        try imRequire(raw["schema_version"] == .int(1)); previewID = try imText(raw["preview_id"], ingressID); actor = try imText(raw["actor"]); parentTaskID = try imText(raw["parent_task_id"], ingressID); migrationID = try imText(raw["migration_id"], ingressID)
+        schemaVersion = try imInt(raw["schema_version"]); try imRequire([1, 2].contains(schemaVersion))
+        var fields: Set<String> = ["schema_version", "preview_id", "actor", "parent_task_id", "migration_id", "direction", "current_boot", "node_plan_sha256", "command_revision", "observed_command_revision", "observation", "origin_spec_sha256", "control_generation", "created_at", "expires_at", "plan_sha256"]
+        if schemaVersion == 2 { fields.insert("unprepared_spec") }; try imFields(raw, fields)
+        previewID = try imText(raw["preview_id"], ingressID); actor = try imText(raw["actor"]); parentTaskID = try imText(raw["parent_task_id"], ingressID); migrationID = try imText(raw["migration_id"], ingressID)
         direction = try imText(raw["direction"]); currentBoot = try imText(raw["current_boot"], ingressBoot); controlGeneration = try imText(raw["control_generation"], ingressNode); sha256 = try imText(raw["plan_sha256"], ingressSHA); _ = try imText(raw["origin_spec_sha256"], ingressSHA)
         nodePlanSHA256 = try imNullableSHA(raw["node_plan_sha256"]); commandRevision = try imInt(raw["command_revision"]); let observedRevision = try imInt(raw["observed_command_revision"])
         createdAt = try imTime(raw["created_at"]); expiresAt = try imTime(raw["expires_at"])
         let observation = try IngressMigrationObservation(raw: imObject(raw["observation"]), original: original)
         try imRequire(parentTaskID == taskID && migrationID == original.migrationID && controlGeneration == original.controlGeneration && ["apply", "rollback"].contains(direction) && commandRevision >= original.commandRevision && observedRevision <= commandRevision && observedRevision == observation.commandRevision && nodePlanSHA256 == observation.planSHA256 && expiresAt == createdAt + 120)
-        try imRequire(currentBoot == (observation.currentBoot ?? original.expectedBoot)); self.raw = raw
+        if schemaVersion == 2 {
+            try imRequire(direction == "rollback" && !observation.found && nodePlanSHA256 == nil)
+            let spec = try imObject(raw["unprepared_spec"])
+            for key in ["node_id", "generation", "component_version", "component_digest", "transport_pin", "control_sha256"] { try imRequire(spec[key] == original.spec[key]) }
+            // 复用完整来源校验；此临时对象只校验数据，不产生迁移授权或替换原计划。
+            var validation = original.raw; validation["spec"] = .object(spec); validation["direction"] = .string("rollback"); validation["current_boot"] = .string(currentBoot); validation["node_plan_sha256"] = .null
+            validation["created_at"] = raw["created_at"]; validation["expires_at"] = raw["expires_at"]
+            let checked = try IngressMigrationPlan(raw: validation)
+            let source = try imObject(spec["source"]), sampled = try imTime(source["checked_at"])
+            try imRequire(checked.expectedBoot == currentBoot && (-5...30).contains(createdAt - sampled))
+            unpreparedSourceSHA256 = try imText(spec["source_sha256"], ingressSHA)
+        } else { try imRequire(currentBoot == (observation.currentBoot ?? original.expectedBoot)); unpreparedSourceSHA256 = nil }
+        self.raw = raw
     }
     public func validate(direction: String, identity: String, taskID: String, now: Date = Date()) throws { try imRequire(self.direction == direction && actor == identity && parentTaskID == taskID && imFresh(createdAt, expiresAt, now)) }
 }
@@ -198,6 +216,7 @@ public struct IngressMigrationResult {
         if direction == "apply" { try imRequire(observation.phase == "installed_closed") }
         else { try imRequire(observation.phase == "rolled_back" || observation.raw["revoked_without_plan"] == .bool(true)) }
         if let recovery { try imRequire(command["expected_boot"] == .string(recovery.currentBoot) && (observation.currentBoot == recovery.currentBoot || !observation.found && recovery.direction == "rollback")) }
+        if let hash = recovery?.unpreparedSourceSHA256 { try imRequire(command["unprepared_source_sha256"] == .string(hash)) }
         else if recoveryRequestID == nil { try imRequire(command["expected_boot"] == .string(original.currentBoot)) }
         self.raw = raw
     }
