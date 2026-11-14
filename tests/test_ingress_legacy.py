@@ -27,11 +27,11 @@ class IngressLegacyTests(unittest.TestCase):
         value=self.prepare(SOURCE,sha(SOURCE));self.value=value
         with patch.dict(sys.modules,production_routes=self.routes,resources=resources,power_control=power):exec(compile(value['after'],'isolated_legacy.py','exec'),self.module)
         path=Path(self.temp.name)/'manifest.json';path.write_text(json.dumps(dict(role='head',files={},containers={n:{} for n in self.names.values()})));self.module['MANIFEST']=path
-        self.module['checked']=self.checked;self.module['run']=self.run;self.module['subprocess']=types.SimpleNamespace(run=self.command)
+        self.module['checked']=self.checked;self.module['run']=self.docker_run;self.module['subprocess']=types.SimpleNamespace(run=self.command)
     def checked(self,name):
         self.assertIn(name,self.ids);return dict(Id=self.ids[name],State=dict(Running=self.running[name]))
     def name(self,identity):return next(name for name,value in self.ids.items() if value==identity)
-    def run(self,args,**kwargs):
+    def docker_run(self,args,**kwargs):
         self.calls.append(args);self.assertEqual(args[0],'docker');name=self.name(args[2])
         if self.fail==args[3:]:raise RuntimeError('隔离动作失败')
         if args[1]=='start':self.running[name]=True;self.files[name].clear();return ''
