@@ -399,12 +399,19 @@ class IngressJobs:
         return self.store.create_successor_preview(actor,fresh,fence,self.authority,observed_at=sampled)
 
     def submit_successor(self,actor,key,payload):
-        plan=self.store.get_preview(actor,payload['preview_id']);self.store.live(plan,actor,self.authority)
-        if plan['schema_version']!=2:raise ValueError('继任提交需要原schema2确认')
-        with self.store.connect() as db:previous=self.store.origin_row(db.execute('SELECT * FROM ingress_origins WHERE migration_id=?',(plan['predecessor']['migration_id'],)).fetchone())
-        if previous is None:raise ValueError('继任原前驱不存在')
-        fence=self.transport.fence(previous['spec'],previous['migration_id'])
-        return self.store.submit_successor(actor,key,payload,fence,self.authority)
+        try:
+            plan=self.store.get_preview(actor,payload['preview_id']);self.store.live(plan,actor,self.authority)
+            if plan['schema_version']!=2:raise ValueError('继任提交需要原schema2确认')
+            with self.store.connect() as db:previous=self.store.origin_row(db.execute('SELECT * FROM ingress_origins WHERE migration_id=?',(plan['predecessor']['migration_id'],)).fetchone())
+            if previous is None:raise ValueError('继任原前驱不存在')
+            fence=self.transport.fence(previous['spec'],previous['migration_id'])
+            return self.store.submit_successor(actor,key,payload,fence,self.authority)
+        except Exception:
+            self.store.permission(actor,self.authority)
+            prior=self.store.find(actor,key)
+            if prior is None:raise
+            if prior['action']!=SUCCESSOR_ACTION or canonical(prior['payload'])!=canonical(payload):raise ValueError('继任原键已被其他参数使用')
+            return prior
 
     def plan(self,task_id):
         with self.store.connect() as db:return self.store.task_plan(db,task_id)
