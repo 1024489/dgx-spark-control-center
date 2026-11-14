@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import subprocess
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -142,10 +143,20 @@ class IngressMigrationTests(unittest.TestCase):
         self.assertEqual(self.contents(),before)
     def test_completed_rebased_takeover_can_unprepare_without_restoring_incompatible_old_code(self):
         self.prepare();self.apply();spec=importlib.util.spec_from_file_location('migration_handback',PROJECT/'scripts/node_setup_remote.py');setup=importlib.util.module_from_spec(spec);spec.loader.exec_module(setup)
+        self.assertEqual(len(setup.control_files('0.14.0')),29)
+        base=self.fixture.home/'.local/share/sparkmanager-control';base.mkdir(parents=True,mode=0o700);(base/'current').symlink_to(self.fixture.node.component_root)
+        def caps(args,**kwargs):
+            request=json.loads(kwargs['input']);policy=json.loads((self.fixture.state/'policy.json').read_text());owner=json.loads((self.fixture.state/'writer.json').read_text())
+            return subprocess.CompletedProcess(args,0,text(dict(version=1,id=request['id'],ok=True,result=dict(node_id='head',generation=policy['generation'],enabled=policy['enabled'],component_version='0.14.0',component_digest=self.component_digest,writer=dict(prepared=True,owner=owner['owner'],generation=policy['generation'])))),'')
+        setup.transition_writer(self.fixture.home,'head',self.fixture.policy['generation'],self.component_digest,'handoff','legacy',caps)
         value=setup.restore_writer(self.fixture.home,'head',self.fixture.policy['generation']);self.assertTrue(value['restored']);self.assertIn('_spark_ingress_start',(self.fixture.root/'remote_agent.py').read_text());self.assertFalse((self.fixture.root/'spark_legacy_remote.py').exists())
         manifest=json.loads((self.fixture.root/'manifest.json').read_text())
         for name,digest in manifest['files'].items():self.assertEqual(sha(Path(name).read_bytes()),digest)
         self.assertIn(b'spark-manager-ingress-allow-v1',self.fixture.paths['embedding-production'].read_bytes())
+    def test_readable_business_file_keeps_0644_mode_and_known_staged_write_can_resume(self):
+        path=self.fixture.paths['qwen'];path.chmod(0o644);self.prepare();self.migration.fault=lambda stage:(_ for _ in ()).throw(InterruptedError()) if stage=='before_replace:qwen' else None
+        with self.assertRaises(InterruptedError):self.apply()
+        self.migration=self.cls(self.fixture.node,self.component_digest);self.apply();self.assertEqual(path.stat().st_mode&0o777,0o644)
     def test_busy_original_locks_cannot_prepare_or_write_any_source(self):
         preview=self.preview();before=self.contents()
         for name in ('operation.lock','writer.lock'):
