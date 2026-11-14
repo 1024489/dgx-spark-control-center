@@ -63,7 +63,7 @@ func maintenanceChecks() throws {
     try op.validateCatalogRevision(1)
     var taskRaw: [String: RPCValue] = ["id": .string("maintenance-task"), "actor": .string("admin"), "idem_key": .string(op.key), "action": .string("maintain_power"), "payload": .object(op.payload), "created_at": .int(1001), "status": .string("needs_attention")]
     let task = try decoder.decode(ManagedTask.self, from: JSONEncoder().encode(taskRaw)); try op.validateAccepted(task, identity: "admin")
-    expect(task.canRequestCancel && task.actionName == "计划维护", "维护待核查提供原取消且任务名称准确")
+    expect(task.canRequestCancel && task.displayName == "计划维护", "维护待核查提供原取消且任务名称准确")
     taskRaw["payload"] = .object([:])
     rejects("错误维护回执不能清本地原记录") { try op.validateAccepted(decoder.decode(ManagedTask.self, from: JSONEncoder().encode(taskRaw)), identity: "admin") }
 }
