@@ -57,7 +57,8 @@ def rpc_exchange(path, request):
 
 
 class ControllerServer:
-    def __init__(self, root, service, roles=None):
+    def __init__(self, root, service=None, roles=None, *, service_factory=None):
+        if (service is None)==(service_factory is None) or service_factory is not None and not callable(service_factory):raise ValueError('现有服务和延后构造函数必须且只能提供一个')
         self.root, self.service = Path(root), service
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         stat = self.root.stat()
@@ -80,6 +81,7 @@ class ControllerServer:
             raise RuntimeError('管理服务已运行，不替换现有套接字或任务状态') from exc
         self.path = self.root / 'control.sock'
         try:
+            if service_factory is not None:self.service=service_factory()
             if self.path.exists() or self.path.is_symlink():
                 if self.path.is_symlink() or not self.path.is_socket():
                     raise ValueError('管理套接字路径被其他对象占用')
@@ -432,15 +434,18 @@ def main():
     parser.add_argument('--read-only', action='store_true')
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    service = RPCService(args.data_dir, read_only=args.read_only)
-    configure_execution(service, args.data_dir)
-    configure_runtime_transport(service, args.data_dir)
-    configure_model_transport(service, args.data_dir)
-    configure_download_transport(service,args.data_dir)
-    configure_power_transport(service,args.data_dir)
-    configure_maintenance_transport(service,args.data_dir)
-    configure_ingress_transport(service,args.data_dir)
-    server = ControllerServer(args.data_dir, service)
+    def create_service():
+        service = RPCService(args.data_dir, read_only=args.read_only)
+        configure_execution(service, args.data_dir)
+        configure_runtime_transport(service, args.data_dir)
+        configure_model_transport(service, args.data_dir)
+        configure_download_transport(service,args.data_dir)
+        configure_power_transport(service,args.data_dir)
+        configure_maintenance_transport(service,args.data_dir)
+        configure_ingress_transport(service,args.data_dir)
+        return service
+    server = ControllerServer(args.data_dir, service_factory=create_service)
+    service = server.service
     stopped = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopped.set())
