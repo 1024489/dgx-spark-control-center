@@ -12,6 +12,10 @@ def identifier(value):
     return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', value) is not None
 
 
+def ingress_migration_pending(directory):
+    return any(os.path.lexists(Path(directory)/name) for name in ('ingress-migration.active.json','ingress-migration.active.json.spark-ingress-next','ingress-migration.plan.json.spark-ingress-next'))
+
+
 def current_owner(directory, node_id):
     directory = Path(directory); path = directory / 'writer.json'
     for item in (directory, path):
@@ -37,7 +41,7 @@ def writer_access(directory, node_id, generation=None):
             raise ValueError('控制权锁身份或权限无效')
         try: fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc: raise ValueError('已有固定写操作或交接正在执行') from exc
-        if (directory/'ingress-migration.active.json').exists() or (directory/'ingress-migration.active.json').is_symlink():raise ValueError('入口文件组迁移尚未确认，固定写入口保持关闭')
+        if ingress_migration_pending(directory):raise ValueError('入口文件组迁移尚未确认，固定写入口保持关闭')
         value = current_owner(directory, node_id)
         permitted = (value['owner'] == 'legacy' and generation is None) or (value['owner'] == 'manager' and generation == value['generation'])
         if not permitted: raise ValueError('该固定入口未持有当前写入权')

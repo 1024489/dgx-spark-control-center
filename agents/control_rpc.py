@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from core.database import Database, canonical
-from .writer_guard import current_owner, render_wrapper
+from .writer_guard import current_owner, render_wrapper, ingress_migration_pending
 
 SCHEMA = '''CREATE TABLE IF NOT EXISTS node_actions(
 action_id TEXT PRIMARY KEY,request TEXT NOT NULL,status TEXT NOT NULL,result TEXT);
@@ -87,7 +87,7 @@ class ControlNode:
             return {'prepared': False, 'owner': None, 'generation': None}
 
     def require_writer(self):
-        if (self.state_dir/'ingress-migration.active.json').exists() or (self.state_dir/'ingress-migration.active.json').is_symlink():raise ValueError('入口迁移尚未确认，普通写操作保持关闭')
+        if ingress_migration_pending(self.state_dir):raise ValueError('入口迁移尚未确认，普通写操作保持关闭')
         state = self.writer_state()
         if state['prepared'] is not True or state['owner'] != 'manager':
             raise ValueError('固定入口尚未准备或未交接给管理服务')

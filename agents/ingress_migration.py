@@ -192,7 +192,9 @@ class IngressMigration:
         return actual
 
     def summary(self,plan,plan_sha256,actual):
-        raw,_,_=self.read(self.active,private=True,empty=True);active=raw is not None or any(self.staged(plan,name) for name in self.paths)
+        try:
+            raw,_,_=self.read(self.active,private=True,empty=True);active=raw is not None or any(self.staged(plan,name) for name in self.paths) or any(os.path.lexists(path.with_name(path.name+'.spark-ingress-next')) for path in (self.active,self.plan_path))
+        except (ValueError,OSError):active=True
         before=actual==plan['before'];after=actual==plan['after'];phase='prepared' if active and before else 'needs_attention' if active else 'installed_closed' if after else 'rolled_back' if before else 'needs_attention'
         return dict(migration_id=plan['migration_id'],plan_sha256=plan_sha256,phase=phase,installed=after and not active,original_boot=plan['original_boot'],current_boot=read_boot_id(),target_hashes={name:digest(content.encode()) for name,content in plan['after'].items()},mutations_available=False,runtime_config_confirmed=False,services_restored=False,business_verified=False)
 
@@ -234,6 +236,9 @@ class IngressMigration:
             actual=self.verify(plan)
             if read_boot_id()!=expected_boot:raise ValueError('当前启动身份与本次明确确认不符')
             target=plan[direction]
+            # 原备份不可改写；仅核对、同步同一字节并清理本事务已知元数据暂存。
+            plan_raw,plan_mode,plan_gid=self.read(self.plan_path,private=True)
+            self.put(self.plan_path,plan_raw,plan_mode,(plan_raw,),'plan',gid=plan_gid)
             self.ensure_active(plan,plan_sha)
             for name,path in self.paths.items():
                 actual=self.verify(plan)
