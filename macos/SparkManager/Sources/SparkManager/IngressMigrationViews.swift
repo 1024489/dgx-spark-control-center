@@ -81,10 +81,10 @@ private struct IngressPlanSummary: View {
         VStack(alignment: .leading, spacing: 7) {
             Text((plan.direction == "apply" ? "应用入口保护" : "按原备份回退") + " · " + plan.nodeID).font(.headline)
             Text("影响五份入口配置、旧入口实现与启动脚本、配置清单及策略和交接记录。").font(.caption)
-            Text("当前三个入口均已停止，写入者处于交接保护状态。完成后仍保持关闭，后续开放及服务恢复须另外确认。").font(.caption)
+            Text("原计划采样时，三个入口均已停止，写入者处于交接保护状态。此次文件操作不启动入口，后续开放及服务恢复须另外确认。").font(.caption)
             Text("配置：" + plan.configurationNames.joined(separator: "、")).font(.caption)
             Text("原迁移：" + plan.migrationID + " · 已分配命令序号\(plan.commandRevision)").font(.caption.monospaced()).textSelection(.enabled)
-            Text("原备份计划：" + (plan.nodePlanSHA256 ?? "本次准备时保存并核对")).font(.caption.monospaced()).textSelection(.enabled)
+            Text("原备份计划：" + (plan.nodePlanSHA256 ?? (plan.direction == "apply" ? "本次准备时保存并核对" : "尚无Node计划，本次回退只保存撤销记录"))).font(.caption.monospaced()).textSelection(.enabled)
             Text("本次启动：" + plan.currentBoot + " · 确认截止 " + Date(timeIntervalSince1970: plan.expiresAt).formatted(date: .omitted, time: .standard)).font(.caption)
             Text("确认摘要：" + plan.sha256).font(.caption.monospaced()).textSelection(.enabled)
         }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(.background, in: RoundedRectangle(cornerRadius: 8))
@@ -122,7 +122,7 @@ struct IngressMigrationTaskDetailsView: View {
                         if latest.id != parent.id { Text("父迁移：" + parent.id + " · " + taskStatus(parent.status)).font(.caption).textSelection(.enabled) }
                         IngressPlanSummary(plan: original)
                         if let result {
-                            Text("确认结果：" + (result.direction == "apply" ? "保护配置已迁移，入口保持关闭" : result.observation.found ? "已按原备份回退" : "尚未准备，已阻止迟到的旧准备命令")).font(.callout)
+                            Text("确认结果：" + (result.direction == "apply" ? "保护配置已迁移，任务完成时入口关闭" : result.observation.found ? "已按原备份回退" : "尚未准备，已阻止迟到的旧准备命令")).font(.callout)
                             if let requestID = result.recoveryRequestID { Text("关联明确恢复申请：" + requestID).font(.caption.monospaced()).textSelection(.enabled) }
                         } else if let observation { Text("上次节点核对：" + (observation.phase ?? "原计划尚未准备") + " · 尚待原任务确认").font(.callout) }
                         else if latest.action == "recover_ingress" { Text("本次恢复申请尚无确认完成结果。").font(.caption).foregroundStyle(.secondary) }
@@ -133,7 +133,7 @@ struct IngressMigrationTaskDetailsView: View {
                         if let review {
                             Text((review.direction == "apply" ? "明确继续" : "明确回退") + " · 原任务 " + review.parentTaskID).font(.headline)
                             Text("当前启动：" + review.currentBoot + " · 已分配命令序号\(review.commandRevision)").font(.caption.monospaced()).textSelection(.enabled)
-                            Text("原备份：" + (review.nodePlanSHA256 ?? "尚无Node计划；回退将保存阻止迟到准备的撤销记录")).font(.caption)
+                            Text("原备份：" + (review.nodePlanSHA256 ?? (review.direction == "apply" ? "尚无Node计划，本次继续将先保存原备份并准备" : "尚无Node计划，回退将保存阻止迟到准备的撤销记录"))).font(.caption)
                             TimelineView(.periodic(from: .now, by: 1)) { clock in
                                 let fresh = (review.createdAt - 5...review.expiresAt).contains(clock.date.timeIntervalSince1970) && uptime.map { (0...120).contains(ProcessInfo.processInfo.systemUptime - $0) } == true
                                 Toggle("已核对原任务、当前状态和恢复方向", isOn: $confirmed).disabled(busy || !fresh).accessibilityIdentifier("ingress.recovery-confirm")
