@@ -202,7 +202,10 @@ private func imTask(_ task: ManagedTask, action: String, actor: String, payload:
 }
 
 extension IngressMigrationPlan {
-    public func validateTask(_ task: ManagedTask, reference: ManagedTask? = nil) throws { try imTask(task, action: schemaVersion == 2 ? "migrate_ingress_successor" : "migrate_ingress", actor: actor, payload: payload, reference: reference) }
+    public func validateTask(_ task: ManagedTask, reference: ManagedTask? = nil) throws {
+        try imTask(task, action: schemaVersion == 2 ? "migrate_ingress_successor" : "migrate_ingress", actor: actor, payload: payload, reference: reference)
+        if schemaVersion == 2 { try imRequire(task.id == migrationID) }
+    }
 }
 
 extension IngressRecoveryPlan {
