@@ -61,6 +61,9 @@ class IngressMigration:
         command=entry['command']
         return dict(migration_id=command['migration_id'],source_sha256=command['source_sha256'],command_revision=command['command_revision'],ledger_sha256=entry['ledger_sha256'])
 
+    def unprepared_pending(self):
+        return any(os.path.lexists(path) for path in (self.active,*(path.with_name(path.name+'.spark-ingress-next') for path in (self.plan_path,self.active,*self.paths.values()))))
+
     def read_ledger(self):
         raw,_,_=self.read(self.command_path,private=True)
         if raw is None:return None,None
@@ -109,7 +112,7 @@ class IngressMigration:
                 return entry['command'],raw,history,True,False
         reference=dict(migration_id=current['migration_id'],source_sha256=current['source_sha256'],command_revision=current['command_revision'],ledger_sha256=digest(raw))
         if self.predecessor!=reference or current['operation']!='rollback' or current['plan_sha256'] is not None:raise ValueError('只能从确切当前未准备撤销屏障接续，不能分叉或猜测不存在')
-        if self.read(self.plan_path,private=True)[0] is not None or any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('前驱仍有原备份或未知现场，不能接续')
+        if self.read(self.plan_path,private=True)[0] is not None or self.unprepared_pending():raise ValueError('前驱仍有原备份或未知现场，不能接续')
         return None,raw,history,False,True
 
     def command_record(self,migration_id,allow_stage=False):
@@ -357,7 +360,7 @@ class IngressMigration:
         with self.locks():
             self.component();self.selected_command(migration_id,allow_stage=True,write=True);plan,plan_sha=self.reference(migration_id,plan_sha256)
             if plan is None:
-                if direction!='before' or self.command is None or plan_sha256 is not None or read_boot_id()!=expected_boot or self.node.policy['enabled'] is not False or any(self.node.policy.get(key,{}).get('enabled',False) is not False for key in ('downloads','power')) or any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('没有完整原计划，不能执行文件回退或清除未知现场')
+                if direction!='before' or self.command is None or plan_sha256 is not None or read_boot_id()!=expected_boot or self.node.policy['enabled'] is not False or any(self.node.policy.get(key,{}).get('enabled',False) is not False for key in ('downloads','power')) or self.unprepared_pending():raise ValueError('没有完整原计划，不能执行文件回退或清除未知现场')
                 self.closed_handoff();self.settled()
                 if 'unprepared_source_sha256' in self.command or self.predecessor is not None:self.reconfirm_unprepared(expected_boot,self.command.get('unprepared_source_sha256',self.command['source_sha256']))
                 self.admit_command(migration_id,'rollback');return None
@@ -401,7 +404,7 @@ class IngressMigration:
         with self.locks(False):
             self.component();command,raw,_,sealed,_=self.selected_command(migration_id)
             if sealed or command is None or command['operation']!='rollback' or command['plan_sha256'] is not None or self.node.policy['enabled'] is not False or any(self.node.policy.get(key,{}).get('enabled',False) is not False for key in ('downloads','power')):raise ValueError('只有当前未准备且关闭的原意图可提供接续屏障')
-            if self.read(self.plan_path,private=True)[0] is not None or any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('原备份或未知元数据仍存在，不能提供未准备屏障')
+            if self.read(self.plan_path,private=True)[0] is not None or self.unprepared_pending():raise ValueError('原备份或未知元数据仍存在，不能提供未准备屏障')
             self.closed_handoff();self.settled()
             return dict(protocol_version=1,scope='ingress_successor_fence',node_id=self.node.policy['node_id'],generation=self.node.policy['generation'],component_digest=self.expected_component,predecessor=self.predecessor_reference(dict(command=command,ledger_sha256=digest(raw))),command=command,revoked_without_plan=True)
 
