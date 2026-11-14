@@ -447,6 +447,7 @@ class RPCService:
         if method=='maintenance.recovery.preflight':
             fields(p,('task_id',));task_id=text(p['task_id'],'原维护任务ID',128)
             original=self.maintenance_store.recovery_parent(task_id,principal.identity,self.maintenance_authority);plan=original['plan']
+            interlocks=self.maintenance_jobs.inspect_recovery_interlocks(task_id,principal.identity) if self.power_transport is not None and self.preparation_transport is not None else None
             impact=self.dispatch('maintenance.impact',plan['request'],principal)
             if any(impact[key]!=plan['impact'][key] for key in ('registry_sha256','connection_sha256','power_nodes','affected_nodes','guard_nodes','required_locks')):raise ValueError('恢复预检查期间原登记、连接或影响范围已变化')
             def verify_sources(db):
@@ -458,7 +459,8 @@ class RPCService:
             if self.maintenance_store.recovery_parent(task_id,principal.identity,self.maintenance_authority,verify=verify_sources)!=original:raise ValueError('恢复预检查期间原任务或资源锁已变化')
             now=time.time()
             if not finite(now) or not -5<=now-impact['checked_at']<=30 or any(not finite(item['sampled_at']) or not -5<=now-item['sampled_at']<=30 for item in impact['node_observations'].values() if item['status']=='fresh'):raise ValueError('恢复预检查采样已过期')
-            return dict(schema_version=1,scope='maintenance_recovery_preflight',parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],lock_mode=original['lock_mode'],lock_conflicts=original['lock_conflicts'],current_impact=impact,execution_available=False,reason='recovery_protocol_unavailable',services_restored=False,business_verified=False)
+            if interlocks is not None and (not finite(interlocks['checked_at']) or not -5<=now-interlocks['checked_at']<=30):raise ValueError('原电源联锁核对已过期')
+            return dict(schema_version=2,scope='maintenance_recovery_preflight',parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],lock_mode=original['lock_mode'],lock_conflicts=original['lock_conflicts'],current_impact=impact,power_interlocks=interlocks,execution_available=False,reason='recovery_protocol_unavailable',services_restored=False,business_verified=False)
         if method=='maintenance.preparation.preflight':
             if self.preparation_transport is None:raise NotImplementedError()
             report=self.dispatch('maintenance.power.preflight',p,principal);impact=report['impact']

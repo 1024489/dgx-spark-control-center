@@ -15,7 +15,7 @@ from .maintenance_evidence import power_observation
 class MaintenancePower(MaintenancePreparations):
     def inspect_recovery_interlocks(self,task_id,actor):
         """查询原电源与收尾状态；不发新动作，不授权启动或释放锁。"""
-        context=self.store.recovery_parent(task_id,actor,self.authority);plan=context['plan'];saved=self.store.checkpoints(task_id);nodes={}
+        started=time.monotonic();context=self.store.recovery_parent(task_id,actor,self.authority);plan=context['plan'];saved=self.store.checkpoints(task_id);nodes={}
         for node in plan['impact']['power_order']:
             intent=saved.get('maintenance-intent:'+node)
             if intent is None:nodes[node]=dict(state='no_intent',current_boot=None);continue
@@ -42,6 +42,7 @@ class MaintenancePower(MaintenancePreparations):
             if relevant(self.store.checkpoints_db(db,task_id))!=relevant(saved):raise ValueError('电源联锁核对期间原记录已变化')
             self.store.permission(actor,self.authority)
         if self.store.recovery_parent(task_id,actor,self.authority,verify=verify_saved)!=context:raise ValueError('电源联锁核对期间原任务或资源锁已变化')
+        if time.monotonic()-started>30:raise ValueError('电源联锁核对耗时过长，请重新核对')
         return dict(schema_version=1,parent_task_id=task_id,plan_sha256=plan['plan_sha256'],checked_at=self.store.clock(),nodes=nodes,services_restored=False,business_verified=False)
 
     def schedule(self,task_id,node,deadline,intents,receipts):
