@@ -33,6 +33,15 @@ class RecoveryDraftTests(unittest.TestCase):
         records=self.service.tasks.checkpoints(self.task['id'])
         self.assertEqual(sum(name.startswith('maintenance-recovery-draft:') for name in records),1)
 
+    def test_expected_actor_is_bound_atomically_before_find_or_write(self):
+        from controller.rpc import Principal
+        request=dict(version=1,id='identity',method='maintenance.recovery.draft',params=dict(task_id=self.task['id'],choice=dict(policy='manual'),key='actor-bound',expected_actor='uid:501'))
+        result=self.service.handle(request,Principal('uid:other','admin'))
+        self.assertFalse(result['ok'])
+        self.assertFalse(any(name.startswith('maintenance-recovery-draft:') for name in self.service.tasks.checkpoints(self.task['id'])))
+        result=self.service.handle(request,Principal('uid:501','admin'))
+        self.assertTrue(result['ok'],result);self.assertEqual(result['result']['actor'],'uid:501')
+
     def test_same_key_rejects_boolean_and_float_revision_replays(self):
         mode=self.add_mode('类型核对',approved=True);approval=self.service.recovery_mode_approvals.active(mode['id'],1)
         choice=dict(policy='approved_mode',mode_id=mode['id'],revision=1,approval_id=approval['approval_id'],mode_sha256=approval['mode_sha256'])
@@ -212,7 +221,7 @@ class RecoveryDraftTests(unittest.TestCase):
         self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_drafts'])
         from contextlib import nullcontext
         self.service.recovery_draft_guard=nullcontext
-        caps=self.call('system.capabilities',{})['result'];self.assertTrue(caps['maintenance_recovery_drafts']);self.assertEqual(caps['maintenance_recovery_draft_protocol'],2)
+        caps=self.call('system.capabilities',{})['result'];self.assertTrue(caps['maintenance_recovery_drafts']);self.assertEqual(caps['maintenance_recovery_draft_protocol'],3)
         self.service.read_only=True
         self.assertFalse(self.call('system.capabilities',{})['result']['maintenance_recovery_drafts'])
 
