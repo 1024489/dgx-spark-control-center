@@ -229,3 +229,68 @@ class IngressStore(TaskStore):
         with self.connect(write=True) as db:
             task,_,_=self.task_plan(db,task_id)
             if task['status'] not in TERMINAL:db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(task_id,));self._event(db,task_id,'needs_attention','迁移原步骤或回执未确认，保留原意图和影响锁，未自动重发')
+
+    def fail_or_attention(self,task_id):
+        with self.connect(write=True,exclusive=True) as db:
+            task,_,_=self.task_plan(db,task_id)
+            if task['status'] in TERMINAL:return
+            sent=db.execute('SELECT 1 FROM ingress_commands WHERE task_id=?',(task_id,)).fetchone()
+            status='failed' if sent is None and task['status'] in ('queued','checking','needs_attention') else 'needs_attention'
+            db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));self._event(db,task_id,status,'本次迁移没有持久节点意图，未发出受管命令' if status=='failed' else '原迁移意图可能已受理，保留影响锁，未自动重发')
+            if status=='failed':db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
+
+
+class IngressJobs:
+    def __init__(self,store,transport,authority,*,stopping=lambda:False):
+        if transport is None:raise ValueError('迁移固定通道未配置')
+        self.store,self.transport,self.authority,self.stopping=store,transport,authority,stopping
+
+    def preview(self,actor,*,direction='apply'):
+        roles=self.transport.topology['roles'];origin=self.store.origin(roles['head'],self.transport.topology['generation'])
+        if origin is None:return self.store.create_preview(actor,self.transport.catalog(),self.authority,direction=direction)
+        observation=self.transport.exchange('find',origin['spec'],origin['migration_id'])
+        return self.store.create_preview(actor,origin['spec'],self.authority,direction=direction,migration_id=origin['migration_id'],observed=observation)
+
+    def plan(self,task_id):
+        with self.store.connect() as db:return self.store.task_plan(db,task_id)
+
+    def admit(self,task_id,command):
+        if self.stopping():raise ValueError('迁移工作线程正在停止，未发送新命令')
+        self.store.admit(task_id,command,self.authority)
+
+    def step(self,task_id,operation):
+        if self.stopping():raise ValueError('迁移工作线程正在停止，未分配新命令')
+        _,plan,_=self.plan(task_id);command=self.store.new_command(task_id,operation,plan['current_boot'],self.authority)
+        args=dict(current_boot=command['expected_boot'],command_revision=command['command_revision'],command_key=command['command_key'],admit=lambda:self.admit(task_id,command))
+        if operation!='prepare':args['plan_sha256']=command['plan_sha256']
+        value=self.transport.exchange(operation,plan['spec'],plan['migration_id'],**args)
+        self.store.observe(task_id,value,self.authority);return value
+
+    def run(self,task_id):
+        task=self.store.get(task_id)
+        if task['status'] in TERMINAL or self.stopping():return task
+        if task['status']!='queued':raise ValueError('原迁移已经开始或等待核查，不会重新执行')
+        try:
+            self.store.claim_migration(task_id,self.authority);_,plan,origin=self.plan(task_id)
+            if plan['direction']=='apply' and origin['node_plan_sha256'] is None:
+                current=self.transport.catalog(write=True)
+                if any(current[k]!=plan['spec'][k] for k in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','source_sha256','expected_boot')):raise ValueError('迁移命令发出前完整来源已变化')
+                self.step(task_id,'prepare')
+            self.step(task_id,plan['direction'])
+            observation=self.transport.exchange('find',plan['spec'],plan['migration_id']);self.store.observe(task_id,observation,self.authority);self.store.finish(task_id,observation,self.authority)
+        except MigrationBusy:return self.store.get(task_id)
+        except Exception:
+            self.store.fail_or_attention(task_id);raise
+        return self.store.get(task_id)
+
+    def reconcile(self,task_id):
+        task=self.store.get(task_id)
+        if task['status'] in TERMINAL:return task
+        _,plan,_=self.plan(task_id)
+        try:
+            observation=self.transport.exchange('find',plan['spec'],plan['migration_id']);self.store.observe(task_id,observation,self.authority)
+            try:self.store.finish(task_id,observation,self.authority)
+            except ValueError:self.store.attention(task_id)
+        except Exception:
+            self.store.attention(task_id);raise
+        return self.store.get(task_id)
