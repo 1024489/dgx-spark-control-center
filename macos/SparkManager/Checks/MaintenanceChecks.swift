@@ -364,6 +364,8 @@ func maintenanceChecks() throws {
     rejects("已领取的旧请求不能替换") { try journal.replaceCompletion(replacementRequest, replacing: completionRequest, receipt: sendingReceipt, now: Date(timeIntervalSince1970: replacementPreview.createdAt)) }
     let previousState = try replacementRequest.previousState(completionIntent)
     expect(previousState == "accepted", "替换请求能够严格回查原编号和候选")
+    let previousSnapshot = try replacementRequest.previousRequest()
+    expect(previousSnapshot == completionRequest, "替换请求保留完整旧请求以便撤回后恢复")
     let replacementDecision = try MaintenanceCompletionResolution.decide(request: replacementRequest, result: ["intent": .null], previous: completionIntent, allowSubmit: true, writeAvailable: true, now: Date(timeIntervalSince1970: replacementPreview.createdAt))
     expect(replacementDecision == .submit, "替换前按原编号确认旧请求仍未领取")
     rejects("已领取的旧请求不能作为替换依据") { _ = try MaintenanceCompletionResolution.decide(request: replacementRequest, result: ["intent": .null], previous: sendingIntent, allowSubmit: true, writeAvailable: true, now: Date(timeIntervalSince1970: replacementPreview.createdAt)) }
@@ -374,6 +376,12 @@ func maintenanceChecks() throws {
     let reloadedReplacement = try SubmissionJournal(directory: root).loadCompletion()
     expect(reloadedReplacement == replacementRequest && reloadedReplacement?.replacedPreviewID == completion.previewID && reloadedReplacement?.replacedPlanSHA == completion.sha256, "替换后重开仍保留原请求候选和摘要")
     rejects("旧请求不能清除新的替换记录") { try journal.clearCompletion(completionRequest, receipt: completionReceipt) }
+    let withdrawalRaw: [String: RPCValue] = ["withdrawn": .bool(true), "task_id": .string(replacementRequest.taskID), "key": .string(replacementRequest.key), "preview_id": .string(replacementRequest.previewID), "plan_sha256": .string(replacementRequest.planSHA), "actor": .string(replacementRequest.identity), "intent": .null]
+    let withdrawn = try MaintenanceCompletionWithdrawal(raw: withdrawalRaw, request: replacementRequest)
+    try journal.finishCompletionWithdrawal(replacementRequest, receipt: withdrawn)
+    let restoredOld = try journal.loadCompletion()
+    expect(restoredOld == completionRequest, "替换未受理撤回后恢复完整旧请求")
+    try journal.replaceCompletion(replacementRequest, replacing: completionRequest, receipt: completionReceipt, now: Date(timeIntervalSince1970: replacementPreview.createdAt))
     rejects("旧动作尚在发送中不能丢弃替换记录") { try journal.clearBlockedReplacement(replacementRequest, result: ["intent": .null], previous: sendingIntent) }
     var previousConfirmed = completionIntent
     if case var .object(value)? = previousConfirmed["intent"] { value["state"] = .string("confirmed"); previousConfirmed["intent"] = .object(value) }
