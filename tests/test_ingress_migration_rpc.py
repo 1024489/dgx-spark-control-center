@@ -12,12 +12,15 @@ class IngressMigrationRPCTests(unittest.TestCase):
         self.f=fixture.IngressMigrationTests();self.f.setUp();self.addCleanup(self.f.doCleanups)
         self.node=self.f.fixture.node;self.source=self.f.preview()['source_sha256']
         self.base=dict(node_id='head',generation=self.node.policy['generation'],component_digest=self.f.component_digest,migration_id=fixture.ID,source_sha256=self.source)
+        self.sequence=0
 
     def node_now(self):
         node=ControlNode(json.loads((self.f.fixture.state/'policy.json').read_text()),self.f.fixture.state)
         node.component_root=self.node.component_root;return node
 
     def call(self,operation,**extra):
+        if operation in ('prepare','apply','rollback'):
+            self.sequence+=1;extra=dict(command_revision=self.sequence,command_key=f'{self.sequence:032x}',**extra)
         return self.node_now().handle(dict(version=1,id='original-migration',method='ingress.migration.'+operation,params=dict(self.base,**extra)))
 
     def prepare(self):

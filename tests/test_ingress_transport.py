@@ -17,6 +17,7 @@ class IngressTransportTests(unittest.TestCase):
         self.m=migration.IngressMigrationTests();self.m.setUp();self.addCleanup(self.m.doCleanups)
         self.control['generation']=self.m.fixture.policy['generation'];self.write('control.json',self.control)
         self.remote_calls=[];self.bad=lambda value:value
+        self.sequence=0
         from controller.ingress_transport import IngressMigrationTransport
         self.transport=IngressMigrationTransport(self.root,home=self.home,runner=self.runner)
     def runner(self,command,**kwargs):
@@ -24,7 +25,10 @@ class IngressTransportTests(unittest.TestCase):
         f=self.m.fixture;node=ControlNode(json.loads((f.state/'policy.json').read_text()),f.state);node.component_root=f.node.component_root
         value=self.bad(node.handle(request));return subprocess.CompletedProcess(command,0,canonical(value),'')
     def spec(self):return self.transport.catalog(write=True)
-    def send(self,operation,spec,**extra):return self.transport.exchange(operation,spec,migration.ID,**extra)
+    def send(self,operation,spec,**extra):
+        if operation in ('prepare','apply','rollback'):
+            self.sequence+=1;extra=dict(command_revision=self.sequence,command_key=f'{self.sequence:032x}',**extra)
+        return self.transport.exchange(operation,spec,migration.ID,**extra)
     def prepare(self):
         spec=self.spec();value=self.send('prepare',spec,current_boot=migration.BOOT)
         return spec,value['status']['plan_sha256']
