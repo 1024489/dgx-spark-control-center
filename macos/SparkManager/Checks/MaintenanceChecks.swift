@@ -170,6 +170,16 @@ func maintenanceChecks() throws {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]); defer { try? FileManager.default.removeItem(at: root) }
     let journal = SubmissionJournal(directory: root); try journal.saveOperation(op)
     expect(tryLoadMaintenance(journal) == .operation(op), "重开维护保留同一原键，不另建电源任务")
+    let draftRequest = try RecoveryDraftRequest(taskID: parentID, originalPlanSHA: recoveryPlan.sha256, identity: "uid:501", controller: node(), choice: ["policy": .string("manual")], createdAt: now)
+    try journal.saveRecoveryDraft(draftRequest)
+    let reopenedDraft = try SubmissionJournal(directory: root).loadRecoveryDraft()
+    expect(reopenedDraft == draftRequest, "重开仍保留草案原编号和身份")
+    let otherDraft = try RecoveryDraftRequest(taskID: parentID, originalPlanSHA: recoveryPlan.sha256, identity: "uid:501", controller: node(), choice: ["policy": .string("manual")], createdAt: now)
+    rejects("草案未确认前不能替换原请求") { try journal.saveRecoveryDraft(otherDraft) }
+    rejects("不能用其他请求清除原草案") { try journal.clearRecoveryDraft(otherDraft) }
+    try journal.clearRecoveryDraft(draftRequest)
+    let clearedDraft = try journal.loadRecoveryDraft()
+    expect(clearedDraft == nil, "确认草案后可清除原请求")
     rejects("目录漂移禁止原确认补发") { try op.validateCatalogRevision(2) }
     try op.validateCatalogRevision(1)
     var taskRaw: [String: RPCValue] = ["id": .string("maintenance-task"), "actor": .string("admin"), "idem_key": .string(op.key), "action": .string("maintain_power"), "payload": .object(op.payload), "created_at": .int(1001), "status": .string("needs_attention")]
