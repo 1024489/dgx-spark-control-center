@@ -8,6 +8,20 @@ func ingressChecks() throws {
     let plan = try IngressMigrationPlan(raw: raw), now = Date(timeIntervalSince1970: 1002)
     let recovery = try IngressRecoveryPlan(raw: recoveryRaw, original: plan, taskID: plan.migrationID)
     let complete = try IngressMigrationObservation(raw: completeRaw, original: plan)
+    let successorFixture = fixture.deletingLastPathComponent().appendingPathComponent("ingress-successor.json")
+    let successorDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: successorFixture))
+    guard case let .object(successorRaw)? = successorDocument["plan"], case let .object(successorRecoveryRaw)? = successorDocument["recovery"], case let .object(predecessor)? = successorRaw["predecessor"] else { fatalError("继任真实协议夹具不完整") }
+    let successor = try IngressMigrationPlan(raw: successorRaw)
+    let successorRecovery = try IngressRecoveryPlan(raw: successorRecoveryRaw, original: successor, taskID: successor.migrationID)
+    expect(successorRecovery.schemaVersion == 3 && successor.commandRevision > 0, "继任恢复沿原任务和前驱确认")
+    for key in ["migration_id", "source_sha256", "ledger_sha256", "command_revision"] {
+        var badPredecessor = predecessor; badPredecessor[key] = key == "command_revision" ? .int(successor.commandRevision + 1) : .string("bad")
+        var bad = successorRaw; bad["predecessor"] = .object(badPredecessor)
+        rejects("继任前驱字段不能更换：" + key) { _ = try IngressMigrationPlan(raw: bad) }
+    }
+    var wrongPredecessor = predecessor; wrongPredecessor["ledger_sha256"] = .string(String(repeating: "f", count: 64))
+    var wrongRecovery = successorRecoveryRaw; wrongRecovery["predecessor"] = .object(wrongPredecessor)
+    rejects("恢复确认不能切换到另一前驱屏障") { _ = try IngressRecoveryPlan(raw: wrongRecovery, original: successor, taskID: successor.migrationID) }
     expect(plan.direction == "apply" && plan.requiredLocks == ["entry:managed", "node:head"], "迁移范围为固定入口和原Node锁")
     expect(plan.nodeID == "head" && plan.configurationNames.count == 5 && plan.commandRevision == 0, "完整五配置和未发出原意图分开")
     expect(recovery.parentTaskID == plan.migrationID && recovery.nodePlanSHA256 != nil && recovery.commandRevision == 1, "恢复保留原任务和原备份计划")
