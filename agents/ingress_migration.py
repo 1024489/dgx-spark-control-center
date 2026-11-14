@@ -38,12 +38,50 @@ class IngressMigration:
         self.plan_path=node.state_dir/'ingress-migration.plan.json';self.active=node.state_dir/'ingress-migration.active.json'
         self.command_path=node.state_dir/'ingress-migration.command.json'
 
-    def validate_command(self,value,migration_id):
+    def validate_command(self,value,migration_id,*,stored=False):
         common={'node_id','generation','component_digest','migration_id','source_sha256','command_revision','command_key','operation','expected_boot'}
+        if isinstance(value,dict) and 'predecessor' in value:
+            predecessor=value['predecessor'];common.add('predecessor')
+            if not isinstance(predecessor,dict) or set(predecessor)!={'migration_id','source_sha256','command_revision','ledger_sha256'} or not isinstance(predecessor['migration_id'],str) or re.fullmatch(r'[0-9a-f]{32}',predecessor['migration_id']) is None or predecessor['migration_id']==migration_id or not sha(predecessor['source_sha256']) or not sha(predecessor['ledger_sha256']) or type(predecessor['command_revision']) is not int or not 1<=predecessor['command_revision']<=2**31-1 or type(value.get('command_revision')) is not int or predecessor['command_revision']>=value['command_revision'] or value.get('operation') not in ('prepare','rollback') or value['operation']=='rollback' and value.get('plan_sha256') is not None:raise ValueError('继任命令的原关闭屏障或序号无效')
         if isinstance(value,dict) and 'unprepared_source_sha256' in value:
             if value.get('operation')!='rollback' or value.get('plan_sha256') is not None or not sha(value['unprepared_source_sha256']):raise ValueError('重新确认来源只允许未准备的原意图撤销')
             common.add('unprepared_source_sha256')
-        if not isinstance(value,dict) or value.get('operation') not in ('prepare','apply','rollback') or set(value)!=common|({'plan_sha256'} if value['operation']!='prepare' else set()) or value['node_id']!=self.node.policy['node_id'] or value['generation']!=self.node.policy['generation'] or value['component_digest']!=self.expected_component or value['migration_id']!=migration_id or not isinstance(migration_id,str) or re.fullmatch(r'[0-9a-f]{32}',migration_id) is None or not sha(value['source_sha256']) or self.expected_source is not None and value['source_sha256']!=self.expected_source or type(value['command_revision']) is not int or not 1<=value['command_revision']<=2**31-1 or not isinstance(value['command_key'],str) or re.fullmatch(r'[0-9a-f]{32}',value['command_key']) is None or not boot(value['expected_boot']) or value['operation']!='prepare' and not (sha(value['plan_sha256']) or value['operation']=='rollback' and value['plan_sha256'] is None):raise ValueError('原迁移命令身份、序号或完整参数无效')
+        if not isinstance(value,dict) or value.get('operation') not in ('prepare','apply','rollback') or set(value)!=common|({'plan_sha256'} if value['operation']!='prepare' else set()) or value['node_id']!=self.node.policy['node_id'] or value['generation']!=self.node.policy['generation'] or value['component_digest']!=self.expected_component or value['migration_id']!=migration_id or not isinstance(migration_id,str) or re.fullmatch(r'[0-9a-f]{32}',migration_id) is None or not sha(value['source_sha256']) or not stored and self.expected_source is not None and value['source_sha256']!=self.expected_source or type(value['command_revision']) is not int or not 1<=value['command_revision']<=2**31-1 or not isinstance(value['command_key'],str) or re.fullmatch(r'[0-9a-f]{32}',value['command_key']) is None or not boot(value['expected_boot']) or value['operation']!='prepare' and not (sha(value['plan_sha256']) or value['operation']=='rollback' and value['plan_sha256'] is None):raise ValueError('原迁移命令身份、序号或完整参数无效')
+        if len(canonical(value).encode())>4096:raise ValueError('当前命令超过固定预算，不能占用未来撤销空间')
+
+    @staticmethod
+    def predecessor_reference(entry):
+        command=entry['command']
+        return dict(migration_id=command['migration_id'],source_sha256=command['source_sha256'],command_revision=command['command_revision'],ledger_sha256=entry['ledger_sha256'])
+
+    def read_ledger(self):
+        raw,_,_=self.read(self.command_path,private=True)
+        if raw is None:return None,None
+        value=json.loads(raw)
+        if not isinstance(value,dict) or type(value.get('protocol_version')) is not int or value['protocol_version'] not in (1,2) or set(value)!=({'protocol_version','command'} if value['protocol_version']==1 else {'protocol_version','command','predecessors'}) or canonical(value).encode()!=raw:raise ValueError('迁移账本格式、版本或完整字节无效')
+        current=value['command']
+        if not isinstance(current,dict):raise ValueError('迁移账本缺少完整当前命令')
+        self.validate_command(current,current.get('migration_id'),stored=True)
+        if value['protocol_version']==1:
+            if 'predecessor' in current:raise ValueError('旧账本不能声称已经接续前驱')
+            return value,raw
+        history=value['predecessors']
+        if not isinstance(history,list) or not history or len(canonical(dict(protocol_version=2,command={},predecessors=history)).encode())>LIMIT-4096:raise ValueError('封存链缺失或未保留未来撤销空间')
+        commands=[]
+        for entry in history:
+            if not isinstance(entry,dict) or set(entry)!={'command','ledger_sha256','successor_id','successor_source_sha256'} or not isinstance(entry['command'],dict):raise ValueError('封存链记录字段无效')
+            command=entry['command'];self.validate_command(command,command.get('migration_id'),stored=True)
+            if command['operation']!='rollback' or command['plan_sha256'] is not None or not sha(entry['ledger_sha256']):raise ValueError('只有未准备且已经明确关闭的原意图可封存')
+            commands.append(command)
+        identities=[command['migration_id'] for command in (*commands,current)]
+        if len(set(identities))!=len(identities):raise ValueError('封存链不能重复原编号或回到旧编号')
+        for index,(entry,command) in enumerate(zip(history,commands)):
+            prefix=dict(protocol_version=1,command=command) if index==0 else dict(protocol_version=2,command=command,predecessors=history[:index])
+            following=commands[index+1] if index+1<len(commands) else current
+            if digest(canonical(prefix).encode())!=entry['ledger_sha256'] or entry['successor_id']!=following['migration_id'] or entry['successor_source_sha256']!=following['source_sha256'] or command['command_revision']>=following['command_revision']:raise ValueError('原账本摘要、相邻继任或全局序号不符')
+            if 'predecessor' in command and (index==0 or command['predecessor']!=self.predecessor_reference(history[index-1])):raise ValueError('封存命令不是原链的确切前驱')
+        if 'predecessor' in current and current['predecessor']!=self.predecessor_reference(history[-1]):raise ValueError('当前命令不能从其他旧编号分叉')
+        return value,raw
 
     def command_record(self,migration_id,allow_stage=False):
         raw,_,_=self.read(self.command_path,private=True)
