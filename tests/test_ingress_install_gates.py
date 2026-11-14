@@ -41,3 +41,14 @@ class IngressInstallGateTests(unittest.TestCase):
         f=self.fixture(provision.ProvisionControlTests);f.bad_preflight=dict(ingress_migration=True)
         with self.assertRaises(ValueError):provision.provision.provision_controls(f.config,f.control,f.invoke)
         self.assertEqual([r['action'] for _,r in f.calls],['control_preflight'])
+
+    def test_started_service_migration_capability_must_be_missing_or_explicitly_false(self):
+        f=self.fixture(setup.ControlSetupTests);bundle=install.payload()
+        def run_for(value):
+            def run(args,**kwargs):
+                caps=dict(component_digest=bundle['digest'],server_version=bundle['version'],execute_modes=False,worker=dict(alive=True));caps.update(value)
+                return subprocess.CompletedProcess(args,0,json.dumps(dict(version=1,id='installation-check',ok=True,result=caps)), '')
+            return run
+        for value in ({},{'ingress_migration':False}):install.installer.verify_started(f.home,bundle,run_for(value))
+        for value in (True,0,None,'false'):
+            with self.subTest(value=value),self.assertRaises(ValueError):install.installer.verify_started(f.home,bundle,run_for(dict(ingress_migration=value)))

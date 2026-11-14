@@ -84,3 +84,13 @@ class IngressTransportTests(unittest.TestCase):
             def bad(body,key=key,value=value):body['result']['status'][key]=value;return body
             self.bad=bad
             with self.subTest(key=key),self.assertRaises(ValueError):self.send('status',spec,plan_sha256=sha)
+
+    def test_every_candidate_target_hash_is_bound_even_when_the_replacement_is_valid_hex(self):
+        spec,sha=self.prepare()
+        for installed in (False,True):
+            self.bad=lambda value:value
+            if installed:self.send('apply',spec,plan_sha256=sha,current_boot=migration.BOOT)
+            for label in spec['source']['configurations']:
+                def bad(body,label=label):body['result']['status']['target_hashes'][label]='f'*64;return body
+                self.bad=bad
+                with self.subTest(installed=installed,label=label),self.assertRaises(ValueError):self.send('find',spec)
