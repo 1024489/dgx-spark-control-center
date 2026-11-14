@@ -11,6 +11,12 @@ func maintenanceChecks() throws {
     let recoveryPlan = try MaintenancePlan(raw: recoveryPlanRaw)
     let recoveryPreflight = try MaintenanceRecoveryPreflight(raw: preflightRaw, original: recoveryPlan, taskID: parentID)
     expect(recoveryPreflight.lockMode == "parent" && recoveryPreflight.executionAvailable == false, "恢复预检查绑定原任务且不授权执行")
+    var oldSample = preflightRaw
+    if case var .object(impact)? = oldSample["current_impact"], case var .object(observations)? = impact["node_observations"], case var .object(node)? = observations["head"] {
+        node["sampled_at"] = .number(recoveryPreflight.checkedAt - 29); observations["head"] = .object(node); impact["node_observations"] = .object(observations); oldSample["current_impact"] = .object(impact)
+    }
+    let aged = try MaintenanceRecoveryPreflight(raw: oldSample, original: recoveryPlan, taskID: parentID)
+    expect(!aged.isFresh(at: Date(timeIntervalSince1970: aged.checkedAt + 8)), "恢复预检查不能把过期节点采样显示为新鲜")
     for key in ["parent_task_id", "original_plan_sha256", "execution_available", "business_verified"] {
         var bad = preflightRaw; bad[key] = key == "execution_available" || key == "business_verified" ? .bool(true) : .string("bad")
         rejects("恢复预检查固定边界不能损坏：" + key) { _ = try MaintenanceRecoveryPreflight(raw: bad, original: recoveryPlan, taskID: parentID) }
