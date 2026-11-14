@@ -92,3 +92,9 @@ class IngressRPCTests(unittest.TestCase):
         self.assertFalse(self.call('tasks.submit',dict(action='migrate_ingress',key='bad',payload=payload))['ok'])
         self.health=dict(status='ready',alive=True);payload['plan_sha256']='f'*64
         self.assertFalse(self.call('tasks.submit',dict(action='migrate_ingress',key='bad',payload=payload))['ok']);self.assertIsNone(self.ok('tasks.find',dict(key='bad'))['task'])
+    def test_readonly_changed_during_transport_readiness_prevents_cancel_persistence(self):
+        task=self.submit()
+        def ready():self.service.read_only=True;return True
+        with patch.object(self.f.transport,'ready',side_effect=ready):self.assertEqual(self.call('tasks.cancel',dict(task_id=task['id']))['error']['code'],'forbidden')
+        self.assertEqual(self.service.tasks.get(task['id']),task)
+        with self.service.tasks.connect() as db:self.assertIsNone(db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task['id'],)).fetchone())
