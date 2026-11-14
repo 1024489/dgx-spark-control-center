@@ -18,16 +18,21 @@ class MaintenancePower(MaintenancePreparations):
         context=self.store.recovery_parent(task_id,actor,self.authority);plan=context['plan'];saved=self.store.checkpoints(task_id)
         intent=saved.get('maintenance-intent:'+node)
         if node not in plan['nodes'] or intent is None:raise ValueError('收尾节点没有原电源意图')
-        report=self.reconcile(task_id)
+        deadline=time.monotonic()+30;report=self.reconcile(task_id,deadline=deadline)
+        client=self.power.client();pin=self.power.pin(client,node);control=fingerprint(client.control)
+        if pin!=plan['nodes'][node]['transport_pin']:raise ValueError('收尾节点原连接身份已变化')
+        statuses=[]
+        for _ in range(2):
+            status=self.exchange_original(node,'power.status',plan,intent,deadline);checked_receipt(status,intent['request']['params'])
+            if status['phase'] not in ('firing','sent') or status['current_boot']==intent['request']['params']['expected_boot']:raise ValueError('原电源发送或新启动尚未确认')
+            statuses.append(status)
+        if statuses[0]['current_boot']!=statuses[1]['current_boot']:raise ValueError('收尾节点启动身份在采样期间变化')
+        sampled_boot=statuses[-1]['current_boot']
         def source(current_plan,current_node):
             if current_node!=node or current_plan!=plan:raise ValueError('收尾原节点或计划已变化')
-            client=self.power.client();pin=self.power.pin(client,node);control=fingerprint(client.control)
-            if pin!=plan['nodes'][node]['transport_pin']:raise ValueError('收尾节点原连接身份已变化')
-            status=self.exchange_original(node,'power.status',plan,intent,None);checked_receipt(status,intent['request']['params'])
-            if status['phase'] not in ('firing','sent') or status['current_boot']==intent['request']['params']['expected_boot']:raise ValueError('原电源发送或新启动尚未确认')
             latest=self.power.client()
-            if self.power.pin(latest,node)!=pin or fingerprint(latest.control)!=control:raise ValueError('收尾来源在节点读取期间变化')
-            return dict(control_sha256=control,transport_pin=pin,current_boot=status['current_boot'])
+            if time.monotonic()>=deadline or self.power.pin(latest,node)!=pin or fingerprint(latest.control)!=control:raise ValueError('收尾来源或采样期限已变化')
+            return dict(control_sha256=control,transport_pin=pin,current_boot=sampled_boot)
         return self.store.create_completion_preview(task_id,node,actor,report,self.authority,source,daemon_lock=daemon_lock)
 
     def inspect_recovery_interlocks(self,task_id,actor):
