@@ -169,6 +169,6 @@ def describe(node):
         return dict(ok=True,result=dict(protocol_version=1,scope='ingress_migration_precheck',**scope,source_sha256=digest(canonical(scope).encode()),active_mode=mode,
                     configurations={key:dict(before_sha256=plan['before_sha256'],after_sha256=plan['after_sha256'],candidate_sha256=plan['sha256']) for key,plan in plans.items()},
                     checked_at=time.time(),host_sources_verified=True,runtime_config_confirmed=False,legacy_adapter_update_required=True,
-                    ingress_migration_protocol=2 if component['version']=='0.14.0' and (node.component_root/'agents/ingress_migration.py').is_file() else None,
+                    ingress_migration_protocol=2 if component['version'] in ('0.14.0','0.15.0') and (node.component_root/'agents/ingress_migration.py').is_file() else None,
                     permission_review_required=bool(findings),permission_findings_count=findings,source_write_guards_satisfied=not findings,
                     mutations_available=False,migration_ready=False,installed=False,services_restored=False,business_verified=False))

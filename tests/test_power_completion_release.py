@@ -10,7 +10,7 @@ import test_maintenance_prepared_rpc as preparation
 class PowerCompletionReleaseTests(unittest.TestCase):
     def test_latest_provision_keeps_closed_completion_protocol(self):
         fixture=power.provisioning.ProvisionControlTests();fixture.setUp();power.provisioning.provision.provision_controls(fixture.config,fixture.control,fixture.invoke)
-        bundles=[request['bundle'] for _,request in fixture.calls if request['action']=='install_control'];self.assertEqual(len(bundles),3);self.assertTrue(all(bundle['version']=='0.14.0' for bundle in bundles))
+        bundles=[request['bundle'] for _,request in fixture.calls if request['action']=='install_control'];self.assertEqual(len(bundles),3);self.assertTrue(all(bundle['version']=='0.15.0' for bundle in bundles))
     def test_complete_installed_012_has_default_closed_completion_capability(self):
         fixture=power.PowerControlReleaseTests();fixture.setUp();self.addCleanup(fixture.doCleanups);fixture.bundle['version']='0.12.0';value=power.setup.install_control(fixture.bundle,fixture.home,fixture.fixture.run_entry);self.assertEqual(value['version'],'0.12.0')
         caps=power.setup.control_caps(fixture.home,'worker','owner-one',fixture.bundle['digest'],fixture.fixture.run_entry);self.assertEqual(caps['power_completion_protocol'],1);self.assertIs(caps['power_completion'],False)

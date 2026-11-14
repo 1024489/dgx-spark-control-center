@@ -19,7 +19,7 @@ class IngressPrecheckReleaseTests(unittest.TestCase):
         fixture=power.provisioning.ProvisionControlTests();fixture.setUp();power.provisioning.provision.provision_controls(fixture.config,fixture.control,fixture.invoke)
         bundles=[request['bundle'] for _,request in fixture.calls if request['action']=='install_control'];self.assertEqual(len(bundles),3)
         for bundle in bundles:
-            self.assertEqual(bundle['version'],'0.14.0');self.assertEqual(len(bundle['files']),29);self.assertTrue(NEW<=set(bundle['files']));self.assertFalse(bundle['policy']['enabled']);self.assertFalse(bundle['policy']['power']['enabled'])
+            self.assertEqual(bundle['version'],'0.15.0');self.assertEqual(len(bundle['files']),29);self.assertTrue(NEW<=set(bundle['files']));self.assertFalse(bundle['policy']['enabled']);self.assertFalse(bundle['policy']['power']['enabled'])
         self.assertEqual(len(power.setup.control_files('0.12.0')),25);self.assertEqual(set(power.setup.control_files('0.13.0'))-set(power.setup.control_files('0.12.0')),NEW)
 
     def bundle(self):
