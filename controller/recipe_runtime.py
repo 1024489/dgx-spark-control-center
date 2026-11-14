@@ -209,6 +209,7 @@ class RuntimeStore(AssessmentStore):
     @staticmethod
     def _reject_task_key(db,actor,key):
         if db.execute('SELECT 1 FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone(): raise ValueError('恢复编号已被普通任务使用')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_completion_intents'").fetchone() and db.execute('SELECT 1 FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('恢复编号已被维护收尾使用')
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_recovery_requests'").fetchone() and db.execute('SELECT 1 FROM model_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('恢复编号已被模型恢复请求使用')
 
     @staticmethod

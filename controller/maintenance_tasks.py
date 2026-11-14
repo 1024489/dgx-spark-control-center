@@ -14,7 +14,7 @@ from .maintenance_transport import validate_context, checked_preparation, PARAMS
 from .recipes import fields, text
 from .store import TaskStore, TERMINAL
 from .maintenance_evidence import validate_observation
-from .ingress_schema import require_maintenance_format, require_daemon_lock
+from .ingress_schema import require_maintenance_format, require_completion_intent_format, require_daemon_lock
 
 ACTION='maintain_power'
 SCHEMA='''CREATE TABLE IF NOT EXISTS maintenance_previews(
@@ -226,6 +226,48 @@ class MaintenanceStore(TaskStore):
             plan=json.loads(row['plan'])
             if plan.get('preview_id')!=preview_id or plan.get('actor')!=actor or plan.get('parent_task_id')!=row['parent_task_id'] or plan.get('expires_at')!=row['expires_at'] or plan.get('execution_available') is not False or plan.get('plan_sha256')!=row['sha256'] or fingerprint({key:value for key,value in plan.items() if key!='plan_sha256'})!=row['sha256']:raise ValueError('原收尾候选记录不一致')
             return plan
+
+    def record_completion_intent(self,actor,key,preview_id,plan_sha256,authority,source,*,daemon_lock=None):
+        """原确认先持久化唯一收尾意图；不发送节点命令或释放锁。"""
+        text(actor,200);text(key,200)
+        if not isinstance(preview_id,str) or re.fullmatch(r'[0-9a-f]{32}',preview_id) is None or not isinstance(plan_sha256,str) or re.fullmatch(r'[0-9a-f]{64}',plan_sha256) is None or not callable(source):raise ValueError('收尾确认身份或来源无效')
+        require_daemon_lock(self.path.parent,daemon_lock);payload=dict(preview_id=preview_id,plan_sha256=plan_sha256);encoded=canonical(payload)
+        with self.connect(write=True,exclusive=True) as db:
+            self.permission(actor,authority)
+            has_intents=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_completion_intents'").fetchone()
+            if has_intents:
+                prior=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+                if prior is not None:
+                    if prior['payload']!=encoded:raise ValueError('原收尾编号已绑定不同确认')
+                    self.permission(actor,authority);result=dict(prior);result['payload']=json.loads(result['payload']);result['request']=json.loads(result['request']);return result
+            if db.execute('SELECT 1 FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone() or db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('收尾编号已被其他请求使用')
+            for table in ('runtime_recovery_requests','model_recovery_requests'):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone() and db.execute('SELECT 1 FROM '+table+' WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('收尾编号已被其他恢复使用')
+            row=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(preview_id,actor)).fetchone()
+            if row is None:raise ValueError('原收尾确认不存在或不属于当前身份')
+            preview=json.loads(row['plan']);fields(preview,('schema_version','preview_id','actor','parent_task_id','node_id','original_action_id','original_plan_sha256','recovery_boot','control_sha256','transport_pin','observation','created_at','expires_at','execution_available','plan_sha256'))
+            if type(preview['schema_version']) is not int or preview['schema_version']!=1 or preview['preview_id']!=preview_id or preview['actor']!=actor or preview['parent_task_id']!=row['parent_task_id'] or preview['expires_at']!=row['expires_at'] or preview['execution_available'] is not False or preview['plan_sha256']!=plan_sha256 or row['sha256']!=plan_sha256 or fingerprint({k:v for k,v in preview.items() if k!='plan_sha256'})!=plan_sha256:raise ValueError('原收尾确认已变化')
+            task,plan=self.task_plan(db,preview['parent_task_id']);self.holds(db,task['id'],plan);saved=self.checkpoints_db(db,task['id']);node=preview['node_id']
+            if task['status']!='needs_attention' or node not in plan['nodes'] or self.registry(db)!=plan['registry'] or preview['original_plan_sha256']!=plan['plan_sha256']:raise ValueError('原维护任务、目录或节点已变化')
+            intents={name:saved['maintenance-intent:'+name]['request']['params'] for name in plan['nodes'] if 'maintenance-intent:'+name in saved}
+            if node not in intents or intents[node]['action_id']!=preview['original_action_id']:raise ValueError('原电源意图已变化')
+            if has_intents and db.execute('SELECT 1 FROM maintenance_completion_intents WHERE parent_task_id=? AND node_id=?',(task['id'],node)).fetchone():raise ValueError('原电源意图已有收尾请求')
+            def admit():
+                value=authority(actor)
+                if not isinstance(value,dict) or value.get('role')!='admin' or value.get('read_only') is not False or value.get('completion_recovery_enabled') is not True or value.get('execution_ready') is not True or value.get('generation')!=plan['control_generation']:raise ValueError('收尾独立授权、后台或控制代次未就绪')
+            def verify_source():
+                actual=source(plan,node);fields(actual,('control_sha256','transport_pin','current_boot'))
+                if actual!=dict(control_sha256=preview['control_sha256'],transport_pin=preview['transport_pin'],current_boot=preview['recovery_boot']):raise ValueError('收尾确认的当前来源已变化')
+            now=self.clock();validate_observation(plan,task['id'],intents,preview['observation'],now)
+            if not finite(now) or not preview['created_at']-5<=now<=preview['expires_at']:raise ValueError('收尾确认已过期')
+            require_daemon_lock(self.path.parent,daemon_lock);require_completion_intent_format(db);admit();verify_source();admit();now=self.clock();validate_observation(plan,task['id'],intents,preview['observation'],now)
+            if now>preview['expires_at']:raise ValueError('收尾确认已过期')
+            require_daemon_lock(self.path.parent,daemon_lock);recovery_id=uuid.uuid4().hex;original=intents[node]
+            params={k:original[k] for k in ('node_id','generation','task_id','action_id')};params.update(recovery_id=recovery_id,recovery_boot=preview['recovery_boot'])
+            request=dict(version=1,id=recovery_id,method='power.complete',params=params)
+            db.execute('INSERT INTO maintenance_completion_intents VALUES (?,?,?,?,?,?,?,?,?,?)',(recovery_id,actor,key,preview_id,task['id'],node,encoded,canonical(request),now,'accepted'))
+            result=dict(id=recovery_id,actor=actor,request_key=key,preview_id=preview_id,parent_task_id=task['id'],node_id=node,payload=payload,request=request,created_at=now,status='accepted')
+        return result
 
     @staticmethod
     def holds(db,task_id,plan):

@@ -142,14 +142,14 @@ def confirm_database_compatible(home,version):
     if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise ValueError('数据库格式检查需要私有普通文件')
     with sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1) as db:
         objects=db.execute("SELECT lower(name),type,sql FROM sqlite_master WHERE lower(name) IN ('ingress_origins','ingress_origins_next','ingress_origin_slots','ingress_origin_schema')").fetchall()
-        recovery=db.execute("SELECT lower(name),type,sql FROM sqlite_master WHERE lower(name) IN ('maintenance_recovery_schema','maintenance_completion_previews')").fetchall()
+        recovery=db.execute("SELECT lower(name),type,sql FROM sqlite_master WHERE lower(name) IN ('maintenance_recovery_schema','maintenance_completion_previews','maintenance_completion_intents')").fetchall()
         if any(kind!='table' for name,kind,sql in recovery):raise ValueError('维护恢复数据库存在未知结构')
         recovery_defs={name:sql for name,kind,sql in recovery}
         if not objects:
             if recovery or db.execute("SELECT 1 FROM sqlite_master WHERE substr(lower(name),1,8)='ingress_'").fetchone():raise ValueError('入口或维护恢复子对象仍在而主记录缺损，禁止切换组件')
             return
         if any(kind!='table' or name=='ingress_origins_next' for name,kind,sql in objects):raise ValueError('数据库格式存在未知结构，禁止切换组件')
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND lower(tbl_name) IN ('ingress_origins','ingress_origin_slots','ingress_origin_schema','maintenance_recovery_schema','maintenance_completion_previews')").fetchone():raise ValueError('数据库格式存在未知索引或触发器')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND lower(tbl_name) IN ('ingress_origins','ingress_origin_slots','ingress_origin_schema','maintenance_recovery_schema','maintenance_completion_previews','maintenance_completion_intents')").fetchone():raise ValueError('数据库格式存在未知索引或触发器')
         # 远程引导尚未安装候选源码，须独立识别与候选相同的固定DDL。
         origins='CREATE TABLE ingress_origins(migration_id TEXT PRIMARY KEY,node_id TEXT NOT NULL,generation TEXT NOT NULL,spec TEXT NOT NULL,last_revision INTEGER NOT NULL,node_plan_sha256 TEXT)'
         expected={'ingress_origins':origins,
@@ -161,20 +161,23 @@ def confirm_database_compatible(home,version):
             if recovery:raise ValueError('旧入口格式包含维护恢复对象')
             return
         if set(definitions)!=set(expected):raise ValueError('数据库格式未知或不完整，禁止切换组件')
-        marker=normalized(definitions['ingress_origin_schema']);format_version=2 if marker==normalized(expected['ingress_origin_schema']) else 3 if marker==normalized(expected['ingress_origin_schema'].replace('version=2','version=3')) else 4 if marker==normalized(expected['ingress_origin_schema'].replace('version=2','version=4')) else None
+        marker=normalized(definitions['ingress_origin_schema']);format_version=2 if marker==normalized(expected['ingress_origin_schema']) else 3 if marker==normalized(expected['ingress_origin_schema'].replace('version=2','version=3')) else 4 if marker==normalized(expected['ingress_origin_schema'].replace('version=2','version=4')) else 5 if marker==normalized(expected['ingress_origin_schema'].replace('version=2','version=5')) else None
         if format_version is None or any(normalized(definitions[name])!=normalized(expected[name]) for name in ('ingress_origins','ingress_origin_slots')) or db.execute('SELECT * FROM ingress_origin_schema').fetchall()!=[(1,format_version)]:raise ValueError('数据库格式未知或不完整，禁止切换组件')
         recovery_marker='CREATE TABLE maintenance_recovery_schema(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL CHECK(version=1))'
         recovery_previews='CREATE TABLE maintenance_completion_previews(id TEXT PRIMARY KEY,actor TEXT NOT NULL,parent_task_id TEXT NOT NULL REFERENCES tasks(id),plan TEXT NOT NULL,sha256 TEXT NOT NULL,expires_at REAL NOT NULL)'
-        if format_version==4:
+        recovery_intents='CREATE TABLE maintenance_completion_intents(id TEXT PRIMARY KEY,actor TEXT NOT NULL,request_key TEXT NOT NULL,preview_id TEXT NOT NULL UNIQUE REFERENCES maintenance_completion_previews(id),parent_task_id TEXT NOT NULL REFERENCES tasks(id),node_id TEXT NOT NULL,payload TEXT NOT NULL,request TEXT NOT NULL,created_at REAL NOT NULL,status TEXT NOT NULL,UNIQUE(actor,request_key),UNIQUE(parent_task_id,node_id))'
+        if format_version==5:
+            if set(recovery_defs)!={'maintenance_recovery_schema','maintenance_completion_previews','maintenance_completion_intents'} or normalized(recovery_defs['maintenance_recovery_schema'])!=normalized(recovery_marker.replace('version=1','version=2')) or normalized(recovery_defs['maintenance_completion_previews'])!=normalized(recovery_previews) or normalized(recovery_defs['maintenance_completion_intents'])!=normalized(recovery_intents) or db.execute('SELECT * FROM maintenance_recovery_schema').fetchall()!=[(1,2)]:raise ValueError('维护收尾意图格式未知或不完整')
+        elif format_version==4:
             if set(recovery_defs)!={'maintenance_recovery_schema','maintenance_completion_previews'} or normalized(recovery_defs['maintenance_recovery_schema'])!=normalized(recovery_marker) or normalized(recovery_defs['maintenance_completion_previews'])!=normalized(recovery_previews) or db.execute('SELECT * FROM maintenance_recovery_schema').fetchall()!=[(1,1)]:raise ValueError('维护恢复数据库格式未知或不完整')
-        elif 'maintenance_recovery_schema' in recovery_defs or 'maintenance_completion_previews' in recovery_defs and (normalized(recovery_defs['maintenance_completion_previews'])!=normalized(recovery_previews) or db.execute('SELECT 1 FROM maintenance_completion_previews LIMIT 1').fetchone()):raise ValueError('旧格式包含未知维护恢复对象或记录')
+        elif 'maintenance_recovery_schema' in recovery_defs or 'maintenance_completion_intents' in recovery_defs or 'maintenance_completion_previews' in recovery_defs and (normalized(recovery_defs['maintenance_completion_previews'])!=normalized(recovery_previews) or db.execute('SELECT 1 FROM maintenance_completion_previews LIMIT 1').fetchone()):raise ValueError('旧格式包含未知维护恢复对象或记录')
         if format_version==2:
             tables={row[0] for row in db.execute("SELECT lower(name) FROM sqlite_master WHERE type='table'")}
             if 'ingress_successor_links' in tables and db.execute('SELECT 1 FROM ingress_successor_links LIMIT 1').fetchone() or 'tasks' in tables and db.execute("SELECT 1 FROM tasks WHERE action='migrate_ingress_successor' LIMIT 1").fetchone():raise ValueError('格式2包含继任数据，禁止降级或自动修复')
         groups=set(db.execute('SELECT DISTINCT node_id,generation FROM ingress_origins'))
         slots=db.execute('SELECT s.node_id,s.generation,o.node_id,o.generation FROM ingress_origin_slots s LEFT JOIN ingress_origins o ON o.migration_id=s.migration_id').fetchall()
         if {row[:2] for row in slots}!=groups or any(row[:2]!=row[2:] for row in slots):raise ValueError('数据库格式的当前槽位缺损或关联不符')
-        minimum=(0,54,0) if format_version==4 else (0,52,0) if format_version==3 else (0,51,0)
+        minimum=(0,55,0) if format_version==5 else (0,54,0) if format_version==4 else (0,52,0) if format_version==3 else (0,51,0)
         if not isinstance(version,str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version) or tuple(map(int,version.split('.')))<minimum:raise ValueError('数据库已为入口历史格式'+str(format_version)+'，旧组件不兼容；须独立恢复迁移前数据库')
 
 

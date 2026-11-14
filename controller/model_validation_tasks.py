@@ -191,6 +191,7 @@ class ModelValidationStore(RuntimeStore):
 
     @staticmethod
     def _model_recovery_lookup(db,task_id,actor,key,generation,payload):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_completion_intents'").fetchone() and db.execute('SELECT 1 FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('恢复编号已被维护收尾使用')
         if db.execute('SELECT 1 FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone() or db.execute('SELECT 1 FROM runtime_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('恢复编号已被其他任务或CPU恢复占用')
         prior=db.execute('SELECT * FROM model_recovery_requests WHERE actor=? AND request_key=?',(actor,key)).fetchone()
         if prior is not None:
