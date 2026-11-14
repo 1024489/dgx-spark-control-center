@@ -126,6 +126,9 @@ struct MaintenanceTaskDetailsView: View {
     @PowerState private var plan: MaintenancePlan?
     @PowerState private var latest: ManagedTask?
     @PowerState private var events: [TaskEvent] = []
+    @PowerState private var recoveryPreflight: MaintenanceRecoveryPreflight?
+    @PowerState private var recoveryUptime: Double?
+    @PowerState private var recoverySupported = false
     @PowerState private var busy = false
     @PowerState private var error: String?
     @PowerState private var confirmingCancel = false
@@ -142,6 +145,22 @@ struct MaintenanceTaskDetailsView: View {
                         MaintenancePlanSummary(plan: plan)
                         ForEach(events) { event in Text(Date(timeIntervalSince1970: event.at).formatted(date: .omitted, time: .standard) + " · " + event.message).font(.caption).textSelection(.enabled) }
                         Text("重启观察、电源回执、服务恢复和业务验证分别核对。待核查会保留影响锁；断线不能确认关机。当前页面不执行服务恢复。").font(.caption).foregroundStyle(.secondary)
+                        if ["needs_attention", "cancelled"].contains(latest.status) {
+                            Button("核对服务恢复影响") { Task { await inspectRecovery() } }.disabled(busy || !recoverySupported).accessibilityIdentifier("maintenance.recovery-preflight")
+                            if !recoverySupported { Text("当前协调组件未提供恢复影响预检查。服务恢复尚未接通。 ").font(.caption).foregroundStyle(.secondary) }
+                            if let recoveryPreflight {
+                                TimelineView(.periodic(from: .now, by: 1)) { tick in
+                                    let fresh = recoveryPreflight.isFresh(at: tick.date) && recoveryUptime.map { (0...30).contains(ProcessInfo.processInfo.systemUptime - $0) } == true
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(fresh ? "恢复影响 · 已核对" : "恢复影响 · 采样已过期，请重新核对").font(.headline).foregroundStyle(fresh ? Color.primary : Color.orange)
+                                        Text(recoveryPreflight.lockMode == "parent" ? "原维护仍持影响锁。" : "原任务已取消，恢复前须重新取得影响锁。")
+                                        if !recoveryPreflight.conflicts.isEmpty { Text("资源已占用：" + recoveryPreflight.conflicts.joined(separator: "、")).foregroundStyle(.orange) }
+                                        ForEach(recoveryPreflight.nodes) { node in Text(node.id + " · " + (fresh ? (["fresh": "采样新鲜", "stale": "采样过期", "unknown": "状态未知"][node.status] ?? "状态未知") : "采样已过期") + " · 启动：" + (node.boot ?? "未知")).font(.caption.monospaced()).textSelection(.enabled) }
+                                        Text("恢复执行尚未接通；此检查没有启动服务或开放入口。").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
                         Button("申请取消原电源安排", role: .destructive) { confirmingCancel = true }.disabled(busy || !latest.canRequestCancel).accessibilityIdentifier("maintenance.cancel")
                     } else { Text("尚未取得当前身份下的原维护记录，或连接与登记范围已变化。").foregroundStyle(.secondary) }
                     if let error { Text(error).foregroundStyle(.orange) }
@@ -166,9 +185,23 @@ struct MaintenanceTaskDetailsView: View {
             guard task.id == reference.id, task.actor == reference.actor, task.action == "maintain_power", task.idemKey == reference.idemKey, task.payload == reference.payload, task.payload == original.payload, task.actor == original.actor, caps.identity == reference.actor else { throw ValidationError("维护回执不是原身份和原请求") }
             let context = MaintenanceContext(controller: client.node, identity: caps.identity, generation: session, revision: original.registryRevision)
             guard context.matchesIdentity(store) else { throw ValidationError("原维护连接或认证身份已变化") }
+            if latest?.status != task.status || plan?.sha256 != original.sha256 || source?.matchesIdentity(store) != true { recoveryPreflight = nil; recoveryUptime = nil }
+            recoverySupported = caps.maintenanceRecoveryPreflight == true
             source = context; plan = original; latest = task; events = history; error = nil
         } catch is CancellationError { }
         catch { if session == store.controlGeneration { self.error = "原维护读取未完成：" + error.localizedDescription } }
+    }
+    private func inspectRecovery() async {
+        guard !busy, recoverySupported, let source, source.matchesIdentity(store), let plan, let latest, ["needs_attention", "cancelled"].contains(latest.status) else { return }
+        busy = true; recoveryPreflight = nil; recoveryUptime = nil; error = nil; defer { busy = false }
+        do {
+            let raw: [String: RPCValue] = try await ManagementClient(node: source.controller).call("maintenance.recovery.preflight", ["task_id": .string(latest.id)])
+            try Task.checkCancellation(); guard source.matchesIdentity(store), self.latest?.id == latest.id, self.latest?.status == latest.status, self.plan?.sha256 == plan.sha256 else { return }
+            let result = try MaintenanceRecoveryPreflight(raw: raw, original: plan, taskID: latest.id)
+            guard result.isFresh(at: Date()) else { throw ValidationError("恢复影响采样已过期，请重新核对") }
+            recoveryPreflight = result; recoveryUptime = ProcessInfo.processInfo.systemUptime
+        } catch is CancellationError { }
+        catch { if source.matchesIdentity(store) { self.error = "恢复影响未核对：" + error.localizedDescription } }
     }
     private func cancel() async {
         guard !busy, let latest, latest.canRequestCancel, source?.matchesIdentity(store) == true else { return }

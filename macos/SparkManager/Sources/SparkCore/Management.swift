@@ -87,6 +87,7 @@ public struct ControllerCapabilities: Decodable {
     public let ingressActions: [String]?
     public let maintenanceTasks: Bool?
     public let maintenancePreviews: Bool?
+    public let maintenanceRecoveryPreflight: Bool?
     public let maintenancePlanVersions: [Int]?
     public let maintenanceActions: [String]?
 }
