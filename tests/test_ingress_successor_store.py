@@ -78,6 +78,8 @@ class SuccessorStoreTests(unittest.TestCase):
             import json
             self.assertEqual(json.loads(link['predecessor']),plan['predecessor'])
             self.assertEqual(self.store.task_plan(db,task['id'])[1],plan)
+        with self.assertRaises(ValueError):self.store.claim_migration(task['id'],self.f.f.authority)
+        self.assertEqual(self.store.get(task['id'])['status'],'queued')
         self.store.request_cancel(task['id'],'admin',self.f.f.authority)
         self.assertEqual(self.store.get(task['id'])['status'],'cancelled');self.assertEqual(self.store.origin(self.spec['node_id'],self.spec['generation'])['migration_id'],self.identity)
 
