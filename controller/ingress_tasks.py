@@ -69,10 +69,11 @@ class IngressStore(TaskStore):
         return db.execute("SELECT 1 FROM ingress_tasks i JOIN tasks t ON i.task_id=t.id WHERE i.migration_id=? AND t.status NOT IN ('succeeded','cancelled','failed','rolled_back')",(original,)).fetchone() is not None
 
     def create_preview(self,actor,spec,authority,*,direction='apply',migration_id=None,observed=None,current_boot=None):
-        text(actor);checked_source(spec['source'])
+        text(actor);checked_source(spec['source']);observed_at=self.clock() if observed is not None else None
         with self.connect(write=True,exclusive=True) as db:
             self.permission(actor,authority,mutate=True);origin=self.origin_row(db.execute('SELECT * FROM ingress_origins WHERE node_id=? AND generation=?',(spec['node_id'],spec['generation'])).fetchone())
             now=self.clock()
+            if observed is not None and (not finite(observed_at) or not finite(now) or not -5<=now-observed_at<=30):raise ValueError('原迁移节点观测在等锁或权限核对期间过期')
             origin_spec_sha=fingerprint(origin['spec'] if origin is not None else spec)
             if origin is None:
                 if migration_id is not None or observed is not None or direction!='apply' or not finite(now) or not -5<=now-spec['source']['checked_at']<=30:raise ValueError('新迁移必须使用新鲜完整来源')
@@ -80,7 +81,8 @@ class IngressStore(TaskStore):
             else:
                 if migration_id!=origin['migration_id'] or self.active_origin(db,migration_id):raise ValueError('原迁移仍未结束或原记录不同')
                 changed=canonical(spec)!=canonical(origin['spec'])
-                if changed and (direction!='apply' or origin['last_revision'] or origin['node_plan_sha256'] is not None or db.execute('SELECT 1 FROM ingress_commands WHERE migration_id=?',(migration_id,)).fetchone() or not finite(now) or not -5<=now-spec['source']['checked_at']<=30):raise ValueError('已有命令的原迁移不能重新绑定来源')
+                if changed and (direction!='apply' or origin['last_revision'] or origin['node_plan_sha256'] is not None or db.execute('SELECT 1 FROM ingress_commands WHERE migration_id=?',(migration_id,)).fetchone()):raise ValueError('已有命令的原迁移不能重新绑定来源')
+                if direction=='apply' and origin['last_revision']==0 and origin['node_plan_sha256'] is None and (not finite(now) or not -5<=now-spec['source']['checked_at']<=30):raise ValueError('未发送命令的来源必须重新取得新鲜完整快照')
                 original=migration_id;plan_sha=origin['node_plan_sha256'];revision=origin['last_revision']
                 if observed is not None:
                     command=self.known_observation(db,origin,observed)
