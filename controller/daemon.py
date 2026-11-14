@@ -164,6 +164,7 @@ class ControllerServer:
             self.service.recovery_mode_approvals.daemon_lock=self.lock
             self.service.maintenance_store.daemon_lock=self.lock
             self.service.recovery_draft_guard=self.recovery_draft_guard
+            self.service.recovery_control_guard=self.recovery_control_guard
         except BaseException:
             self.lock.close()
             raise
@@ -191,6 +192,26 @@ class ControllerServer:
             except BlockingIOError as error:raise ValueError('连接配置正在调整，请稍后重试') from error
             check()
             with self._roles_lock, self.service._state_lock:yield check
+        finally:os.close(fd)
+
+    @contextmanager
+    def recovery_control_guard(self):
+        """固定协调控制配置、节点连接与角色；调用方必须先取得所需数据库事务。"""
+        path=self.root/'control-setup.lock'
+        try:fd=os.open(path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+        except OSError as error:raise ValueError('恢复控制配置锁不可用') from error
+        try:
+            def check_control():
+                try:info=os.fstat(fd);named=path.lstat()
+                except OSError as error:raise ValueError('恢复控制配置锁已变化') from error
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1 or info.st_mode&0o077 or (info.st_dev,info.st_ino)!=(named.st_dev,named.st_ino):raise ValueError('恢复控制配置锁身份无效')
+            check_control()
+            try:fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            except BlockingIOError as error:raise ValueError('控制配置正在调整，请稍后重试') from error
+            check_control()
+            with self.recovery_draft_guard() as check_draft:
+                def check():check_control();check_draft()
+                check();yield check
         finally:os.close(fd)
 
     def serve_forever(self):

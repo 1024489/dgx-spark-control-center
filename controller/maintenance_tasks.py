@@ -399,19 +399,24 @@ class MaintenanceStore(TaskStore):
             if plan.get('preview_id')!=preview_id or plan.get('actor')!=actor or plan.get('parent_task_id')!=row['parent_task_id'] or plan.get('expires_at')!=row['expires_at'] or plan.get('execution_available') is not False or plan.get('plan_sha256')!=row['sha256'] or fingerprint({key:value for key,value in plan.items() if key!='plan_sha256'})!=row['sha256']:raise ValueError('原收尾候选记录不一致')
             return plan
 
-    def record_completion_intent(self,actor,key,preview_id,plan_sha256,authority,source,*,daemon_lock=None):
+    def record_completion_intent(self,actor,key,preview_id,plan_sha256,authority,source,*,daemon_lock=None,guard=None):
         """原确认先持久化唯一收尾意图；不发送节点命令或释放锁。"""
         text(actor,200);text(key,200)
-        if not isinstance(preview_id,str) or re.fullmatch(r'[0-9a-f]{32}',preview_id) is None or not isinstance(plan_sha256,str) or re.fullmatch(r'[0-9a-f]{64}',plan_sha256) is None or not callable(source):raise ValueError('收尾确认身份或来源无效')
+        if not isinstance(preview_id,str) or re.fullmatch(r'[0-9a-f]{32}',preview_id) is None or not isinstance(plan_sha256,str) or re.fullmatch(r'[0-9a-f]{64}',plan_sha256) is None or not callable(source) or not callable(guard):raise ValueError('收尾确认身份、来源或受控保护无效')
         require_daemon_lock(self.path.parent,daemon_lock);payload=dict(preview_id=preview_id,plan_sha256=plan_sha256);encoded=canonical(payload)
-        with self.connect(write=True,exclusive=True) as db:
+        with self.connect(write=True,exclusive=True) as db, guard() as guard_check:
+            if guard_check is not None:
+                if not callable(guard_check):raise ValueError('收尾来源保护检查无效')
+                guard_check()
             self.permission(actor,authority)
             has_intents=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_completion_intents'").fetchone()
             if has_intents:
                 prior=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
                 if prior is not None:
                     if prior['payload']!=encoded:raise ValueError('原收尾编号已绑定不同确认')
-                    self.permission(actor,authority);result=dict(prior);result['payload']=json.loads(result['payload']);result['request']=json.loads(result['request']);return result
+                    self.permission(actor,authority)
+                    if guard_check is not None:guard_check()
+                    result=dict(prior);result['payload']=json.loads(result['payload']);result['request']=json.loads(result['request']);return result
             if db.execute('SELECT 1 FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone() or db.execute('SELECT 1 FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('收尾编号已被其他请求使用')
             for table in ('runtime_recovery_requests','model_recovery_requests'):
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone() and db.execute('SELECT 1 FROM '+table+' WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('收尾编号已被其他恢复使用')
@@ -439,14 +444,19 @@ class MaintenanceStore(TaskStore):
             request=dict(version=1,id=recovery_id,method='power.complete',params=params)
             db.execute('INSERT INTO maintenance_completion_intents VALUES (?,?,?,?,?,?,?,?,?,?)',(recovery_id,actor,key,preview_id,task['id'],node,encoded,canonical(request),now,'accepted'))
             result=dict(id=recovery_id,actor=actor,request_key=key,preview_id=preview_id,parent_task_id=task['id'],node_id=node,payload=payload,request=request,created_at=now,status='accepted')
+            if guard_check is not None:guard_check()
+            require_daemon_lock(self.path.parent,daemon_lock);db.commit()
         return result
 
-    def claim_completion_intent(self,actor,key,authority,source,*,daemon_lock=None):
+    def claim_completion_intent(self,actor,key,authority,source,*,daemon_lock=None,guard=None):
         """原子登记可能发送；重启后不得再次领取同一请求。"""
         text(actor,200);text(key,200)
-        if not callable(source):raise ValueError('收尾来源无效')
+        if not callable(source) or not callable(guard):raise ValueError('收尾来源或受控保护无效')
         require_daemon_lock(self.path.parent,daemon_lock)
-        with self.connect(write=True,exclusive=True) as db:
+        with self.connect(write=True,exclusive=True) as db, guard() as guard_check:
+            if guard_check is not None:
+                if not callable(guard_check):raise ValueError('收尾来源保护检查无效')
+                guard_check()
             self.permission(actor,authority)
             row=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
             if row is None or row['status']!='accepted':raise ValueError('收尾请求不存在或已进入发送阶段')
@@ -472,6 +482,8 @@ class MaintenanceStore(TaskStore):
             admit();check();require_daemon_lock(self.path.parent,daemon_lock)
             db.execute("UPDATE maintenance_completion_intents SET status='sending' WHERE id=?",(row['id'],))
             result=dict(row);result['payload']=payload;result['request']=request;result['status']='sending'
+            if guard_check is not None:guard_check()
+            require_daemon_lock(self.path.parent,daemon_lock);db.commit()
         return result
 
     @staticmethod

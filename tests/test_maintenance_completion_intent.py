@@ -1,5 +1,6 @@
 """明确收尾意图不可变、同键可查询；本阶段不发送节点命令。"""
 import copy
+from contextlib import nullcontext
 import importlib.util
 import os
 import shutil
@@ -32,7 +33,7 @@ class CompletionIntentTests(unittest.TestCase):
         value=self.authority(actor);value['completion_recovery_enabled']=self.enabled;value['control_sha256']=self.source['control_sha256'];value['transport_pin']=self.source['transport_pin'];return value
     def submit(self,key='recovery-key',preview=None,source=None):
         value=preview or self.value
-        return self.service.maintenance_store.record_completion_intent('uid:501',key,value['preview_id'],value['plan_sha256'],self.permission,source or (lambda plan,node:copy.deepcopy(self.source)),daemon_lock=self.daemon_lock)
+        return self.service.maintenance_store.record_completion_intent('uid:501',key,value['preview_id'],value['plan_sha256'],self.permission,source or (lambda plan,node:copy.deepcopy(self.source)),daemon_lock=self.daemon_lock,guard=nullcontext)
     def test_original_confirmation_is_saved_once_with_unique_node_request(self):
         before=list(self.locks());effects=list(self.power_effects);intent=self.submit()
         self.assertEqual(intent['parent_task_id'],self.task['id']);self.assertEqual(intent['node_id'],'worker');self.assertEqual(intent['status'],'accepted')
@@ -122,7 +123,7 @@ class CompletionIntentTests(unittest.TestCase):
             calls.append(True)
             if len(calls)==3:self.source['control_sha256']='b'*64
             return self.permission(actor)
-        with self.assertRaises(ValueError):self.service.maintenance_store.record_completion_intent('uid:501','recovery-key',self.value['preview_id'],self.value['plan_sha256'],authority,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock)
+        with self.assertRaises(ValueError):self.service.maintenance_store.record_completion_intent('uid:501','recovery-key',self.value['preview_id'],self.value['plan_sha256'],authority,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock,guard=nullcontext)
         with self.service.tasks.connect() as db:self.assertEqual(version(db),4)
     def test_authority_revoked_during_source_check_cannot_persist_intent(self):
         def source(plan,node):self.actor_role='viewer';return copy.deepcopy(self.source)
@@ -134,7 +135,7 @@ class CompletionIntentTests(unittest.TestCase):
             calls.append(True)
             if len(calls)==3:self.source['transport_pin']='f'*64
             return self.permission(actor)
-        with self.assertRaises(ValueError):self.service.maintenance_store.record_completion_intent('uid:501','recovery-key',self.value['preview_id'],self.value['plan_sha256'],authority,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock)
+        with self.assertRaises(ValueError):self.service.maintenance_store.record_completion_intent('uid:501','recovery-key',self.value['preview_id'],self.value['plan_sha256'],authority,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock,guard=nullcontext)
         with self.service.tasks.connect() as db:self.assertEqual(version(db),4)
 
 

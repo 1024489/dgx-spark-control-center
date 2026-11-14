@@ -14,6 +14,7 @@ class RecoveryDraftGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='completion-guard-',dir='/private/tmp') as folder:
             root=Path(folder);server=ControllerServer(root,RPCService(root))
             try:
+                self.assertTrue(callable(server.service.recovery_control_guard))
                 with server.recovery_control_guard() as check:
                     for name in ('control-setup.lock','reader-setup.lock'):
                         fd=os.open(root/name,os.O_RDWR|os.O_NOFOLLOW)

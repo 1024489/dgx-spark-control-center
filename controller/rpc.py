@@ -105,6 +105,7 @@ class RPCService:
         self.storage_store=StorageStore(root/'control.sqlite');self.storage_jobs=StorageJobs(self.storage_store)
         self.diagnostic_access = DiagnosticAccessStore(root / 'control.sqlite')
         self.recovery_draft_guard=None
+        self.recovery_control_guard=None
         self.modes = ModeStore(root / 'control.sqlite')
         self.recovery_mode_approvals=ModeRecoveryApprovals(root/'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')

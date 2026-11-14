@@ -1,5 +1,6 @@
 """收尾发送资格必须先原子持久化，且不触发设备动作。"""
 import copy
+from contextlib import nullcontext
 import unittest
 import test_maintenance_completion_intent as fixture
 from controller.ingress_schema import version
@@ -27,7 +28,7 @@ class CompletionClaimTests(unittest.TestCase):
         self.accepted=self.submit()
 
     def claim(self, source=None):
-        return self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,source or (lambda plan,node:copy.deepcopy(self.source)),daemon_lock=self.daemon_lock)
+        return self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,source or (lambda plan,node:copy.deepcopy(self.source)),daemon_lock=self.daemon_lock,guard=nullcontext)
 
     def test_claim_persists_before_any_effect_and_cannot_be_reclaimed(self):
         locks=self.locks();effects=list(self.power_effects)
@@ -48,15 +49,53 @@ class CompletionClaimTests(unittest.TestCase):
 
     def test_claim_guard_failure_rolls_back_sending_and_schema(self):
         from contextlib import contextmanager
+        checks=[]
         @contextmanager
         def broken_guard():
-            def check():raise ValueError('模拟控制配置锁被替换')
+            def check():
+                checks.append(True)
+                if len(checks)==2:raise ValueError('模拟控制配置锁被替换')
             yield check
         with self.assertRaises(ValueError):
             self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock,guard=broken_guard)
         with self.service.tasks.connect() as db:
             self.assertEqual(db.execute('SELECT status FROM maintenance_completion_intents').fetchone()[0],'accepted')
             self.assertEqual(version(db),5)
+        self.assertEqual(len(checks),2)
+
+    def test_claim_commits_before_releasing_source_guard(self):
+        from contextlib import contextmanager
+        seen=[]
+        @contextmanager
+        def guard():
+            yield lambda:None
+            with self.service.tasks.connect() as db:
+                seen.append(db.execute('SELECT status FROM maintenance_completion_intents').fetchone()[0])
+        result=self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock,guard=guard)
+        self.assertEqual(result['status'],'sending');self.assertEqual(seen,['sending'])
+
+    def test_real_guard_blocks_control_and_reader_writers_during_claim(self):
+        import fcntl,os,threading
+        from controller.daemon import ControllerServer
+        self.daemon_lock.close();server=ControllerServer(self.root,self.service);started=threading.Event();proceed=threading.Event();results=[]
+        def source(plan,node):
+            started.set()
+            if not proceed.wait(3):raise ValueError('隔离线程未继续')
+            return copy.deepcopy(self.source)
+        def claim():
+            try:results.append(self.service.maintenance_store.claim_completion_intent('uid:501','recovery-key',self.permission,source,daemon_lock=server.lock,guard=server.recovery_control_guard))
+            except Exception as error:results.append(error)
+        thread=threading.Thread(target=claim)
+        try:
+            thread.start();self.assertTrue(started.wait(3))
+            for name in ('control-setup.lock','reader-setup.lock'):
+                fd=os.open(self.root/name,os.O_RDWR|os.O_NOFOLLOW)
+                try:
+                    with self.assertRaises(BlockingIOError):fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                finally:os.close(fd)
+            proceed.set();thread.join(5);self.assertFalse(thread.is_alive());self.assertEqual(results[0]['status'],'sending')
+        finally:
+            proceed.set();thread.join(5);server.server.server_close();server.lock.close()
 
     def test_revoked_or_expired_authorization_preserves_accepted(self):
         self.enabled=False
@@ -132,7 +171,7 @@ class CompletionClaimTests(unittest.TestCase):
         self.claim()
         reopened=MaintenanceStore(self.service.tasks.path)
         with self.assertRaises(ValueError):
-            reopened.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock)
+            reopened.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock,guard=nullcontext)
 
     def test_revocation_during_source_check_rolls_back_format_upgrade(self):
         def source(plan,node):
