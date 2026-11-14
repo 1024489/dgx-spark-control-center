@@ -20,14 +20,14 @@ func ingressChecks() throws {
     expect(operation.payload == plan.payload && resume.payload == recovery.payload && operation.catalogRevision == nil, "只提交原预览ID摘要和控制代次，不混入目录")
     expect(tryPendingRoundTrip(operation) == operation && tryPendingRoundTrip(resume) == resume, "迁移与恢复journal编码保留原键和完整参数")
     func capabilities(_ extra: [String: RPCValue] = [:]) throws -> ControllerCapabilities {
-        var raw: [String: RPCValue] = ["protocol_version": .int(1), "server_version": .string("0.48.0"), "identity": .string("admin"), "role": .string("admin"), "author_modes": .bool(false), "execute_modes": .bool(false), "inspect": .bool(false), "ingress_tasks": .bool(true), "ingress_migration_protocol": .int(2), "ingress_migration": .bool(true), "ingress_plan_versions": .array([.int(1)]), "ingress_recovery_plan_versions": .array([.int(1)]), "ingress_actions": .array([.string("migrate_ingress"), .string("recover_ingress")])]
+        var raw: [String: RPCValue] = ["protocol_version": .int(1), "server_version": .string("0.49.0"), "identity": .string("admin"), "role": .string("admin"), "author_modes": .bool(false), "execute_modes": .bool(false), "inspect": .bool(false), "ingress_tasks": .bool(true), "ingress_history_plans": .bool(true), "ingress_migration_protocol": .int(2), "ingress_migration": .bool(true), "ingress_plan_versions": .array([.int(1)]), "ingress_recovery_plan_versions": .array([.int(1)]), "ingress_actions": .array([.string("migrate_ingress"), .string("recover_ingress")])]
         raw.merge(extra) { _, new in new }; let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(ControllerCapabilities.self, from: JSONEncoder().encode(raw))
     }
     let allowed = try capabilities(), closed = try capabilities(["ingress_migration": .bool(false), "ingress_actions": .array([])])
     expect(operation.permitsSubmit(allowed) && resume.permitsSubmit(allowed), "管理员的独立迁移能力不依赖模式写开关")
     expect(!operation.permitsSubmit(closed) && operation.permitsWithdrawal(closed) && resume.permitsWithdrawal(closed), "关闭后只可沿原键撤销或查询")
-    for change in [["role": RPCValue.string("operator")], ["role": .string("viewer")], ["identity": .string("other")], ["ingress_tasks": .bool(false)], ["ingress_migration_protocol": .int(1)], ["ingress_plan_versions": .array([])], ["ingress_actions": .array([])]] {
+    for change in [["role": RPCValue.string("operator")], ["role": .string("viewer")], ["identity": .string("other")], ["ingress_tasks": .bool(false)], ["ingress_history_plans": .bool(false)], ["ingress_migration_protocol": .int(1)], ["ingress_plan_versions": .array([])], ["ingress_actions": .array([])]] {
         let caps = try capabilities(change); expect(!operation.permitsSubmit(caps), "缺能力或换身份拒绝新迁移")
     }
     rejects("普通payload构造不能绕过已确认迁移计划") { _ = try OperationSubmission(action: .migrateIngress, payload: plan.payload, identity: "admin", controller: node(), now: now) }
