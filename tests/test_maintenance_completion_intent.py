@@ -40,6 +40,25 @@ class CompletionIntentTests(unittest.TestCase):
         self.assertEqual(intent['request']['method'],'power.complete');self.assertEqual(self.locks(),before);self.assertEqual(self.power_effects,effects)
         with self.service.tasks.connect() as db:self.assertEqual(version(db),5)
         self.enabled=False;self.now+=100;self.assertEqual(self.submit(),intent)
+
+    def test_acceptance_requires_control_source_guard(self):
+        with self.assertRaises(ValueError):
+            self.service.maintenance_store.record_completion_intent('uid:501','recovery-key',self.value['preview_id'],self.value['plan_sha256'],self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock)
+        with self.service.tasks.connect() as db:self.assertEqual(version(db),4)
+
+    def test_guard_invalidated_after_insert_rolls_back_acceptance(self):
+        from contextlib import contextmanager
+        checks=[]
+        @contextmanager
+        def broken_guard():
+            def check():
+                checks.append(True)
+                if len(checks)==2:raise ValueError('模拟控制配置锁被替换')
+            yield check
+        with self.assertRaises(ValueError):
+            self.service.maintenance_store.record_completion_intent('uid:501','recovery-key',self.value['preview_id'],self.value['plan_sha256'],self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock,guard=broken_guard)
+        with self.service.tasks.connect() as db:self.assertEqual(version(db),4)
+        self.assertEqual(len(checks),2)
     def test_same_key_different_body_or_second_request_for_node_is_rejected(self):
         self.submit();changed=dict(self.value,plan_sha256='f'*64)
         with self.assertRaises(ValueError):self.submit(preview=changed)
