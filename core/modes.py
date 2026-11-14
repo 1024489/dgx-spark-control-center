@@ -1,4 +1,5 @@
 """模式是版本化数据；预检查生成计划，不直接操作设备。"""
+import hashlib
 import json
 import math
 import re
@@ -35,6 +36,22 @@ def validate_mode(data):
     desired = data['desired']
     if not isinstance(desired, dict) or not desired or not all(identifier(k) and v in ('running', 'stopped') for k, v in desired.items()):
         raise ValueError('服务目标不能为空且只能为 running 或 stopped')
+
+
+def recovery_mode_fingerprint(mode):
+    """完整模式修订摘要；该摘要本身不是批准凭据。"""
+    if not isinstance(mode,dict) or set(mode)!={'id','revision','catalog_revision','name','description','scope','desired'} or not identifier(mode['id']) or type(mode['revision']) is not int or mode['revision']<1 or type(mode['catalog_revision']) is not int or mode['catalog_revision']<1:raise ValueError('恢复模式身份、修订或登记目录无效')
+    validate_mode({k:mode[k] for k in ('name','description','scope','desired')})
+    return hashlib.sha256(canonical(mode).encode()).hexdigest()
+
+
+def require_recovery_mode_approval(mode,*,latest_revision,archived,catalog_revision,approval):
+    """核对可信审批记录的绑定；不创建审批、不授权节点执行。"""
+    digest=recovery_mode_fingerprint(mode)
+    if type(latest_revision) is not int or latest_revision!=mode['revision'] or archived is not False or type(catalog_revision) is not int or catalog_revision!=mode['catalog_revision']:raise ValueError('模式已归档、修订或登记目录已变化')
+    required={'approval_id','purpose','mode_id','revision','mode_sha256','catalog_revision','approved_by','status'}
+    if not isinstance(approval,dict) or set(approval)!=required or not identifier(approval['approval_id']) or approval['purpose']!='maintenance_recovery' or approval['status']!='approved' or approval['mode_id']!=mode['id'] or type(approval['revision']) is not int or approval['revision']!=mode['revision'] or approval['mode_sha256']!=digest or type(approval['catalog_revision']) is not int or approval['catalog_revision']!=catalog_revision or not isinstance(approval['approved_by'],str) or not approval['approved_by'].strip() or len(approval['approved_by'])>200 or any(ord(c)<32 for c in approval['approved_by']):raise ValueError('缺少绑定当前模式修订的有效恢复批准')
+    return digest
 
 
 class ModeStore(Database):
