@@ -1,0 +1,71 @@
+import Foundation
+import SparkCore
+
+func ingressChecks() throws {
+    let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/ingress-migration.json")
+    let document = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: fixture))
+    guard case let .object(raw)? = document["plan"], case let .object(recoveryRaw)? = document["recovery"], case let .object(completeRaw)? = document["complete"] else { fatalError("合成迁移夹具不完整") }
+    let plan = try IngressMigrationPlan(raw: raw), now = Date(timeIntervalSince1970: 1002)
+    let recovery = try IngressRecoveryPlan(raw: recoveryRaw, original: plan, taskID: plan.migrationID)
+    let complete = try IngressMigrationObservation(raw: completeRaw, original: plan)
+    expect(plan.direction == "apply" && plan.requiredLocks == ["entry:managed", "node:head"], "迁移范围为固定入口和原Node锁")
+    expect(plan.nodeID == "head" && plan.configurationNames.count == 5 && plan.commandRevision == 0, "完整五配置和未发出原意图分开")
+    expect(recovery.parentTaskID == plan.migrationID && recovery.nodePlanSHA256 != nil && recovery.commandRevision == 1, "恢复保留原任务和原备份计划")
+    expect(complete.phase == "installed_closed" && complete.commandRevision == 2 && !complete.servicesRestored && !complete.businessVerified, "完整文件组不等于恢复服务和业务")
+    try plan.validate(direction: "apply", identity: "admin", now: now)
+    try recovery.validate(direction: "apply", identity: "admin", taskID: plan.migrationID, now: now)
+    let operation = try OperationSubmission(migration: plan, direction: "apply", identity: "admin", controller: node(), receivedAt: now, now: now)
+    let resume = try OperationSubmission(ingressRecovery: recovery, direction: "apply", identity: "admin", taskID: plan.migrationID, controller: node(), receivedAt: now, now: now)
+    expect(operation.action == .migrateIngress && resume.action == .recoverIngress && resume.action.recoveryNamespace == nil, "迁移与恢复均走统一task协议")
+    expect(operation.payload == plan.payload && resume.payload == recovery.payload && operation.catalogRevision == nil, "只提交原预览ID摘要和控制代次，不混入目录")
+    expect(tryPendingRoundTrip(operation) == operation && tryPendingRoundTrip(resume) == resume, "迁移与恢复journal编码保留原键和完整参数")
+    func capabilities(_ extra: [String: RPCValue] = [:]) throws -> ControllerCapabilities {
+        var raw: [String: RPCValue] = ["protocol_version": .int(1), "server_version": .string("0.48.0"), "identity": .string("admin"), "role": .string("admin"), "author_modes": .bool(false), "execute_modes": .bool(false), "inspect": .bool(false), "ingress_tasks": .bool(true), "ingress_migration_protocol": .int(2), "ingress_migration": .bool(true), "ingress_plan_versions": .array([.int(1)]), "ingress_recovery_plan_versions": .array([.int(1)]), "ingress_actions": .array([.string("migrate_ingress"), .string("recover_ingress")])]
+        raw.merge(extra) { _, new in new }; let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(ControllerCapabilities.self, from: JSONEncoder().encode(raw))
+    }
+    let allowed = try capabilities(), closed = try capabilities(["ingress_migration": .bool(false), "ingress_actions": .array([])])
+    expect(operation.permitsSubmit(allowed) && resume.permitsSubmit(allowed), "管理员的独立迁移能力不依赖模式写开关")
+    expect(!operation.permitsSubmit(closed) && operation.permitsWithdrawal(closed) && resume.permitsWithdrawal(closed), "关闭后只可沿原键撤销或查询")
+    for change in [["role": RPCValue.string("operator")], ["role": .string("viewer")], ["identity": .string("other")], ["ingress_tasks": .bool(false)], ["ingress_migration_protocol": .int(1)], ["ingress_plan_versions": .array([])], ["ingress_actions": .array([])]] {
+        let caps = try capabilities(change); expect(!operation.permitsSubmit(caps), "缺能力或换身份拒绝新迁移")
+    }
+    rejects("普通payload构造不能绕过已确认迁移计划") { _ = try OperationSubmission(action: .migrateIngress, payload: plan.payload, identity: "admin", controller: node(), now: now) }
+    rejects("普通payload构造不能绕过恢复计划") { _ = try OperationSubmission(action: .recoverIngress, payload: recovery.payload, identity: "admin", controller: node(), now: now) }
+    rejects("原迁移不能换方向") { try plan.validate(direction: "rollback", identity: "admin", now: now) }
+    rejects("原迁移不能换身份") { try plan.validate(direction: "apply", identity: "other", now: now) }
+    rejects("迁移窗口过期拒绝") { try plan.validate(direction: "apply", identity: "admin", now: Date(timeIntervalSince1970: 1121)) }
+    rejects("未来迁移窗口拒绝") { try plan.validate(direction: "apply", identity: "admin", now: Date(timeIntervalSince1970: 990)) }
+    rejects("恢复确认必须同一原task") { _ = try IngressRecoveryPlan(raw: recoveryRaw, original: plan, taskID: String(repeating: "f", count: 32)) }
+    rejects("恢复接收时间不能倒退") { _ = try OperationSubmission(ingressRecovery: recovery, direction: "apply", identity: "admin", taskID: plan.migrationID, controller: node(), receivedAt: now.addingTimeInterval(1), now: now) }
+    let status = try IngressPreviewStatus(raw: ["plan": .object(raw), "expired": .bool(false), "execution_available": .bool(true), "task_id": .null])
+    try operation.validateIngressPreview(status, now: now)
+    let recoveryStatus = try IngressRecoveryPreviewStatus(raw: ["plan": .object(recoveryRaw), "expired": .bool(false), "execution_available": .bool(true), "request_id": .null], original: plan, taskID: plan.migrationID)
+    try resume.validateIngressRecoveryPreview(recoveryStatus, now: now)
+    for change in [["expired": RPCValue.bool(true)], ["execution_available": .bool(false)], ["task_id": .string(String(repeating: "a", count: 32))]] {
+        var value: [String: RPCValue] = ["plan": .object(raw), "expired": .bool(false), "execution_available": .bool(true), "task_id": .null]; value.merge(change) { _, new in new }
+        rejects("已过期/受理或关闭不能重提迁移") { try operation.validateIngressPreview(IngressPreviewStatus(raw: value), now: now) }
+    }
+    for key in ["preview_id", "migration_id", "plan_sha256", "origin_spec_sha256", "control_generation", "current_boot", "required_locks", "command_revision", "extra"] {
+        var bad = raw
+        bad[key] = key == "command_revision" ? .bool(false) : key == "required_locks" ? .array([.string("node:head")]) : .string("bad")
+        rejects("原迁移固定字段不能损坏：" + key) { _ = try IngressMigrationPlan(raw: bad) }
+    }
+    for key in ["mutations_available", "services_restored", "business_verified", "runtime_config_confirmed", "migration_ready", "installed", "host_sources_verified", "permission_review_required"] {
+        var bad = raw
+        if case var .object(spec)? = bad["spec"], case var .object(source)? = spec["source"] { source[key] = .bool(key != "host_sources_verified"); spec["source"] = .object(source); bad["spec"] = .object(spec) }
+        rejects("原来源护栏不能绕过：" + key) { _ = try IngressMigrationPlan(raw: bad) }
+    }
+    for key in ["parent_task_id", "migration_id", "node_plan_sha256", "observed_command_revision", "extra"] {
+        var bad = recoveryRaw; bad[key] = key == "observed_command_revision" ? .int(0) : .string("bad")
+        rejects("明确恢复原关联不能改变：" + key) { _ = try IngressRecoveryPlan(raw: bad, original: plan, taskID: plan.migrationID) }
+    }
+    var wrong = completeRaw
+    if case var .object(status)? = wrong["status"] { status["business_verified"] = .bool(true); wrong["status"] = .object(status) }
+    rejects("文件迁移回执不能伪造业务恢复") { _ = try IngressMigrationObservation(raw: wrong, original: plan) }
+}
+
+private func tryPendingRoundTrip(_ operation: OperationSubmission) -> OperationSubmission? {
+    do { return try JSONDecoder().decode(OperationSubmission.self, from: JSONEncoder().encode(operation)) }
+    catch { return nil }
+}
