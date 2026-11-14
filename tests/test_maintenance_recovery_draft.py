@@ -190,6 +190,28 @@ class RecoveryDraftTests(unittest.TestCase):
         self.assertFalse(value['execution_available']);self.assertFalse(value['services_restored']);self.assertFalse(value['business_verified']);self.assertFalse(value['complete'])
         read=self.call('maintenance.recovery.draft.get',dict(task_id=self.task['id'],draft_id=value['draft_id']))
         self.assertTrue(read['ok'],read);self.assertEqual(read['result'],value);self.assertEqual(self.locks(),locks);self.assertEqual(self.power_effects,effects)
+
+    def test_draft_history_lists_original_identity_without_fences_or_preflight(self):
+        first=self.draft(dict(policy='manual'),key='history-one')['result']
+        second=self.draft(dict(policy='manual'),key='history-two')['result']
+        self.call('maintenance.recovery.draft.withdraw',dict(task_id=self.task['id'],key='history-fence',expected_actor='uid:501'))
+        before=list(self.locks());result=self.call('maintenance.recovery.drafts',dict(task_id=self.task['id']))
+        self.assertTrue(result['ok'],result);items=result['result']['drafts']
+        self.assertEqual({item['draft_id'] for item in items},{first['draft_id'],second['draft_id']})
+        self.assertTrue(all(set(item)=={'draft_id','request_key','policy','created_at','expires_at','mode_name'} for item in items))
+        self.assertEqual(before,self.locks())
+        from controller.rpc import Principal
+        request=dict(version=1,id='other',method='maintenance.recovery.drafts',params=dict(task_id=self.task['id']))
+        result=self.service.handle(request,Principal('uid:other','admin'));self.assertTrue(result['ok']);self.assertEqual(result['result']['drafts'],[])
+
+    def test_corrupt_original_history_is_not_silently_omitted(self):
+        import json
+        draft=self.draft(dict(policy='manual'),key='history-corrupt')['result']
+        with self.service.tasks.connect(write=True) as db:
+            row=db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(self.task['id'],'maintenance-recovery-draft:'+draft['draft_id'])).fetchone()
+            altered=json.loads(row[0]);altered['choice']['policy']='changed'
+            db.execute('UPDATE task_checkpoints SET payload=? WHERE task_id=? AND name=?',(json.dumps(altered),self.task['id'],'maintenance-recovery-draft:'+draft['draft_id']))
+        self.assertFalse(self.call('maintenance.recovery.drafts',dict(task_id=self.task['id']))['ok'])
     def test_mode_draft_binds_current_approval_and_rejects_revoked(self):
         mode=self.add_mode('自定义恢复',approved=True);approval=self.service.recovery_mode_approvals.active(mode['id'],1)
         choice=dict(policy='approved_mode',mode_id=mode['id'],revision=1,approval_id=approval['approval_id'],mode_sha256=approval['mode_sha256'])
