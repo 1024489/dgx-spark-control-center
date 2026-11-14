@@ -38,6 +38,28 @@ class IngressSuccessorFenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.wire.transport.fence(self.spec,self.identity)
         self.assertEqual(stage.read_bytes(),b'')
 
+    def test_unknown_or_empty_target_stages_are_not_current_fence(self):
+        saved=self.f.f.m.command_path.read_bytes()
+        for label,path in self.f.f.m.paths.items():
+            for raw in (b'',b'unknown-stage'):
+                stage=path.with_name(path.name+'.spark-ingress-next');stage.write_bytes(raw)
+                try:
+                    with self.subTest(target=label,raw=raw):
+                        with self.assertRaises(ValueError):self.wire.transport.fence(self.spec,self.identity)
+                        self.assertFalse(self.f.query(self.f.f.fresh,'b'*32,self.f.f.predecessor)['ok'])
+                        self.assertEqual(stage.read_bytes(),raw);self.assertEqual(self.f.f.m.command_path.read_bytes(),saved)
+                finally:stage.unlink()
+
+    def test_broken_target_stage_link_is_not_ignored_or_followed(self):
+        path=self.f.f.m.paths['qwen'];stage=path.with_name(path.name+'.spark-ingress-next');stage.symlink_to(path.parent/'不存在的目标')
+        with self.assertRaises(ValueError):self.wire.transport.fence(self.spec,self.identity)
+        self.assertFalse(self.f.query(self.f.f.fresh,'b'*32,self.f.f.predecessor)['ok']);self.assertTrue(stage.is_symlink())
+
+    def test_legacy_no_plan_rollback_does_not_close_over_unknown_target_stage(self):
+        path=self.f.f.m.paths['qwen'];stage=path.with_name(path.name+'.spark-ingress-next');stage.write_bytes(b'unknown-stage');saved=self.f.f.m.command_path.read_bytes()
+        command=dict(self.f.f.a,expected_boot=self.f.f.fresh['expected_boot'],command_revision=3,command_key='3'*32);command.pop('operation')
+        self.assertFalse(self.f.call('rollback',command)['ok']);self.assertEqual(stage.read_bytes(),b'unknown-stage');self.assertEqual(self.f.f.m.command_path.read_bytes(),saved)
+
     def test_reply_must_bind_original_source_command_revision_and_scope(self):
         for change in (dict(scope='other'),dict(protocol_version=True),dict(revoked_without_plan=False),dict(node_id='other')):
             self.wire.bad=lambda value,change=change:dict(value,result=dict(value['result'],**change))
