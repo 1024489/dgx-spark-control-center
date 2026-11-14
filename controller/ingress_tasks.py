@@ -261,10 +261,24 @@ class IngressStore(TaskStore):
 
     def admit_successor(self,task_id,command,authority):
         with self.connect(write=True,exclusive=True) as db:
-            task,plan,origin=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.live(plan,task['actor'],authority);checked_command(command,plan['spec'],task_id)
-            if task['action']!=SUCCESSOR_ACTION or task['status']!='running' or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone() or self.current_origin(db,origin['node_id'],origin['generation'])!=origin or command.get('predecessor')!=plan['predecessor']:raise ValueError('继任准入的原任务、槽位或屏障已变化')
+            self.initial_only(db,task_id);task,plan,origin=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.live(plan,task['actor'],authority);checked_command(command,plan['spec'],task_id)
+            if task['action']!=SUCCESSOR_ACTION or task['status']!='running' or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone() or self.current_origin(db,origin['node_id'],origin['generation'])!=origin or command['operation']=='prepare' and command.get('predecessor')!=plan['predecessor'] or command['operation']=='apply' and command['plan_sha256']!=origin['node_plan_sha256'] or command['operation'] not in ('prepare','apply'):raise ValueError('继任准入的原任务、槽位或屏障已变化')
             row=db.execute('SELECT task_id,attempt,command FROM ingress_commands WHERE migration_id=? AND revision=?',(task_id,command['command_revision'])).fetchone()
             if row is None or row['task_id']!=task_id or row['attempt']!='initial' or row['command']!=canonical(command) or command['command_revision']!=origin['last_revision']:raise ValueError('继任命令不是原持久意图')
+
+    def new_successor_apply(self,task_id,authority):
+        with self.connect(write=True,exclusive=True) as db:
+            self.initial_only(db,task_id);task,plan,origin=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.live(plan,task['actor'],authority)
+            if task['action']!=SUCCESSOR_ACTION or task['status']!='running' or db.execute('SELECT 1 FROM cancel_requests WHERE task_id=?',(task_id,)).fetchone() or self.current_origin(db,origin['node_id'],origin['generation'])!=origin or origin['node_plan_sha256'] is None or origin['last_revision']>=2**31-1:raise ValueError('继任任务未准备、已取消或当前槽位改变')
+            saved=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND name='ingress-observation'",(task_id,)).fetchone()
+            if saved is None:raise ValueError('继任准备回执未确认')
+            observation=json.loads(saved['payload'])['observation'];previous=self.known_observation(db,origin,observation)
+            if not observation['found'] or observation['status']['phase']!='prepared' or observation['status']['current_boot']!=plan['current_boot'] or previous is None or previous['operation']!='prepare' or previous.get('predecessor')!=plan['predecessor'] or previous['command_revision']!=origin['last_revision']:raise ValueError('继任准备回执不是本次最新原意图')
+            if db.execute("SELECT 1 FROM ingress_commands WHERE task_id=? AND attempt='initial' AND operation='apply'",(task_id,)).fetchone():raise ValueError('继任应用已有持久意图，不能自动重发')
+            command={k:plan['spec'][k] for k in ('node_id','generation','component_digest','source_sha256')};command.update(migration_id=task_id,operation='apply',expected_boot=plan['current_boot'],command_revision=origin['last_revision']+1,command_key=uuid.uuid4().hex,plan_sha256=origin['node_plan_sha256'])
+            checked_command(command,plan['spec'],task_id)
+            db.execute('UPDATE ingress_origins SET last_revision=? WHERE migration_id=?',(command['command_revision'],task_id));db.execute('INSERT INTO ingress_commands VALUES (?,?,?,?,?,?)',(task_id,command['command_revision'],task_id,'initial','apply',canonical(command)));self._event(db,task_id,'running','继任应用意图已持久保存，尚未确认节点受理')
+        return command
 
     @staticmethod
     def initial_only(db,task_id):
