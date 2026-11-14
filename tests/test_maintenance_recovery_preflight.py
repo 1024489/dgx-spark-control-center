@@ -56,6 +56,14 @@ class RecoveryPreflightTests(unittest.TestCase):
                 self.fleet['peers']['worker']['host']='192.0.2.99';self.write('fleet.json',self.fleet)
             return original(*args,**kwargs)
         with patch.object(self.service.maintenance_store,'recovery_parent',side_effect=changed):self.assertFalse(self.preflight()['ok'])
+    def test_connection_change_during_final_authority_check_is_rejected(self):
+        self.perform();self.service.tasks.reconcile_interrupted();original=self.service.maintenance_authority;calls=[0]
+        def changed(actor):
+            calls[0]+=1
+            if calls[0]==4:
+                self.fleet['peers']['worker']['host']='192.0.2.99';self.write('fleet.json',self.fleet)
+            return original(actor)
+        with patch.object(self.service,'maintenance_authority',side_effect=changed):self.assertFalse(self.preflight()['ok'])
 
 
 if __name__=='__main__':unittest.main()
