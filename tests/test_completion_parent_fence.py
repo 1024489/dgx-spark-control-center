@@ -38,6 +38,19 @@ class CompletionParentFenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.service.tasks.transition(self.task['id'],'verifying','错误回执不能解锁')
         self.assertTrue(self.locks())
 
+    def test_malformed_original_request_cannot_release_fence(self):
+        import copy,json
+        with self.service.tasks.connect(write=True) as db:
+            db.execute('INSERT INTO task_checkpoints VALUES (?,?,?)',(self.task['id'],'maintenance-completion:worker',json.dumps(self.marker)))
+        for kind in ('missing_boot','boolean_version'):
+            request=copy.deepcopy(self.accepted['request'])
+            if kind=='missing_boot':del request['params']['recovery_boot']
+            else:request['version']=True
+            with self.service.tasks.connect(write=True) as db:
+                db.execute('UPDATE maintenance_completion_intents SET request=?',(json.dumps(request),));db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(self.task['id'],))
+            with self.subTest(kind=kind),self.assertRaises(ValueError):self.service.tasks.transition(self.task['id'],'verifying','原请求不完整')
+        self.assertTrue(self.locks())
+
     def test_unresolved_sending_blocks_original_cancel_and_abort(self):
         with self.assertRaises(ValueError):self.service.maintenance_store.request_cancel(self.task['id'],'uid:501',self.service.maintenance_authority)
         with self.assertRaises(ValueError):self.service.maintenance_store.abort_arrangements(self.task['id'])
