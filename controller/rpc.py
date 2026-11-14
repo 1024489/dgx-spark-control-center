@@ -20,6 +20,7 @@ from core.maintenance_recovery_plan import plan_recovery
 from core.model_sources import digest, resolve_model_source
 from .store import TaskStore
 from .errors import UnconfirmedNodeAction
+from .power_transport import fingerprint
 from .configuration_tasks import ACTIONS as CONFIGURATION_ACTIONS, ConfigurationStore, check_payload as configuration_payload
 from .alerts import ACTIONS as ALERT_ACTIONS, NODE_METRICS, AlertStore, check_payload as alert_payload
 from .fleet import FleetReader, private_file, validate_fleet
@@ -146,7 +147,7 @@ class RPCService:
         registry = self.registry.get()
         return build_catalog(registry, self.fleet.collect(registry['nodes'])) if registry else {'nodes': {}, 'services': {}}
 
-    def maintenance_impact_with_catalog(self,request,*,include_catalog=False):
+    def maintenance_impact_with_catalog(self,request,*,include_catalog=False,include_observed=False):
         """维护影响与服务目录共享一次观测；目录只供内部进一步核对。"""
         registry=self.registry.get();maintenance_request(registry,request)
         path=self.fleet.root/'fleet.json'
@@ -165,9 +166,10 @@ class RPCService:
         value['connection_sha256']=hashlib.sha256(canonical(config).encode()).hexdigest()
         value['observed_lock_conflicts']=[row for row in locks if row['resource'] in value['required_locks']]
         value['node_boot_ids']={node:((observed.get(node,{}) or {}).get('guard',{}) or {}).get('boot_id') if registry['nodes'][node]['role']=='guard' else ((observed.get(node,{}) or {}).get('resources',{}) or {}).get('boot_id') for node in set(value['affected_nodes'])|set(value['guard_nodes'])}
-        return value,build_catalog(registry,observed) if include_catalog else None
+        catalog=build_catalog(registry,observed) if include_catalog else None
+        return (value,catalog,observed) if include_observed else (value,catalog)
 
-    def maintenance_recovery_plan(self,task_id,draft_id,actor):
+    def maintenance_recovery_plan(self,task_id,draft_id,actor,*,_capture=None):
         """只读生成原草案的候选步骤，最终执行仍需要独立受理与核验。"""
         store=self.maintenance_store;authority=self.maintenance_authority
         draft=store.get_recovery_draft(task_id,draft_id,actor,authority)
@@ -185,7 +187,10 @@ class RPCService:
         original=store.recovery_parent(task_id,actor,authority,verify=verify);plan=original['plan']
         if self.power_transport is None or self.preparation_transport is None:raise ValueError('电源联锁核对能力未就绪')
         interlocks=self.maintenance_jobs.inspect_recovery_interlocks(task_id,actor)
-        impact,catalog=self.maintenance_impact_with_catalog(plan['request'],include_catalog=True)
+        if _capture is None:impact,catalog=self.maintenance_impact_with_catalog(plan['request'],include_catalog=True)
+        else:
+            impact,catalog,observed=self.maintenance_impact_with_catalog(plan['request'],include_catalog=True,include_observed=True)
+            _capture.append(observed)
         preflight=dict(schema_version=2,scope='maintenance_recovery_preflight',parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],lock_mode=original['lock_mode'],lock_conflicts=original['lock_conflicts'],current_impact=impact,power_interlocks=interlocks,execution_available=False,reason='recovery_protocol_unavailable',services_restored=False,business_verified=False)
         def verify_final(db):
             verify(db)
@@ -204,6 +209,55 @@ class RPCService:
         if not finite(now) or any(not finite(value) or not -5<=now-value<=30 for value in stamps):raise ValueError('恢复计划采样已过期')
         result.update(preflight=preflight,checked_at=now,expires_at=min(value+30 for value in stamps))
         return result
+
+    def maintenance_recovery_readiness(self,task_id,draft_id,actor):
+        """核对批准候选与节点/现场证据；不受理任务或授予恢复权限。"""
+        started=time.monotonic();first=self.maintenance_recovery_plan(task_id,draft_id,actor)
+        evidence=self.maintenance_jobs.inspect_original_node_interlocks(task_id,actor)
+        captured=[];latest=self.maintenance_recovery_plan(task_id,draft_id,actor,_capture=captured)
+        stable=lambda value:{key:item for key,item in value.items() if key not in ('preflight','checked_at','expires_at')}
+        if canonical(stable(first))!=canonical(stable(latest)):raise ValueError('恢复候选步骤、批准或影响已变化')
+        fields(evidence,('scope','parent_task_id','original_plan_sha256','nodes','runtime','execution_available','services_restored','business_verified'))
+        if evidence['scope']!='maintenance_recovery_node_interlocks' or evidence['parent_task_id']!=task_id or evidence['original_plan_sha256']!=latest['original_plan_sha256'] or any(evidence[key] is not False for key in ('execution_available','services_restored','business_verified')):raise ValueError('恢复节点证据与原任务不符')
+        preflight=latest['preflight'];impact=preflight['current_impact'];boots=impact['node_boot_ids'];nodes=evidence['nodes'];runtime=evidence['runtime']
+        fields(runtime,('scope','original_plan_sha256','current_boot_ids','sampled_at','services','blockers','execution_available','services_restored','business_verified'))
+        if runtime['scope']!='maintenance_recovery_runtime_observation' or runtime['original_plan_sha256']!=latest['original_plan_sha256'] or runtime['current_boot_ids']!=boots or any(runtime[key] is not False for key in ('execution_available','services_restored','business_verified')) or not isinstance(runtime['sampled_at'],dict) or set(runtime['sampled_at'])!=set(boots) or not isinstance(runtime['services'],dict) or not isinstance(runtime['blockers'],list) or not all(isinstance(item,str) and len(item)<=256 for item in runtime['blockers']):raise ValueError('恢复现场观察范围或结论无效')
+        if not isinstance(nodes,dict) or set(nodes)!=set(boots):raise ValueError('恢复节点联锁范围不完整')
+        stamps=[first['expires_at']-30,latest['expires_at']-30,*runtime['sampled_at'].values()]
+        power=preflight['power_interlocks']['nodes']
+        for node,record in nodes.items():
+            value=record.get('evidence') if isinstance(record,dict) else None
+            if not isinstance(value,dict) or value.get('node_id')!=node or value.get('task_id')!=task_id or value.get('current_boot')!=boots[node] or value.get('scope')!='maintenance_recovery_interlocks' or value.get('runtime_ledger_checked') is not True or any(value.get(key) is not False for key in ('runtime_driver_verified','current_services_verified','execution_available','services_restored','business_verified')):raise ValueError('恢复节点回执与现场不符')
+            if node in power:
+                state=power[node]['state'];matches={'no_intent':('no_intent',),'closed':('cancelled','rejected'),'released':('released',)}
+                if value.get('power_state') not in matches.get(state,()):raise ValueError('恢复电源与节点原联锁状态不一致')
+            elif value.get('power_state')!='no_intent':raise ValueError('恢复非电源节点出现原电源意图')
+            stamps.append(value.get('checked_at'))
+        for row in impact['services']:
+            if runtime['services'].get(row['id'])!=row['state']:raise ValueError('恢复候选与当前服务状态不一致')
+        store=self.maintenance_store;authority=self.maintenance_authority;draft=store.get_recovery_draft(task_id,draft_id,actor,authority)
+        def verify_current(db):
+            saved=store._find_recovery_draft_db(db,task_id,draft['request_key'],actor)
+            if saved is None or canonical(saved)!=canonical(draft):raise ValueError('恢复草案已变化')
+            choice=draft['choice'];mode,_,_=ModeRecoveryApprovals.current(db,choice['mode_id'],choice['revision']);approval=ModeRecoveryApprovals.active_db(db,choice['mode_id'],choice['revision'])
+            if canonical(mode)!=canonical(draft['mode']) or canonical(approval)!=canonical(draft['approval']):raise ValueError('恢复模式或批准已变化')
+        parent=store.recovery_parent(task_id,actor,authority,verify=verify_current);plan=parent['plan']
+        if plan['plan_sha256']!=latest['original_plan_sha256'] or len(captured)!=1:raise ValueError('恢复父计划或最终采样不符')
+        from .maintenance_evidence import recovery_runtime_observation
+        fresh_samples={node:captured[0][node] for node in boots};runtime=recovery_runtime_observation(plan,fresh_samples,boots,time.time())
+        transport=self.preparation_transport;client=transport.client();control=fingerprint(client.control)
+        for node,record in nodes.items():
+            source=record.get('source')
+            if not isinstance(source,dict) or source.get('node_id')!=node or source.get('generation')!=plan['control_generation'] or source.get('control_sha256')!=control or source.get('transport_pin')!=transport.pin(client,node):raise ValueError('恢复节点连接或控制来源已变化')
+            caps=client.capabilities(node)
+            if caps.get('component_version')!=source.get('component_version') or caps.get('component_digest')!=source.get('component_digest') or caps.get('enabled') is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=plan['control_generation']) or type(caps.get('maintenance_recovery_interlock_protocol')) is not int or caps['maintenance_recovery_interlock_protocol']!=1 or caps.get('maintenance_recovery_interlocks') is not True:raise ValueError('恢复节点末次组件或控制权变化')
+        if store.recovery_parent(task_id,actor,authority,verify=verify_current)!=parent:raise ValueError('恢复节点核对期间父任务或锁已变化')
+        stamps.extend(runtime['sampled_at'].values());store.permission(actor,authority)
+        current=transport.client()
+        if fingerprint(current.control)!=control or any(transport.pin(current,node)!=nodes[node]['source']['transport_pin'] for node in nodes):raise ValueError('恢复节点最终连接来源已变化')
+        now=time.time();end=time.monotonic()
+        if not finite(now) or end<started or end-started>60 or any(not finite(stamp) or not -5<=now-stamp<=30 for stamp in stamps):raise ValueError('恢复候选或现场采样已过期')
+        return dict(candidate=latest,runtime=runtime,blockers=sorted(set(latest['blockers'])|set(runtime['blockers'])),evidence_sha256=hashlib.sha256(canonical(dict(candidate=latest,node_evidence=evidence,runtime=runtime)).encode()).hexdigest(),checked_at=now,expires_at=min(stamp+30 for stamp in stamps),execution_available=False,services_restored=False,business_verified=False)
 
     @property
     def read_only(self):
