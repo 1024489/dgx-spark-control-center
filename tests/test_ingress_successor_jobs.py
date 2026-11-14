@@ -50,5 +50,15 @@ class SuccessorJobsTests(unittest.TestCase):
         with patch.object(self.store,'new_successor_command',side_effect=issue),self.assertRaises(ValueError):self.jobs.run_successor(self.f.task['id'])
         self.assertEqual(self.writes(),[]);self.assertEqual(self.store.get(self.f.task['id'])['status'],'needs_attention')
 
+    def test_legacy_recovery_cannot_take_over_successor_without_predecessor_support(self):
+        original=self.lose('ingress.migration.prepare')
+        with self.assertRaises(subprocess.TimeoutExpired):self.jobs.run_successor(self.f.task['id'])
+        self.wire.transport.runner=original
+        from controller.ingress_tasks import IngressRecoveryJobs
+        recovery=IngressRecoveryJobs(self.store,self.wire.transport,self.f.authority)
+        before=len(self.writes())
+        with self.assertRaises(ValueError):recovery.recovery_preview('admin',self.f.task['id'],direction='apply')
+        self.assertEqual(len(self.writes()),before);self.assertEqual(self.store.get(self.f.task['id'])['status'],'needs_attention')
+
 
 if __name__=='__main__':unittest.main()
