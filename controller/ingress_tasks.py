@@ -222,7 +222,7 @@ class IngressStore(TaskStore):
             task,_,_=self.task_plan(db,task_id);self.permission(actor,authority,mutate=True)
             if task['status'] in TERMINAL:return
             db.execute('INSERT OR IGNORE INTO cancel_requests VALUES (?,?)',(task_id,self.clock()));sent=db.execute('SELECT 1 FROM ingress_commands WHERE task_id=?',(task_id,)).fetchone()
-            status='cancelled' if sent is None and task['status'] in ('queued','checking') else 'needs_attention';db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));self._event(db,task_id,status,'未发送命令，本次迁移已取消' if status=='cancelled' else '原意图可能已受理，保留影响锁，须明确核对及回退')
+            status='cancelled' if sent is None else 'needs_attention';db.execute('UPDATE tasks SET status=? WHERE id=?',(status,task_id));self._event(db,task_id,status,'未发送命令，本次迁移已取消' if status=='cancelled' else '原意图可能已受理，保留影响锁，须明确核对及回退')
             if status=='cancelled':db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
 
     def attention(self,task_id):
@@ -257,6 +257,7 @@ class IngressJobs:
     def admit(self,task_id,command):
         if self.stopping():raise ValueError('迁移工作线程正在停止，未发送新命令')
         self.store.admit(task_id,command,self.authority)
+        if self.stopping():raise ValueError('迁移SQL准入后已停止，未发送新命令')
 
     def step(self,task_id,operation):
         if self.stopping():raise ValueError('迁移工作线程正在停止，未分配新命令')
@@ -268,24 +269,29 @@ class IngressJobs:
 
     def run(self,task_id):
         task=self.store.get(task_id)
+        if task['action']!=ACTION:raise ValueError('任务不是入口迁移')
         if task['status'] in TERMINAL or self.stopping():return task
         if task['status']!='queued':raise ValueError('原迁移已经开始或等待核查，不会重新执行')
         try:
-            self.store.claim_migration(task_id,self.authority);_,plan,origin=self.plan(task_id)
+            self.store.claim_migration(task_id,self.authority)
+        except MigrationBusy:return self.store.get(task_id)
+        except Exception:
+            self.store.fail_if_queued(task_id,'原迁移尚未取得执行权，确认或权限未通过');raise
+        try:
+            _,plan,origin=self.plan(task_id)
             if plan['direction']=='apply' and origin['node_plan_sha256'] is None:
                 current=self.transport.catalog(write=True)
                 if any(current[k]!=plan['spec'][k] for k in ('node_id','generation','component_version','component_digest','transport_pin','control_sha256','source_sha256','expected_boot')):raise ValueError('迁移命令发出前完整来源已变化')
                 self.step(task_id,'prepare')
             self.step(task_id,plan['direction'])
             observation=self.transport.exchange('find',plan['spec'],plan['migration_id']);self.store.observe(task_id,observation,self.authority);self.store.finish(task_id,observation,self.authority)
-        except MigrationBusy:return self.store.get(task_id)
         except Exception:
             self.store.fail_or_attention(task_id);raise
         return self.store.get(task_id)
 
     def reconcile(self,task_id):
         task=self.store.get(task_id)
-        if task['status'] in TERMINAL:return task
+        if task['status'] in TERMINAL or task['status']=='queued':return task
         _,plan,_=self.plan(task_id)
         try:
             observation=self.transport.exchange('find',plan['spec'],plan['migration_id']);self.store.observe(task_id,observation,self.authority)
