@@ -29,7 +29,7 @@ class CompletionIntentTests(unittest.TestCase):
     def setUp(self):
         fixture.CompletionPreviewTests.setUp(self);self.value=self.preview();self.enabled=True
     def permission(self,actor):
-        value=self.authority(actor);value['completion_recovery_enabled']=self.enabled;value['control_sha256']=self.source['control_sha256'];return value
+        value=self.authority(actor);value['completion_recovery_enabled']=self.enabled;value['control_sha256']=self.source['control_sha256'];value['transport_pin']=self.source['transport_pin'];return value
     def submit(self,key='recovery-key',preview=None,source=None):
         value=preview or self.value
         return self.service.maintenance_store.record_completion_intent('uid:501',key,value['preview_id'],value['plan_sha256'],self.permission,source or (lambda plan,node:copy.deepcopy(self.source)),daemon_lock=self.daemon_lock)

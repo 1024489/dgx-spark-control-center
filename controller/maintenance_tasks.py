@@ -254,7 +254,7 @@ class MaintenanceStore(TaskStore):
             if has_intents and db.execute('SELECT 1 FROM maintenance_completion_intents WHERE parent_task_id=? AND node_id=?',(task['id'],node)).fetchone():raise ValueError('原电源意图已有收尾请求')
             def admit():
                 value=authority(actor)
-                if not isinstance(value,dict) or value.get('role')!='admin' or value.get('read_only') is not False or value.get('completion_recovery_enabled') is not True or value.get('execution_ready') is not True or value.get('generation')!=plan['control_generation'] or value.get('control_sha256')!=preview['control_sha256']:raise ValueError('收尾独立授权、后台或控制来源未就绪')
+                if not isinstance(value,dict) or value.get('role')!='admin' or value.get('read_only') is not False or value.get('completion_recovery_enabled') is not True or value.get('execution_ready') is not True or value.get('generation')!=plan['control_generation'] or value.get('control_sha256')!=preview['control_sha256'] or value.get('transport_pin')!=preview['transport_pin']:raise ValueError('收尾独立授权、后台或控制来源未就绪')
             def verify_source():
                 actual=source(plan,node);fields(actual,('control_sha256','transport_pin','current_boot'))
                 if actual!=dict(control_sha256=preview['control_sha256'],transport_pin=preview['transport_pin'],current_boot=preview['recovery_boot']):raise ValueError('收尾确认的当前来源已变化')
