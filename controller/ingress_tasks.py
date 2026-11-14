@@ -334,6 +334,7 @@ class IngressStore(TaskStore):
     def observe(self,task_id,value,authority):
         with self.connect(write=True,exclusive=True) as db:
             task,plan,origin=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.permission(task['actor'],authority,mutate=True)
+            if task['action']==SUCCESSOR_ACTION:self.initial_only(db,task_id)
             if task['status'] in TERMINAL:raise ValueError('不能改写已结束的迁移任务')
             self.save_observation(db,task_id,origin,value)
 
