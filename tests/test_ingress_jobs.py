@@ -139,3 +139,23 @@ class IngressJobTests(unittest.TestCase):
         finally:
             release.set()
             for thread in threads:thread.join(4)
+
+    def test_unsent_source_drift_can_be_freshly_confirmed_without_rewriting_failed_history(self):
+        first=self.submit();old=self.f.plan;self.f.f.m.fixture.paths['qwen'].touch()
+        with self.assertRaises(ValueError):self.perform()
+        before=json.dumps(self.f.store.checkpoints(first['id']),sort_keys=True)
+        replacement=self.jobs.preview('admin');self.assertNotEqual(replacement['spec']['source_sha256'],old['spec']['source_sha256'])
+        self.assertEqual(self.f.store.origin(self.f.spec['node_id'],self.f.spec['generation'])['spec']['source_sha256'],old['spec']['source_sha256'])
+        self.f.plan=replacement;self.f.task=self.f.submit(replacement,key='freshly-confirmed');self.assertEqual(self.perform()['status'],'succeeded')
+        self.assertEqual(json.dumps(self.f.store.checkpoints(first['id']),sort_keys=True),before)
+        with self.f.store.connect() as db:
+            _,historical,_=self.f.store.task_plan(db,first['id']);self.assertEqual(historical['spec']['source_sha256'],old['spec']['source_sha256'])
+
+    def test_after_real_rollback_apply_reuses_backup_and_cannot_rebase_an_issued_origin(self):
+        self.submit();self.perform();origin=self.f.plan['migration_id'];backup=self.f.f.m.plan_path.read_bytes()
+        self.f.plan=self.jobs.preview('admin',direction='rollback');self.f.task=self.f.submit(self.f.plan,key='real-rollback');self.perform()
+        fresh=self.f.f.transport.catalog();self.assertNotEqual(fresh['source_sha256'],self.f.plan['spec']['source_sha256'])
+        with self.assertRaises(ValueError):self.f.store.create_preview('admin',fresh,self.f.authority,migration_id=origin)
+        self.f.plan=self.jobs.preview('admin');self.f.task=self.f.submit(self.f.plan,key='apply-original-again');self.assertEqual(self.perform()['status'],'succeeded')
+        self.assertEqual(self.f.f.m.plan_path.read_bytes(),backup);self.assertEqual(self.f.store.origin(self.f.spec['node_id'],self.f.spec['generation'])['last_revision'],4)
+        self.assertEqual(self.methods(),['ingress.migration.prepare','ingress.migration.apply','ingress.migration.rollback','ingress.migration.apply'])

@@ -145,3 +145,11 @@ class IngressTaskTests(unittest.TestCase):
         self.start();self.store.reconcile_interrupted();self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention')
         self.store.request_cancel(self.task['id'],'admin',self.authority)
         self.assertEqual(self.store.get(self.task['id'])['status'],'cancelled');self.assertEqual(self.locks(),[]);self.assertFalse(self.f.m.plan_path.exists())
+
+    def test_unissued_source_refresh_needs_confirmation_and_rejects_stale_rebind_preview(self):
+        self.start();self.store.request_cancel(self.task['id'],'admin',self.authority);original=self.plan['migration_id']
+        self.f.m.fixture.paths['qwen'].touch();source_b=self.f.transport.catalog();plan_b=self.store.create_preview('admin',source_b,self.authority,migration_id=original)
+        self.f.m.fixture.paths['qwen'].touch();source_c=self.f.transport.catalog();plan_c=self.store.create_preview('admin',source_c,self.authority,migration_id=original)
+        task_b=self.submit(plan_b,key='source-b');self.store.request_cancel(task_b['id'],'admin',self.authority)
+        with self.assertRaises(ValueError):self.submit(plan_c,key='stale-source-c')
+        self.assertEqual(self.store.origin(self.spec['node_id'],self.spec['generation'])['spec'],source_b)
