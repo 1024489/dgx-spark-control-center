@@ -245,4 +245,12 @@ class IngressMigrationTests(unittest.TestCase):
         def caps(args,**kwargs):
             request=json.loads(kwargs['input']);policy=json.loads((self.fixture.state/'policy.json').read_text());owner=json.loads((self.fixture.state/'writer.json').read_text())
             return subprocess.CompletedProcess(args,0,text(dict(version=1,id=request['id'],ok=True,result=dict(node_id='head',generation=policy['generation'],enabled=policy['enabled'],component_version='0.14.0',component_digest=self.component_digest,writer=dict(prepared=True,owner=owner['owner'],generation=policy['generation'])))),'')
-        setup.transition_writer(self.fixture.home,'head',self.fixture.policy['generation'],self.component_digest,'handoff','legacy',caps);setup.restore_writer(self.fixture.home,'head',self.fixture.policy['generation']);self.assertEqual(path.stat().st_gid,gid);self.assertEqual(path.stat().st_mode&0o777,0o640)
+        setup.transition_writer(self.fixture.home,'head',self.fixture.policy['generation'],self.component_digest,'handoff','legacy',caps)
+        replace=os.replace
+        def interrupt(source,target,*args,**kwargs):
+            if Path(source)==path.with_name(path.name+'.next') and Path(target)==path:raise InterruptedError('隔离entry归还重命名前中断')
+            return replace(source,target,*args,**kwargs)
+        with patch.object(setup.os,'replace',side_effect=interrupt):
+            with self.assertRaises(InterruptedError):setup.restore_writer(self.fixture.home,'head',self.fixture.policy['generation'])
+        self.assertEqual(path.with_name(path.name+'.next').stat().st_mode&0o777,0o600)
+        setup.restore_writer(self.fixture.home,'head',self.fixture.policy['generation']);self.assertEqual(path.stat().st_gid,gid);self.assertEqual(path.stat().st_mode&0o777,0o640);self.assertFalse(path.with_name(path.name+'.next').exists())
