@@ -176,3 +176,28 @@ extension IngressRecoveryPlan {
         try imTask(task, action: "recover_ingress", actor: actor, payload: payload, reference: reference); try imRequire(task.id != parentTaskID)
     }
 }
+
+public struct IngressMigrationResult {
+    public let raw: [String: RPCValue], direction: String, recoveryRequestID: String?, observation: IngressMigrationObservation
+    public init(raw: [String: RPCValue], original: IngressMigrationPlan, task: ManagedTask, recovery: IngressRecoveryPlan? = nil) throws {
+        let request = raw["recovery_request_id"]
+        var fields: Set<String> = ["schema_version", "direction", "migration_id", "observation"]
+        if request != nil { fields.insert("recovery_request_id") }; try imFields(raw, fields)
+        try imRequire(raw["schema_version"] == .int(1) && raw["migration_id"] == .string(original.migrationID))
+        direction = try imText(raw["direction"]); try imRequire(["apply", "rollback"].contains(direction)); recoveryRequestID = request == nil ? nil : try imText(request, ingressID)
+        if task.action == "migrate_ingress" {
+            try original.validateTask(task)
+            if recoveryRequestID == nil { try imRequire(direction == original.direction) } else { try imRequire(recoveryRequestID != task.id) }
+        } else {
+            guard let recovery else { throw ValidationError("恢复结果缺少原确认计划") }; try recovery.validateTask(task)
+            try imRequire(recoveryRequestID == task.id && direction == recovery.direction)
+        }
+        observation = try IngressMigrationObservation(raw: imObject(raw["observation"]), original: original)
+        let command = try imObject(observation.raw["command"])
+        try imRequire(command["operation"] == .string(direction))
+        if direction == "apply" { try imRequire(observation.phase == "installed_closed") }
+        else { try imRequire(observation.phase == "rolled_back" || observation.raw["revoked_without_plan"] == .bool(true)) }
+        if let recovery { try imRequire(observation.currentBoot == recovery.currentBoot || !observation.found && recovery.direction == "rollback") }
+        self.raw = raw
+    }
+}
