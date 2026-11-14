@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 import test_maintenance_boots as fixture
 
 
@@ -110,6 +111,27 @@ class CompletionPreviewTests(unittest.TestCase):
         with wrong.open('r+') as stream:
             fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
             with self.assertRaises(ValueError):self.service.maintenance_store.create_completion_preview(self.task['id'],'worker','uid:501',self.report,self.authority,lambda plan,node:self.source,daemon_lock=stream)
+        self.assertEqual(self.preview_count(),0)
+    def test_other_process_holding_daemon_lock_prevents_upgrade(self):
+        fcntl.flock(self.daemon_lock,fcntl.LOCK_UN)
+        code='import fcntl,sys,time\nf=open(sys.argv[1],"r+")\nfcntl.flock(f,fcntl.LOCK_EX)\nprint("locked",flush=True)\ntime.sleep(20)\n'
+        process=subprocess.Popen(['python3','-c',code,str(self.root/'daemon.lock')],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            self.assertEqual(process.stdout.readline().strip(),'locked')
+            with self.assertRaises(ValueError):self.preview()
+            self.assertEqual(self.preview_count(),0)
+        finally:
+            process.terminate();process.communicate(timeout=5);fcntl.flock(self.daemon_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    def test_failure_after_format_upgrade_rolls_back_marker_and_candidate(self):
+        from controller.ingress_schema import require_maintenance_format,version
+        with self.service.tasks.connect() as db:before=version(db)
+        def fail_after_upgrade(db):
+            require_maintenance_format(db);raise RuntimeError('注入候选插入前故障')
+        with patch('controller.maintenance_tasks.require_maintenance_format',side_effect=fail_after_upgrade):
+            with self.assertRaises(RuntimeError):self.preview()
+        with self.service.tasks.connect() as db:
+            self.assertEqual(version(db),before)
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE lower(name)='maintenance_recovery_schema'").fetchone())
         self.assertEqual(self.preview_count(),0)
 
 
