@@ -57,4 +57,73 @@ class CompletionClaimTests(unittest.TestCase):
         with self.service.tasks.connect() as db:self.assertEqual(version(db),5)
 
 
+    def test_old_component_and_installer_reject_sending_format(self):
+        import importlib.util
+        import os
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+        import test_install as install
+        self.claim();project=Path(__file__).resolve().parents[1]
+        old=subprocess.run(['git','show','0625212:controller/ingress_schema.py'],cwd=project,check=True,capture_output=True,text=True).stdout
+        with tempfile.TemporaryDirectory(prefix='completion-sending-old-',dir='/private/tmp') as folder:
+            root=Path(folder);module=root/'old_schema.py';module.write_text(old)
+            spec=importlib.util.spec_from_file_location('controller.old_sending_schema',module);old_schema=importlib.util.module_from_spec(spec);spec.loader.exec_module(old_schema)
+            before=self.service.tasks.path.read_bytes()
+            with self.assertRaises(ValueError):old_schema.preflight(self.service.tasks.path)
+            self.assertEqual(self.service.tasks.path.read_bytes(),before)
+            target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600);before=target.read_bytes()
+            with self.assertRaises(ValueError):install.installer.confirm_database_compatible(root,'0.55.0')
+            install.installer.confirm_database_compatible(root,'0.56.0');self.assertEqual(target.read_bytes(),before)
+
+    def test_sending_row_disguised_as_old_format_is_rejected(self):
+        from controller.ingress_schema import COMPLETION_MARKER, RECOVERY_INTENT_MARKER
+        self.claim()
+        with self.service.tasks.connect(write=True,exclusive=True) as db:
+            db.execute('DROP TABLE ingress_origin_schema');db.execute(COMPLETION_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,5)')
+            db.execute('DROP TABLE maintenance_recovery_schema');db.execute(RECOVERY_INTENT_MARKER);db.execute('INSERT INTO maintenance_recovery_schema VALUES (1,2)')
+            with self.assertRaises(ValueError):version(db)
+
+    def test_failed_upgrade_rolls_back_marker_and_status(self):
+        from unittest.mock import patch
+        from controller.ingress_schema import require_completion_sending_format
+        def fail(db):
+            require_completion_sending_format(db)
+            raise RuntimeError('注入升级故障')
+        with patch('controller.maintenance_tasks.require_completion_sending_format',side_effect=fail):
+            with self.assertRaises(RuntimeError):self.claim()
+        with self.service.tasks.connect() as db:
+            self.assertEqual(version(db),5)
+            self.assertEqual(db.execute('SELECT status FROM maintenance_completion_intents').fetchone()[0],'accepted')
+
+    def test_concurrent_claims_return_only_one_request(self):
+        from concurrent.futures import ThreadPoolExecutor
+        def run():
+            try:return self.claim()
+            except ValueError:return None
+        with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(lambda _:run(),range(2)))
+        claimed=[result for result in results if result is not None]
+        self.assertEqual(len(claimed),1)
+        self.assertEqual(claimed[0]['request'],self.accepted['request'])
+        self.assertTrue(self.locks())
+
+    def test_reopened_store_cannot_claim_sending_again(self):
+        from controller.maintenance_tasks import MaintenanceStore
+        self.claim()
+        reopened=MaintenanceStore(self.service.tasks.path)
+        with self.assertRaises(ValueError):
+            reopened.claim_completion_intent('uid:501','recovery-key',self.permission,lambda plan,node:copy.deepcopy(self.source),daemon_lock=self.daemon_lock)
+
+    def test_revocation_during_source_check_rolls_back_format_upgrade(self):
+        def source(plan,node):
+            self.enabled=False
+            return copy.deepcopy(self.source)
+        with self.assertRaises(ValueError):self.claim(source)
+        with self.service.tasks.connect() as db:
+            self.assertEqual(version(db),5)
+            self.assertEqual(db.execute('SELECT status FROM maintenance_completion_intents').fetchone()[0],'accepted')
+
+
+
 if __name__=='__main__':unittest.main()
