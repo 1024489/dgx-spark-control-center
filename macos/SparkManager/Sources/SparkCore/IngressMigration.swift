@@ -160,6 +160,7 @@ public struct IngressRecoveryPreviewStatus {
 extension ControllerCapabilities {
     public var allowsIngressPreview: Bool { role == "admin" && ingressTasks == true && ingressHistoryPlans == true && ingressMigrationProtocol == 2 && ingressPlanVersions?.contains(1) == true && ingressRecoveryPlanVersions?.contains(1) == true }
     public func allowsIngressSubmit(_ action: ManagedOperation) -> Bool { allowsIngressPreview && action.isIngressOperation && ingressMigration == true && ingressActions?.contains(action.rawValue) == true }
+    public func allowsIngressRecovery(_ plan: IngressRecoveryPlan) -> Bool { allowsIngressSubmit(.recoverIngress) && ingressRecoveryPlanVersions?.contains(plan.schemaVersion) == true }
 }
 
 extension OperationSubmission {
