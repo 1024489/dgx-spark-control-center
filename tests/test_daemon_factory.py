@@ -1,7 +1,12 @@
 """服务构造必须晚于真实单实例锁，失败不替换原socket。"""
 import fcntl
+import os
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -47,6 +52,28 @@ class DaemonFactoryTests(unittest.TestCase):
             root=self.root/'未创建'
             with self.subTest(values=values),self.assertRaises(ValueError):ControllerServer(root,**values)
             self.assertFalse(root.exists())
+
+    def test_real_main_second_process_cannot_initialize_database_before_lock(self):
+        project=Path(__file__).resolve().parents[1]
+        setup='import sys\nsys.path.insert(0,'+repr(str(project))+')\nimport controller.daemon as daemon\nsys.argv=["factory-main","--data-dir",'+repr(str(self.root))+']\n'
+        first=subprocess.Popen([sys.executable,'-I','-B','-c',setup+'daemon.main()\n'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            deadline=time.monotonic()+5
+            while not (self.root/'control.sock').exists() and first.poll() is None and time.monotonic()<deadline:time.sleep(.01)
+            self.assertTrue((self.root/'control.sock').exists())
+            marker=self.root/'unexpected-service-construction'
+            instrument='from pathlib import Path\noriginal=daemon.RPCService\ndef forbidden(*args,**kwargs):\n Path('+repr(str(marker))+').touch()\n return original(*args,**kwargs)\ndaemon.RPCService=forbidden\ndaemon.main()\n'
+            second=subprocess.run([sys.executable,'-I','-B','-c',setup+instrument],capture_output=True,text=True,timeout=8)
+            self.assertNotEqual(second.returncode,0);self.assertIn('管理服务已运行',second.stderr);self.assertFalse(marker.exists())
+            response=rpc_exchange(self.root/'control.sock',dict(version=1,id='still-first',method='system.capabilities',params={}))
+            self.assertTrue(response['ok']);self.assertEqual(response['result']['identity'],'uid:'+str(os.geteuid()))
+        finally:
+            if first.poll() is None:first.send_signal(signal.SIGTERM)
+            try:out,err=first.communicate(timeout=8)
+            except subprocess.TimeoutExpired:
+                first.kill();first.communicate(timeout=5);self.fail('隔离服务在终止信号后未退出')
+        self.assertEqual(first.returncode,0,err.decode());self.assertFalse((self.root/'control.sock').exists())
+        with (self.root/'daemon.lock').open('r') as lock:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 
 
 if __name__=='__main__':unittest.main()
