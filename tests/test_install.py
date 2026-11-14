@@ -46,6 +46,13 @@ class InstallTests(unittest.TestCase):
             path.write_text(json.dumps(dict(enabled=False,power_maintenance=value)));path.chmod(0o600)
             with self.subTest(value=value),self.assertRaises(ValueError):installer.confirm_control_closed(self.home)
         path.write_text(json.dumps(dict(enabled=False,power_maintenance=False)));installer.confirm_control_closed(self.home)
+    def test_completion_switch_must_be_closed_before_installation(self):
+        path=self.home/'.local/state/sparkmanager/control.json';path.parent.mkdir(parents=True,mode=0o700)
+        for value in (True,0,None,'false'):
+            path.write_text(json.dumps(dict(enabled=False,completion_recovery=value)));path.chmod(0o600)
+            with self.subTest(value=value),self.assertRaises(ValueError):installer.confirm_control_closed(self.home)
+        path.write_text(json.dumps(dict(enabled=False,completion_recovery=False)));installer.confirm_control_closed(self.home)
+
     def test_live_power_transport_cannot_pass_started_service_closed_acceptance(self):
         bundle=payload()
         for value in (True,0,None):

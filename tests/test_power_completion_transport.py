@@ -36,6 +36,11 @@ class PowerCompletionTransportTests(unittest.TestCase):
             body=json.loads(value.stdout);body['result'].update(power_maintenance=self.before_recovery and self.enabled,power_completion_protocol=self.completion_protocol,power_completion=self.completion_enabled);value=subprocess.CompletedProcess(command,0,json.dumps(body),'')
         return value
     def exchange(self,method='power.complete',**kwargs):return self.transport.exchange('worker',self.request(method),self.original,**kwargs)
+    def test_completion_requires_independent_coordinator_switch(self):
+        self.calls.clear()
+        with self.assertRaises(ValueError):self.exchange()
+        self.assertFalse(any(request['method']=='power.complete' for _,request,_ in self.calls))
+
     def test_mode_authorization_can_complete_after_power_window_closed_without_power_commands(self):
         self.calls.clear();value=self.exchange();self.assertTrue(value['ok']);self.assertTrue(value['result']['interlock_released']);self.assertFalse(value['result']['services_restored']);self.assertFalse(value['result']['power_confirmed']);self.assertEqual([r['method'] for _,r,_ in self.calls],['capabilities','power.complete','capabilities'])
     def test_final_admission_and_original_trust_are_checked_before_write(self):
