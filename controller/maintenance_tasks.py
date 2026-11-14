@@ -261,7 +261,7 @@ class MaintenanceStore(TaskStore):
             now=self.clock();validate_observation(plan,task['id'],intents,preview['observation'],now)
             if not finite(now) or not preview['created_at']-5<=now<=preview['expires_at']:raise ValueError('收尾确认已过期')
             require_daemon_lock(self.path.parent,daemon_lock);require_completion_intent_format(db);admit();verify_source();admit();now=self.clock();validate_observation(plan,task['id'],intents,preview['observation'],now)
-            if now>preview['expires_at']:raise ValueError('收尾确认已过期')
+            if not finite(now) or not preview['created_at']-5<=now<=preview['expires_at']:raise ValueError('收尾确认已过期或时钟回退')
             require_daemon_lock(self.path.parent,daemon_lock);recovery_id=uuid.uuid4().hex;original=intents[node]
             params={k:original[k] for k in ('node_id','generation','task_id','action_id')};params.update(recovery_id=recovery_id,recovery_boot=preview['recovery_boot'])
             request=dict(version=1,id=recovery_id,method='power.complete',params=params)
