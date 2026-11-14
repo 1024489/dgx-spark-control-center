@@ -45,6 +45,13 @@ class IngressPrecheckReleaseTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):power.setup.install_control(bundle,fixture.home,runner)
         self.assertFalse((fixture.home/'.local/share/sparkmanager-control/current').exists())
 
+    def test_installer_requires_typed_read_only_capabilities(self):
+        for role,change in (('worker',dict(ingress_migration=0)),('worker',dict(ingress_precheck=0)),('head',dict(ingress_precheck=1)),('head',dict(ingress_precheck_protocol=True))):
+            fixture,bundle=self.bundle();bundle['policy']['role']=role
+            def runner(args,**kwargs):
+                result=fixture.fixture.run_entry(args,**kwargs);value=json.loads(result.stdout);value['result'].update(change);return subprocess.CompletedProcess(args,result.returncode,json.dumps(value),result.stderr)
+            with self.subTest(role=role,change=change),self.assertRaises(RuntimeError):power.setup.install_control(bundle,fixture.home,runner)
+
     def test_013_keeps_power_and_maintenance_preparation_protocols(self):
         fixture=transport.PowerTransportTests();fixture.setUp();self.addCleanup(fixture.doCleanups);fixture.version='0.13.0';spec=fixture.spec();self.assertTrue(fixture.transport.exchange('worker',fixture.request(),spec)['ok']);self.assertTrue(fixture.transport.exchange('worker',fixture.request('power.cancel'),spec)['ok'])
         fixture=preparation.PreparedRPCTests();fixture.setUp();self.addCleanup(fixture.doCleanups);fixture.bad={node:dict(component_version='0.13.0') for node in ('head','worker','business')};value=fixture.call();self.assertTrue(value['ok'],value)
