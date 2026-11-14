@@ -37,7 +37,7 @@ class CompletionClaimTests(unittest.TestCase):
         self.assertEqual(result['request'],self.accepted['request'])
         self.assertEqual(self.locks(),locks)
         self.assertEqual(self.power_effects,effects)
-        with self.service.tasks.connect() as db:self.assertEqual(version(db),6)
+        with self.service.tasks.connect() as db:self.assertEqual(version(db),9)
         with self.assertRaises(ValueError):self.claim()
 
     def test_claim_without_control_source_guard_cannot_enter_sending(self):
@@ -133,7 +133,7 @@ class CompletionClaimTests(unittest.TestCase):
             self.assertEqual(self.service.tasks.path.read_bytes(),before)
             target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.service.tasks.path,target);os.chmod(target,0o600);before=target.read_bytes()
             with self.assertRaises(ValueError):install.installer.confirm_database_compatible(root,'0.55.0')
-            install.installer.confirm_database_compatible(root,'0.56.0');self.assertEqual(target.read_bytes(),before)
+            install.installer.confirm_database_compatible(root,'0.65.0');self.assertEqual(target.read_bytes(),before)
 
     def test_sending_row_disguised_as_old_format_is_rejected(self):
         from controller.ingress_schema import COMPLETION_MARKER, RECOVERY_INTENT_MARKER

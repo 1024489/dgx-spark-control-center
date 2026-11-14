@@ -15,7 +15,7 @@ from .maintenance_transport import validate_context, checked_preparation, PARAMS
 from .recipes import fields, text
 from .store import TaskStore, TERMINAL
 from .maintenance_evidence import validate_observation
-from .ingress_schema import require_maintenance_format, require_completion_intent_format, require_completion_sending_format, require_recovery_fence_format, require_daemon_lock
+from .ingress_schema import require_maintenance_format, require_completion_intent_format, require_completion_sending_format, require_recovery_fence_format, require_completion_parent_fence_format, require_daemon_lock
 
 ACTION='maintain_power'
 MAX_RECOVERY_DRAFT_COUNT=32
@@ -476,7 +476,7 @@ class MaintenanceStore(TaskStore):
             def check():
                 now=self.clock();validate_observation(plan,task['id'],intents,preview['observation'],now)
                 if not finite(now) or not preview['created_at']-5<=now<=preview['expires_at']:raise ValueError('收尾确认已过期或时钟回退')
-            check();require_completion_sending_format(db);admit()
+            check();require_completion_sending_format(db);require_completion_parent_fence_format(db);admit()
             actual=source(plan,node);fields(actual,('control_sha256','transport_pin','current_boot'))
             if actual!=dict(control_sha256=preview['control_sha256'],transport_pin=preview['transport_pin'],current_boot=preview['recovery_boot']):raise ValueError('收尾确认的当前来源已变化')
             admit();check();require_daemon_lock(self.path.parent,daemon_lock)

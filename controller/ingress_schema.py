@@ -21,6 +21,7 @@ COMPLETION_MARKER=MARKER.replace('version=2','version=5')
 SENDING_MARKER=MARKER.replace('version=2','version=6')
 APPROVAL_MARKER=MARKER.replace('version=2','version=7')
 RECOVERY_FENCE_MARKER=MARKER.replace('version=2','version=8')
+PARENT_FENCE_MARKER=MARKER.replace('version=2','version=9')
 RECOVERY_MARKER='''CREATE TABLE maintenance_recovery_schema(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL CHECK(version=1))'''
 RECOVERY_INTENT_MARKER=RECOVERY_MARKER.replace('version=1','version=2')
 RECOVERY_SENDING_MARKER=RECOVERY_MARKER.replace('version=1','version=3')
@@ -60,18 +61,19 @@ def version(db):
         if recovery or approval_objects:raise ValueError('旧入口格式包含维护恢复对象')
         return 1
     if set(definitions)!=set(expected):raise ValueError('入口数据库结构未知，禁止自动修复或降级')
-    marker=normalized(definitions['ingress_origin_schema']);format_version=2 if marker==normalized(MARKER) else 3 if marker==normalized(SUCCESSOR_MARKER) else 4 if marker==normalized(MAINTENANCE_MARKER) else 5 if marker==normalized(COMPLETION_MARKER) else 6 if marker==normalized(SENDING_MARKER) else 7 if marker==normalized(APPROVAL_MARKER) else 8 if marker==normalized(RECOVERY_FENCE_MARKER) else None
+    marker=normalized(definitions['ingress_origin_schema']);format_version=2 if marker==normalized(MARKER) else 3 if marker==normalized(SUCCESSOR_MARKER) else 4 if marker==normalized(MAINTENANCE_MARKER) else 5 if marker==normalized(COMPLETION_MARKER) else 6 if marker==normalized(SENDING_MARKER) else 7 if marker==normalized(APPROVAL_MARKER) else 8 if marker==normalized(RECOVERY_FENCE_MARKER) else 9 if marker==normalized(PARENT_FENCE_MARKER) else None
     if format_version is None or any(normalized(definitions[name])!=normalized(expected[name]) for name in ('ingress_origins','ingress_origin_slots')):raise ValueError('入口数据库结构未知，禁止自动修复或降级')
     if format_version<8 and has_fences:raise ValueError('旧格式包含恢复草案封存记录')
     if [tuple(row) for row in db.execute('SELECT * FROM ingress_origin_schema')]!=[(1,format_version)]:raise ValueError('入口数据库格式标记不符')
-    if format_version not in (7,8) and approval_objects:raise ValueError('旧格式包含恢复审批账本')
+    if format_version not in (7,8,9) and approval_objects:raise ValueError('旧格式包含恢复审批账本')
     effective=format_version
-    if format_version in (7,8):
+    if format_version in (7,8,9):
         from core.modes import ModeRecoveryApprovals
         if not ModeRecoveryApprovals.schema(db):raise ValueError('恢复审批账本缺失')
         effective=6
     if effective in (5,6):
         if set(recovery_defs)!={'maintenance_recovery_schema','maintenance_completion_previews','maintenance_completion_intents'} or normalized(recovery_defs['maintenance_recovery_schema'])!=normalized(RECOVERY_INTENT_MARKER if effective==5 else RECOVERY_SENDING_MARKER) or normalized(recovery_defs['maintenance_completion_previews'])!=normalized(COMPLETION_PREVIEWS) or normalized(recovery_defs['maintenance_completion_intents'])!=normalized(COMPLETION_INTENTS) or [tuple(row) for row in db.execute('SELECT * FROM maintenance_recovery_schema')]!=[(1,2 if effective==5 else 3)]:raise ValueError('维护收尾意图格式未知或不完整')
+        if db.execute("SELECT 1 FROM maintenance_completion_intents WHERE status NOT IN ('accepted','sending') OR status IS NULL LIMIT 1").fetchone():raise ValueError('维护收尾包含未知意图状态')
         if effective==5 and db.execute("SELECT 1 FROM maintenance_completion_intents WHERE status!='accepted' LIMIT 1").fetchone():raise ValueError('旧格式包含未知收尾状态')
     elif effective==4:
         if set(recovery_defs)!={'maintenance_recovery_schema','maintenance_completion_previews'} or normalized(recovery_defs['maintenance_recovery_schema'])!=normalized(RECOVERY_MARKER) or normalized(recovery_defs['maintenance_completion_previews'])!=normalized(COMPLETION_PREVIEWS) or [tuple(row) for row in db.execute('SELECT * FROM maintenance_recovery_schema')]!=[(1,1)]:raise ValueError('维护恢复数据库格式未知或不完整')
@@ -91,7 +93,7 @@ def require_successor_format(db):
         db.execute('DROP TABLE ingress_origin_schema')
         db.execute(SUCCESSOR_MARKER)
         db.execute('INSERT INTO ingress_origin_schema VALUES (1,3)')
-    elif current not in (3,4,5,6,7,8):raise ValueError('继任任务需要已完成的入口格式升级')
+    elif current not in (3,4,5,6,7,8,9):raise ValueError('继任任务需要已完成的入口格式升级')
 
 
 def require_maintenance_format(db):
@@ -104,8 +106,8 @@ def require_maintenance_format(db):
         else:db.execute(COMPLETION_PREVIEWS)
         db.execute(RECOVERY_MARKER);db.execute('INSERT INTO maintenance_recovery_schema VALUES (1,1)')
         db.execute('DROP TABLE ingress_origin_schema');db.execute(MAINTENANCE_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,4)')
-    elif current not in (4,5,6,7,8):raise ValueError('维护恢复需要已完成的数据库升级')
-    if version(db) not in (4,5,6,7,8):raise ValueError('维护恢复数据库格式校验失败')
+    elif current not in (4,5,6,7,8,9):raise ValueError('维护恢复需要已完成的数据库升级')
+    if version(db) not in (4,5,6,7,8,9):raise ValueError('维护恢复数据库格式校验失败')
 
 
 def require_completion_intent_format(db):
@@ -114,8 +116,8 @@ def require_completion_intent_format(db):
         db.execute(COMPLETION_INTENTS)
         db.execute('DROP TABLE maintenance_recovery_schema');db.execute(RECOVERY_INTENT_MARKER);db.execute('INSERT INTO maintenance_recovery_schema VALUES (1,2)')
         db.execute('DROP TABLE ingress_origin_schema');db.execute(COMPLETION_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,5)')
-    elif current not in (5,6,7,8):raise ValueError('原收尾候选格式未就绪')
-    if version(db) not in (5,6,7,8):raise ValueError('维护收尾意图格式校验失败')
+    elif current not in (5,6,7,8,9):raise ValueError('原收尾候选格式未就绪')
+    if version(db) not in (5,6,7,8,9):raise ValueError('维护收尾意图格式校验失败')
 
 
 def require_completion_sending_format(db):
@@ -123,8 +125,8 @@ def require_completion_sending_format(db):
     if current==5:
         db.execute('DROP TABLE maintenance_recovery_schema');db.execute(RECOVERY_SENDING_MARKER);db.execute('INSERT INTO maintenance_recovery_schema VALUES (1,3)')
         db.execute('DROP TABLE ingress_origin_schema');db.execute(SENDING_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,6)')
-    elif current not in (6,7,8):raise ValueError('原收尾意图格式未就绪')
-    if version(db) not in (6,7,8):raise ValueError('维护收尾发送格式校验失败')
+    elif current not in (6,7,8,9):raise ValueError('原收尾意图格式未就绪')
+    if version(db) not in (6,7,8,9):raise ValueError('维护收尾发送格式校验失败')
 
 
 def require_approval_format(db):
@@ -136,15 +138,23 @@ def require_approval_format(db):
         require_maintenance_format(db);require_completion_intent_format(db);require_completion_sending_format(db)
         ModeRecoveryApprovals.schema(db,create=True)
         db.execute('DROP TABLE ingress_origin_schema');db.execute(APPROVAL_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,7)')
-    elif current not in (7,8):raise ValueError('恢复审批数据库格式未就绪')
-    if version(db) not in (7,8):raise ValueError('恢复审批格式校验失败')
+    elif current not in (7,8,9):raise ValueError('恢复审批数据库格式未就绪')
+    if version(db) not in (7,8,9):raise ValueError('恢复审批格式校验失败')
 
 
 def require_recovery_fence_format(db):
     require_approval_format(db)
     if version(db)==7:
         db.execute('DROP TABLE ingress_origin_schema');db.execute(RECOVERY_FENCE_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,8)')
-    if version(db)!=8:raise ValueError('恢复草案封存格式校验失败')
+    if version(db) not in (8,9):raise ValueError('恢复草案封存格式校验失败')
+
+
+def require_completion_parent_fence_format(db):
+    """在收尾领取事务中使旧组件不能忽略父任务保护。"""
+    require_recovery_fence_format(db)
+    if version(db)==8:
+        db.execute('DROP TABLE ingress_origin_schema');db.execute(PARENT_FENCE_MARKER);db.execute('INSERT INTO ingress_origin_schema VALUES (1,9)')
+    if version(db)!=9:raise ValueError('收尾父任务保护格式校验失败')
 
 
 def private_database(path):
@@ -158,7 +168,9 @@ def preflight(path):
     private_database(path)
     with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True)) as db:
         db.execute('BEGIN')
-        if version(db)==1:raise ValueError('旧入口数据库需在服务单实例锁下离线升级')
+        current=version(db)
+        if current==1:raise ValueError('旧入口数据库需在服务单实例锁下离线升级')
+        if current in (6,7,8) and db.execute("SELECT 1 FROM maintenance_completion_intents WHERE status='sending' LIMIT 1").fetchone():raise ValueError('原收尾发送记录须在服务单实例锁下升级')
 
 
 def initialize(db):
@@ -201,7 +213,12 @@ def upgrade_locked(root,lock):
                 db.execute('INSERT INTO ingress_origin_schema VALUES (1,2)')
                 after=table_summary(db)
                 if {name:after.get(name) for name in before}!=before or version(db)!=2:raise ValueError('入口升级未保持原行及历史引用')
-            elif current in (2,3,4,5,6,7,8):table_summary(db)
+            elif current in (2,3,4,5,6,7,8,9):
+                before=table_summary(db)
+                if current in (6,7,8) and db.execute("SELECT 1 FROM maintenance_completion_intents WHERE status='sending' LIMIT 1").fetchone():
+                    require_completion_parent_fence_format(db)
+                    after=table_summary(db)
+                    if any(after.get(name)!=summary for name,summary in before.items() if name.lower()!='ingress_origin_schema') or version(db)!=9:raise ValueError('收尾父任务升级未保持原数据')
             db.commit()
         except BaseException:
             if db.in_transaction:db.rollback()

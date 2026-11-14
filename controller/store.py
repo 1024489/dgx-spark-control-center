@@ -158,6 +158,7 @@ class TaskStore(Database):
         if table is None:return
         if table['type']!='table':raise ValueError('原收尾意图数据格式无效')
         from .power_transport import REFERENCES, checked_completion
+        if db.execute("SELECT 1 FROM maintenance_completion_intents WHERE parent_task_id=? AND (status NOT IN ('accepted','sending') OR status IS NULL) LIMIT 1",(task_id,)).fetchone():raise ValueError('原电源收尾状态未知，保留维护任务与资源锁')
         for row in db.execute("SELECT id,node_id,request FROM maintenance_completion_intents WHERE parent_task_id=? AND status='sending'",(task_id,)):
             marker=db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(task_id,'maintenance-completion:'+row['node_id'])).fetchone()
             original=db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(task_id,'maintenance-intent:'+row['node_id'])).fetchone()

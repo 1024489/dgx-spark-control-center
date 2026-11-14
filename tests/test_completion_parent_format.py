@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -101,6 +102,30 @@ class CompletionParentFormatTests(unittest.TestCase):
         with self.service.tasks.connect() as db:
             self.assertEqual(version(db),9);self.assertEqual(tuple(db.execute('SELECT id,request,status FROM maintenance_completion_intents').fetchone()),before)
         self.assertTrue(self.locks())
+
+    def test_separate_daemon_start_upgrades_before_constructing_service(self):
+        with self.service.tasks.connect(write=True,exclusive=True) as db:
+            require_completion_sending_format(db);db.execute("UPDATE maintenance_completion_intents SET status='sending'")
+            prior=tuple(db.execute('SELECT id,request,status FROM maintenance_completion_intents').fetchone())
+            lock_count=db.execute('SELECT count(*) FROM resource_locks WHERE task_id=?',(self.task['id'],)).fetchone()[0]
+        project=Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(prefix='parent-daemon-',dir='/private/tmp') as folder:
+            root=Path(folder);root.chmod(0o700);shutil.copyfile(self.service.tasks.path,root/'control.sqlite');os.chmod(root/'control.sqlite',0o600)
+            code="""import sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from controller.daemon import ControllerServer
+from controller.rpc import RPCService
+r=Path(sys.argv[2])
+s=ControllerServer(r,service_factory=lambda:RPCService(r))
+s.server.server_close();s.lock.close()
+"""
+            result=subprocess.run([sys.executable,'-I','-B','-c',code,str(project),str(root)],capture_output=True,text=True,timeout=15)
+            self.assertEqual(result.returncode,0,result.stderr)
+            with sqlite3.connect(root/'control.sqlite') as db:
+                self.assertEqual(version(db),9);self.assertEqual(tuple(db.execute('SELECT id,request,status FROM maintenance_completion_intents').fetchone()),prior)
+                self.assertEqual(db.execute('SELECT count(*) FROM resource_locks WHERE task_id=?',(self.task['id'],)).fetchone()[0],lock_count)
+                self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0],'ok');self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(),[])
 
     def test_legacy_sending_with_uppercase_format_marker_upgrades(self):
         with self.service.tasks.connect(write=True,exclusive=True) as db:
