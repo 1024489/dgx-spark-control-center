@@ -115,6 +115,7 @@ class IngressMigrationTransport(RuntimeControlTransport):
         if unprepared_source_sha256 is not None and (operation!='rollback' or plan_sha256 is not None or not sha(unprepared_source_sha256)):raise ValueError('重新确认来源只用于无计划撤销')
         if predecessor is not None:
             checked_predecessor(predecessor)
+            predecessor=dict(predecessor)
             if predecessor['migration_id']==original_id or operation not in ('prepare','rollback','find','status') or operation=='rollback' and plan_sha256 is not None or write and predecessor['command_revision']>=command_revision:raise ValueError('继任操作的前驱或序号不符')
         client=self.local_source(spec,write)
         if operation=='prepare':
