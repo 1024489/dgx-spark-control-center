@@ -34,5 +34,12 @@ class SuccessorTransportTests(unittest.TestCase):
         self.wire.bad=tamper
         with self.assertRaises(ValueError):self.wire.transport.exchange('find',self.spec,'b'*32,predecessor=self.predecessor)
 
+    def test_admission_cannot_change_the_validated_predecessor_sent_to_node(self):
+        original=copy.deepcopy(self.predecessor)
+        def admit():self.predecessor['ledger_sha256']='f'*64
+        result=self.wire.transport.exchange('rollback',self.spec,'b'*32,plan_sha256=None,current_boot=self.spec['expected_boot'],command_revision=4,command_key='4'*32,predecessor=self.predecessor,admit=admit)
+        self.assertEqual(result['command']['predecessor'],original)
+        self.assertEqual(self.wire.remote_calls[-1]['params']['predecessor'],original)
+
 
 if __name__=='__main__':unittest.main()
