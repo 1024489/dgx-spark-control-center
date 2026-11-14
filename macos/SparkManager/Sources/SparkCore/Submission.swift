@@ -92,6 +92,7 @@ public struct SubmissionJournal {
     }
 
     private var recoveryDraftURL: URL { directory.appendingPathComponent("pending-recovery-draft.local.json") }
+    private var completionURL: URL { directory.appendingPathComponent("pending-completion.local.json") }
     private var connectionURL: URL { directory.appendingPathComponent("connections.local.json") }
 
     private func loadConnectionsUnlocked() throws -> ConnectionConfig? {
@@ -114,6 +115,7 @@ public struct SubmissionJournal {
             let pending = try loadUnlocked()
             try proposed.validate(preserving: pending?.controller)
             try proposed.validate(preserving: loadRecoveryDraftUnlocked()?.controller)
+            try proposed.validate(preserving: loadCompletionUnlocked()?.controller)
             let actual = try loadConnectionsUnlocked()
             if actual == proposed {
                 try syncFile(connectionURL); try syncDirectory()
@@ -187,6 +189,75 @@ public struct SubmissionJournal {
             guard let current = try loadRecoveryDraftUnlocked() else { try syncDirectory(); return }
             guard current == expected else { throw ValidationError("不能清除其他恢复草案请求") }
             try FileManager.default.removeItem(at: recoveryDraftURL); try syncDirectory()
+        }
+    }
+
+    private func loadCompletionUnlocked() throws -> MaintenanceCompletionRequest? {
+        var info = stat()
+        if lstat(completionURL.path, &info) != 0 {
+            if errno == ENOENT { return nil }
+            throw ValidationError("原收尾待确认记录无法读取")
+        }
+        guard (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+              info.st_nlink == 1, info.st_size > 0, info.st_size <= Self.maximumRecordBytes else { throw ValidationError("原收尾记录身份、权限或大小无效") }
+        let value = try JSONDecoder().decode(MaintenanceCompletionRequest.self, from: Data(contentsOf: completionURL))
+        try value.validate(); return value
+    }
+    public func loadCompletion() throws -> MaintenanceCompletionRequest? { try withLock { try loadCompletionUnlocked() } }
+    public func saveCompletion(_ request: MaintenanceCompletionRequest) throws {
+        try request.validate(); let encoded = try JSONEncoder().encode(request)
+        guard encoded.count <= Self.maximumRecordBytes else { throw ValidationError("原收尾请求超过可保存大小") }
+        try withLock {
+            if let existing = try loadCompletionUnlocked() {
+                guard existing == request else { throw ValidationError("已有原收尾待确认，请先查询原请求") }
+                try syncFile(completionURL); try syncDirectory(); return
+            }
+            if let config = try loadConnectionsUnlocked() { try config.validate(preserving: request.controller) }
+            let temporary = directory.appendingPathComponent("pending-completion-" + UUID().uuidString + ".tmp")
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try encoded.write(to: temporary, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+            try syncFile(temporary)
+            guard rename(temporary.path, completionURL.path) == 0 else { throw ValidationError("原收尾请求保存未确认") }
+            try syncDirectory()
+        }
+    }
+    public func confirmCompletionDurable(_ expected: MaintenanceCompletionRequest) throws {
+        try withLock {
+            guard try loadCompletionUnlocked() == expected else { throw ValidationError("原收尾请求已变化，不能发送") }
+            try syncFile(completionURL); try syncDirectory()
+        }
+    }
+    public func replaceCompletion(_ request: MaintenanceCompletionRequest, replacing old: MaintenanceCompletionRequest, receipt: MaintenanceCompletionReceipt, now: Date = Date()) throws {
+        try request.validate(); try old.validate()
+        guard receipt.matches(old), receipt.state == "accepted", let oldID = receipt.requestID, request.replaceRequestID == oldID,
+              let oldKey = request.replacedKey, oldKey.utf8.elementsEqual(old.key.utf8), request.replacedPreviewID == old.previewID,
+              request.replacedPlanSHA == old.planSHA, request.replacedPreviewExpiresAt == old.previewExpiresAt,
+              request.taskID == old.taskID, request.nodeID == old.nodeID, request.originalPlanSHA == old.originalPlanSHA,
+              request.identity.utf8.elementsEqual(old.identity.utf8), request.matchesController(old.controller),
+              now.timeIntervalSince1970.isFinite, now.timeIntervalSince1970 > old.previewExpiresAt, now.timeIntervalSince1970 >= request.createdAt.timeIntervalSince1970 - 5, now.timeIntervalSince1970 <= request.previewExpiresAt else { throw ValidationError("原收尾尚未过期、未确认或替换来源不一致") }
+        let encoded = try JSONEncoder().encode(request)
+        guard encoded.count <= Self.maximumRecordBytes else { throw ValidationError("替换收尾请求超过可保存大小") }
+        try withLock {
+            let current = try loadCompletionUnlocked()
+            if current == request { try syncFile(completionURL); try syncDirectory(); return }
+            guard current == old else { throw ValidationError("原收尾记录已变化，不能替换") }
+            if let config = try loadConnectionsUnlocked() { try config.validate(preserving: request.controller) }
+            let temporary = directory.appendingPathComponent("pending-completion-" + UUID().uuidString + ".tmp")
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try encoded.write(to: temporary, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+            try syncFile(temporary)
+            guard rename(temporary.path, completionURL.path) == 0 else { throw ValidationError("替换收尾记录保存未确认") }
+            try syncDirectory()
+        }
+    }
+    public func clearCompletion(_ expected: MaintenanceCompletionRequest, receipt: MaintenanceCompletionReceipt) throws {
+        guard receipt.matches(expected), receipt.state == "confirmed", receipt.requestID != nil else { throw ValidationError("原收尾尚未核对完成，不能清除请求") }
+        try withLock {
+            guard let current = try loadCompletionUnlocked() else { try syncDirectory(); return }
+            guard current == expected else { throw ValidationError("不能清除其他原收尾请求") }
+            try FileManager.default.removeItem(at: completionURL); try syncDirectory()
         }
     }
 

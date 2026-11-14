@@ -307,6 +307,17 @@ func maintenanceChecks() throws {
     if case var .object(request)? = otherIntent["request"], case var .object(params)? = request["params"] { params["action_id"] = .string(String(repeating: "e", count: 32)); request["params"] = .object(params); otherIntent["request"] = .object(request) }
     rejects("其他节点观察也必须绑定各自原电源意图") { _ = try MaintenanceCompletionPreview(raw: dualRaw, original: dualOriginal, taskID: dualTask, identity: "uid:501", nodeID: "worker", originalIntents: ["head": otherIntent, "worker": workerIntent]) }
     rejects("不能隐去已有另一节点原意图") { _ = try MaintenanceCompletionPreview(raw: dualRaw, original: dualOriginal, taskID: dualTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": workerIntent]) }
+    var staggered = dualRaw
+    if case var .object(observation)? = staggered["observation"], case var .object(samples)? = observation["samples"], case let .array(headSamples)? = samples["head"] {
+        samples["head"] = .array(headSamples.map { sample in
+            guard case var .object(item) = sample, case let .number(at)? = item["received_at"] else { fatalError("双节点采样时间夹具缺失") }
+            item["received_at"] = .number(at - 5); return .object(item)
+        })
+        observation["samples"] = .object(samples); staggered["observation"] = .object(observation)
+        rejects("候选不能超过其他节点采样时效") { _ = try MaintenanceCompletionPreview(raw: staggered, original: dualOriginal, taskID: dualTask, identity: "uid:501", nodeID: "worker", originalIntents: dualIntents) }
+        if case let .number(expires)? = staggered["expires_at"] { staggered["expires_at"] = .number(expires - 5) } else { fatalError("双节点截止时间夹具缺失") }
+        _ = try MaintenanceCompletionPreview(raw: staggered, original: dualOriginal, taskID: dualTask, identity: "uid:501", nodeID: "worker", originalIntents: dualIntents)
+    } else { fatalError("双节点采样夹具缺失") }
     for key in ["actor", "parent_task_id", "node_id", "original_action_id", "original_plan_sha256", "recovery_boot", "transport_pin"] {
         var altered = completionRaw; altered[key] = .string("forged")
         rejects("收尾候选不能改变原来源：" + key) { _ = try MaintenanceCompletionPreview(raw: altered, original: completionOriginal, taskID: completionTask, identity: "uid:501", nodeID: "worker", originalIntents: ["worker": originalPowerIntent]) }
@@ -364,6 +375,13 @@ func maintenanceChecks() throws {
     try journal.clearCompletion(completionRequest, receipt: confirmedReceipt)
     let clearedCompletion = try journal.loadCompletion()
     expect(clearedCompletion == nil, "原收尾记录可按同一请求清除")
+    let failingCompletionJournal = SubmissionJournal(directory: root, syncDirectoryDescriptor: { _ in -1 })
+    rejects("收尾记录目录同步失败不能确认持久保存") { try failingCompletionJournal.saveCompletion(completionRequest) }
+    let uncertainCompletion = try journal.loadCompletion()
+    expect(uncertainCompletion == completionRequest, "同步未确认时保留已出现的原请求供重查")
+    rejects("同步仍失败时不能获得发送资格") { try failingCompletionJournal.confirmCompletionDurable(completionRequest) }
+    try journal.confirmCompletionDurable(completionRequest)
+    try journal.clearCompletion(completionRequest, receipt: confirmedReceipt)
     expect(tryLoadMaintenance(journal) == .operation(op), "重开维护保留同一原键，不另建电源任务")
     let draftRequest = try RecoveryDraftRequest(taskID: parentID, originalPlanSHA: recoveryPlan.sha256, identity: "uid:501", controller: node(), choice: ["policy": .string("manual")], createdAt: now)
     try journal.saveRecoveryDraft(draftRequest)

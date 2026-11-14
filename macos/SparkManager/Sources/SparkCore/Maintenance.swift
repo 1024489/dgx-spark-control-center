@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 private let maintenanceID = "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", maintenanceSHA = "^[0-9a-f]{64}$"
 private func mpRequire(_ condition: Bool) throws { guard condition else { throw ValidationError("维护原计划的字段、范围或来源不一致") } }
@@ -139,6 +140,103 @@ public struct MaintenancePreviewStatus: Decodable {
         guard case let .bool(expired)? = raw["expired"], case let .bool(available)? = raw["execution_available"] else { throw ValidationError("维护当前准入状态无效") }; self.expired = expired; executionAvailable = available
         taskID = raw["task_id"] == .null ? nil : try mpText(raw["task_id"], pattern: maintenanceID)
     }
+}
+
+public struct MaintenanceCompletionPreview {
+    public let previewID: String, taskID: String, nodeID: String, identity: String, sha256: String, originalPlanSHA: String
+    public let originalActionID: String, recoveryBoot: String, controlSHA: String, transportPin: String
+    public let createdAt: Double, expiresAt: Double
+    public init(raw: [String: RPCValue], original: MaintenancePlan, taskID: String, identity: String, nodeID: String, originalIntents: [String: [String: RPCValue]]) throws {
+        try mpFields(raw, ["schema_version", "preview_id", "actor", "parent_task_id", "node_id", "original_action_id", "original_plan_sha256", "recovery_boot", "control_sha256", "transport_pin", "observation", "created_at", "expires_at", "execution_available", "plan_sha256"])
+        guard case let .string(actor)? = raw["actor"], actor.utf8.elementsEqual(identity.utf8) else { throw ValidationError("收尾候选的管理员身份已变化") }
+        try mpRequire(raw["schema_version"] == .int(1) && raw["execution_available"] == .bool(false) && raw["parent_task_id"] == .string(taskID) && raw["node_id"] == .string(nodeID) && raw["original_plan_sha256"] == .string(original.sha256) && original.powerNodes.contains(nodeID))
+        self.taskID = try mpText(.string(taskID), pattern: "^[0-9a-f]{32}$"); self.nodeID = try mpText(.string(nodeID), pattern: maintenanceID); self.identity = try mpText(.string(identity))
+        previewID = try mpText(raw["preview_id"], pattern: "^[0-9a-f]{32}$"); sha256 = try mpText(raw["plan_sha256"], pattern: maintenanceSHA); originalPlanSHA = original.sha256
+        originalActionID = try mpText(raw["original_action_id"], pattern: "^[0-9a-f]{32}$"); controlSHA = try mpText(raw["control_sha256"], pattern: maintenanceSHA); transportPin = try mpText(raw["transport_pin"], pattern: maintenanceSHA)
+        recoveryBoot = try mpText(raw["recovery_boot"], pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+        createdAt = try mpTime(raw["created_at"]); expiresAt = try mpTime(raw["expires_at"]); try mpRequire(expiresAt > createdAt && expiresAt <= createdAt + 120)
+        let specs = try mpObject(original.raw["nodes"]), spec = try mpObject(specs[nodeID]), expectedBoot = try mpText(spec["expected_boot"])
+        try mpRequire(spec["transport_pin"] == .string(transportPin) && recoveryBoot != expectedBoot)
+        try mpRequire(Set(originalIntents.keys).isSubset(of: Set(original.powerNodes)) && originalIntents[nodeID] != nil)
+        var actions: [String: String] = [:]
+        for (id, intent) in originalIntents {
+            try mpFields(intent, ["recorded_at", "request"]); _ = try mpTime(intent["recorded_at"])
+            let originalRequest = try mpObject(intent["request"]); try mpFields(originalRequest, ["version", "id", "method", "params"])
+            let parameters = try mpObject(originalRequest["params"]); try mpFields(parameters, ["node_id", "generation", "task_id", "action_id", "action", "expected_boot"])
+            _ = try mpText(originalRequest["id"], pattern: "^[0-9a-f]{32}$")
+            let nodeSpec = try mpObject(specs[id]), action = try mpText(parameters["action_id"], pattern: "^[0-9a-f]{32}$")
+            try mpRequire(originalRequest["version"] == .int(1) && originalRequest["method"] == .string("power.schedule") && parameters["node_id"] == .string(id) && parameters["task_id"] == .string(taskID) && parameters["generation"] == .string(original.controlGeneration) && parameters["action"] == .string(original.action) && parameters["expected_boot"] == nodeSpec["expected_boot"])
+            actions[id] = action
+        }
+        try mpRequire(actions[nodeID] == originalActionID)
+        let unit = "spark-maint-" + SHA256.hash(data: Data((nodeID + ":" + originalActionID).utf8)).map { String(format: "%02x", $0) }.joined()
+        let observation = try mpObject(raw["observation"])
+        try mpFields(observation, ["schema_version", "scope", "plan_sha256", "nodes", "samples", "boots", "power_confirmed", "causality_confirmed", "service_recovery_required", "services_restored", "business_verified"])
+        try mpRequire(observation["schema_version"] == .int(2) && observation["scope"] == .string("maintenance_power_observation") && observation["plan_sha256"] == .string(original.sha256) && observation["causality_confirmed"] == .bool(false) && observation["service_recovery_required"] == .bool(true) && observation["services_restored"] == .bool(false) && observation["business_verified"] == .bool(false))
+        let sampleNodes = try mpObject(observation["samples"]), reportedNodes = try mpObject(observation["nodes"]), boots = try mpObject(observation["boots"])
+        try mpRequire(Set(sampleNodes.keys) == Set(originalIntents.keys) && Set(reportedNodes.keys) == Set(sampleNodes.keys) && Set(boots.keys) == Set(original.powerNodes))
+        guard case let .array(samples)? = sampleNodes[nodeID], samples.count == 2 else { throw ValidationError("原收尾缺少两次节点观察") }
+        let boot = try mpObject(boots[nodeID]); try mpFields(boot, ["expected_boot", "current_boot", "status", "reboot_observed"])
+        try mpRequire(boot["expected_boot"] == .string(expectedBoot) && boot["current_boot"] == .string(recoveryBoot) && boot["status"] == .string(original.action == "reboot" ? "reboot_observed" : "online_after_poweroff") && boot["reboot_observed"] == .bool(original.action == "reboot"))
+        var times: [Double] = []
+        for sample in samples {
+            let item = try mpObject(sample); try mpFields(item, ["received_at", "receipt", "issue"]); try mpRequire(item["issue"] == .null)
+            let at = try mpTime(item["received_at"]), receipt = try mpObject(item["receipt"]); times.append(at)
+            try mpFields(receipt, ["action", "action_id", "expected_boot", "generation", "node_id", "task_id", "protocol_version", "phase", "unit", "created_at", "not_before", "cancel_before", "current_boot", "execution_revoked", "timer_stop_confirmed", "power_confirmed", "business_verified"])
+            try mpRequire((-5...30).contains(createdAt - at) && receipt["protocol_version"] == .int(1) && receipt["node_id"] == .string(nodeID) && receipt["task_id"] == .string(taskID) && receipt["action_id"] == .string(originalActionID) && receipt["generation"] == .string(original.controlGeneration) && receipt["action"] == .string(original.action) && receipt["expected_boot"] == .string(expectedBoot) && receipt["current_boot"] == .string(recoveryBoot) && [RPCValue.string("firing"), .string("sent")].contains(receipt["phase"] ?? .null) && receipt["execution_revoked"] == .bool(false) && receipt["power_confirmed"] == .bool(false) && receipt["business_verified"] == .bool(false))
+            let arrangedAt = try mpTime(receipt["created_at"]), notBefore = try mpTime(receipt["not_before"]), cancelBefore = try mpTime(receipt["cancel_before"])
+            try mpRequire(receipt["unit"] == .string(unit))
+            guard case .bool? = receipt["timer_stop_confirmed"] else { throw ValidationError("原电源停止证据无效") }
+            try mpRequire(notBefore == arrangedAt + 60 && cancelBefore == arrangedAt + 55 && at >= notBefore - 5 && expiresAt <= at + 30)
+        }
+        if case let .object(last)? = samples.last { try mpRequire(reportedNodes[nodeID] == last["receipt"]) }
+        try mpRequire((0...5).contains(times[1] - times[0]))
+        var allRebootObserved = true
+        for id in original.powerNodes {
+            let nodeSpec = try mpObject(specs[id]), expected = try mpText(nodeSpec["expected_boot"]), entry = try mpObject(boots[id])
+            try mpFields(entry, ["expected_boot", "current_boot", "status", "reboot_observed"])
+            var status = "not_arranged", current: RPCValue = .null
+            if let sampleValue = sampleNodes[id] {
+                guard case let .array(pair) = sampleValue, pair.count == 2 else { throw ValidationError("原节点观察次数无效") }
+                var stamps: [Double] = [], receipts: [[String: RPCValue]?] = [], issues: [String?] = [], actionID: String?
+                for sample in pair {
+                    let item = try mpObject(sample); try mpFields(item, ["received_at", "receipt", "issue"])
+                    let stamp = try mpTime(item["received_at"]); stamps.append(stamp); try mpRequire((-5...30).contains(createdAt - stamp) && expiresAt <= stamp + 30)
+                    let issue = item["issue"] == .null ? nil : try mpText(item["issue"]); try mpRequire(issue == nil || ["unavailable", "unverified"].contains(issue!)); issues.append(issue)
+                    if item["receipt"] == .null { try mpRequire(issue != nil); receipts.append(nil); continue }
+                    try mpRequire(issue == nil); let receipt = try mpObject(item["receipt"])
+                    try mpFields(receipt, ["action", "action_id", "expected_boot", "generation", "node_id", "task_id", "protocol_version", "phase", "unit", "created_at", "not_before", "cancel_before", "current_boot", "execution_revoked", "timer_stop_confirmed", "power_confirmed", "business_verified"])
+                    let action = try mpText(receipt["action_id"], pattern: "^[0-9a-f]{32}$"), phase = try mpText(receipt["phase"])
+                    try mpRequire(actions[id] == action)
+                    if let actionID { try mpRequire(actionID == action) }; actionID = action
+                    let expectedUnit = "spark-maint-" + SHA256.hash(data: Data((id + ":" + action).utf8)).map { String(format: "%02x", $0) }.joined()
+                    let arrangedAt = try mpTime(receipt["created_at"]), notBefore = try mpTime(receipt["not_before"]), cancelBefore = try mpTime(receipt["cancel_before"])
+                    _ = try mpText(receipt["current_boot"], pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+                    guard case .bool? = receipt["timer_stop_confirmed"] else { throw ValidationError("原电源停止证据无效") }
+                    try mpRequire(receipt["protocol_version"] == .int(1) && receipt["node_id"] == .string(id) && receipt["task_id"] == .string(taskID) && receipt["generation"] == .string(original.controlGeneration) && receipt["action"] == .string(original.action) && receipt["expected_boot"] == .string(expected) && receipt["unit"] == .string(expectedUnit) && ["prepared", "arranged", "unconfirmed", "cancelled", "rejected", "firing", "sent"].contains(phase) && receipt["execution_revoked"] == .bool(phase == "cancelled") && receipt["power_confirmed"] == .bool(false) && receipt["business_verified"] == .bool(false) && notBefore == arrangedAt + 60 && cancelBefore == arrangedAt + 55)
+                    receipts.append(receipt)
+                }
+                try mpRequire((0...5).contains(stamps[1] - stamps[0]) && reportedNodes[id] == (receipts[1].map(RPCValue.object) ?? .null))
+                if issues.contains(where: { $0 == "unverified" }) { status = "unverified" }
+                else if receipts.contains(where: { $0 == nil }) { status = "unavailable" }
+                else if let first = receipts[0], let last = receipts[1] {
+                    current = last["current_boot"] ?? .null
+                    if first["current_boot"] != current { status = "boot_unstable" }
+                    else if current == .string(expected) { status = "original_boot" }
+                    else if original.action == "poweroff" { status = "online_after_poweroff" }
+                    else if [first, last].enumerated().allSatisfy({ index, value in
+                        guard case let .string(phase)? = value["phase"], ["firing", "sent"].contains(phase), let notBefore = try? mpTime(value["not_before"]) else { return false }
+                        return stamps[index] >= notBefore - 5
+                    }) { status = "reboot_observed" }
+                    else { status = "new_boot_unattributed" }
+                }
+            }
+            let observed = status == "reboot_observed"; allRebootObserved = allRebootObserved && observed
+            try mpRequire(entry["expected_boot"] == .string(expected) && entry["current_boot"] == current && entry["status"] == .string(status) && entry["reboot_observed"] == .bool(observed))
+        }
+        try mpRequire(observation["power_confirmed"] == .bool(original.action == "reboot" && allRebootObserved))
+    }
+    public func isFresh(at date: Date) -> Bool { date.timeIntervalSince1970.isFinite && (createdAt - 5...expiresAt).contains(date.timeIntervalSince1970) }
 }
 
 public struct MaintenanceRecoveryPreflight {
