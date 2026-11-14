@@ -117,7 +117,9 @@ class IngressMigration:
         return command,raw
 
     def admit_command(self,migration_id,operation):
-        if self.command is None:return
+        if self.command is None:
+            if self.predecessor is not None:raise ValueError('继任写入也必须绑定持久命令身份')
+            return
         self.validate_command(self.command,migration_id)
         if self.command['operation']!=operation:raise ValueError('原迁移命令动作不匹配')
         old,raw,history,_,transition=self.selected_command(migration_id,allow_stage=True,write=True)
