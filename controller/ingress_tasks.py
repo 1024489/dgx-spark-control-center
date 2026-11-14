@@ -524,6 +524,7 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
 
     def recovery_parent(self,db,task_id):
         task,original,origin=self.task_plan(db,task_id);self.holds(db,task_id,original)
+        if task['action']!=ACTION:raise ValueError('继任任务需要绑定原前驱的独立恢复流程')
         if task['status']!='needs_attention':raise ValueError('原迁移不在待明确恢复阶段')
         return task,original,origin
 
