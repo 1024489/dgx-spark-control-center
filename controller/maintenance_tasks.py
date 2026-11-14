@@ -15,7 +15,7 @@ from .maintenance_transport import validate_context, checked_preparation, PARAMS
 from .recipes import fields, text
 from .store import TaskStore, TERMINAL
 from .maintenance_evidence import validate_observation
-from .ingress_schema import require_maintenance_format, require_completion_intent_format, require_completion_sending_format, require_recovery_fence_format, require_completion_parent_fence_format, require_completion_archive_format, require_daemon_lock, has_completion_archive
+from .ingress_schema import require_maintenance_format, require_completion_intent_format, require_completion_sending_format, require_recovery_fence_format, require_completion_parent_fence_format, require_completion_archive_format, require_daemon_lock, has_completion_archive, version as ingress_schema_version
 
 ACTION='maintain_power'
 MAX_RECOVERY_DRAFT_COUNT=32
@@ -456,6 +456,47 @@ class MaintenanceStore(TaskStore):
             if table['type']!='table':raise ValueError('原收尾意图格式无效')
             rows=db.execute("SELECT i.id,i.actor,i.request_key,i.parent_task_id FROM maintenance_completion_intents i JOIN maintenance_completion_previews p ON p.id=i.preview_id AND p.actor=i.actor WHERE i.status='accepted' AND p.expires_at>=? AND i.created_at<=? ORDER BY i.created_at,i.id LIMIT ?",(now,now+5,limit)).fetchall()
             return [dict(row) for row in rows]
+
+    def withdraw_completion_intent(self,task_id,key,preview_id,plan_sha256,actor,authority,*,daemon_lock=None,guard=None):
+        """未受理时持久封存原编号；已受理时只返回原请求。"""
+        text(actor,200);text(key,200)
+        if not callable(guard):raise ValueError('原收尾撤回来源保护不可用')
+        require_daemon_lock(self.path.parent,daemon_lock)
+        payload=dict(task_id=task_id,preview_id=preview_id,plan_sha256=plan_sha256);encoded=canonical(payload);withdrawn=False
+        with self.connect(write=True,exclusive=True) as db, guard() as check:
+            if check is not None:
+                if not callable(check):raise ValueError('原收尾撤回来源保护无效')
+                check()
+            self.permission(actor,authority);ingress_schema_version(db);_,plan=self.task_plan(db,task_id)
+            candidate=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(preview_id,actor)).fetchone()
+            if candidate is None:raise ValueError('原收尾候选不存在或身份不符')
+            preview=json.loads(candidate['plan'])
+            if candidate['parent_task_id']!=task_id or candidate['sha256']!=plan_sha256 or type(preview.get('schema_version')) is not int or preview['schema_version']!=1 or preview.get('preview_id')!=preview_id or preview.get('actor')!=actor or preview.get('parent_task_id')!=task_id or preview.get('node_id') not in plan['nodes'] or preview.get('original_plan_sha256')!=plan['plan_sha256'] or preview.get('execution_available') is not False or preview.get('expires_at')!=candidate['expires_at'] or preview.get('plan_sha256')!=plan_sha256 or fingerprint({k:v for k,v in preview.items() if k!='plan_sha256'})!=plan_sha256:raise ValueError('原收尾撤回范围或摘要不符')
+            table=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='maintenance_completion_intents'").fetchone()
+            if table is not None and table['type']!='table':raise ValueError('原收尾意图表无效')
+            prior=table and db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+            archived=has_completion_archive(db) and db.execute('SELECT * FROM maintenance_completion_archives WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+            if prior is not None or archived:
+                existing=dict(prior) if prior is not None else checked_archive(archived)
+                if existing['parent_task_id']!=task_id or existing['preview_id']!=preview_id or json.loads(existing['payload'])!=dict(preview_id=preview_id,plan_sha256=plan_sha256):raise ValueError('原收尾编号已绑定不同请求')
+            else:
+                if db.execute('SELECT 1 FROM tasks WHERE actor=? AND idem_key=?',(actor,key)).fetchone():raise ValueError('收尾编号已被其他任务使用')
+                for name in ('runtime_recovery_requests','model_recovery_requests'):
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone() and db.execute('SELECT 1 FROM '+name+' WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('收尾编号已被其他恢复使用')
+                previous=db.execute('SELECT action,payload FROM submission_withdrawals WHERE actor=? AND idem_key=?',(actor,key)).fetchone()
+                if previous is not None:
+                    if previous['action']!='maintenance_completion' or previous['payload']!=encoded:raise ValueError('撤回编号已绑定不同请求')
+                else:
+                    now=self.clock()
+                    if not finite(now):raise ValueError('原收尾撤回时钟无效')
+                    db.execute('INSERT INTO submission_withdrawals VALUES (?,?,?,?,?)',(actor,key,'maintenance_completion',encoded,now))
+                withdrawn=True
+            self.permission(actor,authority)
+            if check is not None:check()
+            require_daemon_lock(self.path.parent,daemon_lock);db.commit()
+        result=dict(withdrawn=withdrawn,task_id=task_id,key=key,preview_id=preview_id,plan_sha256=plan_sha256,actor=actor,intent=None)
+        if not withdrawn:result['intent']=self.find_completion_intent(task_id,key,actor,authority)['intent']
+        return result
 
     def record_completion_intent(self,actor,key,preview_id,plan_sha256,authority,source,*,daemon_lock=None,guard=None,replace_id=None):
         """原确认先持久化唯一收尾意图；不发送节点命令或释放锁。"""

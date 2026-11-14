@@ -25,3 +25,26 @@ class CompletionWithdrawalTests(unittest.TestCase):
         self.assertFalse(case.rpc('maintenance.completion.withdraw',wrong)['ok'])
         wrong=dict(params,plan_sha256='f'*64);self.assertFalse(case.rpc('maintenance.completion.withdraw',wrong)['ok'])
         self.assertTrue(case.rpc('maintenance.completion.accept',params)['ok'])
+    def test_accept_and_withdraw_race_has_one_authoritative_outcome(self):
+        import threading
+        case=self.case;case.fence_capability=None;params=case.params();barrier=threading.Barrier(2);results={}
+        def call(method):
+            barrier.wait(timeout=5);results[method]=case.rpc('maintenance.completion.'+method,params)
+        threads=[threading.Thread(target=call,args=(method,)) for method in ('accept','withdraw')]
+        for thread in threads:thread.start()
+        for thread in threads:thread.join(8)
+        self.assertTrue(all(not thread.is_alive() for thread in threads));self.assertTrue(results['withdraw']['ok'])
+        if results['withdraw']['result']['withdrawn']:
+            self.assertFalse(results['accept']['ok']);self.assertIsNone(case.find()['result']['intent'])
+        else:
+            self.assertTrue(results['accept']['ok']);self.assertEqual(results['withdraw']['result']['intent']['request_id'],results['accept']['result']['intent']['request_id'])
+        self.assertEqual(case.calls_for('power.complete'),[]);self.assertTrue(case.locks())
+    def test_fenced_key_cannot_be_used_by_other_task_domain(self):
+        case=self.case;params=case.params();self.assertTrue(case.rpc('maintenance.completion.withdraw',params)['result']['withdrawn'])
+        with self.assertRaises(ValueError):case.service.tasks.submit('uid:501',params['key'],'inspect',{})
+    def test_missing_intent_table_after_accept_cannot_prove_withdrawal(self):
+        case=self.case;case.fence_capability=None;params=case.params();self.assertTrue(case.rpc('maintenance.completion.accept',params)['ok'])
+        with case.service.tasks.connect(write=True) as db:db.execute('DROP TABLE maintenance_completion_intents')
+        result=case.rpc('maintenance.completion.withdraw',params);self.assertFalse(result['ok'],result)
+        with case.service.tasks.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM submission_withdrawals').fetchone()[0],0)
+        self.assertTrue(case.locks())
