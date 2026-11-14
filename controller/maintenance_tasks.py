@@ -15,7 +15,7 @@ from .maintenance_transport import validate_context, checked_preparation, PARAMS
 from .recipes import fields, text
 from .store import TaskStore, TERMINAL
 from .maintenance_evidence import validate_observation
-from .ingress_schema import require_maintenance_format, require_completion_intent_format, require_completion_sending_format, require_recovery_fence_format, require_completion_parent_fence_format, require_daemon_lock
+from .ingress_schema import require_maintenance_format, require_completion_intent_format, require_completion_sending_format, require_recovery_fence_format, require_completion_parent_fence_format, require_completion_archive_format, require_daemon_lock, has_completion_archive
 
 ACTION='maintain_power'
 MAX_RECOVERY_DRAFT_COUNT=32
@@ -32,6 +32,12 @@ def check_payload(payload):
 
 
 def closed(value):return value['phase']=='rejected' or value['phase']=='cancelled' and value['timer_stop_confirmed'] is True
+
+
+def checked_archive(row):
+    original=json.loads(row['original'])
+    if not isinstance(original,dict) or fingerprint(original)!=row['sha256'] or any(original.get(field)!=row[field] for field in ('id','actor','request_key','parent_task_id','node_id')) or original.get('status')!='accepted':raise ValueError('原收尾封存记录不一致')
+    return original
 
 
 class MaintenanceStore(TaskStore):
@@ -414,8 +420,13 @@ class MaintenanceStore(TaskStore):
                 self._history_permission(actor,authority);return dict(intent=None)
             if table['type']!='table':raise ValueError('原收尾意图格式无效')
             row=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+            archived=False
             if row is None:
-                self._history_permission(actor,authority);return dict(intent=None)
+                has_archive=has_completion_archive(db)
+                saved_archive=has_archive and db.execute('SELECT * FROM maintenance_completion_archives WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+                if not saved_archive:
+                    self._history_permission(actor,authority);return dict(intent=None)
+                row=checked_archive(saved_archive);archived=True
             if row['parent_task_id']!=task_id or row['status'] not in ('accepted','sending') or not isinstance(row['id'],str) or re.fullmatch(r'[0-9a-f]{32}',row['id']) is None or not finite(row['created_at']):raise ValueError('原收尾意图身份或状态无效')
             preview_row=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(row['preview_id'],actor)).fetchone()
             if preview_row is None:raise ValueError('原收尾候选不存在')
@@ -427,12 +438,26 @@ class MaintenanceStore(TaskStore):
             if type(request.get('version')) is not int or request!=dict(version=1,id=row['id'],method='power.complete',params=params) or original['task_id']!=task_id or original['node_id']!=node or original['generation']!=plan['control_generation'] or original['action_id']!=preview['original_action_id'] or not boot(preview['recovery_boot']) or preview['recovery_boot']==original['expected_boot']:raise ValueError('原收尾请求关联不符')
             marker=saved.get('maintenance-completion:'+node);state=row['status']
             if marker is not None:
-                if state!='sending':raise ValueError('未发送的原收尾存在回执')
-                checked_completion(marker,original,params);state='confirmed'
+                if not archived:
+                    if state!='sending':raise ValueError('未发送的原收尾存在回执')
+                    checked_completion(marker,original,params);state='confirmed'
+            if archived:state='replaced'
             result=dict(request_id=row['id'],request_key=key,parent_task_id=task_id,node_id=node,preview_id=row['preview_id'],plan_sha256=preview_row['sha256'],created_at=row['created_at'],state=state,services_restored=False,business_verified=False)
             self._history_permission(actor,authority);return dict(intent=result)
 
-    def record_completion_intent(self,actor,key,preview_id,plan_sha256,authority,source,*,daemon_lock=None,guard=None):
+    def pending_completion_intents(self,limit=100):
+        """列出未过期且尚未领取的原收尾意图，供单实例后台处理。"""
+        if type(limit) is not int or not 1<=limit<=100:raise ValueError('收尾后台批次无效')
+        now=self.clock()
+        if not finite(now):raise ValueError('收尾后台时钟无效')
+        with self.connect() as db:
+            table=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='maintenance_completion_intents'").fetchone()
+            if table is None:return []
+            if table['type']!='table':raise ValueError('原收尾意图格式无效')
+            rows=db.execute("SELECT i.id,i.actor,i.request_key,i.parent_task_id FROM maintenance_completion_intents i JOIN maintenance_completion_previews p ON p.id=i.preview_id AND p.actor=i.actor WHERE i.status='accepted' AND p.expires_at>=? AND i.created_at<=? ORDER BY i.created_at,i.id LIMIT ?",(now,now+5,limit)).fetchall()
+            return [dict(row) for row in rows]
+
+    def record_completion_intent(self,actor,key,preview_id,plan_sha256,authority,source,*,daemon_lock=None,guard=None,replace_id=None):
         """原确认先持久化唯一收尾意图；不发送节点命令或释放锁。"""
         text(actor,200);text(key,200)
         if not isinstance(preview_id,str) or re.fullmatch(r'[0-9a-f]{32}',preview_id) is None or not isinstance(plan_sha256,str) or re.fullmatch(r'[0-9a-f]{64}',plan_sha256) is None or not callable(source) or not callable(guard):raise ValueError('收尾确认身份、来源或受控保护无效')
@@ -443,10 +468,17 @@ class MaintenanceStore(TaskStore):
                 guard_check()
             self.permission(actor,authority)
             has_intents=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_completion_intents'").fetchone()
+            if has_completion_archive(db) and db.execute('SELECT 1 FROM maintenance_completion_archives WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('原收尾请求已封存，不能重用')
             if has_intents:
                 prior=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
                 if prior is not None:
                     if prior['payload']!=encoded:raise ValueError('原收尾编号已绑定不同确认')
+                    if replace_id is not None:
+                        has_archive=has_completion_archive(db)
+                        archive=has_archive and db.execute('SELECT * FROM maintenance_completion_archives WHERE id=? AND actor=? AND replacement_id=?',(replace_id,actor,prior['id'])).fetchone()
+                        if not archive:raise ValueError('原收尾替换关联已变化')
+                        checked_archive(archive)
+                        if archive['parent_task_id']!=prior['parent_task_id'] or archive['node_id']!=prior['node_id']:raise ValueError('原收尾替换范围已变化')
                     self.permission(actor,authority)
                     if guard_check is not None:guard_check()
                     result=dict(prior);result['payload']=json.loads(result['payload']);result['request']=json.loads(result['request']);return result
@@ -461,7 +493,15 @@ class MaintenanceStore(TaskStore):
             if task['status']!='needs_attention' or self.cancelled_db(db,task['id']) or node not in plan['nodes'] or self.registry(db)!=plan['registry'] or preview['original_plan_sha256']!=plan['plan_sha256']:raise ValueError('原维护任务、取消状态、目录或节点已变化')
             intents={name:saved['maintenance-intent:'+name]['request']['params'] for name in plan['nodes'] if 'maintenance-intent:'+name in saved}
             if node not in intents or intents[node]['action_id']!=preview['original_action_id']:raise ValueError('原电源意图已变化')
-            if has_intents and db.execute('SELECT 1 FROM maintenance_completion_intents WHERE parent_task_id=? AND node_id=?',(task['id'],node)).fetchone():raise ValueError('原电源意图已有收尾请求')
+            previous=has_intents and db.execute('SELECT * FROM maintenance_completion_intents WHERE parent_task_id=? AND node_id=?',(task['id'],node)).fetchone()
+            if previous is not None:
+                if replace_id!=previous['id'] or previous['actor']!=actor or previous['status']!='accepted' or not isinstance(previous['id'],str) or re.fullmatch(r'[0-9a-f]{32}',previous['id']) is None or not finite(previous['created_at']) or saved.get('maintenance-completion:'+node) is not None:raise ValueError('原电源意图已有不可替换的收尾请求')
+                old_preview=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(previous['preview_id'],actor)).fetchone()
+                if old_preview is None or not finite(old_preview['expires_at']) or not finite(self.clock()) or self.clock()<=old_preview['expires_at']:raise ValueError('原收尾尚未过期或候选缺失')
+                old_plan=json.loads(old_preview['plan']);old_payload=json.loads(previous['payload']);old_request=json.loads(previous['request']);old_original=intents[node]
+                expected_params={k:old_original[k] for k in ('node_id','generation','task_id','action_id')};expected_params.update(recovery_id=previous['id'],recovery_boot=old_plan.get('recovery_boot'))
+                if old_preview['parent_task_id']!=task['id'] or old_plan.get('actor')!=actor or old_plan.get('preview_id')!=previous['preview_id'] or old_plan.get('parent_task_id')!=task['id'] or old_plan.get('node_id')!=node or old_plan.get('original_plan_sha256')!=plan['plan_sha256'] or old_plan.get('original_action_id')!=old_original['action_id'] or old_plan.get('transport_pin')!=plan['nodes'][node]['transport_pin'] or old_plan.get('execution_available') is not False or not boot(old_plan.get('recovery_boot')) or old_plan['recovery_boot']==old_original['expected_boot'] or old_plan.get('expires_at')!=old_preview['expires_at'] or old_plan.get('plan_sha256')!=old_preview['sha256'] or fingerprint({k:v for k,v in old_plan.items() if k!='plan_sha256'})!=old_preview['sha256'] or old_payload!=dict(preview_id=previous['preview_id'],plan_sha256=old_preview['sha256']) or type(old_request.get('version')) is not int or old_request!=dict(version=1,id=previous['id'],method='power.complete',params=expected_params):raise ValueError('被替换的原收尾记录已变化')
+            elif replace_id is not None:raise ValueError('被替换的原收尾请求不存在')
             def admit():
                 value=authority(actor)
                 if not isinstance(value,dict) or value.get('role')!='admin' or value.get('read_only') is not False or value.get('completion_recovery_enabled') is not True or value.get('execution_ready') is not True or value.get('generation')!=plan['control_generation'] or value.get('control_sha256')!=preview['control_sha256'] or value.get('transport_pin')!=preview['transport_pin']:raise ValueError('收尾独立授权、后台或控制来源未就绪')
@@ -473,6 +513,11 @@ class MaintenanceStore(TaskStore):
             require_daemon_lock(self.path.parent,daemon_lock);require_completion_intent_format(db);admit();verify_source();admit();now=self.clock();validate_observation(plan,task['id'],intents,preview['observation'],now)
             if not finite(now) or not preview['created_at']-5<=now<=preview['expires_at']:raise ValueError('收尾确认已过期或时钟回退')
             require_daemon_lock(self.path.parent,daemon_lock);recovery_id=uuid.uuid4().hex;original=intents[node]
+            if previous is not None:
+                if not finite(self.clock()) or self.clock()<=old_preview['expires_at']:raise ValueError('原收尾过期状态已变化')
+                require_completion_archive_format(db);archive=canonical(dict(previous))
+                db.execute('INSERT INTO maintenance_completion_archives VALUES (?,?,?,?,?,?,?,?)',(previous['id'],actor,previous['request_key'],task['id'],node,archive,fingerprint(dict(previous)),recovery_id))
+                if db.execute("DELETE FROM maintenance_completion_intents WHERE id=? AND status='accepted'",(previous['id'],)).rowcount!=1:raise ValueError('原收尾领取状态已变化')
             params={k:original[k] for k in ('node_id','generation','task_id','action_id')};params.update(recovery_id=recovery_id,recovery_boot=preview['recovery_boot'])
             request=dict(version=1,id=recovery_id,method='power.complete',params=params)
             db.execute('INSERT INTO maintenance_completion_intents VALUES (?,?,?,?,?,?,?,?,?,?)',(recovery_id,actor,key,preview_id,task['id'],node,encoded,canonical(request),now,'accepted'))

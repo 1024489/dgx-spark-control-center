@@ -283,7 +283,7 @@ class ControllerServer:
             self.service.alert_wakeup.clear()
 
     def work_maintenance(self):
-        cursor=None;seen={};observed_at=0
+        cursor=None;seen={};completion_seen={};observed_at=0
         while not self.stopping.is_set():
             try:
                 if self.service.read_only or self.service.power_transport is None or self.service.preparation_transport is None:
@@ -297,6 +297,15 @@ class ControllerServer:
                         try:self.service.maintenance_jobs.cancel(task_id,request['actor'],request_id=request['request_id'])
                         except Exception:
                             self.service.maintenance_store.note(task_id,'原维护取消未完成，保留原意图和锁；可查询后显式再次取消')
+                    if self.service.completion_recovery_enabled:
+                        now=time.monotonic();completion_seen={key:when for key,when in completion_seen.items() if now-when<120}
+                        for request in self.service.maintenance_store.pending_completion_intents():
+                            if self.stopping.is_set():break
+                            if now-completion_seen.get(request['id'],-1e9)<5:continue
+                            completion_seen[request['id']]=now
+                            try:self.service.maintenance_jobs.send_power_completion(request['actor'],request['request_key'])
+                            except Exception:
+                                self.service.maintenance_store.note(request['parent_task_id'],'原电源收尾未确认，保留任务锁；已领取的请求只可查询')
                     batch=self.service.tasks.list(status='queued',after=cursor)
                     if not batch:cursor=None
                     for task in batch:
@@ -489,7 +498,7 @@ class ControllerServer:
         self.worker.join(timeout=10)
         self.alert_worker.join(timeout=15)
         self.schedule_worker.join(timeout=10)
-        self.maintenance_worker.join(timeout=35)
+        self.maintenance_worker.join(timeout=70)
         self.ingress_worker.join(timeout=35)
         for worker in self.download_workers.values():worker.join(timeout=15)
         if self.worker.is_alive() or self.alert_worker.is_alive() or self.schedule_worker.is_alive() or self.maintenance_worker.is_alive() or self.ingress_worker.is_alive() or any(worker.is_alive() for worker in self.download_workers.values()):

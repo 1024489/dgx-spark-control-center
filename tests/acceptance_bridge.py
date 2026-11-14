@@ -130,12 +130,12 @@ def main():
         time.sleep(response_delay(root,request,response))
         sys.stdout.write(json.dumps(response,ensure_ascii=False)+'\n'); return 0
     from controller.rpc import RPCService
+    stopping = threading.Event()
+    for number in (signal.SIGTERM, signal.SIGINT): signal.signal(number, lambda *_: stopping.set())
     backend = root/'backend'; backend.mkdir(mode=0o700, exist_ok=True)
     service = RPCService(backend, snapshot=lambda: {'nodes':{},'services':{}}, inspector=lambda: {'acceptance':True,'device_operations':0})
     service.fleet.collect = lambda _: {}
     server = ControllerServer(backend, service, roles={os.geteuid():'admin'})
-    stopping = threading.Event()
-    for number in (signal.SIGTERM, signal.SIGINT): signal.signal(number, lambda *_: stopping.set())
     worker = threading.Thread(target=server.serve_forever)
     worker.start()
     try:

@@ -89,7 +89,7 @@ class RPCService:
     READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight','maintenance.recovery.preflight','maintenance.recovery.modes','maintenance.recovery.plan','maintenance.recovery.drafts','maintenance.recovery.draft.get','maintenance.recovery.draft.find','modes.recovery.approval.preview'}
     WRITES=WRITES|{'modes.recovery.approval.approve','modes.recovery.approval.revoke','modes.recovery.approval.fence','maintenance.recovery.draft','maintenance.recovery.draft.withdraw','maintenance.preview','ingress.preview','ingress.recovery.preview','ingress.successor.preview','ingress.successor.recovery.preview'}
     READS=READS|{'ingress.preflight','ingress.preview.get','ingress.recovery.preview.get','maintenance.completion.preview.get','maintenance.completion.find'}
-    WRITES=WRITES|{'maintenance.completion.preview'}
+    WRITES=WRITES|{'maintenance.completion.preview','maintenance.completion.accept','maintenance.completion.replace','maintenance.completion.reconcile'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -139,7 +139,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.67.0')
+        self.server_version = metadata.get('version', '0.68.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -323,6 +323,14 @@ class RPCService:
                     completion_recovery_enabled=not read_only and client.control['enabled'] is True and client.control.get('completion_recovery') is True,
                     execution_ready=not read_only and health.get('alive') is True and health.get('status')=='ready',
                     generation=client.control['generation'],control_sha256=fingerprint(client.control),transport_pin=transport.pin(client,node))
+
+    @property
+    def completion_recovery_enabled(self):
+        if self.read_only or self.power_transport is None or self.preparation_transport is None or not callable(self.recovery_control_guard):return False
+        try:
+            control=self.power_transport.client().control;health=self.maintenance_health()
+            return control['enabled'] is True and control.get('completion_recovery') is True and health.get('alive') is True and health.get('status')=='ready'
+        except (OSError,ValueError,AttributeError):return False
 
     @property
     def ingress_flag(self):
@@ -513,7 +521,7 @@ class RPCService:
                     'maintenance_tasks':True,'maintenance_monitor':self.maintenance_health(),
                     'maintenance_observation_versions':[1,2],'maintenance_boot_evidence':True,
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
-                    'maintenance_completion_find':principal.role=='admin' and self.role_lookup(principal.identity)=='admin','maintenance_completion_previews':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and callable(self.recovery_control_guard) and self.power_transport is not None and self.preparation_transport is not None,'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,'maintenance_recovery_preflight':True,'maintenance_recovery_preflight_versions':[1,2],'maintenance_recovery_modes':True,'maintenance_recovery_plans':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and self.power_transport is not None and self.preparation_transport is not None,'maintenance_recovery_draft_protocol':3,'maintenance_recovery_draft_history':principal.role=='admin' and self.role_lookup(principal.identity)=='admin','maintenance_recovery_drafts':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and callable(self.recovery_draft_guard),'maintenance_recovery_draft_withdraw':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and callable(self.recovery_draft_guard),
+                    'maintenance_completion_replace':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and self.completion_recovery_enabled,'maintenance_completion_accept':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and self.completion_recovery_enabled,'maintenance_completion_reconcile':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and callable(self.recovery_control_guard) and self.power_transport is not None and self.preparation_transport is not None,'maintenance_completion_find':principal.role=='admin' and self.role_lookup(principal.identity)=='admin','maintenance_completion_previews':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and callable(self.recovery_control_guard) and self.power_transport is not None and self.preparation_transport is not None,'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,'maintenance_recovery_preflight':True,'maintenance_recovery_preflight_versions':[1,2],'maintenance_recovery_modes':True,'maintenance_recovery_plans':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and self.power_transport is not None and self.preparation_transport is not None,'maintenance_recovery_draft_protocol':3,'maintenance_recovery_draft_history':principal.role=='admin' and self.role_lookup(principal.identity)=='admin','maintenance_recovery_drafts':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and callable(self.recovery_draft_guard),'maintenance_recovery_draft_withdraw':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and callable(self.recovery_draft_guard),
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
@@ -555,6 +563,34 @@ class RPCService:
             task_id=text(p['task_id'],'原维护任务ID',128);key=text(p['key'],'原收尾请求编号',200)
             if text(p['expected_actor'],'预期管理员身份',200)!=principal.identity:raise ValueError('收尾管理员身份已变化')
             return self.maintenance_store.find_completion_intent(task_id,key,principal.identity,self.maintenance_authority)
+        if method=='maintenance.completion.accept':
+            fields(p,('task_id','key','preview_id','plan_sha256','expected_actor'))
+            task_id=text(p['task_id'],'原维护任务ID',128);key=text(p['key'],'原收尾请求编号',200)
+            preview_id=text(p['preview_id'],'收尾预览ID',128);sha=text(p['plan_sha256'],'收尾预览摘要',64)
+            if text(p['expected_actor'],'预期管理员身份',200)!=principal.identity:raise ValueError('收尾管理员身份已变化')
+            preview=self.maintenance_store.get_completion_preview(principal.identity,preview_id)
+            if preview['parent_task_id']!=task_id or preview['plan_sha256']!=sha:raise ValueError('原收尾候选与任务或摘要不符')
+            self.maintenance_jobs.accept_power_completion(principal.identity,key,preview_id,sha)
+            self.maintenance_wakeup.set()
+            return self.maintenance_store.find_completion_intent(task_id,key,principal.identity,self.maintenance_authority)
+        if method=='maintenance.completion.replace':
+            fields(p,('task_id','key','preview_id','plan_sha256','expected_actor','replace_request_id'))
+            task_id=text(p['task_id'],'原维护任务ID',128);key=text(p['key'],'原收尾请求编号',200)
+            preview_id=text(p['preview_id'],'收尾预览ID',128);sha=text(p['plan_sha256'],'收尾预览摘要',64)
+            replace_id=text(p['replace_request_id'],'被替换的原收尾编号',32)
+            if text(p['expected_actor'],'预期管理员身份',200)!=principal.identity:raise ValueError('收尾管理员身份已变化')
+            preview=self.maintenance_store.get_completion_preview(principal.identity,preview_id)
+            if preview['parent_task_id']!=task_id or preview['plan_sha256']!=sha:raise ValueError('原收尾候选与任务或摘要不符')
+            self.maintenance_jobs.replace_power_completion(principal.identity,key,preview_id,sha,replace_id)
+            self.maintenance_wakeup.set()
+            return self.maintenance_store.find_completion_intent(task_id,key,principal.identity,self.maintenance_authority)
+        if method=='maintenance.completion.reconcile':
+            fields(p,('task_id','key','expected_actor'))
+            task_id=text(p['task_id'],'原维护任务ID',128);key=text(p['key'],'原收尾请求编号',200)
+            if text(p['expected_actor'],'预期管理员身份',200)!=principal.identity:raise ValueError('收尾管理员身份已变化')
+            intent=self.maintenance_store.find_completion_intent(task_id,key,principal.identity,self.maintenance_authority)['intent']
+            if intent is None or intent['state'] not in ('sending','confirmed'):raise ValueError('原收尾请求不存在或尚未进入发送阶段')
+            return self.maintenance_jobs.reconcile_power_completion(principal.identity,key)
         if method=='maintenance.preview':
             if self.power_transport is None:raise NotImplementedError()
             report=self.dispatch('maintenance.preparation.preflight' if self.preparation_transport is not None else 'maintenance.power.preflight',p,principal)

@@ -92,3 +92,11 @@ class CompletionReplacementTests(fixture.CompletionAcceptanceWiringTests):
         old=self.accept();candidate=self.fresh_candidate();self.replace(old,candidate)
         with self.service.tasks.connect(write=True) as db:db.execute('UPDATE maintenance_completion_archives SET sha256=? WHERE id=?',('f'*64,old['id']))
         with self.assertRaises(ValueError):self.replace(old,candidate)
+
+    def test_corrupt_original_creation_time_cannot_be_archived(self):
+        old=self.accept();candidate=self.fresh_candidate()
+        with self.service.tasks.connect(write=True) as db:db.execute('UPDATE maintenance_completion_intents SET created_at=? WHERE id=?',('broken',old['id']))
+        with self.assertRaises(ValueError):self.replace(old,candidate)
+        with self.service.tasks.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM maintenance_completion_intents').fetchone()[0],1)
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE lower(name)='maintenance_completion_archives'").fetchone())

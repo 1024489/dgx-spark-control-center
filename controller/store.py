@@ -42,6 +42,8 @@ class TaskStore(Database):
     @staticmethod
     def reject_recovery_key(db, actor, key):
         # 早期独立TaskStore尚未创建运行时表；正式任务写入与恢复共享编号空间。
+        from .ingress_schema import has_completion_archive
+        if has_completion_archive(db) and db.execute('SELECT 1 FROM maintenance_completion_archives WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('幂等键已被封存的原收尾使用')
         for table in ('runtime_recovery_requests','model_recovery_requests','maintenance_completion_intents'):
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone() and db.execute('SELECT 1 FROM '+table+' WHERE actor=? AND request_key=?',(actor,key)).fetchone():raise ValueError('幂等键已被原隔离恢复请求使用')
 

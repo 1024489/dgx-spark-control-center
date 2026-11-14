@@ -78,6 +78,34 @@ class MaintenancePower(MaintenancePreparations):
             return dict(control_sha256=fingerprint(client.control),transport_pin=self.power.pin(client,node),current_boot=status['current_boot'])
         return source
 
+    def replace_power_completion(self,actor,key,preview_id,plan_sha256,replace_id):
+        """显式以新候选替换已过期且从未领取的原收尾。"""
+        text(actor,200);text(key,200)
+        if not isinstance(replace_id,str) or len(replace_id)!=32 or any(c not in '0123456789abcdef' for c in replace_id):raise ValueError('被替换的原收尾编号无效')
+        guard=self.service.recovery_control_guard;daemon_lock=getattr(self.store,'daemon_lock',None)
+        if not callable(guard):raise ValueError('收尾控制来源保护不可用')
+        require_daemon_lock(self.store.path.parent,daemon_lock)
+        candidate=self.store.get_completion_preview(actor,preview_id)
+        if candidate['plan_sha256']!=plan_sha256:raise ValueError('收尾候选摘要不符')
+        authority=lambda current:self.service.completion_authority(current,candidate['node_id'])
+        self.store.permission(actor,authority)
+        def existing():
+            with self.store.connect() as db:
+                table=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_completion_intents'").fetchone()
+                prior=table and db.execute('SELECT 1 FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+            if prior is None:return None
+            def unavailable(plan,node):raise ValueError('原收尾替换已存在，不重新采样')
+            return self.store.record_completion_intent(actor,key,preview_id,plan_sha256,authority,unavailable,daemon_lock=daemon_lock,guard=guard,replace_id=replace_id)
+        prior=existing()
+        if prior is not None:return prior
+        try:
+            source=self.completion_observed_source(actor,candidate,authority)
+            return self.store.record_completion_intent(actor,key,preview_id,plan_sha256,authority,source,daemon_lock=daemon_lock,guard=guard,replace_id=replace_id)
+        except (ValueError,OSError,subprocess.SubprocessError,UnconfirmedNodeAction):
+            prior=existing()
+            if prior is not None:return prior
+            raise
+
     def claim_power_completion(self,actor,key):
         """重新观察后领取唯一发送资格；该步骤不发送或重发节点动作。"""
         return self._claim_power_completion(actor,key)
@@ -96,6 +124,13 @@ class MaintenancePower(MaintenancePreparations):
         candidate=self.store.get_completion_preview(actor,preview_id)
         if candidate['node_id']!=node:raise ValueError('原收尾候选节点已变化')
         authority=lambda current:self.service.completion_authority(current,node)
+        if dispatch is not None:
+            context=self.store.recovery_parent(candidate['parent_task_id'],actor,authority);plan=context['plan']
+            if context['lock_mode']!='parent' or node not in plan['nodes']:raise ValueError('原收尾父任务或节点已变化')
+            spec=plan['nodes'][node];deadline=time.monotonic()+30;client=self.power.deadline_client(deadline)
+            if self.power.pin(client,node)!=spec['transport_pin'] or fingerprint(client.control)!=candidate['control_sha256']:raise ValueError('原收尾连接或控制来源已变化')
+            caps=self.power.capabilities(client,node,False)
+            if caps['component_digest']!=spec['component_digest'] or caps['component_version']!=spec['component_version'] or caps['component_version'] not in ('0.12.0','0.13.0','0.14.0','0.15.0') or type(caps.get('power_completion_protocol')) is not int or caps['power_completion_protocol']!=1 or type(caps.get('power_completion_cancel_fence')) is not int or caps['power_completion_cancel_fence']!=1 or caps.get('power_completion') is not True or caps.get('enabled') is not True or caps.get('writer')!=dict(prepared=True,owner='manager',generation=plan['control_generation']):raise ValueError('原收尾节点能力或授权未就绪')
         source=self.completion_observed_source(actor,candidate,authority)
         return self.store.claim_completion_intent(actor,key,authority,source,daemon_lock=daemon_lock,guard=guard,_dispatch=dispatch)
 
