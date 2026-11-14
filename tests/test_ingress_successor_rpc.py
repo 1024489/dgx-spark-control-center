@@ -68,6 +68,28 @@ class SuccessorRPCTests(unittest.TestCase):
             self.assertFalse(thread.is_alive());self.assertEqual(results[0],first)
         finally:release.set();thread.join(4)
 
+    def test_concurrent_retry_never_receives_different_payload_or_revoked_admin_receipt(self):
+        import subprocess,threading
+        from unittest.mock import patch
+        original_fence=self.f.f.f.f.transport.fence;original_roles=self.service.role_lookup
+        for mode in ('different-payload','revoked-role'):
+            plan=self.call('ingress.successor.preview')['result'];payload={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}
+            first_params=dict(action='migrate_ingress_successor',key='guard-'+mode,payload=payload)
+            late_payload=dict(payload,plan_sha256='f'*64) if mode=='different-payload' else dict(payload)
+            late_params=dict(action='migrate_ingress_successor',key='guard-'+mode,payload=late_payload);entered=threading.Event();release=threading.Event();results=[]
+            def fence(*args,**kwargs):
+                if threading.current_thread().name=='guarded-retry':
+                    entered.set();self.assertTrue(release.wait(4));raise subprocess.TimeoutExpired('fixture',1)
+                return original_fence(*args,**kwargs)
+            thread=threading.Thread(target=lambda:results.append(self.call('tasks.submit',late_params)),name='guarded-retry')
+            try:
+                with patch.object(self.f.f.f.f.transport,'fence',side_effect=fence):
+                    thread.start();self.assertTrue(entered.wait(4));first=self.call('tasks.submit',first_params);self.assertTrue(first['ok'],first)
+                    if mode=='revoked-role':self.service.role_lookup=lambda actor:'viewer'
+                    release.set();thread.join(4)
+                self.assertFalse(thread.is_alive());self.assertFalse(results[0]['ok']);self.assertNotIn('result',results[0])
+            finally:release.set();thread.join(4);self.service.role_lookup=original_roles
+
     def test_nonadmin_cannot_generate_or_read_successor_preview(self):
         self.assertEqual(self.call('ingress.successor.preview',actor='viewer',role='viewer')['error']['code'],'forbidden')
 
