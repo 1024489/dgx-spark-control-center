@@ -81,6 +81,15 @@ class IngressMigrationRPCTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.f.migration.prepare(fixture.ID,self.f.precheck['source_sha256'],'aaaaaaaa-1111-4111-8111-111111111111')
         self.assertEqual(self.f.plan_path.read_bytes(),before)
 
+    def test_existing_plan_requires_nonnull_exact_hash_for_every_explicit_operation(self):
+        self.prepare();before=self.f.contents();saved=self.f.plan_path.read_bytes()
+        for operation in ('apply','rollback','status'):
+            extra={} if operation=='status' else dict(expected_boot=fixture.BOOT)
+            with self.subTest(operation=operation):
+                self.assertFalse(self.call(operation,plan_sha256=None,**extra)['ok'])
+                with self.assertRaises(ValueError):getattr(self.f.migration,operation)(fixture.ID,None,*(() if operation=='status' else (fixture.BOOT,)))
+        self.assertEqual(self.f.contents(),before);self.assertEqual(self.f.plan_path.read_bytes(),saved)
+
     def test_unknown_fields_methods_and_non_head_requests_never_create_a_plan(self):
         before=self.f.contents()
         for operation,extra in [('prepare',dict(expected_boot=fixture.BOOT,path='/elsewhere')),('status',dict(plan_sha256=None)),('find',dict(expected_boot=fixture.BOOT)),('open',{}),('apply',dict(plan_sha256='a'*64))]:
