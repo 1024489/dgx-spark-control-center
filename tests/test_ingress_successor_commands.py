@@ -33,6 +33,11 @@ class IngressSuccessorCommandTests(unittest.TestCase):
         self.assertFalse(value['found']);self.assertIsNone(value['command'])
         self.assertEqual(self.f.m.command_path.read_bytes(),self.f.before)
 
+    def test_internal_successor_write_also_requires_persistent_command_identity(self):
+        value=ingress_migration.IngressMigration(self.f.m.node,self.f.m.expected_component,self.f.fresh['source_sha256'],predecessor=self.f.predecessor)
+        with self.assertRaises(ValueError):value.prepare('b'*32,self.f.fresh['source_sha256'],self.f.fresh['expected_boot'])
+        self.assertFalse(value.plan_path.exists());self.assertEqual(value.command_path.read_bytes(),self.f.before)
+
     def test_prepare_atomically_seals_old_head_and_replays_only_exact_command(self):
         command=self.command();value=self.accepted(self.call('prepare',command));saved=self.f.f.m.plan_path.read_bytes()
         self.assertEqual(value['status']['phase'],'prepared')
