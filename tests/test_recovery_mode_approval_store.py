@@ -54,6 +54,24 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.approve('uid:501','late-a',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=4,expected_approval_version=0)
         with self.assertRaises(ValueError):self.store.active(self.mode['id'],1)
 
+    def test_approval_format_rejects_older_coordinator_and_installer(self):
+        import importlib.util
+        import os
+        import shutil
+        import subprocess
+        import test_install as install
+        from controller.ingress_schema import version
+        self.approve()
+        with self.store.connect() as db:self.assertEqual(version(db),7)
+        old=subprocess.run(['git','show','9f8779a:controller/ingress_schema.py'],check=True,capture_output=True,text=True).stdout
+        with tempfile.TemporaryDirectory(prefix='approval-old-',dir='/private/tmp') as folder:
+            root=Path(folder);module=root/'old_schema.py';module.write_text(old)
+            spec=importlib.util.spec_from_file_location('controller.old_approval_schema',module);previous=importlib.util.module_from_spec(spec);spec.loader.exec_module(previous)
+            with self.assertRaises(ValueError):previous.preflight(self.store.path)
+            target=root/'.local/state/sparkmanager/control.sqlite';target.parent.mkdir(parents=True,mode=0o700);shutil.copyfile(self.store.path,target);os.chmod(target,0o600)
+            with self.assertRaises(ValueError):install.installer.confirm_database_compatible(root,'0.57.0')
+            install.installer.confirm_database_compatible(root,'0.58.0')
+
     def test_fence_rejects_unknown_late_approval_even_without_prior_change(self):
         fence=self.store.fence('uid:501','fence-key',self.mode['id'],1,self.authority,expected_approval_version=0)
         self.assertEqual(fence['approval_version'],1)
