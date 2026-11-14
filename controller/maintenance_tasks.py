@@ -425,7 +425,7 @@ class MaintenanceStore(TaskStore):
             preview=json.loads(row['plan']);fields(preview,('schema_version','preview_id','actor','parent_task_id','node_id','original_action_id','original_plan_sha256','recovery_boot','control_sha256','transport_pin','observation','created_at','expires_at','execution_available','plan_sha256'))
             if type(preview['schema_version']) is not int or preview['schema_version']!=1 or preview['preview_id']!=preview_id or preview['actor']!=actor or preview['parent_task_id']!=row['parent_task_id'] or preview['expires_at']!=row['expires_at'] or preview['execution_available'] is not False or preview['plan_sha256']!=plan_sha256 or row['sha256']!=plan_sha256 or fingerprint({k:v for k,v in preview.items() if k!='plan_sha256'})!=plan_sha256:raise ValueError('原收尾确认已变化')
             task,plan=self.task_plan(db,preview['parent_task_id']);self.holds(db,task['id'],plan);saved=self.checkpoints_db(db,task['id']);node=preview['node_id']
-            if task['status']!='needs_attention' or node not in plan['nodes'] or self.registry(db)!=plan['registry'] or preview['original_plan_sha256']!=plan['plan_sha256']:raise ValueError('原维护任务、目录或节点已变化')
+            if task['status']!='needs_attention' or self.cancelled_db(db,task['id']) or node not in plan['nodes'] or self.registry(db)!=plan['registry'] or preview['original_plan_sha256']!=plan['plan_sha256']:raise ValueError('原维护任务、取消状态、目录或节点已变化')
             intents={name:saved['maintenance-intent:'+name]['request']['params'] for name in plan['nodes'] if 'maintenance-intent:'+name in saved}
             if node not in intents or intents[node]['action_id']!=preview['original_action_id']:raise ValueError('原电源意图已变化')
             if has_intents and db.execute('SELECT 1 FROM maintenance_completion_intents WHERE parent_task_id=? AND node_id=?',(task['id'],node)).fetchone():raise ValueError('原电源意图已有收尾请求')
@@ -465,7 +465,7 @@ class MaintenanceStore(TaskStore):
             preview=json.loads(preview_row['plan']);payload=json.loads(row['payload']);request=json.loads(row['request'])
             if payload!=dict(preview_id=row['preview_id'],plan_sha256=preview_row['sha256']) or preview.get('plan_sha256')!=preview_row['sha256'] or fingerprint({k:v for k,v in preview.items() if k!='plan_sha256'})!=preview_row['sha256'] or preview.get('actor')!=actor or preview.get('preview_id')!=row['preview_id'] or preview.get('parent_task_id')!=row['parent_task_id'] or preview.get('node_id')!=row['node_id'] or preview.get('expires_at')!=preview_row['expires_at'] or preview.get('execution_available') is not False:raise ValueError('原收尾候选或请求已变化')
             task,plan=self.task_plan(db,row['parent_task_id']);self.holds(db,task['id'],plan);node=row['node_id'];saved=self.checkpoints_db(db,task['id'])
-            if task['status']!='needs_attention' or node not in plan['nodes'] or self.registry(db)!=plan['registry'] or preview['original_plan_sha256']!=plan['plan_sha256']:raise ValueError('原维护任务、目录或节点已变化')
+            if task['status']!='needs_attention' or self.cancelled_db(db,task['id']) or node not in plan['nodes'] or self.registry(db)!=plan['registry'] or preview['original_plan_sha256']!=plan['plan_sha256']:raise ValueError('原维护任务、取消状态、目录或节点已变化')
             intents={name:saved['maintenance-intent:'+name]['request']['params'] for name in plan['nodes'] if 'maintenance-intent:'+name in saved}
             if node not in intents or intents[node]['action_id']!=preview['original_action_id']:raise ValueError('原电源意图已变化')
             original=intents[node];params={k:original[k] for k in ('node_id','generation','task_id','action_id')};params.update(recovery_id=row['id'],recovery_boot=preview['recovery_boot'])
@@ -638,14 +638,14 @@ class MaintenanceStore(TaskStore):
     def abort_arrangements(self,task_id):
         # 内部失败收尾只能撤销原意图，不授予新增电源或服务操作权限。
         with self.connect(write=True,exclusive=True) as db:
-            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan)
+            task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);self.require_completion_settled(db,task_id)
             if plan['schema_version']!=2 or task['status'] in TERMINAL:raise ValueError('原维护不在可收尾阶段')
             if not self.cancelled_db(db,task_id):db.execute('INSERT INTO cancel_requests VALUES (?,?)',(task_id,self.clock()))
             db.execute("UPDATE tasks SET status='needs_attention' WHERE id=?",(task_id,));self._event(db,task_id,'needs_attention','内部维护中止；仅撤销原电源安排，保留服务状态与原锁待核对')
 
     def request_cancel(self,task_id,actor,authority,*,request_id=None):
         with self.connect(write=True,exclusive=True) as db:
-            task,plan=self.task_plan(db,task_id);self.permission(actor,authority)
+            task,plan=self.task_plan(db,task_id);self.permission(actor,authority);self.require_completion_settled(db,task_id)
             if task['status']=='cancelled':return dict(status='cancelled',checkpoints=self.checkpoints_db(db,task_id))
             if task['status'] in TERMINAL:raise ValueError('已结束的维护不能取消')
             if request_id is not None and self.checkpoints_db(db,task_id).get('maintenance-cancel-request')!=dict(actor=actor,request_id=request_id):raise ValueError('原维护取消请求已变化')
@@ -658,7 +658,7 @@ class MaintenanceStore(TaskStore):
 
     def finish_cancel(self,task_id,actor,authority):
         with self.connect(write=True,exclusive=True) as db:
-            task,plan=self.task_plan(db,task_id);self.permission(actor,authority);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
+            task,plan=self.task_plan(db,task_id);self.permission(actor,authority);self.holds(db,task_id,plan);self.require_completion_settled(db,task_id);saved=self.checkpoints_db(db,task_id)
             if task['status'] in TERMINAL or not self.cancelled_db(db,task_id):raise ValueError('原维护没有待完成取消')
             drained='maintenance-drain-intent' in saved
             if drained and saved.get('maintenance-drain-result',{}).get('changes_confirmed') is not True:raise UnconfirmedNodeAction('原排空或停止变更尚未确认，保留锁')

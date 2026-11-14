@@ -151,8 +151,27 @@ class TaskStore(Database):
             db.execute('UPDATE tasks SET status=? WHERE id=?', ('checking', task_id))
             self._event(db, task_id, 'checking', '已取得资源锁，开始检查')
 
+    @staticmethod
+    def require_completion_settled(db,task_id):
+        """原收尾发送结果未确认时，保留父任务状态和资源锁。"""
+        table=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='maintenance_completion_intents'").fetchone()
+        if table is None:return
+        if table['type']!='table':raise ValueError('原收尾意图数据格式无效')
+        from .power_transport import REFERENCES, checked_completion
+        for row in db.execute("SELECT id,node_id,request FROM maintenance_completion_intents WHERE parent_task_id=? AND status='sending'",(task_id,)):
+            marker=db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(task_id,'maintenance-completion:'+row['node_id'])).fetchone()
+            original=db.execute('SELECT payload FROM task_checkpoints WHERE task_id=? AND name=?',(task_id,'maintenance-intent:'+row['node_id'])).fetchone()
+            try:
+                if marker is None or original is None:raise ValueError('收尾回执或原电源意图缺失')
+                request=json.loads(row['request']);params=request['params'];initial=json.loads(original['payload'])['request']['params']
+                if not isinstance(request,dict) or set(request)!={'version','id','method','params'} or type(request['version']) is not int or request['version']!=1 or request['id']!=row['id'] or request['method']!='power.complete' or not isinstance(params,dict) or set(params)!=REFERENCES|{'recovery_id','recovery_boot'} or params.get('recovery_id')!=row['id'] or params.get('task_id')!=task_id or params.get('node_id')!=row['node_id']:raise ValueError('原收尾请求身份不符')
+                checked_completion(json.loads(marker['payload']),initial,params)
+            except (ValueError,TypeError,KeyError,AttributeError) as error:
+                raise ValueError('原电源收尾结果待确认，保留维护任务与资源锁') from error
+
     def transition(self, task_id, status, message):
         with self.connect(write=True) as db:
+            self.require_completion_settled(db,task_id)
             row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
             if row is None or status not in TRANSITIONS.get(row['status'], set()):
                 raise ValueError('不允许的任务状态迁移')
