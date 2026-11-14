@@ -120,7 +120,7 @@ class RPCService:
         manifest = Path(__file__).resolve().parents[1] / 'release.json'
         metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
         self.component_digest = metadata.get('digest')
-        self.server_version = metadata.get('version', '0.48.0')
+        self.server_version = metadata.get('version', '0.49.0')
         self.worker_health = lambda: {'status': 'not_started', 'alive': False}
 
     def registered_snapshot(self):
@@ -392,7 +392,7 @@ class RPCService:
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
                     'system_snapshots':True,'system_snapshot_versions':[2],
                     'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':([MAINTENANCE_ACTION] if principal.role=='admin' and all(maintenance.get(key) is True for key in ('execution_ready','power_maintenance')) and self.role_lookup(principal.identity)=='admin' else []),
-                    'ingress_tasks':True,'ingress_migration_protocol':2,'ingress_plan_versions':[1],'ingress_recovery_plan_versions':[1],
+                    'ingress_tasks':True,'ingress_history_plans':True,'ingress_migration_protocol':2,'ingress_plan_versions':[1],'ingress_recovery_plan_versions':[1],
                     'ingress_migration':self.ingress_flag,'ingress_monitor':self.ingress_health(),'ingress_actions':list(INGRESS_ACTIONS) if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and all(ingress.get(k) is True for k in ('ingress_migration','execution_ready')) else [],
                     'maintenance_tasks':True,'maintenance_monitor':self.maintenance_health(),
                     'maintenance_observation_versions':[1,2],'maintenance_boot_evidence':True,

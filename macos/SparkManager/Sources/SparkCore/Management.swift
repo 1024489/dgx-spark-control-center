@@ -79,6 +79,7 @@ public struct ControllerCapabilities: Decodable {
     public let scheduleTimezones: [String]?
     public let scheduleMonitor: [String: RPCValue]?
     public let ingressTasks: Bool?
+    public let ingressHistoryPlans: Bool?
     public let ingressMigrationProtocol: Int?
     public let ingressPlanVersions: [Int]?
     public let ingressRecoveryPlanVersions: [Int]?

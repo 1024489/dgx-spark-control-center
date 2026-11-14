@@ -158,7 +158,7 @@ struct IngressMigrationTaskDetailsView: View {
         guard !busy else { return }; busy = true; defer { busy = false }; let generation = store.controlGeneration
         do {
             let client = try store.management(), caps: ControllerCapabilities = try await client.call("system.capabilities")
-            guard caps.role == "admin", caps.ingressTasks == true, caps.ingressMigrationProtocol == 2 else { throw ValidationError("当前身份或组件不能读取入口迁移记录") }
+            guard caps.role == "admin", caps.ingressTasks == true, caps.ingressHistoryPlans == true, caps.ingressMigrationProtocol == 2 else { throw ValidationError("当前身份或组件不能读取入口迁移记录") }
             let task: ManagedTask = try await client.call("tasks.get", ["task_id": .string(reference.id)])
             let records: [String: RPCValue] = try await client.call("tasks.result", ["task_id": .string(reference.id)])
             let original: IngressMigrationPlan, parent: ManagedTask, recoveryPlan: IngressRecoveryPlan?
