@@ -101,3 +101,19 @@ class RecoveryPlanTests(unittest.TestCase):
         draft,preflight,catalog,mode,approval=self.candidate()
         with self.assertRaises(ValueError):plan_recovery(self.plan,draft,preflight,catalog,mode,approval,latest_revision=mode['revision']+1,archived=False)
         with self.assertRaises(ValueError):plan_recovery(self.plan,draft,preflight,catalog,mode,approval,latest_revision=mode['revision'],archived=True)
+
+    def test_rpc_derives_candidate_from_same_live_sample_without_mutation(self):
+        draft,_,_,_,_=self.candidate();before=self.service.tasks.checkpoints(self.task['id']);locks=list(self.locks());effects=list(self.power_effects)
+        result=self.call('maintenance.recovery.plan',dict(task_id=self.task['id'],draft_id=draft['draft_id']))
+        self.assertTrue(result['ok'],result);plan=result['result']
+        self.assertEqual(plan['draft_id'],draft['draft_id']);self.assertEqual([row['service'] for row in plan['steps']],['embedding','replica','route'])
+        self.assertIn('pending_power:worker',plan['blockers']);self.assertFalse(plan['execution_available'])
+        self.assertEqual(self.service.tasks.checkpoints(self.task['id']),before);self.assertEqual(self.locks(),locks);self.assertEqual(self.power_effects,effects)
+
+    def test_rpc_rejects_revoked_approval_and_other_identity(self):
+        from controller.rpc import Principal
+        draft,_,_,mode,approval=self.candidate();params=dict(task_id=self.task['id'],draft_id=draft['draft_id'])
+        request=dict(version=1,id='other',method='maintenance.recovery.plan',params=params)
+        self.assertFalse(self.service.handle(request,Principal('uid:other','admin'))['ok'])
+        self.service.recovery_mode_approvals.revoke('uid:501','revoke-plan',approval['approval_id'],lambda _:dict(role='admin',read_only=False),expected_approval_version=1)
+        self.assertFalse(self.call('maintenance.recovery.plan',params)['ok'])
