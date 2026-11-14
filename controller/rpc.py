@@ -774,7 +774,12 @@ class RPCService:
             if method == 'tasks.result':
                 if task['action'] == 'inspect':
                     return self.diagnostic_access.release_result(principal.identity, principal.role, task_id)
-                return self.tasks.checkpoints(task_id)
+                records=self.tasks.checkpoints(task_id)
+                if task['action']=='recover_ingress':
+                    plan=self.ingress_store.recovery_history(task_id)
+                    if 'ingress-recovery-plan' in records and records['ingress-recovery-plan']!=plan:raise ValueError('原恢复历史计划与持久引用不符')
+                    records['ingress-recovery-plan']=plan
+                return records
             if method == 'tasks.cancel':
                 if task['actor'] != principal.identity and principal.role != 'admin':
                     return self._forbidden_cancel()

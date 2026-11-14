@@ -390,11 +390,18 @@ CREATE TABLE IF NOT EXISTS ingress_recoveries(serial INTEGER PRIMARY KEY AUTOINC
         check_payload(payload)
         return self.withdraw(actor,key,'recover_ingress',payload,before_write=lambda:self.permission(actor,authority,mutate=True))
 
-    def recovery_context(self,db,request_id,*,latest=True):
+    def recovery_record(self,db,request_id):
         request=db.execute('SELECT * FROM tasks WHERE id=?',(request_id,)).fetchone();ref=db.execute('SELECT * FROM ingress_recoveries WHERE request_id=?',(request_id,)).fetchone()
         if request is None or request['action']!='recover_ingress' or ref is None:raise ValueError('原恢复申请不存在')
         row,plan=self.recovery_preview_db(db,request['actor'],ref['preview_id'])
         if row['request_id']!=request_id or ref['task_id']!=plan['parent_task_id'] or json.loads(request['payload'])!={k:plan[k] for k in ('preview_id','plan_sha256','control_generation')}:raise ValueError('原恢复申请与确认关联不符')
+        return request,plan,ref
+
+    def recovery_history(self,request_id):
+        with self.connect() as db:return self.recovery_record(db,request_id)[1]
+
+    def recovery_context(self,db,request_id,*,latest=True):
+        request,plan,ref=self.recovery_record(db,request_id)
         if latest and db.execute('SELECT request_id FROM ingress_recoveries WHERE task_id=? ORDER BY serial DESC LIMIT 1',(ref['task_id'],)).fetchone()[0]!=request_id:raise ValueError('原恢复申请已经被新确认替代')
         _,original,origin=self.task_plan(db,ref['task_id']);self.known_observation(db,origin,plan['observation'])
         return request,plan,original,origin
