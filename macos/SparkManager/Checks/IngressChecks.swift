@@ -72,6 +72,17 @@ func ingressChecks() throws {
     acknowledged["node_plan_sha256"] = otherSHA; acknowledged["observation"] = .object(replaced)
     rejects("命令和状态同步自洽也不能替换原已知完整计划") { _ = try IngressRecoveryPlan(raw: acknowledged, original: known, taskID: known.migrationID) }
     rejects("独立原观察也必须核原已知完整计划") { _ = try IngressMigrationObservation(raw: replaced, original: known) }
+    func task(_ action: String, payload: [String: RPCValue], actor: String = "admin", key: String = "original") throws -> ManagedTask {
+        let raw: [String: RPCValue] = ["id": .string(action == "recover_ingress" ? String(repeating: "c", count: 32) : plan.migrationID), "actor": .string(actor), "action": .string(action), "status": .string("needs_attention"), "created_at": .int(1001), "payload": .object(payload), "idem_key": .string(key)]
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(ManagedTask.self, from: JSONEncoder().encode(raw))
+    }
+    let parentTask = try task("migrate_ingress", payload: plan.payload), requestTask = try task("recover_ingress", payload: recovery.payload)
+    try plan.validateTask(parentTask); try recovery.validateTask(requestTask)
+    expect(true, "原迁移和恢复控制任务分别绑定完整确认参数")
+    rejects("任务不能换原actor") { try plan.validateTask(task("migrate_ingress", payload: plan.payload, actor: "other")) }
+    rejects("任务不能换同ID原幂等键") { try plan.validateTask(task("migrate_ingress", payload: plan.payload, key: "changed"), reference: parentTask) }
+    rejects("恢复控制任务不能借父task正文") { try recovery.validateTask(parentTask) }
     var wrong = completeRaw
     if case var .object(status)? = wrong["status"] { status["business_verified"] = .bool(true); wrong["status"] = .object(status) }
     rejects("文件迁移回执不能伪造业务恢复") { _ = try IngressMigrationObservation(raw: wrong, original: plan) }
