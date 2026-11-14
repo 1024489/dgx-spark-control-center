@@ -416,7 +416,7 @@ class IngressMigration:
                 return None,command
             plan,plan_sha=self.reference(migration_id,plan_sha256)
             if plan is None:
-                if require_plan or any(os.path.lexists(path) for path in (self.active,self.plan_path.with_name(self.plan_path.name+'.spark-ingress-next'),self.active.with_name(self.active.name+'.spark-ingress-next'))):raise ValueError('原迁移不存在或元数据仍未确认')
+                if require_plan or self.unprepared_pending():raise ValueError('原迁移不存在或原现场仍未确认')
                 return None,command
             try:return self.summary(plan,plan_sha,self.verify(plan,stopped=False)),command
             except (ValueError,OSError):
