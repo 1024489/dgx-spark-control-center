@@ -1,8 +1,11 @@
 """新入口数据库已提交后，安装失败不能回到不兼容的旧组件。"""
 import json
+import fcntl
+import os
 import sqlite3
 import subprocess
 import unittest
+from unittest.mock import patch
 
 from controller.ingress_tasks import IngressStore
 import test_install as fixture
@@ -67,6 +70,49 @@ class InstallIngressSchemaTests(unittest.TestCase):
         fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,self.f.run_command);previous=self.current.readlink()
         with self.assertRaisesRegex(RuntimeError,'保留|停止'):fixture.installer.install_bundle(self.bundle('0.51.1'),self.home,self.failing_start(stop_fails=True))
         self.assertNotEqual(self.current.readlink(),previous);self.assertEqual(self.database.read_bytes(),self.committed)
+
+    def test_missing_both_metadata_tables_or_modified_ddl_is_unknown_not_legacy(self):
+        self.create_new_database()
+        for sql in ('ALTER TABLE ingress_origins ADD COLUMN unexpected TEXT','DROP TABLE ingress_origin_slots','DROP TABLE ingress_origin_schema'):
+            with sqlite3.connect(self.database) as db:db.execute(sql)
+            before=self.database.read_bytes()
+            for version in ('0.50.0','0.51.0'):
+                with self.subTest(sql=sql,version=version),self.assertRaises(ValueError):fixture.installer.install_bundle(self.bundle(version),self.home,self.f.run_command)
+                self.assertEqual(self.database.read_bytes(),before);self.assertFalse(self.current.exists());self.assertEqual(self.f.calls,[])
+
+    def test_format_change_after_initial_check_is_rechecked_under_daemon_barrier(self):
+        from test_ingress_schema import LEGACY
+        from controller.store import TaskStore
+        from controller.ingress_schema import upgrade_locked
+        fixture.installer.install_bundle(self.bundle('0.50.0'),self.home,self.f.run_command);previous=self.current.readlink()
+        TaskStore(self.database)
+        with sqlite3.connect(self.database) as db:db.execute(LEGACY)
+        original=fixture.installer.confirm_database_compatible;calls=[]
+        def race(home,version):
+            original(home,version);calls.append(version)
+            if len(calls)==1:
+                with (self.database.parent/'daemon.lock').open('a') as lock:
+                    os.chmod(lock.name,0o600);upgrade_locked(self.database.parent,lock)
+                self.committed=self.database.read_bytes()
+        self.f.calls.clear()
+        with patch.object(fixture.installer,'confirm_database_compatible',side_effect=race):
+            with self.assertRaisesRegex(ValueError,'格式|兼容'):fixture.installer.install_bundle(self.bundle('0.50.0'),self.home,self.f.run_command)
+        self.assertEqual(self.current.readlink(),previous);self.assertEqual(self.database.read_bytes(),self.committed)
+        self.assertFalse(any('enable' in args or 'daemon-reload' in args for args in self.f.calls))
+
+    def test_component_switch_holds_daemon_lock_but_enable_releases_it(self):
+        observed=[]
+        def run(args,**kwargs):
+            if args[0]=='systemd-analyze' or 'enable' in args:
+                with (self.database.parent/'daemon.lock').open('a') as lock:
+                    if 'enable' in args:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);observed.append('released')
+                    else:
+                        with self.assertRaises(BlockingIOError):fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        observed.append('held')
+            return self.f.run_command(args,**kwargs)
+        # 安装互斥仍由CLI持有；daemon屏障只覆盖入口/服务文件切换，不能跨enable造成死锁。
+        with fixture.installer.installation_lock(self.home):fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,run)
+        self.assertEqual(observed,['held','released'])
 
 
 if __name__=='__main__':unittest.main()
