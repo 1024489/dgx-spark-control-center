@@ -46,4 +46,42 @@ class CompletionQueryTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.query()
         self.assertTrue(self.locks())
 
+
+    def test_changed_persisted_recovery_boot_is_rejected_before_query(self):
+        import json
+        with self.service.tasks.connect(write=True) as db:
+            request=copy.deepcopy(self.accepted['request']);request['params']['recovery_boot']='bbbbbbbb-1111-4111-8111-111111111111'
+            db.execute('UPDATE maintenance_completion_intents SET request=?',(json.dumps(request),))
+        with self.assertRaises(ValueError):self.query()
+        self.assertEqual(self.methods,[])
+
+    def test_revoked_role_during_remote_query_cannot_return_result(self):
+        original=self.service.power_transport.exchange
+        def exchange(node,request,spec,**kwargs):
+            if request['method']=='power.completion':
+                self.actor_role='viewer'
+                return dict(ok=True,result=dict(protocol_version=1,scope='power_interlock_status',**request['params'],completion=copy.deepcopy(self.marker)))
+            return original(node,request,spec,**kwargs)
+        with patch.object(self.service.power_transport,'exchange',side_effect=exchange):
+            with self.assertRaises(ValueError):self.executor.query_completion_intent('uid:501','recovery-key')
+        self.assertTrue(self.locks())
+
+    def test_connection_changed_during_final_authority_cannot_return_result(self):
+        calls=[];original=self.executor.authority
+        def authority(actor):
+            calls.append(actor)
+            if len(calls)==6:(self.root/'ssh/known_hosts').write_text('changed trust')
+            return original(actor)
+        with patch.object(self.executor,'authority',side_effect=authority):
+            with self.assertRaises(ValueError):self.query()
+        self.assertEqual(len(calls),6)
+
+    def test_database_is_not_held_during_node_query(self):
+        original=self.service.power_transport.exchange
+        def exchange(node,request,spec,**kwargs):
+            with self.service.tasks.connect(write=True,exclusive=True) as db:db.execute('SELECT 1')
+            if request['method']=='power.completion':return dict(ok=True,result=dict(protocol_version=1,scope='power_interlock_status',**request['params'],completion=copy.deepcopy(self.marker)))
+            return original(node,request,spec,**kwargs)
+        with patch.object(self.service.power_transport,'exchange',side_effect=exchange):self.executor.query_completion_intent('uid:501','recovery-key')
+
 if __name__=='__main__':unittest.main()

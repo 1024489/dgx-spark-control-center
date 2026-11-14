@@ -1,4 +1,5 @@
 """完整原计划的内部电源执行；受理不是重启成功，失败只取消原安排。"""
+import json
 import sqlite3
 import subprocess
 import time
@@ -34,6 +35,44 @@ class MaintenancePower(MaintenancePreparations):
             if time.monotonic()>=deadline or self.power.pin(latest,node)!=pin or fingerprint(latest.control)!=control:raise ValueError('收尾来源或采样期限已变化')
             return dict(control_sha256=control,transport_pin=pin,current_boot=sampled_boot)
         return self.store.create_completion_preview(task_id,node,actor,report,self.authority,source,daemon_lock=daemon_lock)
+
+    def query_completion_intent(self,actor,key):
+        """只查询已领取的原收尾回执；结果未知时不重新发送。"""
+        started=time.monotonic();deadline=started+30
+        with self.store.connect() as db:
+            self.store.permission(actor,self.authority)
+            row=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+            if row is None or row['status']!='sending':raise ValueError('原收尾请求不存在或尚未进入发送阶段')
+            frozen=dict(row);request=json.loads(row['request']);task_id=row['parent_task_id'];node=row['node_id']
+            candidate=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(row['preview_id'],actor)).fetchone()
+            if candidate is None:raise ValueError('原收尾候选不存在')
+            candidate=dict(candidate);preview=json.loads(candidate['plan']);payload=json.loads(row['payload'])
+            if payload!=dict(preview_id=row['preview_id'],plan_sha256=candidate['sha256']) or preview.get('plan_sha256')!=candidate['sha256'] or fingerprint({k:v for k,v in preview.items() if k!='plan_sha256'})!=candidate['sha256'] or preview.get('preview_id')!=row['preview_id'] or preview.get('actor')!=actor or preview.get('parent_task_id')!=task_id or preview.get('node_id')!=node or preview.get('execution_available') is not False or preview.get('expires_at')!=candidate['expires_at']:raise ValueError('原收尾候选已变化')
+        context=self.store.recovery_parent(task_id,actor,self.authority);plan=context['plan']
+        if context['lock_mode']!='parent' or node not in plan['nodes']:raise ValueError('原收尾父任务或节点已变化')
+        saved=self.store.checkpoints(task_id);intent=saved.get('maintenance-intent:'+node)
+        if intent is None:raise ValueError('原电源意图不存在')
+        original=intent['request']['params'];params={k:original[k] for k in REFERENCES}
+        if preview.get('original_plan_sha256')!=plan['plan_sha256'] or preview.get('original_action_id')!=original['action_id'] or preview.get('transport_pin')!=plan['nodes'][node]['transport_pin']:raise ValueError('原收尾候选与维护计划不符')
+        params.update(recovery_id=frozen['id'],recovery_boot=preview.get('recovery_boot'))
+        if request!=dict(version=1,id=frozen['id'],method='power.complete',params=params):raise ValueError('原收尾请求关联不符')
+        before=self.exchange_original(node,'power.status',plan,intent,deadline);checked_receipt(before,original)
+        if before['phase'] not in ('firing','sent') or before['current_boot']!=params['recovery_boot']:raise ValueError('原电源阶段或恢复启动已变化')
+        result=self.exchange_original(node,'power.completion',plan,intent,deadline)
+        fields(result,('protocol_version','scope',*REFERENCES,'completion'))
+        if type(result['protocol_version']) is not int or result['protocol_version']!=1 or result['scope']!='power_interlock_status' or any(result[k]!=original[k] for k in REFERENCES):raise ValueError('原收尾查询关联不符')
+        after=self.exchange_original(node,'power.status',plan,intent,deadline);checked_receipt(after,original)
+        if after['phase'] not in ('firing','sent') or after['current_boot']!=before['current_boot']:raise ValueError('收尾查询期间启动或阶段变化')
+        marker=result['completion']
+        if marker is not None:checked_completion(marker,original,params)
+        def verify(db):
+            current=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+            current_candidate=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(frozen['preview_id'],actor)).fetchone()
+            if current is None or dict(current)!=frozen or current_candidate is None or dict(current_candidate)!=candidate or self.store.checkpoints_db(db,task_id).get('maintenance-intent:'+node)!=intent:raise ValueError('查询期间原收尾或电源意图已变化')
+            self.store.permission(actor,self.authority)
+            if self.power.pin(self.power.client(),node)!=plan['nodes'][node]['transport_pin']:raise ValueError('查询期间原节点连接身份已变化')
+        if self.store.recovery_parent(task_id,actor,self.authority,verify=verify)!=context or time.monotonic()>=deadline:raise ValueError('原收尾查询期间父任务、锁或期限已变化')
+        return dict(parent_task_id=task_id,node_id=node,recovery_id=frozen['id'],state='pending' if marker is None else 'confirmed',receipt=marker,services_restored=False,business_verified=False)
 
     def inspect_recovery_interlocks(self,task_id,actor):
         """查询原电源与收尾状态；不发新动作，不授权启动或释放锁。"""
