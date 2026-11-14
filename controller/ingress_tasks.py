@@ -6,7 +6,7 @@ import uuid
 from core.database import canonical
 from core.modes import identifier
 from core.system_versions import finite
-from .ingress_transport import checked_source, checked_observation, checked_command, sha, migration_id
+from .ingress_transport import checked_source, checked_observation, checked_command, checked_predecessor, sha, migration_id
 from .power_transport import boot, fingerprint
 from .recipes import fields
 from .store import TaskStore, TERMINAL
@@ -74,6 +74,17 @@ class IngressStore(TaskStore):
     @staticmethod
     def active_origin(db,original):
         return db.execute("SELECT 1 FROM ingress_tasks i JOIN tasks t ON i.task_id=t.id WHERE i.migration_id=? AND t.status NOT IN ('succeeded','cancelled','failed','rolled_back')",(original,)).fetchone() is not None
+
+    @classmethod
+    def validate_successor_fence(cls,db,origin,value):
+        fields(value,('protocol_version','scope','node_id','generation','component_digest','predecessor','command','revoked_without_plan'))
+        if origin is None or cls.current_origin(db,origin['node_id'],origin['generation'])!=origin or origin['node_plan_sha256'] is not None or cls.active_origin(db,origin['migration_id']):raise ValueError('当前原记录不具备已关闭的无备份屏障')
+        spec=origin['spec'];command=value['command'];predecessor=value['predecessor']
+        checked_command(command,spec,origin['migration_id']);checked_predecessor(predecessor)
+        if type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['scope']!='ingress_successor_fence' or value['revoked_without_plan'] is not True or any(value[k]!=spec[k] for k in ('node_id','generation','component_digest')) or command['operation']!='rollback' or command['plan_sha256'] is not None or command['command_revision']!=origin['last_revision'] or any(predecessor[k]!=command[k] for k in ('migration_id','source_sha256','command_revision')):raise ValueError('前驱屏障不属于当前已撤销原记录')
+        row=db.execute('SELECT command FROM ingress_commands WHERE migration_id=? AND revision=?',(origin['migration_id'],origin['last_revision'])).fetchone()
+        if row is None or row[0]!=canonical(command):raise ValueError('节点前驱命令不是协调端持久记录，不能收养')
+        return dict(predecessor)
 
     def create_preview(self,actor,spec,authority,*,direction='apply',migration_id=None,observed=None,current_boot=None):
         text(actor);checked_source(spec['source']);observed_at=self.clock() if observed is not None else None
