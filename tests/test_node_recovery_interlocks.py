@@ -49,3 +49,52 @@ class NodeRecoveryInterlockTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.check(boot='not-a-boot')
         self.expected[1]['params']['task_id']='e'*32
         with self.assertRaises(ValueError):self.check()
+    def test_reboot_release_requires_exact_receipt_and_same_current_boot(self):
+        new_boot='aaaaaaaa-1111-4111-8111-111111111111'
+        receipt=dict(self.power,protocol_version=1,phase='sent',unit='spark-maint-'+hashlib.sha256((self.node+':'+self.action).encode()).hexdigest(),created_at=100,not_before=160,cancel_before=155,current_boot=new_boot,execution_revoked=False,timer_stop_confirmed=False,power_confirmed=False,business_verified=False)
+        params={k:self.power[k] for k in ('node_id','generation','task_id','action_id')};params.update(recovery_id='9'*32,recovery_boot=new_boot)
+        completed=dict(protocol_version=1,scope='power_interlock_release',**params,original_expected_boot=self.boot,root_receipt=receipt,interlock_released=True,completed_at=170,power_confirmed=False,services_restored=False,business_verified=False)
+        self.db.execute('UPDATE node_actions SET result=? WHERE action_id=?',(canonical(dict(ok=True,result=receipt)),self.action))
+        self.db.execute('INSERT INTO power_completions VALUES (?,?,?)',(self.action,canonical(params),canonical(completed)))
+        self.assertEqual(self.check(boot=new_boot)['power_state'],'released')
+        with self.assertRaises(ValueError):self.check(boot=self.boot)
+        completed['recovery_id']='8'*32
+        self.db.execute('UPDATE power_completions SET result=? WHERE action_id=?',(canonical(completed),self.action))
+        with self.assertRaises(ValueError):self.check(boot=new_boot)
+    def test_sent_power_without_original_release_never_counts_as_closed(self):
+        self.db.execute('DELETE FROM node_actions WHERE action_id=?',(self.action,));self.add_power('sent')
+        with self.assertRaises(ValueError):self.check()
+    def test_unknown_preparation_fields_and_unsafe_claims_are_rejected(self):
+        row=self.db.execute('SELECT result FROM node_actions WHERE action_id=?',(self.prepare['action_id'],)).fetchone();value=json.loads(row['result'])
+        for change in (dict(services_restored=True),dict(vector_ingress_closed=True),dict(steps=['shell:unknown'])):
+            altered=json.loads(json.dumps(value));altered['result'].update(change)
+            self.db.execute('UPDATE node_actions SET result=? WHERE action_id=?',(canonical(altered),self.prepare['action_id']))
+            with self.subTest(change=change),self.assertRaises(ValueError):self.check()
+    def test_other_task_unconfirmed_power_and_unknown_kind_cannot_be_ignored(self):
+        other=dict(self.power,task_id='f'*32,action_id='9'*32)
+        request=dict(kind='power.schedule',params=other,helper_pin=dict(sha256='f'*64,device=1,inode=2),policy_sha256='e'*64)
+        self.db.execute('INSERT INTO node_actions VALUES (?,?,?,NULL)',(other['action_id'],canonical(request),'succeeded'))
+        with self.assertRaises(ValueError):self.check()
+        self.db.execute('DELETE FROM node_actions WHERE action_id=?',(other['action_id'],))
+        self.db.execute('INSERT INTO node_actions VALUES (?,?,?,?)',('unknown',canonical(dict(kind='future.unknown')),'succeeded',canonical(dict(ok=True,result={}))))
+        with self.assertRaises(ValueError):self.check()
+    def test_real_standard_node_action_is_recognized_and_bound(self):
+        import test_control_node as fixture
+        from agents.maintenance_recovery import verify_original_interlocks
+        case=fixture.ControlNodeTests('test_enabled_policy_without_writer_handoff_does_not_run_a_command');case.setUp()
+        try:
+            case.enable();case.state['boot_id']=self.boot
+            params=dict(case.params(),task_id=self.task,action_id='8'*32,expected_boot=self.boot)
+            response=case.call(params=params);self.assertTrue(response['ok'],response)
+            with case.node.journal().connect() as db:
+                value=verify_original_interlocks(db,node_id='head',generation=self.generation,role='head',task_id=self.task,current_boot=self.boot,expected=[dict(kind='action',params=params)])
+            self.assertEqual(value['action_states'][params['action_id']],'confirmed')
+        finally:case.doCleanups()
+    def test_completed_release_can_prove_outcome_when_original_ack_missing(self):
+        new_boot='aaaaaaaa-1111-4111-8111-111111111111'
+        receipt=dict(self.power,protocol_version=1,phase='sent',unit='spark-maint-'+hashlib.sha256((self.node+':'+self.action).encode()).hexdigest(),created_at=100,not_before=160,cancel_before=155,current_boot=new_boot,execution_revoked=False,timer_stop_confirmed=False,power_confirmed=False,business_verified=False)
+        params={k:self.power[k] for k in ('node_id','generation','task_id','action_id')};params.update(recovery_id='9'*32,recovery_boot=new_boot)
+        completed=dict(protocol_version=1,scope='power_interlock_release',**params,original_expected_boot=self.boot,root_receipt=receipt,interlock_released=True,completed_at=170,power_confirmed=False,services_restored=False,business_verified=False)
+        self.db.execute('UPDATE node_actions SET result=NULL WHERE action_id=?',(self.action,))
+        self.db.execute('INSERT INTO power_completions VALUES (?,?,?)',(self.action,canonical(params),canonical(completed)))
+        self.assertEqual(self.check(boot=new_boot)['power_state'],'released')
