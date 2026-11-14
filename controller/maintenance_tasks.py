@@ -14,7 +14,7 @@ from .maintenance_transport import validate_context, checked_preparation, PARAMS
 from .recipes import fields, text
 from .store import TaskStore, TERMINAL
 from .maintenance_evidence import validate_observation
-from .ingress_schema import require_maintenance_format
+from .ingress_schema import require_maintenance_format, require_daemon_lock
 
 ACTION='maintain_power'
 SCHEMA='''CREATE TABLE IF NOT EXISTS maintenance_previews(
@@ -193,10 +193,11 @@ class MaintenanceStore(TaskStore):
             if verify is not None:verify(db)
             return dict(task_id=task_id,plan=plan,lock_mode=mode,required_locks=required,lock_conflicts=conflicts)
 
-    def create_completion_preview(self,task_id,node,actor,report,authority,source):
+    def create_completion_preview(self,task_id,node,actor,report,authority,source,*,daemon_lock=None):
         """保存只读核对的收尾候选；此记录不允许发命令或释放维护锁。"""
         text(actor,200)
         if not callable(source):raise ValueError('收尾候选需要认证来源核对')
+        require_daemon_lock(self.path.parent,daemon_lock)
         with self.connect(write=True,exclusive=True) as db:
             self.permission(actor,authority);task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
             if task['status']!='needs_attention' or node not in plan['nodes'] or self.registry(db)!=plan['registry']:raise ValueError('原维护状态、节点或登记目录不符')
@@ -212,6 +213,7 @@ class MaintenanceStore(TaskStore):
             self.permission(actor,authority)
             current=self.clock();validate_observation(plan,task_id,intents,report,current)
             if current>value['expires_at']:raise ValueError('收尾候选采样已过期')
+            require_daemon_lock(self.path.parent,daemon_lock)
             require_maintenance_format(db)
             db.execute('INSERT INTO maintenance_completion_previews VALUES (?,?,?,?,?,?)',(value['preview_id'],actor,task_id,canonical(value),value['plan_sha256'],value['expires_at']))
         return value

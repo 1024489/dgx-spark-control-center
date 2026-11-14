@@ -104,13 +104,19 @@ def initialize(db):
         db.execute('INSERT INTO ingress_origin_schema VALUES (1,2)')
 
 
-def upgrade_locked(root,lock):
+def require_daemon_lock(root,lock):
     root=Path(root)
-    if (root/'RESTORE_OFFLINE.json').exists() or (root/'RESTORE_OFFLINE.json').is_symlink():raise ValueError('离线恢复目录禁止升级及启动协调服务')
-    info=os.fstat(lock.fileno());named=(root/'daemon.lock').lstat()
+    try:info=os.fstat(lock.fileno());named=(root/'daemon.lock').lstat()
+    except (AttributeError,OSError,ValueError) as exc:raise ValueError('入口升级需要原服务单实例锁') from exc
     if not stat.S_ISREG(info.st_mode) or (info.st_dev,info.st_ino)!=(named.st_dev,named.st_ino) or info.st_uid!=os.geteuid() or info.st_nlink!=1 or info.st_mode&0o077:raise ValueError('入口升级单实例锁身份无效')
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError as exc:raise ValueError('入口升级未取得单实例锁') from exc
+
+
+def upgrade_locked(root,lock):
+    root=Path(root)
+    if (root/'RESTORE_OFFLINE.json').exists() or (root/'RESTORE_OFFLINE.json').is_symlink():raise ValueError('离线恢复目录禁止升级及启动协调服务')
+    require_daemon_lock(root,lock)
     path=root/'control.sqlite'
     if not path.exists() and not path.is_symlink():return
     private_database(path)
