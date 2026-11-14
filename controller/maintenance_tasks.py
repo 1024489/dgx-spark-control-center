@@ -10,7 +10,7 @@ from core.maintenance import check_request, maintenance_impact
 from core.modes import identifier
 from core.system_versions import finite
 from .errors import UnconfirmedNodeAction
-from .power_transport import boot, checked_receipt, fingerprint, SCHEDULE
+from .power_transport import boot, checked_completion, checked_receipt, fingerprint, SCHEDULE
 from .maintenance_transport import validate_context, checked_preparation, PARAMS as PREPARATION_PARAMS
 from .recipes import fields, text
 from .store import TaskStore, TERMINAL
@@ -365,12 +365,15 @@ class MaintenanceStore(TaskStore):
             self._history_permission(actor,authority)
             return dict(parent_task_id=task_id,original_plan_sha256=plan['plan_sha256'],drafts=sorted(result,key=lambda value:(-value['created_at'],value['draft_id'])))
 
-    def create_completion_preview(self,task_id,node,actor,report,authority,source,*,daemon_lock=None):
+    def create_completion_preview(self,task_id,node,actor,report,authority,source,*,daemon_lock=None,guard=None):
         """保存只读核对的收尾候选；此记录不允许发命令或释放维护锁。"""
         text(actor,200)
-        if not callable(source):raise ValueError('收尾候选需要认证来源核对')
+        if not callable(source) or guard is not None and not callable(guard):raise ValueError('收尾候选需要认证来源核对')
         require_daemon_lock(self.path.parent,daemon_lock)
-        with self.connect(write=True,exclusive=True) as db:
+        with self.connect(write=True,exclusive=True) as db, (guard() if guard is not None else nullcontext()) as guard_check:
+            if guard_check is not None:
+                if not callable(guard_check):raise ValueError('收尾来源保护检查无效')
+                guard_check()
             self.permission(actor,authority);task,plan=self.task_plan(db,task_id);self.holds(db,task_id,plan);saved=self.checkpoints_db(db,task_id)
             if task['status']!='needs_attention' or node not in plan['nodes'] or self.registry(db)!=plan['registry']:raise ValueError('原维护状态、节点或登记目录不符')
             intents={name:saved['maintenance-intent:'+name]['request']['params'] for name in plan['nodes'] if 'maintenance-intent:'+name in saved}
@@ -388,6 +391,8 @@ class MaintenanceStore(TaskStore):
             if current>value['expires_at']:raise ValueError('收尾候选采样已过期')
             require_daemon_lock(self.path.parent,daemon_lock)
             db.execute('INSERT INTO maintenance_completion_previews VALUES (?,?,?,?,?,?)',(value['preview_id'],actor,task_id,canonical(value),value['plan_sha256'],value['expires_at']))
+            if guard_check is not None:guard_check()
+            require_daemon_lock(self.path.parent,daemon_lock);db.commit()
         return value
 
     def get_completion_preview(self,actor,preview_id):
@@ -398,6 +403,34 @@ class MaintenanceStore(TaskStore):
             plan=json.loads(row['plan'])
             if plan.get('preview_id')!=preview_id or plan.get('actor')!=actor or plan.get('parent_task_id')!=row['parent_task_id'] or plan.get('expires_at')!=row['expires_at'] or plan.get('execution_available') is not False or plan.get('plan_sha256')!=row['sha256'] or fingerprint({key:value for key,value in plan.items() if key!='plan_sha256'})!=row['sha256']:raise ValueError('原收尾候选记录不一致')
             return plan
+
+    def find_completion_intent(self,task_id,key,actor,authority):
+        """读取原身份的持久收尾摘要，不访问节点或改变任务。"""
+        text(actor,200);text(key,200)
+        with self.connect() as db:
+            self._history_permission(actor,authority);_,plan=self.task_plan(db,task_id)
+            table=db.execute("SELECT type FROM sqlite_master WHERE lower(name)='maintenance_completion_intents'").fetchone()
+            if table is None:
+                self._history_permission(actor,authority);return dict(intent=None)
+            if table['type']!='table':raise ValueError('原收尾意图格式无效')
+            row=db.execute('SELECT * FROM maintenance_completion_intents WHERE actor=? AND request_key=?',(actor,key)).fetchone()
+            if row is None:
+                self._history_permission(actor,authority);return dict(intent=None)
+            if row['parent_task_id']!=task_id or row['status'] not in ('accepted','sending') or not isinstance(row['id'],str) or re.fullmatch(r'[0-9a-f]{32}',row['id']) is None or not finite(row['created_at']):raise ValueError('原收尾意图身份或状态无效')
+            preview_row=db.execute('SELECT * FROM maintenance_completion_previews WHERE id=? AND actor=?',(row['preview_id'],actor)).fetchone()
+            if preview_row is None:raise ValueError('原收尾候选不存在')
+            preview=json.loads(preview_row['plan']);payload=json.loads(row['payload']);request=json.loads(row['request']);node=row['node_id']
+            if preview_row['parent_task_id']!=task_id or payload!=dict(preview_id=row['preview_id'],plan_sha256=preview_row['sha256']) or preview.get('plan_sha256')!=preview_row['sha256'] or fingerprint({k:v for k,v in preview.items() if k!='plan_sha256'})!=preview_row['sha256'] or preview.get('actor')!=actor or preview.get('preview_id')!=row['preview_id'] or preview.get('parent_task_id')!=task_id or preview.get('node_id')!=node or preview.get('original_plan_sha256')!=plan['plan_sha256'] or preview.get('expires_at')!=preview_row['expires_at'] or preview.get('execution_available') is not False:raise ValueError('原收尾候选或意图已变化')
+            saved=self.checkpoints_db(db,task_id);intent=saved.get('maintenance-intent:'+node)
+            if node not in plan['nodes'] or not isinstance(intent,dict) or preview.get('transport_pin')!=plan['nodes'][node]['transport_pin']:raise ValueError('原电源意图、节点或连接身份不存在')
+            original=intent['request']['params'];params={k:original[k] for k in ('node_id','generation','task_id','action_id')};params.update(recovery_id=row['id'],recovery_boot=preview['recovery_boot'])
+            if type(request.get('version')) is not int or request!=dict(version=1,id=row['id'],method='power.complete',params=params) or original['task_id']!=task_id or original['node_id']!=node or original['generation']!=plan['control_generation'] or original['action_id']!=preview['original_action_id'] or not boot(preview['recovery_boot']) or preview['recovery_boot']==original['expected_boot']:raise ValueError('原收尾请求关联不符')
+            marker=saved.get('maintenance-completion:'+node);state=row['status']
+            if marker is not None:
+                if state!='sending':raise ValueError('未发送的原收尾存在回执')
+                checked_completion(marker,original,params);state='confirmed'
+            result=dict(request_id=row['id'],request_key=key,parent_task_id=task_id,node_id=node,preview_id=row['preview_id'],plan_sha256=preview_row['sha256'],created_at=row['created_at'],state=state,services_restored=False,business_verified=False)
+            self._history_permission(actor,authority);return dict(intent=result)
 
     def record_completion_intent(self,actor,key,preview_id,plan_sha256,authority,source,*,daemon_lock=None,guard=None):
         """原确认先持久化唯一收尾意图；不发送节点命令或释放锁。"""

@@ -54,4 +54,24 @@ class CompletionFindRPCTests(unittest.TestCase):
         with self.service.tasks.connect(write=True) as db:db.execute('UPDATE task_checkpoints SET payload=? WHERE task_id=? AND name=?',(json.dumps(marker),self.task['id'],'maintenance-completion:worker'))
         self.assertFalse(self.find()['ok']);self.assertTrue(self.locks())
 
+    def test_role_revoked_while_read_waits_is_not_delivered(self):
+        import threading
+        entered=threading.Event();results=[];lookup=self.service.role_lookup
+        def role(actor):
+            entered.set();return lookup(actor)
+        self.service.role_lookup=role
+        with self.service.tasks.connect(write=True,exclusive=True) as db:
+            thread=threading.Thread(target=lambda:results.append(self.find()));thread.start()
+            try:
+                self.assertTrue(entered.wait(2));thread.join(.08);self.assertTrue(thread.is_alive())
+                self.server.roles={501:'viewer'}
+            finally:db.rollback();thread.join(5)
+        self.assertFalse(thread.is_alive());self.assertEqual(len(results),1);self.assertFalse(results[0]['ok']);self.assertNotIn('result',results[0])
+
+    def test_find_capability_is_admin_only_and_available_readonly(self):
+        request=dict(version=1,id='caps',method='system.capabilities',params={})
+        self.service.read_only=True
+        self.assertTrue(self.service.handle(request,Principal('uid:501','admin'))['result']['maintenance_completion_find'])
+        self.assertFalse(self.service.handle(request,Principal('uid:501','viewer'))['result']['maintenance_completion_find'])
+
 if __name__=='__main__':unittest.main()

@@ -43,12 +43,45 @@ class CompletionPreviewRPCTests(unittest.TestCase):
         self.service.read_only=True;self.assertFalse(self.create()['ok']);self.assertEqual(self.count(),0)
     def test_guard_missing_or_boot_change_prevents_preview(self):
         self.service.recovery_control_guard=None;self.assertFalse(self.create()['ok']);self.assertEqual(self.count(),0)
-        self.service.recovery_control_guard=self.server.recovery_control_guard;self.value['current_boot']='bbbbbbbb-1111-4111-8111-111111111111'
+        self.service.recovery_control_guard=self.server.recovery_control_guard;seen=[]
+        def change(node,method):
+            if method=='power.status':
+                seen.append(True)
+                if len(seen)==3:self.value['current_boot']='bbbbbbbb-1111-4111-8111-111111111111'
+        self.after=change
         self.assertFalse(self.create()['ok']);self.assertEqual(self.count(),0)
     def test_other_admin_cannot_read_and_expired_remains_viewable(self):
         result=self.create();self.assertTrue(result['ok'],result);plan=result['result'];self.server.roles={501:'admin',502:'admin'}
         self.assertFalse(self.rpc('maintenance.completion.preview.get',dict(preview_id=plan['preview_id']),actor='uid:502')['ok'])
         self.now=plan['expires_at']+1;read=self.rpc('maintenance.completion.preview.get',dict(preview_id=plan['preview_id']))
         self.assertTrue(read['ok'],read);self.assertTrue(read['result']['expired']);self.assertFalse(read['result']['execution_available'])
+
+    def test_guard_failure_after_insert_rolls_back_preview_and_format(self):
+        from contextlib import contextmanager
+        from controller.ingress_schema import version
+        original=self.server.recovery_control_guard;checks=[]
+        with self.service.tasks.connect() as db:before=version(db)
+        @contextmanager
+        def guard():
+            with original() as check:
+                def checked():
+                    check();checks.append(True)
+                    if len(checks)==2:raise ValueError('模拟来源保护失效')
+                yield checked
+        self.service.recovery_control_guard=guard
+        self.assertFalse(self.create()['ok']);self.assertEqual(len(checks),2);self.assertEqual(self.count(),0)
+        with self.service.tasks.connect() as db:self.assertEqual(version(db),before)
+        self.assertTrue(self.locks())
+
+    def test_revocation_during_sampling_prevents_persistence(self):
+        def revoke(node,method):
+            if method=='power.status':self.server.roles={501:'viewer'}
+        self.after=revoke;self.assertFalse(self.create()['ok']);self.assertEqual(self.count(),0);self.assertTrue(self.locks())
+
+    def test_capability_requires_admin_and_real_source_guard(self):
+        self.assertTrue(self.rpc('system.capabilities',{})['result']['maintenance_completion_previews'])
+        self.assertFalse(self.rpc('system.capabilities',{},role='viewer')['result']['maintenance_completion_previews'])
+        self.service.recovery_control_guard=None
+        self.assertFalse(self.rpc('system.capabilities',{})['result']['maintenance_completion_previews'])
 
 if __name__=='__main__':unittest.main()

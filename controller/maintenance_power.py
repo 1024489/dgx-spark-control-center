@@ -15,7 +15,7 @@ from .maintenance_evidence import power_observation
 
 
 class MaintenancePower(MaintenancePreparations):
-    def preview_power_completion(self,task_id,node,actor,*,daemon_lock):
+    def preview_power_completion(self,task_id,node,actor,*,daemon_lock,guard=None):
         """按原电源回执和固定节点连接采样；候选不触发节点写入。"""
         context=self.store.recovery_parent(task_id,actor,self.authority);plan=context['plan'];saved=self.store.checkpoints(task_id)
         intent=saved.get('maintenance-intent:'+node)
@@ -35,7 +35,7 @@ class MaintenancePower(MaintenancePreparations):
             latest=self.power.client()
             if time.monotonic()>=deadline or self.power.pin(latest,node)!=pin or fingerprint(latest.control)!=control:raise ValueError('收尾来源或采样期限已变化')
             return dict(control_sha256=control,transport_pin=pin,current_boot=sampled_boot)
-        return self.store.create_completion_preview(task_id,node,actor,report,self.authority,source,daemon_lock=daemon_lock)
+        return self.store.create_completion_preview(task_id,node,actor,report,self.authority,source,daemon_lock=daemon_lock,guard=guard)
 
     def accept_power_completion(self,actor,key,preview_id,plan_sha256):
         """重新观察原电源状态后，在服务守卫中持久受理；不发送节点动作。"""
