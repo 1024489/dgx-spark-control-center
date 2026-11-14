@@ -27,7 +27,7 @@ def version(db):
     if any(row[1]!='table' for row in objects):raise ValueError('入口数据库保留名称被未知对象占用')
     definitions={row[0]:row[2] for row in objects}
     if not definitions:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE substr(name,1,8)='ingress_'").fetchone():raise ValueError('入口历史子对象仍在而主记录缺损，禁止初始化空库')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE substr(lower(name),1,8)='ingress_'").fetchone():raise ValueError('入口历史子对象仍在而主记录缺损，禁止初始化空库')
         return 0
     if 'ingress_origins_next' in definitions:raise ValueError('入口升级存在未知临时表，保持原现场')
     if db.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','index') AND sql IS NOT NULL AND tbl_name IN ('ingress_origins','ingress_origin_slots','ingress_origin_schema')").fetchone():raise ValueError('入口表结构存在未知索引或触发器')
