@@ -73,7 +73,7 @@ class MaintenanceImpactRPCTests(unittest.TestCase):
         request=dict(action='reboot',nodes=['worker'],registry_revision=1)
         self.observed['worker']['services']['embedding']=dict(state='stopped',ready=False)
         with patch.object(self.service.fleet,'collect',return_value=self.observed) as collect:
-            impact,catalog=self.service.maintenance_impact_with_catalog(request)
+            impact,catalog=self.service.maintenance_impact_with_catalog(request,include_catalog=True)
         collect.assert_called_once()
         for node,observation in impact['node_observations'].items():
             self.assertEqual(catalog['nodes'][node]['sampled_at'],observation['sampled_at'])
