@@ -115,6 +115,30 @@ func ingressChecks() throws {
     var wrong = completeRaw
     if case var .object(status)? = wrong["status"] { status["business_verified"] = .bool(true); wrong["status"] = .object(status) }
     rejects("文件迁移回执不能伪造业务恢复") { _ = try IngressMigrationObservation(raw: wrong, original: plan) }
+    let revokeFixture = fixture.deletingLastPathComponent().appendingPathComponent("ingress-unprepared-revoke.json")
+    let revokeDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: revokeFixture))
+    guard case let .object(originalRaw)? = revokeDocument["plan"], case let .object(reconfirmedRaw)? = revokeDocument["recovery"], case let .object(reconfirmedResult)? = revokeDocument["result"], case let .object(reconfirmedTask)? = revokeDocument["task"] else { fatalError("重新确认撤销夹具不完整") }
+    let oldPlan = try IngressMigrationPlan(raw: originalRaw)
+    let reconfirmed = try IngressRecoveryPlan(raw: reconfirmedRaw, original: oldPlan, taskID: oldPlan.migrationID)
+    expect(reconfirmed.currentBoot != oldPlan.expectedBoot && reconfirmed.nodePlanSHA256 == nil, "明确新来源只撤销未准备旧意图，不重新绑定原计划")
+    let taskDecoder = JSONDecoder(); taskDecoder.keyDecodingStrategy = .convertFromSnakeCase
+    let newTask = try taskDecoder.decode(ManagedTask.self, from: JSONEncoder().encode(reconfirmedTask))
+    let result = try IngressMigrationResult(raw: reconfirmedResult, original: oldPlan, task: newTask, recovery: reconfirmed)
+    expect(!result.observation.found && !result.observation.servicesRestored, "新来源撤销回执不伪装文件回退或服务恢复")
+    for change in [["direction": RPCValue.string("apply")], ["schema_version": .int(1)], ["current_boot": .string(oldPlan.expectedBoot)], ["node_plan_sha256": .string(String(repeating: "a", count: 64))], ["extra": .bool(true)]] {
+        var bad = reconfirmedRaw; bad.merge(change) { _, new in new }
+        rejects("新来源不能继续旧意图或改变确切确认范围") { _ = try IngressRecoveryPlan(raw: bad, original: oldPlan, taskID: oldPlan.migrationID) }
+    }
+    guard case let .object(currentSpec)? = reconfirmedRaw["unprepared_spec"] else { fatalError("当前来源缺失") }
+    for key in ["node_id", "generation", "component_version", "component_digest", "transport_pin", "control_sha256"] {
+        var spec = currentSpec; spec[key] = key.hasSuffix("sha256") || key == "component_digest" || key == "transport_pin" ? .string(String(repeating: "f", count: 64)) : .string("other")
+        var bad = reconfirmedRaw; bad["unprepared_spec"] = .object(spec)
+        rejects("重新确认不能更换原身份或控制组件：" + key) { _ = try IngressRecoveryPlan(raw: bad, original: oldPlan, taskID: oldPlan.migrationID) }
+    }
+    guard case var .object(revokedObservation)? = reconfirmedResult["observation"], case var .object(boundCommand)? = revokedObservation["command"] else { fatalError("撤销回执缺命令") }
+    boundCommand["unprepared_source_sha256"] = .string(String(repeating: "f", count: 64)); revokedObservation["command"] = .object(boundCommand)
+    var badResult = reconfirmedResult; badResult["observation"] = .object(revokedObservation)
+    rejects("本次结果不能借用其他来源的撤销屏障") { _ = try IngressMigrationResult(raw: badResult, original: oldPlan, task: newTask, recovery: reconfirmed) }
 }
 
 private func tryPendingRoundTrip(_ operation: OperationSubmission) -> OperationSubmission? {
