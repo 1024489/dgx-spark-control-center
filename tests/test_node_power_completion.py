@@ -84,6 +84,21 @@ class NodePowerCompletionTests(unittest.TestCase):
         self.call('power.status',self.ref())
         self.assertFalse(self.complete()['ok']);self.assertEqual(self.completed_rows(),0)
 
+    def test_completed_replay_rejects_completion_view_even_if_marker_matches(self):
+        self.sent();self.assertTrue(self.complete()['ok'])
+        with self.node.journal().connect(write=True) as db:
+            db.execute('CREATE TABLE completion_shadow AS SELECT * FROM power_completions')
+            db.execute('DROP TABLE power_completions');db.execute('CREATE VIEW power_completions AS SELECT * FROM completion_shadow')
+        before=len(self.calls);self.assertFalse(self.complete()['ok']);self.assertEqual(len(self.calls),before)
+
+    def test_bad_completion_record_cannot_mark_running_power_as_settled(self):
+        with self.node.journal().connect(write=True) as db:
+            db.execute('INSERT INTO power_completions VALUES (?,?,?)',(self.params['action_id'],json.dumps(self.completion),json.dumps({'recovery_id':'wrong'})))
+        self.assertFalse(self.call('power.status',self.ref())['ok']);self.assertFalse(self.call('power.completion',self.ref())['ok'])
+        with self.node.journal().connect() as db:self.assertEqual(db.execute('SELECT status FROM node_actions WHERE action_id=?',(self.params['action_id'],)).fetchone()[0],'running')
+        with self.assertRaises(ValueError):
+            with operation_lock(self.node):pass
+
     def test_completion_view_cannot_mark_running_power_as_settled(self):
         with self.node.journal().connect(write=True) as db:
             db.execute('DROP TABLE power_completions');db.execute('CREATE VIEW power_completions AS SELECT action_id FROM node_actions')
