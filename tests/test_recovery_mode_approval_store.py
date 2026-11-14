@@ -47,6 +47,13 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
         result=self.store.approve('uid:501','matching',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=4)
         self.assertEqual(result['mode_sha256'],digest)
 
+    def test_delayed_approval_cannot_undo_a_later_revoke(self):
+        digest=recovery_mode_fingerprint(self.mode)
+        b=self.store.approve('uid:501','b',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=4,expected_approval_version=0)
+        self.store.revoke('uid:501','revoke',b['approval_id'],self.authority,expected_approval_version=1)
+        with self.assertRaises(ValueError):self.store.approve('uid:501','late-a',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=4,expected_approval_version=0)
+        with self.assertRaises(ValueError):self.store.active(self.mode['id'],1)
+
     def test_concurrent_approvals_allow_only_one_active_record(self):
         from concurrent.futures import ThreadPoolExecutor
         def run(key):
