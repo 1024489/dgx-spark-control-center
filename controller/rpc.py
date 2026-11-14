@@ -32,6 +32,9 @@ from .storage import ACTION as STORAGE_ACTION, StorageStore, StorageJobs, check_
 from .backup_tasks import ACTIONS as BACKUP_ACTIONS, BackupStore, BackupJobs, CHUNK_BYTES, check_payload as backup_payload
 from .download_tasks import ACTION as DOWNLOAD_ACTION, CONTROL_ACTIONS as DOWNLOAD_CONTROLS,DownloadStore,Downloads,check_payload as download_payload,check_control_payload,check_resume_payload
 from .maintenance_tasks import MaintenanceStore, ACTION as MAINTENANCE_ACTION, check_payload as maintenance_payload
+from .ingress_tasks import ACTION as INGRESS_ACTION, IngressRecoveryStore, IngressRecoveryJobs, check_payload as ingress_payload
+
+INGRESS_ACTIONS=(INGRESS_ACTION,'recover_ingress')
 
 
 @dataclass(frozen=True)
@@ -70,7 +73,8 @@ class RPCService:
     WRITES = {'registry.save', 'modes.save', 'modes.clone', 'modes.archive', 'modes.delete', 'tasks.submit', 'tasks.withdraw', 'tasks.cancel', 'recipes.runtime.recover', 'recipes.runtime.recovery.withdraw','recipes.model.recover','recipes.model.recovery.withdraw'}
     READS=READS|{'downloads.catalog','downloads.preview','downloads.resume.preview','downloads.assets','downloads.asset','downloads.manifest','maintenance.node','maintenance.impact','maintenance.power.preflight'}
     READS=READS|{'maintenance.preview.get','maintenance.preparation.preflight'}
-    WRITES=WRITES|{'maintenance.preview'}
+    WRITES=WRITES|{'maintenance.preview','ingress.preview','ingress.recovery.preview'}
+    READS=READS|{'ingress.preflight','ingress.preview.get','ingress.recovery.preview.get'}
     RECIPE_ACTIONS = {'recipe_save': 'save_recipe', 'recipe_clone': 'clone_recipe', 'recipe_archive': 'archive_recipe'}
 
     def __init__(self, root, snapshot=None, inspector=None, read_only=False, mode_adapter_factory=None):
@@ -88,6 +92,8 @@ class RPCService:
         self.modes = ModeStore(root / 'control.sqlite')
         self.registry = RegistryStore(root / 'control.sqlite')
         self.maintenance_store=MaintenanceStore(root/'control.sqlite')
+        self.ingress_store=IngressRecoveryStore(root/'control.sqlite');self.ingress_transport=None
+        self.ingress_wakeup=threading.Event();self.ingress_health=lambda:dict(status='not_started',alive=False)
         self.configurations = ConfigurationStore(root / 'control.sqlite')
         self.alerts = AlertStore(root / 'control.sqlite')
         self.alert_wakeup = threading.Event()
@@ -212,6 +218,21 @@ class RPCService:
         return value
 
     @property
+    def ingress_flag(self):
+        if self.read_only or self.ingress_transport is None:return False
+        try:return self.ingress_transport.client().control.get('ingress_migration') is True
+        except (OSError,ValueError):return False
+
+    def ingress_authority(self,actor):
+        health=self.ingress_health();transport=self.ingress_transport
+        value=dict(read_only=self.read_only,ingress_migration=not self.read_only and transport is not None and transport.ready(),execution_ready=not self.read_only and health.get('alive') is True and health.get('status')=='ready',generation=transport.topology['generation'] if transport is not None else None)
+        value['role']=self.role_lookup(actor);return value
+
+    def ingress_jobs(self,*,stopping=lambda:False):
+        if self.ingress_transport is None:raise NotImplementedError()
+        return IngressRecoveryJobs(self.ingress_store,self.ingress_transport,self.ingress_authority,stopping=stopping)
+
+    @property
     def maintenance_jobs(self):
         from .maintenance_power import MaintenancePower
         if self.power_transport is None or self.preparation_transport is None:raise NotImplementedError()
@@ -244,12 +265,14 @@ class RPCService:
             if principal.role not in ('admin', 'operator', 'viewer'):
                 return self.error(request_id, 'forbidden', '当前系统身份未获授权')
             download_admin=principal.role=='admin' and self.role_lookup(principal.identity)=='admin'
+            if method.startswith('ingress.') and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复需要当前管理员权限')
+            if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in INGRESS_ACTIONS and not download_admin:return self.error(request_id,'forbidden','入口迁移及恢复任务需要当前管理员权限')
             if method in ('maintenance.preview','maintenance.preview.get') and not download_admin:return self.error(request_id,'forbidden','持久维护确认计划需要当前管理员权限')
             if method in ('tasks.submit','tasks.withdraw') and request['params'].get('action')==MAINTENANCE_ACTION and not download_admin:return self.error(request_id,'forbidden','维护任务需要当前管理员权限')
             if (method.startswith('downloads.') or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS))) and not download_admin:return self.error(request_id,'forbidden','模型下载及控制申请需要管理员权限')
             if not download_admin and method in ('tasks.get','tasks.result','tasks.events','tasks.cancel','tasks.find'):
                 target=self.tasks.find(principal.identity,request['params'].get('key')) if method=='tasks.find' else self.tasks.get(request['params'].get('task_id'))
-                if target is not None and target['action'] in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION):return self.error(request_id,'forbidden','下载及维护任务详情需要当前管理员权限')
+                if target is not None and target['action'] in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION,*INGRESS_ACTIONS):return self.error(request_id,'forbidden','下载及维护任务详情需要当前管理员权限')
             if (method.startswith(('backups.','storage.')) or (method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (*BACKUP_ACTIONS,STORAGE_ACTION))) and principal.role!='admin':
                 return self.error(request_id,'forbidden','备份配置和下载需要管理员权限')
             if method=='tasks.result' and principal.role!='admin':
@@ -271,12 +294,13 @@ class RPCService:
                 return self.error(request_id, 'forbidden', '隔离清理恢复需要管理员权限')
             result = self.dispatch(method, request['params'], principal)
             # 读取可能等库；维护详情与缓存回执交付前重新核当前身份。
-            sensitive=method in ('tasks.submit','tasks.withdraw') and request['params'].get('action')==MAINTENANCE_ACTION
+            sensitive=method.startswith('ingress.') or method in ('tasks.submit','tasks.withdraw') and request['params'].get('action') in (MAINTENANCE_ACTION,*INGRESS_ACTIONS)
             if method in ('tasks.get','tasks.result','tasks.events','tasks.cancel'):
-                sensitive=self.tasks.get(request['params']['task_id'])['action']==MAINTENANCE_ACTION
-            elif method=='tasks.find':sensitive=result['task'] is not None and result['task']['action']==MAINTENANCE_ACTION
+                sensitive=self.tasks.get(request['params']['task_id'])['action'] in (MAINTENANCE_ACTION,*INGRESS_ACTIONS)
+            elif method=='tasks.find':sensitive=result['task'] is not None and result['task']['action'] in (MAINTENANCE_ACTION,*INGRESS_ACTIONS)
             if sensitive and (principal.role!='admin' or self.role_lookup(principal.identity)!='admin' or method in self.WRITES and self.read_only):return self.error(request_id,'forbidden','维护任务交付需要当前管理员及相应服务权限')
-            if method=='tasks.list' and (principal.role!='admin' or self.role_lookup(principal.identity)!='admin'):result=[task for task in result if task['action'] not in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION)]
+            if method=='system.capabilities' and (principal.role!='admin' or self.role_lookup(principal.identity)!='admin'):result['ingress_actions']=[]
+            if method=='tasks.list' and (principal.role!='admin' or self.role_lookup(principal.identity)!='admin'):result=[task for task in result if task['action'] not in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION,*INGRESS_ACTIONS)]
             return {'version': 1, 'id': request_id, 'ok': True, 'result': result}
         except NotImplementedError:
             return self.error(request_id, 'unsupported', '该能力尚未接管或未配置，服务器拒绝执行')
@@ -291,6 +315,22 @@ class RPCService:
         return {'version': 1, 'id': request_id, 'ok': False, 'error': {'code': code, 'message': message}}
 
     def dispatch(self, method, p, principal):
+        if method=='ingress.preflight':
+            fields(p)
+            if self.ingress_transport is None:raise NotImplementedError()
+            value=self.ingress_transport.catalog();authority=self.ingress_authority(principal.identity)
+            return dict(spec=value,execution_available=all(authority.get(k) is True for k in ('ingress_migration','execution_ready')) and authority['role']=='admin')
+        if method=='ingress.preview':
+            fields(p,(),('direction',));return self.ingress_jobs().preview(principal.identity,direction=p.get('direction','apply'))
+        if method=='ingress.recovery.preview':
+            fields(p,('task_id','direction'));return self.ingress_jobs().recovery_preview(principal.identity,text(p['task_id'],'原迁移任务ID'),direction=p['direction'])
+        if method in ('ingress.preview.get','ingress.recovery.preview.get'):
+            fields(p,('preview_id',));preview_id=text(p['preview_id'],'原迁移预览ID');recovery=method=='ingress.recovery.preview.get'
+            with self.ingress_store.connect() as db:
+                row,plan=(self.ingress_store.recovery_preview_db if recovery else self.ingress_store.preview_db)(db,principal.identity,preview_id);available=False;reference='request_id' if recovery else 'task_id'
+                try:self.ingress_store.live(plan,principal.identity,self.ingress_authority);available=row[reference] is None
+                except ValueError:pass
+            return dict(plan=plan,expired=self.ingress_store.clock()>plan['expires_at'],execution_available=available,**{reference:row[reference]})
         if method=='downloads.catalog':
             fields(p,('node_id',));node=text(p['node_id'],'下载节点',128);registry=self.registry.get()
             if registry is None or registry['nodes'].get(node,{}).get('role')!='spark':raise ValueError('只能查询已登记Spark节点的下载目录')
@@ -330,7 +370,7 @@ class RPCService:
             return operation(principal.identity,p['query_id'],p['offset'],p['limit'])
         if method == 'system.capabilities':
             fields(p)
-            maintenance=self.maintenance_authority(principal.identity)
+            maintenance=self.maintenance_authority(principal.identity);ingress=self.ingress_authority(principal.identity)
             return {'protocol_version': 1, 'server_version': self.server_version, 'identity': principal.identity,
                     'role': principal.role, 'author_modes': principal.role == 'admin' and not self.read_only,
                     'execute_modes': self.execute_modes and principal.role in ('admin', 'operator'),
@@ -351,6 +391,8 @@ class RPCService:
                     'diagnostic_access_audit': True, 'diagnostic_access_operations': ['result_read'],
                     'system_snapshots':True,'system_snapshot_versions':[2],
                     'maintenance_impact':True,'maintenance_impact_versions':[1],'maintenance_actions':([MAINTENANCE_ACTION] if principal.role=='admin' and all(maintenance.get(key) is True for key in ('execution_ready','power_maintenance')) and self.role_lookup(principal.identity)=='admin' else []),
+                    'ingress_tasks':True,'ingress_migration_protocol':2,'ingress_plan_versions':[1],'ingress_recovery_plan_versions':[1],
+                    'ingress_migration':self.ingress_flag,'ingress_monitor':self.ingress_health(),'ingress_actions':list(INGRESS_ACTIONS) if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and all(ingress.get(k) is True for k in ('ingress_migration','execution_ready')) else [],
                     'maintenance_tasks':True,'maintenance_monitor':self.maintenance_health(),
                     'maintenance_observation_versions':[1,2],'maintenance_boot_evidence':True,
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
@@ -580,6 +622,7 @@ class RPCService:
             action = p['action']
             if action == 'inspect':
                 fields(p['payload'])
+            elif action in INGRESS_ACTIONS:ingress_payload(p['payload'])
             elif action==MAINTENANCE_ACTION:maintenance_payload(p['payload'])
             elif action==DOWNLOAD_ACTION:download_payload(p['payload'])
             elif action=='resume_download':check_resume_payload(p['payload'])
@@ -613,6 +656,9 @@ class RPCService:
             if prior is not None:
                 if prior['action'] != action or canonical(prior['payload']) != canonical(p['payload']): raise ValueError('幂等键已被不同请求使用')
                 return prior
+            if action in INGRESS_ACTIONS:
+                operation=self.ingress_store.submit_migration if action==INGRESS_ACTION else self.ingress_store.submit_recovery
+                task=operation(principal.identity,key,p['payload'],self.ingress_authority);self.ingress_wakeup.set();return task
             if action==MAINTENANCE_ACTION:
                 plan=self.maintenance_store.get_preview(principal.identity,p['payload']['preview_id'])
                 if plan['schema_version']!=2:raise ValueError('公开维护需要完整v2原计划，请重新预检查')
@@ -671,6 +717,9 @@ class RPCService:
                     plan_mode(document, self.snapshot())
             return self.tasks.submit(principal.identity, key, action, p['payload'])
         if method == 'tasks.withdraw':
+            if p.get('action') in INGRESS_ACTIONS:
+                fields(p,('key','action','payload'));operation=self.ingress_store.withdraw_migration if p['action']==INGRESS_ACTION else self.ingress_store.withdraw_recovery
+                return operation(principal.identity,text(p['key'],'幂等键'),p['payload'],self.ingress_authority)
             if p.get('action')==MAINTENANCE_ACTION:
                 fields(p,('key','action','payload'));maintenance_payload(p['payload']);return self.maintenance_store.withdraw_maintenance(principal.identity,text(p['key'],'幂等键'),p['payload'],self.maintenance_authority)
             if p.get('action') in (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS):
@@ -713,7 +762,7 @@ class RPCService:
             return {'task': self.tasks.find(principal.identity, text(p['key'], '幂等键'))}
         if method == 'tasks.list':
             fields(p, (), ('limit',))
-            excluded=() if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' else (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION)
+            excluded=() if principal.role=='admin' and self.role_lookup(principal.identity)=='admin' else (DOWNLOAD_ACTION,*DOWNLOAD_CONTROLS,MAINTENANCE_ACTION,*INGRESS_ACTIONS)
             return self.tasks.list(p.get('limit',100),summary=True,exclude_actions=excluded)
         if method in ('tasks.get', 'tasks.result', 'tasks.cancel', 'tasks.events'):
             fields(p, ('task_id',), ('after',) if method == 'tasks.events' else ())
@@ -728,6 +777,9 @@ class RPCService:
             if method == 'tasks.cancel':
                 if task['actor'] != principal.identity and principal.role != 'admin':
                     return self._forbidden_cancel()
+                if task['action'] in INGRESS_ACTIONS:
+                    operation=self.ingress_store.request_cancel if task['action']==INGRESS_ACTION else self.ingress_store.cancel_recovery
+                    operation(task_id,principal.identity,self.ingress_authority);self.ingress_wakeup.set();return self.tasks.get(task_id)
                 if task['action']==MAINTENANCE_ACTION:
                     self.maintenance_store.request_cancel(task_id,principal.identity,self.maintenance_authority);self.maintenance_wakeup.set();return self.tasks.get(task_id)
                 if task['action']==DOWNLOAD_ACTION:
