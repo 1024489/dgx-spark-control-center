@@ -191,3 +191,26 @@ class NodeRecoveryInterlockTests(unittest.TestCase):
             with patch('agents.maintenance_recovery.read_boot_id',return_value='aaaaaaaa-1111-4111-8111-111111111111'):
                 with self.assertRaises(ValueError):inspect_original_interlocks(case.node,request)
         finally:case.doCleanups()
+    def test_fifo_sources_cannot_hang_while_holding_node_lock(self):
+        import os
+        import signal
+        from unittest.mock import patch
+        import test_control_node as fixture
+        from agents.maintenance_recovery import inspect_original_interlocks
+        case=fixture.ControlNodeTests('test_enabled_policy_without_writer_handoff_does_not_run_a_command');case.setUp()
+        try:
+            case.enable();case.state['boot_id']=self.boot
+            policy=case.root/'state'/'policy.json';policy.write_text(canonical(case.policy));policy.chmod(0o600)
+            params=dict(case.params(),task_id=self.task,action_id='8'*32,expected_boot=self.boot);self.assertTrue(case.call(params=params)['ok'])
+            request=dict(task_id=self.task,expected_boot=self.boot,actions=[dict(kind='action',params=params)])
+            def timeout(*_):raise TimeoutError('检查持锁阻塞')
+            previous=signal.signal(signal.SIGALRM,timeout)
+            try:
+                for path in (case.root/'legacy'/'remote_agent.py',case.root/'state'/'writer.json'):
+                    original=path.with_name(path.name+'.saved');path.rename(original);os.mkfifo(path,0o600)
+                    try:
+                        signal.alarm(2)
+                        with patch('agents.maintenance_recovery.read_boot_id',return_value=self.boot),self.assertRaises(ValueError):inspect_original_interlocks(case.node,request)
+                    finally:signal.alarm(0);path.unlink();original.rename(path)
+            finally:signal.signal(signal.SIGALRM,previous)
+        finally:case.doCleanups()
