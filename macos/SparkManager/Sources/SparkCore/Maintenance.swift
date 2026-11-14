@@ -197,7 +197,7 @@ public struct MaintenanceRecoveryPreflight {
 public struct MaintenanceRecoveryModes {
     public struct Candidate: Identifiable {
         public var id: String { mode.id }
-        public let mode: ModeRevision, approvedBy: String, modeSHA: String
+        public let mode: ModeRevision, approvedBy: String, modeSHA: String, approvalID: String
         public let unspecifiedServices: [String], additionalServices: [String], additionalNodes: [String]
     }
     public let lockMode: String, modes: [Candidate]
@@ -220,14 +220,14 @@ public struct MaintenanceRecoveryModes {
             let mode = try decoder.decode(ModeRevision.self, from: JSONEncoder().encode(RPCValue.object(modeRaw))); try mode.validateEditable()
             let name = try mpText(modeRaw["name"]); try mpRequire(name.count <= 80 && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mode.description.count <= 2000)
             let approval = try mpObject(row["approval"]); try mpFields(approval, ["approval_id", "purpose", "mode_id", "revision", "mode_sha256", "catalog_revision", "approved_by", "status"])
-            _ = try mpText(approval["approval_id"], pattern: "^[0-9a-f]{32}$")
+            let approvalID = try mpText(approval["approval_id"], pattern: "^[0-9a-f]{32}$")
             let sha = try mpText(approval["mode_sha256"], pattern: maintenanceSHA), actor = try mpText(approval["approved_by"])
             try mpRequire(recoveryModeDigest(raw: modeRaw) == sha)
             try mpRequire(approval["purpose"] == .string("maintenance_recovery") && approval["mode_id"] == .string(modeID) && approval["revision"] == .int(revision) && approval["catalog_revision"] == .int(original.registryRevision) && approval["status"] == .string("approved"))
             let unspecified = try mpStrings(row["affected_services_not_specified"]), additional = try mpStrings(row["additional_services"]), extraNodes = try mpStrings(row["additional_nodes"])
             let affected = Set(original.services.map(\.id)), target = Set(desired.keys)
             try mpRequire(unspecified == affected.subtracting(target).sorted() && additional == target.subtracting(affected).sorted() && extraNodes == Set(scope).subtracting(original.affectedNodes).sorted())
-            candidates.append(Candidate(mode: mode, approvedBy: actor, modeSHA: sha, unspecifiedServices: unspecified, additionalServices: additional, additionalNodes: extraNodes))
+            candidates.append(Candidate(mode: mode, approvedBy: actor, modeSHA: sha, approvalID: approvalID, unspecifiedServices: unspecified, additionalServices: additional, additionalNodes: extraNodes))
         }
         modes = candidates
     }

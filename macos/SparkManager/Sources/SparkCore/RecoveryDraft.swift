@@ -12,8 +12,9 @@ public struct RecoveryDraftRequest: Codable, Equatable {
         try validate()
     }
 
-    public var parameters: [String: RPCValue] { ["task_id": .string(taskID), "key": .string(key), "choice": .object(choice)] }
+    public var parameters: [String: RPCValue] { ["task_id": .string(taskID), "key": .string(key), "choice": .object(choice), "expected_actor": .string(identity)] }
     public var findParameters: [String: RPCValue] { ["task_id": .string(taskID), "key": .string(key)] }
+    public func matchesController(_ current: NodeConnection) -> Bool { sameController(controller, current) }
 
     public func validate() throws {
         try controller.validate()

@@ -48,6 +48,13 @@ final class AppStore: ObservableObject {
     @Published private(set) var submissionStorageError: String?
     @Published private(set) var lastInspection: InspectionReference?
     @Published var submissionNotice: String?
+    @Published private(set) var pendingRecoveryDraft: RecoveryDraftRequest?
+    @Published private(set) var recoveryDraftStorageError: String?
+    @Published private(set) var recoveryDraftInFlight = false
+    @Published var recoveryDraftNotice: String?
+    private(set) var recoveryDraftNoticeTask: String?
+    private(set) var recoveryDraftNoticeController: NodeConnection?
+    private(set) var recoveryDraftNoticeIdentity: String?
     @Published private(set) var controlGeneration = UUID()
     var openManagementWindow: (() -> Void)?
     private let directory: URL
@@ -87,12 +94,13 @@ final class AppStore: ObservableObject {
         do { diagnosticAudit = try DiagnosticLocalAuditStore(directory: directory.appendingPathComponent("diagnostic-access")) }
         catch { diagnosticAuditError = error.localizedDescription }
         reloadPendingSubmission()
+        reloadRecoveryDraft()
         do { try samplingSchedule.synchronize(config.nodes) }
         catch { message = error.localizedDescription }
     }
 
     func save(_ proposed: ConnectionConfig) throws {
-        guard !submissionInFlight else { throw ValidationError("正在发送原操作，请等待回执后再修改连接登记") }
+        guard !submissionInFlight && !recoveryDraftInFlight else { throw ValidationError("正在发送原操作，请等待回执后再修改连接登记") }
         do { try submissionJournal.updateConnections(proposed, replacing: config) }
         catch { reloadPendingSubmission(); throw error }
         try applyConnections(proposed)
@@ -100,7 +108,7 @@ final class AppStore: ObservableObject {
     }
 
     func reloadConnections() {
-        guard !submissionInFlight else { message = "正在发送原操作，请等待回执后重新载入连接"; return }
+        guard !submissionInFlight && !recoveryDraftInFlight else { message = "正在发送原操作，请等待回执后重新载入连接"; return }
         do { try applyConnections(submissionJournal.loadConnections() ?? ConnectionConfig()); reloadPendingSubmission() }
         catch { message = "连接登记重新载入未完成：" + error.localizedDescription }
     }
@@ -517,6 +525,61 @@ final class AppStore: ObservableObject {
     func reloadPendingSubmission() {
         do { pendingSubmission = try submissionJournal.loadPending(); submissionStorageError = nil }
         catch { submissionStorageError = "待确认提交记录无法读取，已阻止新提交：" + error.localizedDescription }
+    }
+
+    func reloadRecoveryDraft() {
+        do { pendingRecoveryDraft = try submissionJournal.loadRecoveryDraft(); recoveryDraftStorageError = nil }
+        catch { recoveryDraftStorageError = "恢复草案原请求无法读取：" + error.localizedDescription }
+    }
+
+    func prepareRecoveryDraft(plan: MaintenancePlan, taskID: String, choice: [String: RPCValue], controller: NodeConnection, identity: String, generation: UUID) async {
+        guard !recoveryDraftInFlight else { return }
+        recoveryDraftNotice = nil
+        recoveryDraftNoticeTask = taskID; recoveryDraftNoticeController = controller; recoveryDraftNoticeIdentity = identity
+        guard pendingRecoveryDraft == nil, recoveryDraftStorageError == nil else { recoveryDraftNotice = "请先处理原待确认草案。"; return }
+        reloadRecoveryDraft()
+        do {
+            guard pendingRecoveryDraft == nil, recoveryDraftStorageError == nil, generation == controlGeneration,
+                  try management().node == controller, capabilities?.identity == identity, capabilities?.role == "admin",
+                  capabilities?.maintenanceRecoveryDrafts == true, capabilities?.maintenanceRecoveryDraftProtocol == 3 else { throw ValidationError("连接、管理员身份、草案能力或待确认状态已变化") }
+            let request = try RecoveryDraftRequest(taskID: taskID, originalPlanSHA: plan.sha256, identity: identity, controller: controller, choice: choice)
+            try submissionJournal.saveRecoveryDraft(request); pendingRecoveryDraft = request
+            try submissionJournal.confirmRecoveryDraftDurable(request)
+            await resolveRecoveryDraft(plan: plan, request: request, allowSubmit: true)
+        } catch { if pendingRecoveryDraft == nil { reloadRecoveryDraft() }; recoveryDraftNotice = "草案未确认：" + error.localizedDescription }
+    }
+
+    func resolveRecoveryDraft(plan: MaintenancePlan, request: RecoveryDraftRequest, allowSubmit: Bool) async {
+        guard !recoveryDraftInFlight else { return }
+        recoveryDraftNotice = nil
+        recoveryDraftNoticeTask = request.taskID; recoveryDraftNoticeController = request.controller; recoveryDraftNoticeIdentity = request.identity
+        recoveryDraftInFlight = true; defer { recoveryDraftInFlight = false }
+        let generation = controlGeneration
+        do {
+            guard pendingRecoveryDraft == request, plan.sha256 == request.originalPlanSHA,
+                  request.matchesController(try management().node), capabilities?.identity == request.identity,
+                  capabilities?.role == "admin", capabilities?.maintenanceRecoveryDraftProtocol == 3 else { throw ValidationError("请切回原管理连接和管理员身份，再读取原维护任务") }
+            let client = ManagementClient(node: request.controller)
+            let fresh: ControllerCapabilities = try await client.call("system.capabilities")
+            guard fresh.identity == request.identity, fresh.role == "admin", fresh.maintenanceRecoveryDraftProtocol == 3 else { throw ValidationError("远端管理员身份或草案协议已变化") }
+            let found: [String: RPCValue] = try await client.call("maintenance.recovery.draft.find", request.findParameters)
+            try Task.checkCancellation()
+            guard generation == controlGeneration, request.matchesController(try management().node), capabilities?.identity == request.identity, capabilities?.role == "admin", pendingRecoveryDraft == request else { throw ValidationError("查询期间原连接或身份已变化") }
+            let raw: [String: RPCValue]
+            if case let .object(value)? = found["draft"], Set(found.keys) == ["draft"] { raw = value }
+            else if found == ["draft": .null] {
+                guard allowSubmit else { recoveryDraftNotice = "尚未找到原草案；原请求仍保留，可用相同编号重试。"; return }
+                guard fresh.maintenanceRecoveryDrafts == true, capabilities?.maintenanceRecoveryDrafts == true else { throw ValidationError("当前草案写入能力未启用，原请求保留") }
+                try submissionJournal.confirmRecoveryDraftDurable(request)
+                raw = try await client.call("maintenance.recovery.draft", request.parameters)
+            } else { throw ValidationError("原草案查询回执格式无效") }
+            try Task.checkCancellation()
+            guard generation == controlGeneration, request.matchesController(try management().node), capabilities?.identity == request.identity, capabilities?.role == "admin", pendingRecoveryDraft == request else { throw ValidationError("回执到达时原连接或身份已变化") }
+            let receipt = try MaintenanceRecoveryDraftReceipt(raw: raw, original: plan, request: request)
+            try submissionJournal.clearRecoveryDraft(request); pendingRecoveryDraft = nil; recoveryDraftStorageError = nil
+            recoveryDraftNotice = "原草案已保存：" + receipt.draftID + "。尚未执行服务恢复或完成业务验证。"
+        } catch is CancellationError { recoveryDraftNotice = "查询中断，原草案请求仍保留。" }
+        catch { recoveryDraftNotice = "草案结果尚未确认，原请求保留：" + error.localizedDescription }
     }
 
     func applyMode(_ mode: ModeRevision, plan: ModePlan, controller: NodeConnection, receivedAt: Date, connectionGeneration: UUID) async -> Bool {

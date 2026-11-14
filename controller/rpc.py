@@ -427,7 +427,7 @@ class RPCService:
                     'maintenance_tasks':True,'maintenance_monitor':self.maintenance_health(),
                     'maintenance_observation_versions':[1,2],'maintenance_boot_evidence':True,
                     'maintenance_power_preflight':True,'maintenance_transport_enabled':not self.read_only and self.power_transport is not None and self.power_transport.ready(),
-                    'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,'maintenance_recovery_preflight':True,'maintenance_recovery_preflight_versions':[1,2],'maintenance_recovery_modes':True,'maintenance_recovery_draft_protocol':2,'maintenance_recovery_drafts':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and callable(self.recovery_draft_guard),
+                    'maintenance_previews':True,'maintenance_plan_versions':[1,2],'maintenance_preparation_preflight':True,'maintenance_recovery_preflight':True,'maintenance_recovery_preflight_versions':[1,2],'maintenance_recovery_modes':True,'maintenance_recovery_draft_protocol':3,'maintenance_recovery_drafts':principal.role=='admin' and self.role_lookup(principal.identity)=='admin' and not self.read_only and callable(self.recovery_draft_guard),
                     'storage':True,'node_storage':True,'storage_task_actions':[STORAGE_ACTION] if principal.role=='admin' and not self.read_only else [],
                     'backups':True,'backup_task_actions':sorted(BACKUP_ACTIONS) if principal.role=='admin' and not self.read_only else [],
                     'backup_download':principal.role=='admin','backup_chunk_bytes':CHUNK_BYTES,
@@ -470,7 +470,8 @@ class RPCService:
             if self.role_lookup(principal.identity)!='admin':raise ValueError('持久维护确认计划需要当前管理员权限')
             return result
         if method=='maintenance.recovery.draft':
-            fields(p,('task_id','choice','key'));task_id=text(p['task_id'],'原维护任务ID',128);key=text(p['key'],'草案请求编号',200)
+            fields(p,('task_id','choice','key'),('expected_actor',));task_id=text(p['task_id'],'原维护任务ID',128);key=text(p['key'],'草案请求编号',200)
+            if 'expected_actor' in p and text(p['expected_actor'],'预期管理员身份',200)!=principal.identity:raise ValueError('恢复草案管理员身份已变化')
             prior=self.maintenance_store.find_recovery_draft(task_id,key,principal.identity,self.maintenance_authority)['draft']
             if prior is not None:
                 if canonical(prior['choice'])!=canonical(p['choice']):raise ValueError('恢复草案编号已绑定不同选择')

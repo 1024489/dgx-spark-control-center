@@ -14,6 +14,11 @@ func maintenanceChecks() throws {
     guard case let .object(draftPlanRaw)? = draftDocument["plan"], case let .object(envelope)? = draftDocument["response"], case let .object(receiptRaw)? = envelope["result"], case let .string(draftTask)? = draftDocument["task_id"] else { fatalError("隔离草案回执夹具缺失") }
     let draftPlan = try MaintenancePlan(raw: draftPlanRaw)
     let draftWireRequest = try RecoveryDraftRequest(taskID: draftTask, originalPlanSHA: draftPlan.sha256, identity: "uid:501", controller: node(), choice: ["policy": .string("manual")], key: "wire-fixture")
+    expect(draftWireRequest.parameters["expected_actor"] == .string("uid:501"), "草案写入在服务端绑定原管理员身份")
+    var renamed = node(); renamed.label = "新名称"
+    expect(draftWireRequest.matchesController(renamed), "修改设备名称不阻断原草案查询")
+    renamed.host = "other.example"
+    expect(!draftWireRequest.matchesController(renamed), "原草案不能切换管理目标")
     let receipt = try MaintenanceRecoveryDraftReceipt(raw: receiptRaw, original: draftPlan, request: draftWireRequest)
     expect(!receipt.executionAvailable && !receipt.complete, "历史草案回执绑定原请求，且不代表恢复完成")
     for key in ["actor", "request_key", "parent_task_id", "original_plan_sha256", "draft_id"] {

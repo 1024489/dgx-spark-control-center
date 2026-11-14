@@ -38,6 +38,11 @@ struct MaintenancePowerConsoleView: View {
             GroupBox("重启与关机") {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("先选择电源目标，再核对完整业务影响。单台维护也可能暂停双机服务；协调节点退出后，Mac可能暂时无法读取任务。")
+                    if let pending = store.pendingRecoveryDraft {
+                        Text("有恢复草案结果待确认，请在任务中心打开原任务：" + pending.taskID).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                        Button("前往任务中心") { store.page = "任务中心" }
+                    }
+                    if let storageError = store.recoveryDraftStorageError { Text(storageError).font(.caption).foregroundStyle(.orange) }
                     HStack {
                         Picker("维护动作", selection: $action) { Text("重启").tag("reboot"); Text("关机").tag("poweroff") }.frame(width: 220).disabled(busy).accessibilityIdentifier("maintenance.action")
                         Spacer(); Button("刷新维护能力") { Task { await load() } }.disabled(busy).accessibilityIdentifier("maintenance.refresh")
@@ -150,6 +155,16 @@ struct MaintenanceTaskDetailsView: View {
                         MaintenancePlanSummary(plan: plan)
                         ForEach(events) { event in Text(Date(timeIntervalSince1970: event.at).formatted(date: .omitted, time: .standard) + " · " + event.message).font(.caption).textSelection(.enabled) }
                         Text("重启观察、电源回执、服务恢复和业务验证分别核对。待核查会保留影响锁；断线不能确认关机。当前页面不执行服务恢复。").font(.caption).foregroundStyle(.secondary)
+                        if let pending = store.pendingRecoveryDraft, pending.taskID == latest.id {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("恢复草案结果待确认 · 请求编号 " + pending.key).font(.caption).textSelection(.enabled)
+                                HStack {
+                                    Button("查询原草案") { Task { await store.resolveRecoveryDraft(plan: plan, request: pending, allowSubmit: false) } }
+                                    Button("按原编号重试") { Task { await store.resolveRecoveryDraft(plan: plan, request: pending, allowSubmit: true) } }
+                                }.disabled(busy || store.recoveryDraftInFlight)
+                            }.foregroundStyle(.orange)
+                        }
+                        if let notice = store.recoveryDraftNotice, let noticeController = store.recoveryDraftNoticeController, store.recoveryDraftNoticeTask == latest.id, store.recoveryDraftNoticeIdentity == source.identity, sameController(noticeController, source.controller) { Text(notice).font(.caption).textSelection(.enabled) }
                         if ["needs_attention", "cancelled"].contains(latest.status) {
                             Button("核对服务恢复影响") { Task { await inspectRecovery() } }.disabled(busy || !recoverySupported).accessibilityIdentifier("maintenance.recovery-preflight")
                             if !recoverySupported { Text("当前协调组件未提供恢复影响预检查。服务恢复尚未接通。 ").font(.caption).foregroundStyle(.secondary) }
@@ -174,6 +189,10 @@ struct MaintenanceTaskDetailsView: View {
                                                 if !selected.unspecifiedServices.isEmpty { Text("未指定受影响服务：" + selected.unspecifiedServices.joined(separator: "、")).font(.caption).foregroundStyle(.orange) }
                                                 if !selected.additionalServices.isEmpty { Text("模式中额外服务：" + selected.additionalServices.joined(separator: "、")).font(.caption).foregroundStyle(.orange) }
                                                 if !selected.additionalNodes.isEmpty { Text("模式中额外设备：" + selected.additionalNodes.joined(separator: "、")).font(.caption).foregroundStyle(.orange) }
+                                                Button("保存所选模式草案") {
+                                                    let choice: [String: RPCValue] = ["policy": .string("approved_mode"), "mode_id": .string(selected.mode.id), "revision": .int(selected.mode.revision), "approval_id": .string(selected.approvalID), "mode_sha256": .string(selected.modeSHA)]
+                                                    Task { await store.prepareRecoveryDraft(plan: plan, taskID: latest.id, choice: choice, controller: source.controller, identity: source.identity, generation: source.generation) }
+                                                }.disabled(busy || store.recoveryDraftInFlight || store.pendingRecoveryDraft != nil || store.recoveryDraftStorageError != nil || store.capabilities?.maintenanceRecoveryDrafts != true || store.capabilities?.maintenanceRecoveryDraftProtocol != 3)
                                             }.padding(8).frame(maxWidth: .infinity, alignment: .leading).background(.background, in: RoundedRectangle(cornerRadius: 8))
                                         }
                                         Text("当前仅查看候选，不会提交恢复或启动服务。").font(.caption).foregroundStyle(.secondary)
@@ -195,6 +214,9 @@ struct MaintenanceTaskDetailsView: View {
                                             }
                                         } else { Text("当前未取得电源联锁核对，状态未知。").font(.caption).foregroundStyle(.secondary) }
                                         Text("恢复执行尚未接通；此检查没有启动服务或开放入口。").font(.caption).foregroundStyle(.secondary)
+                                        Button("保存人工恢复草案") {
+                                            Task { await store.prepareRecoveryDraft(plan: plan, taskID: latest.id, choice: ["policy": .string("manual")], controller: source.controller, identity: source.identity, generation: source.generation) }
+                                        }.disabled(!fresh || busy || store.recoveryDraftInFlight || store.pendingRecoveryDraft != nil || store.recoveryDraftStorageError != nil || store.capabilities?.maintenanceRecoveryDrafts != true || store.capabilities?.maintenanceRecoveryDraftProtocol != 3)
                                     }
                                 }
                             }

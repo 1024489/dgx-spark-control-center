@@ -79,7 +79,7 @@ public enum ManagedOperation: String, Codable {
     }
 }
 
-func sameController(_ left: NodeConnection, _ right: NodeConnection) -> Bool {
+public func sameController(_ left: NodeConnection, _ right: NodeConnection) -> Bool {
     left.id == right.id && left.host.lowercased() == right.host.lowercased() && left.user == right.user &&
     left.sshAlias == right.sshAlias && left.sshPort == right.sshPort && left.identityFile == right.identityFile && left.python == right.python && left.sshConfigFile == right.sshConfigFile
 }
