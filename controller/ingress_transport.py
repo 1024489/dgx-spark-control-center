@@ -24,8 +24,9 @@ def checked_command(value,spec,original_id):
 
 
 def checked_source(value):
-    fields(value,('protocol_version','scope',*SCOPE,'source_sha256','active_mode','configurations','checked_at','host_sources_verified','legacy_adapter_update_required','permission_review_required','permission_findings_count','source_write_guards_satisfied','migration_ready','installed',*FALSE_FLAGS))
+    fields(value,('protocol_version','scope',*SCOPE,'source_sha256','active_mode','configurations','checked_at','host_sources_verified','legacy_adapter_update_required','permission_review_required','permission_findings_count','source_write_guards_satisfied','migration_ready','installed','ingress_migration_protocol',*FALSE_FLAGS))
     if type(value['protocol_version']) is not int or value['protocol_version']!=1 or value['scope']!='ingress_migration_precheck' or value['component_version']!='0.14.0' or not all(sha(value[k]) for k in ('component_digest','protected_sha256','source_sha256')) or not boot(value['boot_id']) or value['source_sha256']!=fingerprint({k:value[k] for k in SCOPE}):raise ValueError('迁移完整来源协议或摘要不符')
+    if type(value['ingress_migration_protocol']) is not int or value['ingress_migration_protocol']!=2:raise ValueError('迁移需要明确支持持久命令排序的协议2')
     if value['writer']!=dict(prepared=True,owner='handoff',generation=value['generation']) or value['active_mode'] not in ('head','production') or value['host_sources_verified'] is not True or value['legacy_adapter_update_required'] is not True or value['source_write_guards_satisfied'] is not True or value['permission_review_required'] is not False or type(value['permission_findings_count']) is not int or value['permission_findings_count']!=0 or not finite(value['checked_at']) or any(value[k] is not False for k in (*FALSE_FLAGS,'migration_ready','installed')):raise ValueError('迁移来源不是关闭且完整的handoff基线')
     fields(value['containers'],('qwen','deepseek','embedding'));ids=[]
     for label,item in value['containers'].items():
