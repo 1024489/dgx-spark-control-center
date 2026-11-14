@@ -233,6 +233,41 @@ public struct MaintenanceRecoveryModes {
     }
 }
 
+public struct MaintenanceRecoveryDraftReceipt {
+    public let draftID: String, sha256: String, createdAt: Double, expiresAt: Double
+    public let preflight: MaintenanceRecoveryPreflight
+    public var executionAvailable: Bool { false }
+    public var complete: Bool { false }
+
+    public init(raw: [String: RPCValue], original: MaintenancePlan, request: RecoveryDraftRequest) throws {
+        try request.validate()
+        try mpFields(raw, ["schema_version", "draft_id", "parent_task_id", "original_plan_sha256", "actor", "request_key", "choice", "mode", "approval", "preflight", "created_at", "expires_at", "complete", "execution_available", "services_restored", "business_verified", "draft_sha256"])
+        try mpRequire(raw["schema_version"] == .int(1) && original.sha256 == request.originalPlanSHA && raw["parent_task_id"] == .string(request.taskID) && raw["original_plan_sha256"] == .string(request.originalPlanSHA) && raw["actor"] == .string(request.identity) && raw["request_key"] == .string(request.key) && raw["choice"] == .object(request.choice))
+        try mpRequire(["complete", "execution_available", "services_restored", "business_verified"].allSatisfy { raw[$0] == .bool(false) })
+        draftID = try mpText(raw["draft_id"], pattern: "^[0-9a-f]{32}$")
+        let expectedID = try recoveryModeDigest(raw: ["actor": .string(request.identity), "key": .string(request.key)])
+        try mpRequire(draftID == String(expectedID.prefix(32)))
+        // 服务端保存并复核完整摘要；浮点数的跨语言 JSON 编码不能用作本地摘要复算。
+        sha256 = try mpText(raw["draft_sha256"], pattern: maintenanceSHA)
+        createdAt = try mpTime(raw["created_at"]); expiresAt = try mpTime(raw["expires_at"])
+        let preflightRaw = try mpObject(raw["preflight"])
+        try mpRequire(preflightRaw["schema_version"] == .int(2))
+        preflight = try MaintenanceRecoveryPreflight(raw: preflightRaw, original: original, taskID: request.taskID)
+        try mpRequire(expiresAt >= createdAt && expiresAt <= createdAt + 30 && preflight.isFresh(at: Date(timeIntervalSince1970: createdAt)) && preflight.isFresh(at: Date(timeIntervalSince1970: expiresAt)))
+        if request.choice["policy"] == .string("manual") {
+            try mpRequire(raw["mode"] == .null && raw["approval"] == .null)
+        } else {
+            let mode = try mpObject(raw["mode"]), approval = try mpObject(raw["approval"])
+            let desired = try mpObject(mode["desired"]), scope = try mpStrings(mode["scope"])
+            let affected = Set(original.services.map(\.id)), target = Set(desired.keys)
+            let row: [String: RPCValue] = ["mode": .object(mode), "approval": .object(approval), "affected_services_not_specified": .array(affected.subtracting(target).sorted().map(RPCValue.string)), "additional_services": .array(target.subtracting(affected).sorted().map(RPCValue.string)), "additional_nodes": .array(Set(scope).subtracting(original.affectedNodes).sorted().map(RPCValue.string))]
+            let envelope: [String: RPCValue] = ["schema_version": .int(1), "parent_task_id": .string(request.taskID), "original_plan_sha256": .string(original.sha256), "lock_mode": .string(preflight.lockMode), "modes": .array([.object(row)]), "execution_available": .bool(false), "services_restored": .bool(false), "business_verified": .bool(false)]
+            let parsed = try MaintenanceRecoveryModes(raw: envelope, original: original, taskID: request.taskID)
+            try mpRequire(parsed.modes.count == 1 && mode["id"] == request.choice["mode_id"] && mode["revision"] == request.choice["revision"] && approval["approval_id"] == request.choice["approval_id"] && approval["mode_sha256"] == request.choice["mode_sha256"])
+        }
+    }
+}
+
 extension ControllerCapabilities {
     public var allowsMaintenancePreview: Bool { role == "admin" && maintenancePreviews == true && maintenancePlanVersions?.contains(2) == true }
     public var allowsMaintenanceSubmit: Bool { allowsMaintenancePreview && maintenanceTasks == true && maintenanceActions?.contains("maintain_power") == true }

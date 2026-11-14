@@ -26,6 +26,15 @@ func maintenanceChecks() throws {
     }
     var wrongChoice = receiptRaw; wrongChoice["choice"] = .object(["policy": .string("other")])
     rejects("草案回执不能替换原选择") { _ = try MaintenanceRecoveryDraftReceipt(raw: wrongChoice, original: draftPlan, request: draftWireRequest) }
+    if case var .object(preflight)? = receiptRaw["preflight"] {
+        preflight["schema_version"] = .int(1); preflight.removeValue(forKey: "power_interlocks")
+        var downgraded = receiptRaw; downgraded["preflight"] = .object(preflight)
+        rejects("草案回执不能降级预检查") { _ = try MaintenanceRecoveryDraftReceipt(raw: downgraded, original: draftPlan, request: draftWireRequest) }
+    }
+    if case let .number(created)? = receiptRaw["created_at"] {
+        var extended = receiptRaw; extended["expires_at"] = .number(created + 30)
+        rejects("草案回执不能超过最早采样截止时间") { _ = try MaintenanceRecoveryDraftReceipt(raw: extended, original: draftPlan, request: draftWireRequest) }
+    }
     if let path = ProcessInfo.processInfo.environment["SPARK_RECOVERY_MODES_WIRE"] {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         guard let wrapper = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -49,6 +58,22 @@ func maintenanceChecks() throws {
     let modesRaw: [String: RPCValue] = ["schema_version": .int(1), "parent_task_id": .string(parentID), "original_plan_sha256": .string(recoveryPlan.sha256), "lock_mode": .string("parent"), "modes": .array([.object(candidate)]), "execution_available": .bool(false), "services_restored": .bool(false), "business_verified": .bool(false)]
     let modes = try MaintenanceRecoveryModes(raw: modesRaw, original: recoveryPlan, taskID: parentID)
     expect(modes.modes.count == 1 && modes.modes[0].mode.name == "扩展模式", "已批准新增模式按原维护展示")
+    var approvedMode = modeRaw
+    approvedMode["catalog_revision"] = .int(draftPlan.registryRevision)
+    approvedMode["scope"] = .array(draftPlan.affectedNodes.map(RPCValue.string))
+    approvedMode["desired"] = .object(Dictionary(uniqueKeysWithValues: draftPlan.services.map { ($0.id, RPCValue.string("running")) }))
+    let approvedDigest = try recoveryModeDigest(raw: approvedMode)
+    var approvedApproval = approvalRaw; approvedApproval["catalog_revision"] = .int(draftPlan.registryRevision); approvedApproval["mode_sha256"] = .string(approvedDigest)
+    let approvedChoice: [String: RPCValue] = ["policy": .string("approved_mode"), "mode_id": .string(modeID), "revision": .int(1), "approval_id": .string(approvalID), "mode_sha256": .string(approvedDigest)]
+    let approvedRequest = try RecoveryDraftRequest(taskID: draftTask, originalPlanSHA: draftPlan.sha256, identity: "uid:501", controller: node(), choice: approvedChoice, key: "approved-wire")
+    var approvedReceipt = receiptRaw
+    approvedReceipt["draft_id"] = .string(String(try recoveryModeDigest(raw: ["actor": .string("uid:501"), "key": .string("approved-wire")]).prefix(32)))
+    approvedReceipt["request_key"] = .string("approved-wire")
+    approvedReceipt["choice"] = .object(approvedChoice); approvedReceipt["mode"] = .object(approvedMode); approvedReceipt["approval"] = .object(approvedApproval)
+    _ = try MaintenanceRecoveryDraftReceipt(raw: approvedReceipt, original: draftPlan, request: approvedRequest)
+    expect(true, "已批准模式草案回执复核模式正文和原批准")
+    var forgedReceipt = approvedReceipt; forgedReceipt["mode"] = .object([:])
+    rejects("草案回执不能替换已批准模式正文") { _ = try MaintenanceRecoveryDraftReceipt(raw: forgedReceipt, original: draftPlan, request: approvedRequest) }
     var badModes = modesRaw; badModes["parent_task_id"] = .string(String(repeating: "f", count: 32))
     rejects("恢复模式不能换原任务") { _ = try MaintenanceRecoveryModes(raw: badModes, original: recoveryPlan, taskID: parentID) }
     var badCandidate = candidate; badCandidate["additional_services"] = .array([.string("forged")]); badModes = modesRaw; badModes["modes"] = .array([.object(badCandidate)])
