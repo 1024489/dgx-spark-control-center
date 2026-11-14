@@ -70,6 +70,8 @@ func maintenanceChecks() throws {
         value.merge(extra) { _, new in new }; return try decoder.decode(ControllerCapabilities.self, from: JSONEncoder().encode(value))
     }
     let allowed = try caps(), closed = try caps(extra: ["maintenance_actions": .array([])])
+    let recoveryCaps = try caps(extra: ["maintenance_recovery_preflight": .bool(true), "maintenance_recovery_preflight_versions": .array([.int(1), .int(2)])])
+    expect(recoveryCaps.maintenanceRecoveryPreflightVersions == [1, 2] && allowed.maintenanceRecoveryPreflightVersions == nil, "恢复预检查协议显式协商并兼容旧版")
     let selection = try MaintenanceSelection(action: "reboot", nodes: ["worker"], catalog: catalog)
     expect(selection.parameters == ["action": .string("reboot"), "nodes": .array([.string("worker")]), "registry_revision": .int(1)], "维护只提交登记设备和确切目录修订")
     try plan.validate(selection: selection, identity: "admin", now: now)
