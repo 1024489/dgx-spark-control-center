@@ -4,6 +4,7 @@ import hashlib
 import unittest
 
 import test_ingress_successor_commands as commands
+import test_ingress_recovery_jobs as recovery
 
 
 class IngressSuccessorFenceTests(unittest.TestCase):
@@ -47,6 +48,7 @@ class IngressSuccessorFenceTests(unittest.TestCase):
                     with self.subTest(target=label,raw=raw):
                         with self.assertRaises(ValueError):self.wire.transport.fence(self.spec,self.identity)
                         self.assertFalse(self.f.query(self.f.f.fresh,'b'*32,self.f.f.predecessor)['ok'])
+                        self.assertFalse(self.f.query(self.spec,self.identity)['ok'])
                         self.assertEqual(stage.read_bytes(),raw);self.assertEqual(self.f.f.m.command_path.read_bytes(),saved)
                 finally:stage.unlink()
 
@@ -59,6 +61,19 @@ class IngressSuccessorFenceTests(unittest.TestCase):
         path=self.f.f.m.paths['qwen'];stage=path.with_name(path.name+'.spark-ingress-next');stage.write_bytes(b'unknown-stage');saved=self.f.f.m.command_path.read_bytes()
         command=dict(self.f.f.a,expected_boot=self.f.f.fresh['expected_boot'],command_revision=3,command_key='3'*32);command.pop('operation')
         self.assertFalse(self.f.call('rollback',command)['ok']);self.assertEqual(stage.read_bytes(),b'unknown-stage');self.assertEqual(self.f.f.m.command_path.read_bytes(),saved)
+
+    def test_lost_revoke_reply_cannot_reconcile_and_unlock_after_unknown_stage_appears(self):
+        import subprocess
+        f=recovery.IngressRecoveryJobTests();f.setUp();self.addCleanup(f.doCleanups);f.primary(False);f.request('rollback')
+        runner=f.lose('ingress.migration.rollback')
+        with self.assertRaises(subprocess.TimeoutExpired):f.jobs.run_recovery(f.ticket['id'])
+        f.f.f.transport.runner=runner;f.f.f.control['ingress_migration']=False;f.f.f.write('control.json',f.f.f.control);f.f.permissions.update(ingress_migration=False,execution_ready=False)
+        path=f.f.f.m.fixture.paths['qwen'];stage=path.with_name(path.name+'.spark-ingress-next');stage.write_bytes(b'unknown-after-reply-loss')
+        ledger=f.f.f.m.migration.command_path.read_bytes();before=len(f.writes())
+        with self.assertRaises(ValueError):f.jobs.reconcile_recovery(f.ticket['id'])
+        self.assertEqual(f.store.get(f.ticket['id'])['status'],'needs_attention');self.assertEqual(f.store.get(f.f.task['id'])['status'],'needs_attention')
+        self.assertEqual(len(f.f.locks()),2);self.assertEqual(len(f.writes()),before)
+        self.assertEqual(stage.read_bytes(),b'unknown-after-reply-loss');self.assertEqual(f.f.f.m.migration.command_path.read_bytes(),ledger)
 
     def test_reply_must_bind_original_source_command_revision_and_scope(self):
         for change in (dict(scope='other'),dict(protocol_version=True),dict(revoked_without_plan=False),dict(node_id='other')):
