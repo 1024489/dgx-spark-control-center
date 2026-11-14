@@ -1,0 +1,72 @@
+"""新入口数据库已提交后，安装失败不能回到不兼容的旧组件。"""
+import json
+import sqlite3
+import subprocess
+import unittest
+
+from controller.ingress_tasks import IngressStore
+import test_install as fixture
+
+
+class InstallIngressSchemaTests(unittest.TestCase):
+    def setUp(self):
+        self.f=fixture.InstallTests();self.f.setUp();self.addCleanup(self.f.doCleanups)
+        self.home=self.f.home;self.current=self.home/'.local/share/sparkmanager/current'
+        self.database=self.home/'.local/state/sparkmanager/control.sqlite'
+
+    def bundle(self,version):
+        value=fixture.payload();value['version']=version;return value
+
+    def create_new_database(self):
+        IngressStore(self.database)
+
+    def failing_start(self,*,stop_fails=False):
+        def run(args,**kwargs):
+            if 'enable' in args:self.create_new_database();self.committed=self.database.read_bytes()
+            if args[-1].endswith('spark_rpc.py'):
+                return subprocess.CompletedProcess(args,0,json.dumps(dict(version=1,id='installation-check',ok=True,result=dict(component_digest='错误组件'))),'')
+            if stop_fails and 'stop' in args:raise subprocess.CalledProcessError(1,args)
+            return self.f.run_command(args,**kwargs)
+        return run
+
+    def test_existing_format2_rejects_old_bundle_before_release_or_service_writes(self):
+        self.create_new_database();before=self.database.read_bytes()
+        with self.assertRaisesRegex(ValueError,'格式|兼容'):fixture.installer.install_bundle(self.bundle('0.50.0'),self.home,self.f.run_command)
+        self.assertEqual(self.database.read_bytes(),before);self.assertEqual(self.f.calls,[])
+        self.assertFalse((self.home/'.local/share/sparkmanager').exists())
+
+    def test_failure_after_format_commit_keeps_new_entry_instead_of_old_050(self):
+        fixture.installer.install_bundle(self.bundle('0.50.0'),self.home,self.f.run_command);previous=self.current.readlink()
+        with self.assertRaisesRegex(RuntimeError,'保留|兼容'):fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,self.failing_start())
+        self.assertNotEqual(self.current.readlink(),previous);self.assertTrue(str(self.current.readlink()).startswith('releases/0.51.0-'))
+        self.assertEqual(self.database.read_bytes(),self.committed)
+        self.assertTrue((self.home/'.config/systemd/user/spark-manager.service').exists())
+        self.assertTrue(any('disable' in args for args in self.f.calls))
+
+    def test_first_install_failure_after_format_commit_keeps_recoverable_candidate(self):
+        with self.assertRaisesRegex(RuntimeError,'保留|兼容'):fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,self.failing_start())
+        self.assertTrue(self.current.exists());self.assertEqual(self.database.read_bytes(),self.committed)
+
+    def test_failure_can_restore_previous_component_when_it_supports_same_format(self):
+        self.create_new_database();fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,self.f.run_command)
+        previous=self.current.readlink()
+        with self.assertRaises(RuntimeError):fixture.installer.install_bundle(self.bundle('0.51.1'),self.home,self.failing_start())
+        self.assertEqual(self.current.readlink(),previous);self.assertEqual(self.database.read_bytes(),self.committed)
+
+    def test_unknown_partial_or_future_database_marker_refuses_even_new_bundle(self):
+        self.create_new_database()
+        with sqlite3.connect(self.database) as db:db.execute('DROP TABLE ingress_origin_schema')
+        for sql in ('CREATE TABLE ingress_origin_schema(singleton INTEGER,version INTEGER)',
+                    'INSERT INTO ingress_origin_schema VALUES (1,3)'):
+            with sqlite3.connect(self.database) as db:db.execute(sql)
+            before=self.database.read_bytes()
+            with self.subTest(sql=sql),self.assertRaises(ValueError):fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,self.f.run_command)
+            self.assertEqual(self.database.read_bytes(),before);self.assertFalse(self.current.exists())
+
+    def test_unconfirmed_stop_cannot_switch_entry_even_when_old_format_is_compatible(self):
+        fixture.installer.install_bundle(self.bundle('0.51.0'),self.home,self.f.run_command);previous=self.current.readlink()
+        with self.assertRaisesRegex(RuntimeError,'保留|停止'):fixture.installer.install_bundle(self.bundle('0.51.1'),self.home,self.failing_start(stop_fails=True))
+        self.assertNotEqual(self.current.readlink(),previous);self.assertEqual(self.database.read_bytes(),self.committed)
+
+
+if __name__=='__main__':unittest.main()
