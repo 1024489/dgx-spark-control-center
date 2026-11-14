@@ -62,5 +62,24 @@ class SuccessorCASTests(unittest.TestCase):
         self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention');self.assertEqual(self.current()['migration_id'],self.task['id'])
         with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM resource_locks WHERE task_id=?',(self.task['id'],)).fetchone()[0],2)
 
+    def test_confirmed_prepare_can_apply_and_complete_same_successor_task(self):
+        self.claim();prepare=self.issue();wire=self.f.f.f.f
+        with self.assertRaises(ValueError):self.store.new_successor_apply(self.task['id'],self.authority)
+        observed=wire.transport.exchange('prepare',self.spec,self.task['id'],current_boot=prepare['expected_boot'],command_revision=prepare['command_revision'],command_key=prepare['command_key'],predecessor=prepare['predecessor'],admit=lambda:self.store.admit_successor(self.task['id'],prepare,self.authority))
+        self.store.observe(self.task['id'],observed,self.authority);command=self.store.new_successor_apply(self.task['id'],self.authority)
+        self.assertEqual(command['operation'],'apply');self.assertEqual(command['plan_sha256'],observed['status']['plan_sha256']);self.assertEqual(command['command_revision'],prepare['command_revision']+1)
+        result=wire.transport.exchange('apply',self.spec,self.task['id'],plan_sha256=command['plan_sha256'],current_boot=command['expected_boot'],command_revision=command['command_revision'],command_key=command['command_key'],admit=lambda:self.store.admit_successor(self.task['id'],command,self.authority))
+        self.store.finish(self.task['id'],result,self.authority)
+        self.assertEqual(self.store.get(self.task['id'])['status'],'succeeded');self.assertEqual(self.current()['migration_id'],self.task['id'])
+        with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM resource_locks WHERE task_id=?',(self.task['id'],)).fetchone()[0],0)
+
+    def test_cancel_after_prepare_forbids_apply_and_keeps_original_locks(self):
+        self.claim();prepare=self.issue();wire=self.f.f.f.f
+        observed=wire.transport.exchange('prepare',self.spec,self.task['id'],current_boot=prepare['expected_boot'],command_revision=prepare['command_revision'],command_key=prepare['command_key'],predecessor=prepare['predecessor'],admit=lambda:self.store.admit_successor(self.task['id'],prepare,self.authority))
+        self.store.observe(self.task['id'],observed,self.authority);self.store.request_cancel(self.task['id'],'admin',self.authority)
+        with self.assertRaises(ValueError):self.store.new_successor_apply(self.task['id'],self.authority)
+        self.assertEqual(self.store.get(self.task['id'])['status'],'needs_attention')
+        with self.store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM resource_locks WHERE task_id=?',(self.task['id'],)).fetchone()[0],2)
+
 
 if __name__=='__main__':unittest.main()
