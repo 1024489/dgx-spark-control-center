@@ -39,6 +39,14 @@ class RecoveryModeApprovalStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.approve('uid:501','approval-key',other['id'],1,self.authority)
 
 
+    def test_approval_requires_reviewed_mode_digest_and_catalog(self):
+        from core.modes import recovery_mode_fingerprint
+        digest=recovery_mode_fingerprint(self.mode)
+        with self.assertRaises(ValueError):self.store.approve('uid:501','wrong',self.mode['id'],1,self.authority,expected_sha256='f'*64,expected_catalog_revision=4)
+        with self.assertRaises(ValueError):self.store.approve('uid:501','wrong-catalog',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=5)
+        result=self.store.approve('uid:501','matching',self.mode['id'],1,self.authority,expected_sha256=digest,expected_catalog_revision=4)
+        self.assertEqual(result['mode_sha256'],digest)
+
     def test_concurrent_approvals_allow_only_one_active_record(self):
         from concurrent.futures import ThreadPoolExecutor
         def run(key):
