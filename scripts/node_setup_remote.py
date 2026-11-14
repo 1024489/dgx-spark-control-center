@@ -610,8 +610,10 @@ def write_durable_private(path, text, *, mode=0o600, gid=None):
     with open(temporary, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
         stream.write(text); stream.flush()
         if gid is not None:os.fchown(stream.fileno(),-1,gid)
+        os.fsync(stream.fileno())
+        # 暂存始终私有；重命名后沿同一FD恢复原权限，重入仍可核对已知原快照。
+        os.replace(temporary, path)
         os.fchmod(stream.fileno(),mode);os.fsync(stream.fileno())
-    os.replace(temporary, path)
     descriptor = os.open(path.parent, os.O_RDONLY)
     try: os.fsync(descriptor)
     finally: os.close(descriptor)
