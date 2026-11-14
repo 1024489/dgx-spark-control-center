@@ -69,6 +69,19 @@ class MaintenanceImpactRPCTests(unittest.TestCase):
         self.assertLess(order.index('edge'), order.index('pair')); self.assertLess(order.index('pair'), order.index('vector'))
         self.assertNotIn('chat', order); self.assertNotIn('unrelated', order)
 
+    def test_internal_impact_and_catalog_use_one_identical_observation(self):
+        request=dict(action='reboot',nodes=['worker'],registry_revision=1)
+        self.observed['worker']['services']['embedding']=dict(state='stopped',ready=False)
+        with patch.object(self.service.fleet,'collect',return_value=self.observed) as collect:
+            impact,catalog=self.service.maintenance_impact_with_catalog(request)
+        collect.assert_called_once()
+        for node,observation in impact['node_observations'].items():
+            self.assertEqual(catalog['nodes'][node]['sampled_at'],observation['sampled_at'])
+        for service in impact['services']:
+            self.assertEqual(catalog['services'][service['id']]['state'],service['state'])
+        self.assertEqual(catalog['services']['vector']['state'],'stopped')
+        self.assertFalse(impact['execution_available'])
+
     def test_coordinator_is_last_only_when_explicitly_selected(self):
         value = self.preview(dict(action='poweroff', nodes=['head', 'worker'], registry_revision=1))
         self.assertEqual(value['power_order'], ['worker', 'head']); self.assertTrue(value['coordinator_targeted'])
