@@ -7,12 +7,29 @@ import uuid
 from .errors import UnconfirmedNodeAction
 from .maintenance_preparation import MaintenancePreparations
 from .maintenance_tasks import closed
-from .power_transport import REFERENCES, checked_completion, checked_receipt
+from .power_transport import REFERENCES, checked_completion, checked_receipt, fingerprint
 from .recipes import fields
 from .maintenance_evidence import power_observation
 
 
 class MaintenancePower(MaintenancePreparations):
+    def preview_power_completion(self,task_id,node,actor,*,daemon_lock):
+        """按原电源回执和固定节点连接采样；候选不触发节点写入。"""
+        context=self.store.recovery_parent(task_id,actor,self.authority);plan=context['plan'];saved=self.store.checkpoints(task_id)
+        intent=saved.get('maintenance-intent:'+node)
+        if node not in plan['nodes'] or intent is None:raise ValueError('收尾节点没有原电源意图')
+        report=self.reconcile(task_id)
+        def source(current_plan,current_node):
+            if current_node!=node or current_plan!=plan:raise ValueError('收尾原节点或计划已变化')
+            client=self.power.client();pin=self.power.pin(client,node);control=fingerprint(client.control)
+            if pin!=plan['nodes'][node]['transport_pin']:raise ValueError('收尾节点原连接身份已变化')
+            status=self.exchange_original(node,'power.status',plan,intent,None);checked_receipt(status,intent['request']['params'])
+            if status['phase'] not in ('firing','sent') or status['current_boot']==intent['request']['params']['expected_boot']:raise ValueError('原电源发送或新启动尚未确认')
+            latest=self.power.client()
+            if self.power.pin(latest,node)!=pin or fingerprint(latest.control)!=control:raise ValueError('收尾来源在节点读取期间变化')
+            return dict(control_sha256=control,transport_pin=pin,current_boot=status['current_boot'])
+        return self.store.create_completion_preview(task_id,node,actor,report,self.authority,source,daemon_lock=daemon_lock)
+
     def inspect_recovery_interlocks(self,task_id,actor):
         """查询原电源与收尾状态；不发新动作，不授权启动或释放锁。"""
         started=time.monotonic();sampled_at=self.store.clock();context=self.store.recovery_parent(task_id,actor,self.authority);plan=context['plan'];saved=self.store.checkpoints(task_id);nodes={}
