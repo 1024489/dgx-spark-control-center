@@ -60,6 +60,18 @@ func ingressChecks() throws {
         var bad = recoveryRaw; bad[key] = key == "observed_command_revision" ? .int(0) : .string("bad")
         rejects("明确恢复原关联不能改变：" + key) { _ = try IngressRecoveryPlan(raw: bad, original: plan, taskID: plan.migrationID) }
     }
+    var knownRaw = raw; knownRaw["node_plan_sha256"] = recoveryRaw["node_plan_sha256"]; knownRaw["command_revision"] = .int(2)
+    let known = try IngressMigrationPlan(raw: knownRaw)
+    var acknowledged = recoveryRaw; acknowledged["command_revision"] = .int(2); acknowledged["observed_command_revision"] = .int(2); acknowledged["observation"] = .object(completeRaw)
+    let knownRecovery = try IngressRecoveryPlan(raw: acknowledged, original: known, taskID: known.migrationID)
+    expect(knownRecovery.nodePlanSHA256 == known.nodePlanSHA256, "原Node计划已知时仍接受同一摘要的完整结果")
+    var replaced = completeRaw
+    let otherSHA = RPCValue.string(String(repeating: "f", count: 64))
+    if case var .object(command)? = replaced["command"] { command["plan_sha256"] = otherSHA; replaced["command"] = .object(command) }
+    if case var .object(status)? = replaced["status"] { status["plan_sha256"] = otherSHA; replaced["status"] = .object(status) }
+    acknowledged["node_plan_sha256"] = otherSHA; acknowledged["observation"] = .object(replaced)
+    rejects("命令和状态同步自洽也不能替换原已知完整计划") { _ = try IngressRecoveryPlan(raw: acknowledged, original: known, taskID: known.migrationID) }
+    rejects("独立原观察也必须核原已知完整计划") { _ = try IngressMigrationObservation(raw: replaced, original: known) }
     var wrong = completeRaw
     if case var .object(status)? = wrong["status"] { status["business_verified"] = .bool(true); wrong["status"] = .object(status) }
     rejects("文件迁移回执不能伪造业务恢复") { _ = try IngressMigrationObservation(raw: wrong, original: plan) }
