@@ -19,7 +19,7 @@
 - 访问协调节点的 SSH 凭据（由系统 `ssh` 与密钥管理，应用不保存密码）
 
 **协调端**
-- 运行于集群内一台 Spark 的用户目录（systemd 用户服务），Python 3.12 跑全量功能与测试，3.9 为兼容下限
+- 运行于集群内一台 Spark 的用户目录（systemd 用户服务），Python 3.9 及以上（测试在 3.9 与 3.12 下均全量通过）
 - 到各节点的 SSH 免密访问；安装使用 `scripts/deploy-controller.py`，只装受控源码包，**不带入连接配置或密钥**
 
 **节点**
@@ -33,14 +33,19 @@
 bash scripts/build-macos.sh
 
 # 原生合约检查（1586 项）
-cd macos/SparkManager && swift run SparkCoreChecks
+swift run --package-path macos/SparkManager SparkCoreChecks
 
-# 协调端部署（选定 Spark 的用户目录）
-python3 scripts/deploy-controller.py
+# Python 全量测试（2264 项，系统 python3 3.9 与 3.12 均通过，约 5 分钟）
+python3 -m unittest discover -s tests
 
-# Python 测试（2259 项；3.9 兼容子集另行运行）
-python3 -m pytest tests/ -q
+# 以上两项一次跑完
+sh scripts/check.sh
+
+# 协调端：把受控源码包安装到选定 Spark 的用户目录（会改动目标节点）
+python3 scripts/deploy-controller.py --config <连接配置.json> --node <节点标识>
 ```
+
+已投入运行的协调端不能直接重装：须先关闭执行开关、停止服务并备份库，安装后重新核验与接管，流程与门禁见 [正式收尾与协调0.72升级验收](docs/正式收尾与协调072升级验收-20261117.md)。
 
 ## 目录结构
 
