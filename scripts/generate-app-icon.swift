@@ -1,4 +1,6 @@
 // 生成 Spark 管理中心应用图标:深蓝紫渐变底 + 闪电 + 火花点,输出 1024 PNG。
+// 用法: swift scripts/generate-app-icon.swift macos/SparkManager/Resources/AppIcon-1024.png
+// 再由该 PNG 缩出 iconset 并用 iconutil -c icns 生成同目录的 AppIcon.icns。
 import AppKit
 import CoreGraphics
 

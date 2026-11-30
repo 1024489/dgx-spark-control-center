@@ -3,15 +3,13 @@
 set -eu
 SPARK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 SPARK_PACKAGE="$SPARK_ROOT/macos/SparkManager"
-swift build --package-path "$SPARK_PACKAGE" --build-system native --product SparkManager
-SPARK_BIN=$(swift build --package-path "$SPARK_PACKAGE" --build-system native --show-bin-path)
+swift build --package-path "$SPARK_PACKAGE" --product SparkManager
+SPARK_BIN=$(swift build --package-path "$SPARK_PACKAGE" --show-bin-path)
 SPARK_APP="$SPARK_ROOT/build/Spark 管理中心.app"
 mkdir -p "$SPARK_APP/Contents/MacOS" "$SPARK_APP/Contents/Resources"
 cp "$SPARK_BIN/SparkManager" "$SPARK_APP/Contents/MacOS/SparkManager"
 cp "$SPARK_ROOT/agents/readonly_probe.py" "$SPARK_APP/Contents/Resources/readonly_probe.py"
-if [ -f "$SPARK_ROOT/build/SparkManager.icns" ]; then
-  cp "$SPARK_ROOT/build/SparkManager.icns" "$SPARK_APP/Contents/Resources/AppIcon.icns"
-fi
+cp "$SPARK_PACKAGE/Resources/AppIcon.icns" "$SPARK_APP/Contents/Resources/AppIcon.icns"
 cat > "$SPARK_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
