@@ -63,4 +63,33 @@ func modeConfigurationChecks(catalog: ServiceCatalog, mode: ModeRevision) throws
     var noCAS = payload; noCAS.removeValue(forKey: "expected_revision")
     rejects("配置journal编辑必须携带原修订") { _ = try OperationSubmission(action: .modeSave, payload: noCAS, identity: save.identity, controller: node()) }
     rejects("归档journal修订不能为0") { _ = try OperationSubmission(action: .modeArchive, payload: ["mode_id": .string("m"), "expected_revision": .int(0)], identity: save.identity, controller: node()) }
+    func applyTask(_ id: String, createdAt: Double, status: String, modeID: String?, revision: Int?) throws -> ManagedTask {
+        var payload: [String: Any] = [:]
+        if let modeID { payload["mode_id"] = modeID }
+        if let revision { payload["revision"] = revision }
+        return try RPCCodec.decode(JSONSerialization.data(withJSONObject: ["version": 1, "id": "c", "ok": true, "result": [
+            "id": id, "actor": "uid:501", "idem_key": id, "action": "apply_mode",
+            "created_at": createdAt, "status": status, "payload": payload]]), requestID: "c")
+    }
+    let first = try applyTask("older", createdAt: 100, status: "succeeded", modeID: "m", revision: 1)
+    let second = try applyTask("newest", createdAt: 300, status: "succeeded", modeID: "m", revision: 2)
+    let tie = try applyTask("zzz-tie", createdAt: 300, status: "succeeded", modeID: "other", revision: 1)
+    let inFlight = try applyTask("in-flight", createdAt: 400, status: "running", modeID: "m", revision: 3)
+    let failed = try applyTask("failed", createdAt: 500, status: "failed", modeID: "m", revision: 3)
+    let attention = try applyTask("attention", createdAt: 600, status: "needs_attention", modeID: "m", revision: 3)
+    let latest = ModeApplicationStatus.latest(from: [first, second, inFlight, failed])
+    expect(latest == ModeApplicationStatus(modeID: "m", revision: 2, appliedAt: 300, taskID: "newest"), "当前运行按最近一次成功应用推断，未完成或失败任务不参与")
+    expect(ModeApplicationStatus.latest(from: [first, second, tie])?.taskID == "zzz-tie", "同一时间戳按任务编号决出唯一最近记录")
+    expect(ModeApplicationStatus.latest(from: [inFlight, failed, attention]) == nil, "没有成功应用记录时不虚构当前模式")
+    let malformed = try applyTask("broken", createdAt: 700, status: "succeeded", modeID: nil, revision: 2)
+    expect(ModeApplicationStatus.latest(from: [second, malformed]) == nil, "最近成功记录负载缺失时不回退旧任务")
+    expect(ModeApplicationStatus.latest(from: []) == nil, "空任务列表没有当前模式")
+    let running = try applyTask("live", createdAt: 800, status: "running", modeID: "m", revision: 2)
+    let activity = ModeSwitchActivity.latest(from: [first, second, running, inFlight])
+    expect(activity?.taskID == "live" && activity?.isTerminal == false && activity?.phaseText == "正在执行", "切换进行中按任意状态最新任务展示进度")
+    expect(ModeSwitchActivity.latest(from: [first, second])?.isTerminal == true && ModeSwitchActivity.latest(from: [first, second])?.phaseText == "已完成", "成功应用按终态展示")
+    let rolledBack = try applyTask("rolled", createdAt: 900, status: "rolled_back", modeID: "m", revision: 2)
+    expect(ModeSwitchActivity.latest(from: [rolledBack])?.status == "rolled_back" && ModeSwitchActivity.latest(from: [rolledBack])?.isTerminal == true, "回滚按终态失败提示处理")
+    let malformedLive = try applyTask("broken2", createdAt: 950, status: "verifying", modeID: nil, revision: 2)
+    expect(ModeSwitchActivity.latest(from: [second, malformedLive]) == nil, "最近切换记录负载缺失时不展示进度，也不回退旧任务")
 }

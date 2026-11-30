@@ -9,6 +9,9 @@ SPARK_APP="$SPARK_ROOT/build/Spark 管理中心.app"
 mkdir -p "$SPARK_APP/Contents/MacOS" "$SPARK_APP/Contents/Resources"
 cp "$SPARK_BIN/SparkManager" "$SPARK_APP/Contents/MacOS/SparkManager"
 cp "$SPARK_ROOT/agents/readonly_probe.py" "$SPARK_APP/Contents/Resources/readonly_probe.py"
+if [ -f "$SPARK_ROOT/build/SparkManager.icns" ]; then
+  cp "$SPARK_ROOT/build/SparkManager.icns" "$SPARK_APP/Contents/Resources/AppIcon.icns"
+fi
 cat > "$SPARK_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -18,8 +21,9 @@ cat > "$SPARK_APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Spark 管理中心</string>
 <key>CFBundleDisplayName</key><string>Spark 管理中心</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.44.0</string>
-<key>CFBundleVersion</key><string>56</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundleShortVersionString</key><string>0.46.4</string>
+<key>CFBundleVersion</key><string>66</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>通过已配置的 SSH 连接读取和管理你的 DGX Spark。</string>

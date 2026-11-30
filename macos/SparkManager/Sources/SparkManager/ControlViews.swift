@@ -23,6 +23,9 @@ struct ModeListView: View {
     @ControlState private var importReview: ModeTransferImportReview?
     @ControlState private var exportReview: ModeTransferExportReview?
     @ControlState private var transferError: String?
+    private let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+    private var appliedMode: ModeApplicationStatus? { ModeApplicationStatus.latest(from: store.tasks) }
+    private var switchActivity: ModeSwitchActivity? { ModeSwitchActivity.latest(from: store.tasks) }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
@@ -37,10 +40,49 @@ struct ModeListView: View {
             }
             if let transferError { Text(transferError).foregroundStyle(.orange).textSelection(.enabled) }
             if let error = store.controlError { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
+            if let activity = switchActivity {
+                let name = store.modes.first(where: { $0.id == activity.modeID })?.name ?? activity.modeID
+                if activity.isActive {
+                    GroupBox("模式切换中") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 10) {
+                                ProgressView().controlSize(.small)
+                                Text(name + " · " + activity.phaseText).font(.headline)
+                            }
+                            Text("切换期间暂停新增受管问答和视频请求，等待已有任务排空后按依赖启停服务并验证；这里每 2 秒自动刷新，任务 " + activity.taskID + "。").font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                    }.accessibilityIdentifier("mode.switch.progress")
+                } else if activity.status != "succeeded" {
+                    GroupBox("最近一次切换未成功") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(name + " · " + activity.phaseText).font(.headline).foregroundStyle(.orange)
+                            Text("设备保持切换前的运行状态或部分回滚；请到任务中心打开任务 " + activity.taskID + " 查看逐步记录，处理后可重新检查并应用。").font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                    }.accessibilityIdentifier("mode.switch.failed")
+                }
+            }
+            if let current = appliedMode {
+                let name = store.modes.first(where: { $0.id == current.modeID })?.name ?? current.modeID
+                GroupBox("当前运行") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(name + " · 修订 " + String(current.revision)).font(.headline)
+                            Text(Date(timeIntervalSince1970: current.appliedAt).formatted(date: .abbreviated, time: .standard)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text("按最近一次成功应用的任务推断（任务 " + current.taskID + "）；设备实际状态以采样为准，维护或手工操作可能已改变。").font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                }.accessibilityIdentifier("mode.current")
+            } else if store.capabilities != nil {
+                Text("尚无成功应用记录，当前运行模式未知；保存模板不会改变设备运行。").font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("mode.current.unknown")
+            }
             if store.modes.isEmpty { ContentUnavailableView("尚无模式模板", systemImage: "rectangle.3.group", description: Text("连接管理服务后，可以创建或复制配置模板。已有运行服务不会自动导入或变更。")) }
             ForEach(store.modes.filter { store.matchesSearch(.mode, objectId: $0.id) }) { mode in
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack { Text(mode.name).font(.title3.bold()); Text("修订 \(mode.revision)").font(.caption).foregroundStyle(.secondary); Spacer(); Text("配置模板").font(.caption) }
+                    HStack { Text(mode.name).font(.title3.bold()); Text("修订 \(mode.revision)").font(.caption).foregroundStyle(.secondary)
+                        if let current = appliedMode, current.modeID == mode.id {
+                            Text(current.revision == mode.revision ? "当前运行" : "当前 · 修订\(current.revision)").font(.caption.weight(.semibold)).padding(.horizontal, 6).padding(.vertical, 2).background(Color.green.opacity(0.15), in: Capsule()).foregroundStyle(.green)
+                        }
+                        Spacer(); Text("配置模板").font(.caption) }
                     if let revision = mode.catalogRevision {
                         Text("绑定服务目录修订 \(revision)" + (store.serviceCatalog?.registryRevision.map { $0 != revision ? " · 目录已更新，需重新检查" : "" } ?? "")).font(.caption).foregroundStyle(.secondary)
                     } else { Text("尚未绑定服务目录").font(.caption).foregroundStyle(.secondary) }
@@ -104,6 +146,9 @@ struct ModeListView: View {
         .sheet(item: $recoveryApproval) { review in RecoveryModeApprovalView(review: review).environmentObject(store) }
         .sheet(item: $importReview) { review in ModeTransferImportView(review: review).environmentObject(store) }
         .sheet(item: $exportReview) { review in ModeTransferExportView(review: review).environmentObject(store) }
+        .onReceive(timer) { _ in
+            if let activity = switchActivity, activity.isActive, !store.controlRefreshing { Task { await store.refreshControl() } }
+        }
         .fileImporter(isPresented: $importingTemplate, allowedContentTypes: [.json]) { result in
             defer { importContext = nil }
             switch result {

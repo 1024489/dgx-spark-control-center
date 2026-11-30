@@ -93,3 +93,31 @@ public struct ModeConfigurationOutcome {
         modeId = id; self.revision = revision; archived = operation == .modeArchive
     }
 }
+
+public struct ModeApplicationStatus: Equatable {
+    public let modeID: String, revision: Int, appliedAt: Double, taskID: String
+    public init(modeID: String, revision: Int, appliedAt: Double, taskID: String) {
+        self.modeID = modeID; self.revision = revision; self.appliedAt = appliedAt; self.taskID = taskID
+    }
+    /// 按最近一次成功应用的任务推断当前运行模式；不是设备实时状态的权威结论。
+    public static func latest(from tasks: [ManagedTask]) -> ModeApplicationStatus? {
+        let succeeded = tasks.filter { $0.action == "apply_mode" && $0.status == "succeeded" }
+        guard let task = succeeded.max(by: { $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt < $1.createdAt }) else { return nil }
+        guard case let .string(modeID)? = task.payload["mode_id"], case let .int(revision)? = task.payload["revision"] else { return nil }
+        return ModeApplicationStatus(modeID: modeID, revision: revision, appliedAt: task.createdAt, taskID: task.id)
+    }
+}
+
+public struct ModeSwitchActivity: Equatable {
+    public let taskID: String, modeID: String, status: String, createdAt: Double
+    public var isTerminal: Bool { ["succeeded", "failed", "cancelled", "rolled_back"].contains(status) }
+    public var isActive: Bool { ["queued", "checking", "waiting_drain", "running", "verifying", "rolling_back"].contains(status) }
+    public var phaseText: String { TaskStatusText.label(status) }
+    /// 最近一次模式应用任务（任意状态）：切换进行中展示进度，终态失败需要明确提示。
+    public static func latest(from tasks: [ManagedTask]) -> ModeSwitchActivity? {
+        let applies = tasks.filter { $0.action == "apply_mode" }
+        guard let task = applies.max(by: { $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt < $1.createdAt }) else { return nil }
+        guard case let .string(modeID)? = task.payload["mode_id"] else { return nil }
+        return ModeSwitchActivity(taskID: task.id, modeID: modeID, status: task.status, createdAt: task.createdAt)
+    }
+}

@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 public enum ResourceMetric: String, Codable, CaseIterable, Identifiable {
-    case cpuPercent, gpuPercent, memoryGiB, swapGiB, temperatureC, powerW, diskFreeGiB, rxMiBPerSecond, txMiBPerSecond
+    case cpuPercent, gpuPercent, memoryGiB, swapGiB, temperatureC, powerW, diskFreeGiB, diskTotalGiB, rxMiBPerSecond, txMiBPerSecond
     public var id: String { rawValue }
 }
 
@@ -39,6 +39,7 @@ public struct ResourcePoint: Codable, Equatable {
             add(.temperatureC, sample.resources.gpu?.temperatureC)
             add(.powerW, sample.resources.gpu?.powerW)
             add(.diskFreeGiB, sample.resources.disk?.free, divisor: 1_073_741_824)
+            add(.diskTotalGiB, sample.resources.disk?.total, divisor: 1_073_741_824)
             if let current = sample.networkPoint, let prior = previous?.networkPoint, !current.interfaces.isEmpty,
                Set(current.interfaces.keys) == Set(prior.interfaces.keys),
                current.interfaces.values.allSatisfy({ $0.up != nil }), prior.interfaces.values.allSatisfy({ $0.up != nil }) {

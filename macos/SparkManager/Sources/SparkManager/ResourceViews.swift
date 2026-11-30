@@ -14,6 +14,7 @@ private extension ResourceMetric {
         case .temperatureC: return "GPU温度"
         case .powerW: return "GPU功耗"
         case .diskFreeGiB: return "磁盘剩余"
+        case .diskTotalGiB: return "磁盘总量"
         case .rxMiBPerSecond: return "物理网卡接收合计"
         case .txMiBPerSecond: return "物理网卡发送合计"
         }
@@ -21,7 +22,7 @@ private extension ResourceMetric {
     var unit: String {
         switch self {
         case .cpuPercent, .gpuPercent: return "%"
-        case .memoryGiB, .swapGiB, .diskFreeGiB: return "GiB"
+        case .memoryGiB, .swapGiB, .diskFreeGiB, .diskTotalGiB: return "GiB"
         case .temperatureC: return "°C"
         case .powerW: return "W"
         case .rxMiBPerSecond, .txMiBPerSecond: return "MiB/s"
