@@ -495,6 +495,46 @@ public struct MaintenanceRecoveryCandidate {
     }
 }
 
+public struct MaintenanceRecoveryReadiness {
+    public let candidate: MaintenanceRecoveryCandidate, blockers: [String], runtimeBlockers: [String], checkedAt: Double, expiresAt: Double
+    public var executionAvailable: Bool { false }
+    public func isFresh(at date: Date) -> Bool { date.timeIntervalSince1970.isFinite && date.timeIntervalSince1970 >= checkedAt - 5 && date.timeIntervalSince1970 <= expiresAt }
+    public init(raw: [String: RPCValue], original: MaintenancePlan, request: RecoveryDraftRequest, draft: [String: RPCValue]) throws {
+        try mpFields(raw, ["candidate", "runtime", "blockers", "evidence_sha256", "checked_at", "expires_at", "execution_available", "services_restored", "business_verified"])
+        try mpRequire(["execution_available", "services_restored", "business_verified"].allSatisfy { raw[$0] == .bool(false) })
+        _ = try mpText(raw["evidence_sha256"], pattern: maintenanceSHA)
+        candidate = try MaintenanceRecoveryCandidate(raw: mpObject(raw["candidate"]), original: original, request: request, draft: draft)
+        let runtime = try mpObject(raw["runtime"])
+        try mpFields(runtime, ["scope", "original_plan_sha256", "current_boot_ids", "sampled_at", "services", "blockers", "execution_available", "services_restored", "business_verified"])
+        try mpRequire(runtime["scope"] == .string("maintenance_recovery_runtime_observation") && runtime["original_plan_sha256"] == .string(original.sha256) && ["execution_available", "services_restored", "business_verified"].allSatisfy { runtime[$0] == .bool(false) })
+        let boots = try mpObject(runtime["current_boot_ids"]), samples = try mpObject(runtime["sampled_at"]), nodes = Set(candidate.preflight.nodes.map(\.id))
+        try mpRequire(Set(boots.keys) == nodes && Set(samples.keys) == nodes)
+        checkedAt = try mpTime(raw["checked_at"]); expiresAt = try mpTime(raw["expires_at"])
+        try mpRequire(expiresAt >= checkedAt && expiresAt <= candidate.expiresAt && candidate.isFresh(at: Date(timeIntervalSince1970: checkedAt)))
+        for node in candidate.preflight.nodes {
+            try mpRequire(node.boot != nil && boots[node.id] == node.boot.map(RPCValue.string))
+            let sampled = try mpTime(samples[node.id]); try mpRequire((-5...30).contains(checkedAt - sampled) && expiresAt <= sampled + 30)
+        }
+        let registry = try RegistryDraft(snapshot: RegistrySnapshot(document: mpObject(original.raw["registry"]))), services = try mpObject(runtime["services"])
+        try mpRequire(Set(services.keys) == Set(registry.services.keys))
+        for value in services.values { try mpRequire(["running", "stopped", "loading", "unknown"].contains(try mpText(value))) }
+        let candidateRaw = try mpObject(raw["candidate"]), preflight = try mpObject(candidateRaw["preflight"]), impact = try mpObject(preflight["current_impact"])
+        guard case let .array(rows)? = impact["services"] else { throw ValidationError("恢复准备缺少服务观察") }
+        for value in rows { let row = try mpObject(value), id = try mpText(row["id"], pattern: maintenanceID); try mpRequire(services[id] == row["state"]) }
+        func blockerList(_ value: RPCValue?) throws -> [String] {
+            guard case let .array(items)? = value, items.count <= 512 else { throw ValidationError("恢复阻碍列表无效") }
+            let values = try items.map { item -> String in
+                guard case let .string(text) = item, !text.isEmpty, text.count <= 256, !text.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { throw ValidationError("恢复阻碍内容无效") }
+                return text
+            }
+            try mpRequire(Set(values).count == values.count && values == values.sorted()); return values
+        }
+        runtimeBlockers = try blockerList(runtime["blockers"]); blockers = try blockerList(raw["blockers"])
+        let prefixes = ["entry_open:", "entry_unknown:", "route_unknown:", "route_production:", "business_unknown:", "business_active:", "service_unknown:", "queue_unknown:", "queue_active:", "queue_unverified:", "registered_service_unknown:"]
+        try mpRequire(runtimeBlockers.allSatisfy { value in prefixes.contains { value.hasPrefix($0) && value.count > $0.count } } && Set(blockers) == Set(candidate.blockers).union(runtimeBlockers))
+    }
+}
+
 extension ControllerCapabilities {
     public var allowsMaintenancePreview: Bool { role == "admin" && maintenancePreviews == true && maintenancePlanVersions?.contains(2) == true }
     public var allowsMaintenanceSubmit: Bool { allowsMaintenancePreview && maintenanceTasks == true && maintenanceActions?.contains("maintain_power") == true }

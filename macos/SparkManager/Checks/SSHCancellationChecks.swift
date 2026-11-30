@@ -3,6 +3,7 @@ import Darwin
 @testable import SparkCore
 
 func sshCancellationChecks() throws {
+    expect(ManagementClient.responseTimeout(for: "maintenance.recovery.readiness") == 90 && ManagementClient.responseTimeout(for: "system.capabilities") == 25, "仅恢复准备查询延长SSH等待")
     func sleeper() -> Process {
         let process = Process(); process.executableURL = URL(fileURLWithPath: "/bin/sleep"); process.arguments = ["30"]
         process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice

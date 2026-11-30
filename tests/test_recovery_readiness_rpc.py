@@ -35,3 +35,21 @@ class RecoveryReadinessRPCTests(unittest.TestCase):
             value=original(*args);self.service.role_lookup=lambda _: 'viewer';return value
         with patch.object(self.service,'maintenance_recovery_readiness',side_effect=revoked):
             self.assertEqual(self.call()['error']['code'],'forbidden')
+    def test_readonly_switch_after_internal_read_cannot_deliver_result(self):
+        original=self.service.maintenance_recovery_readiness
+        def switched(*args):
+            value=original(*args);self.service.read_only=True;return value
+        with patch.object(self.service,'maintenance_recovery_readiness',side_effect=switched):
+            self.assertEqual(self.call()['error']['code'],'forbidden')
+    def test_unix_transport_allows_only_readiness_long_response_window(self):
+        import io
+        from controller.daemon import rpc_exchange
+        with patch('controller.daemon.socket.socket') as factory:
+            client=factory.return_value.__enter__.return_value
+            client.makefile.return_value.__enter__.return_value=io.BytesIO(b'{"ok":true}\n')
+            rpc_exchange('/tmp/fixture.sock',dict(version=1,id='r',method='maintenance.recovery.readiness',params={}))
+            client.settimeout.assert_called_with(90)
+            client.reset_mock()
+            client.makefile.return_value.__enter__.return_value=io.BytesIO(b'{"ok":true}\n')
+            rpc_exchange('/tmp/fixture.sock',dict(version=1,id='r',method='system.capabilities',params={}))
+            client.settimeout.assert_called_with(15)

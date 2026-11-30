@@ -50,17 +50,17 @@ public enum ReadOnlySampler {
 }
 
 enum SSHTransport {
-    static func exchange(arguments: [String], input payload: Data, operation: SSHProcessOperation = SSHProcessOperation()) async throws -> Data {
+    static func exchange(arguments: [String], input payload: Data, operation: SSHProcessOperation = SSHProcessOperation(), timeout: TimeInterval = 25) async throws -> Data {
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 do {
-                    let data = try perform(arguments: arguments, input: payload, operation: operation)
+                    let data = try perform(arguments: arguments, input: payload, operation: operation, timeout: timeout)
                     continuation.resume(returning: data)
                 } catch { continuation.resume(throwing: error) }
             }
         }
     }
-    private static func perform(arguments: [String], input payload: Data, operation: SSHProcessOperation) throws -> Data {
+    private static func perform(arguments: [String], input payload: Data, operation: SSHProcessOperation, timeout: TimeInterval) throws -> Data {
         let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh"); process.arguments = arguments
         let output = Pipe(), errors = Pipe(), input = Pipe()
         process.standardOutput = output; process.standardError = errors; process.standardInput = input
@@ -69,13 +69,13 @@ enum SSHTransport {
         defer { SSHProcessPool.shared.finished(operation) }
         readers.enter(); DispatchQueue.global().async { stdout.read(output.fileHandleForReading); readers.leave() }
         readers.enter(); DispatchQueue.global().async { stderr.read(errors.fileHandleForReading); readers.leave() }
-        let timeout = DispatchWorkItem { operation.terminate() }
-        DispatchQueue.global().asyncAfter(deadline: .now()+25, execute: timeout)
+        let timeoutWork = DispatchWorkItem { operation.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now()+timeout, execute: timeoutWork)
         var inputError: Error?
         do { try SafePipeWriter.write(payload, to: input.fileHandleForWriting) }
         catch { inputError = error; operation.terminate() }
         try? input.fileHandleForWriting.close()
-        process.waitUntilExit(); timeout.cancel(); readers.wait()
+        process.waitUntilExit(); timeoutWork.cancel(); readers.wait()
         if operation.isCancelled { throw CancellationError() }
         guard process.terminationStatus == 0 else {
             let message = String(data: try stderr.result(), encoding: .utf8) ?? ""

@@ -99,6 +99,7 @@ public struct ControllerCapabilities: Decodable {
     public let maintenanceRecoveryModes: Bool?
     public let maintenanceRecoveryDraftHistory: Bool?
     public let maintenanceRecoveryPlans: Bool?
+    public let maintenanceRecoveryReadiness: Bool?
     public let maintenanceRecoveryDrafts: Bool?
     public let maintenanceRecoveryDraftProtocol: Int?
     public let maintenanceRecoveryDraftWithdraw: Bool?
@@ -295,10 +296,11 @@ public enum RPCCodec {
 public struct ManagementClient {
     public let node: NodeConnection
     public init(node: NodeConnection) { self.node = node }
+    static func responseTimeout(for method: String) -> TimeInterval { method == "maintenance.recovery.readiness" ? 90 : 25 }
     public func call<T: Decodable>(_ method: String, _ params: [String: RPCValue] = [:], as type: T.Type = T.self) async throws -> T {
         let id = UUID().uuidString
         let request = try RPCCodec.request(id: id, method: method, params: params)
-        let response = try await SSHTransport.exchange(arguments: SSHCommand.control(node), input: request)
+        let response = try await SSHTransport.exchange(arguments: SSHCommand.control(node), input: request, timeout: Self.responseTimeout(for: method))
         return try RPCCodec.decode(response, requestID: id)
     }
 }

@@ -45,6 +45,25 @@ func maintenanceChecks() throws {
         let both = try MaintenanceRecoveryDraftHistory(raw: two, original: candidateOriginal, taskID: candidateTask)
         expect(both.drafts.count == 2, "规范等价但原字节不同的草案编号均可查询")
     }
+    let readinessFixture = fixture.deletingLastPathComponent().appendingPathComponent("maintenance-recovery-readiness.json")
+    let readinessDocument = try JSONDecoder().decode([String: RPCValue].self, from: Data(contentsOf: readinessFixture))
+    guard case let .object(readinessPlanRaw)? = readinessDocument["original"], case let .object(readinessDraft)? = readinessDocument["draft"], case let .object(readinessRaw)? = readinessDocument["result"], case let .string(readinessTask)? = readinessDocument["task_id"], case let .object(readinessChoice)? = readinessDraft["choice"], case let .string(readinessKey)? = readinessDraft["request_key"] else { fatalError("隔离恢复准备夹具缺失") }
+    let readinessPlan = try MaintenancePlan(raw: readinessPlanRaw)
+    let readinessRequest = try RecoveryDraftRequest(taskID: readinessTask, originalPlanSHA: readinessPlan.sha256, identity: "uid:501", controller: node(), choice: readinessChoice, key: readinessKey)
+    let readiness = try MaintenanceRecoveryReadiness(raw: readinessRaw, original: readinessPlan, request: readinessRequest, draft: readinessDraft)
+    expect(!readiness.executionAvailable && readiness.candidate.steps.count > 0, "恢复准备关联原候选并保留不可执行边界")
+    for key in ["execution_available", "services_restored", "business_verified"] {
+        var bad = readinessRaw; bad[key] = .bool(true)
+        rejects("恢复准备不能伪称成功：" + key) { _ = try MaintenanceRecoveryReadiness(raw: bad, original: readinessPlan, request: readinessRequest, draft: readinessDraft) }
+    }
+    var badReadiness = readinessRaw; badReadiness["evidence_sha256"] = .string("bad")
+    rejects("恢复准备摘要必须完整") { _ = try MaintenanceRecoveryReadiness(raw: badReadiness, original: readinessPlan, request: readinessRequest, draft: readinessDraft) }
+    if case var .object(runtime)? = readinessRaw["runtime"], case var .object(boots)? = runtime["current_boot_ids"] {
+        boots["head"] = .string("ffffffff-1111-4111-8111-111111111111"); runtime["current_boot_ids"] = .object(boots); badReadiness = readinessRaw; badReadiness["runtime"] = .object(runtime)
+        rejects("恢复准备不能更换节点启动身份") { _ = try MaintenanceRecoveryReadiness(raw: badReadiness, original: readinessPlan, request: readinessRequest, draft: readinessDraft) }
+    }
+    badReadiness = readinessRaw; badReadiness["blockers"] = .array([])
+    rejects("恢复准备不能隐去阻碍") { _ = try MaintenanceRecoveryReadiness(raw: badReadiness, original: readinessPlan, request: readinessRequest, draft: readinessDraft) }
     let candidateResult = try MaintenanceRecoveryCandidate(raw: candidateRaw, original: candidateOriginal, request: candidateRequest, draft: candidateDraft)
     expect(candidateResult.steps.map(\.service) == ["embedding", "replica", "route"] && !candidateResult.executionAvailable, "原生候选展示受批准模式约束的步骤，不授权执行")
     for key in ["parent_task_id", "original_plan_sha256", "draft_id", "mode_id"] {
@@ -228,8 +247,8 @@ func maintenanceChecks() throws {
         value.merge(extra) { _, new in new }; return try decoder.decode(ControllerCapabilities.self, from: JSONEncoder().encode(value))
     }
     let allowed = try caps(), closed = try caps(extra: ["maintenance_actions": .array([])])
-    let historyCaps = try caps(extra: ["maintenance_recovery_draft_history": .bool(true), "maintenance_recovery_plans": .bool(true)])
-    expect(historyCaps.maintenanceRecoveryDraftHistory == true && historyCaps.maintenanceRecoveryPlans == true && allowed.maintenanceRecoveryDraftHistory == nil, "草案历史与候选能力按版本协商")
+    let historyCaps = try caps(extra: ["maintenance_recovery_draft_history": .bool(true), "maintenance_recovery_plans": .bool(true), "maintenance_recovery_readiness": .bool(true)])
+    expect(historyCaps.maintenanceRecoveryDraftHistory == true && historyCaps.maintenanceRecoveryPlans == true && historyCaps.maintenanceRecoveryReadiness == true && allowed.maintenanceRecoveryReadiness == nil && allowed.maintenanceRecoveryDraftHistory == nil, "草案历史与候选能力按版本协商")
     let recoveryCaps = try caps(extra: ["maintenance_recovery_preflight": .bool(true), "maintenance_recovery_preflight_versions": .array([.int(1), .int(2)])])
     expect(recoveryCaps.maintenanceRecoveryPreflightVersions == [1, 2] && allowed.maintenanceRecoveryPreflightVersions == nil, "恢复预检查协议显式协商并兼容旧版")
     let selection = try MaintenanceSelection(action: "reboot", nodes: ["worker"], catalog: catalog)

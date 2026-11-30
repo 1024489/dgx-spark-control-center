@@ -138,6 +138,8 @@ struct MaintenanceTaskDetailsView: View {
     @PowerState private var recoveryModesSupported = false
     @PowerState private var recoveryHistorySupported = false
     @PowerState private var recoveryPlanSupported = false
+    @PowerState private var recoveryReadinessSupported = false
+    @PowerState private var recoveryReadiness: MaintenanceRecoveryReadiness?
     @PowerState private var recoveryHistory: MaintenanceRecoveryDraftHistory?
     @PowerState private var recoveryCandidate: MaintenanceRecoveryCandidate?
     @PowerState private var recoveryCandidateUptime: Double?
@@ -247,7 +249,7 @@ struct MaintenanceTaskDetailsView: View {
                             }
                             if let candidate = recoveryCandidate, let draftID = recoveryCandidateDraftID {
                                 TimelineView(.periodic(from: .now, by: 1)) { tick in
-                                    let fresh = candidate.isFresh(at: tick.date) && recoveryCandidateUptime.map { (0...30).contains(ProcessInfo.processInfo.systemUptime - $0) } == true
+                                    let fresh = candidate.isFresh(at: tick.date) && (recoveryReadiness?.isFresh(at: tick.date) ?? true) && recoveryCandidateUptime.map { (0...30).contains(ProcessInfo.processInfo.systemUptime - $0) } == true
                                     VStack(alignment: .leading, spacing: 5) {
                                         Text(fresh ? "恢复候选步骤 · 本次核对" : "恢复候选步骤 · 已过期，请重新核对").font(.headline).foregroundStyle(fresh ? Color.primary : Color.orange)
                                         Text("草案 " + draftID).font(.caption.monospaced()).textSelection(.enabled)
@@ -259,6 +261,11 @@ struct MaintenanceTaskDetailsView: View {
                                         if !candidate.additionalNodes.isEmpty { Text("模式额外设备：" + candidate.additionalNodes.joined(separator: "、")).font(.caption) }
                                         if !candidate.outsideImpactServices.isEmpty { Text("影响范围外需重查：" + candidate.outsideImpactServices.joined(separator: "、")).font(.caption).foregroundStyle(.orange) }
                                         ForEach(candidate.blockers, id: \.self) { blocker in Text(recoveryBlockerLabel(blocker)).font(.caption).foregroundStyle(.orange) }
+                                        if let readiness = recoveryReadiness {
+                                            Text("现场入口与队列核对").font(.caption.weight(.semibold))
+                                            if readiness.runtimeBlockers.isEmpty { Text("本次已覆盖的现场检查未发现阻碍。 ").font(.caption) }
+                                            ForEach(readiness.runtimeBlockers, id: \.self) { blocker in Text(recoveryBlockerLabel(blocker)).font(.caption).foregroundStyle(.orange) }
+                                        }
                                         Text("候选仅供核对，尚未受理恢复，也没有启动服务、开放入口或完成业务验证。 ").font(.caption).foregroundStyle(.secondary)
                                     }.padding(8).frame(maxWidth: .infinity, alignment: .leading).background(.background, in: RoundedRectangle(cornerRadius: 8))
                                 }
@@ -364,12 +371,15 @@ struct MaintenanceTaskDetailsView: View {
             guard context.matchesIdentity(store) else { throw ValidationError("原维护连接或认证身份已变化") }
             if completionIntents != intents || latest?.status != task.status || plan?.sha256 != original.sha256 || source?.matchesIdentity(store) != true { completionPreview = nil; completionPreviewUptime = nil; completionConfirmed = false }
             completionIntents = intents; completionPreviewSupported = caps.maintenanceCompletionPreviews == true
-            if latest?.status != task.status || plan?.sha256 != original.sha256 || source?.matchesIdentity(store) != true { recoveryPreflight = nil; recoveryUptime = nil; recoveryModes = nil; recoveryModesUptime = nil; selectedRecoveryMode = nil; recoveryHistory = nil; recoveryCandidate = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil }
+            if latest?.status != task.status || plan?.sha256 != original.sha256 || source?.matchesIdentity(store) != true { recoveryPreflight = nil; recoveryUptime = nil; recoveryModes = nil; recoveryModesUptime = nil; selectedRecoveryMode = nil; recoveryHistory = nil; recoveryCandidate = nil; recoveryReadiness = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil }
             recoveryModesSupported = caps.maintenanceRecoveryModes == true
             recoveryHistorySupported = caps.maintenanceRecoveryDraftHistory == true
             recoveryPlanSupported = caps.maintenanceRecoveryPlans == true
-            if !recoveryHistorySupported { recoveryHistory = nil; recoveryCandidate = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil }
-            if !recoveryPlanSupported { recoveryCandidate = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil }
+            let readinessSupported = caps.maintenanceRecoveryReadiness == true
+            if recoveryReadinessSupported != readinessSupported { recoveryCandidate = nil; recoveryReadiness = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil }
+            recoveryReadinessSupported = readinessSupported
+            if !recoveryHistorySupported { recoveryHistory = nil; recoveryCandidate = nil; recoveryReadiness = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil }
+            if !recoveryPlanSupported { recoveryCandidate = nil; recoveryReadiness = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil }
             if !recoveryModesSupported { recoveryModes = nil; recoveryModesUptime = nil; selectedRecoveryMode = nil }
             recoverySupported = caps.maintenanceRecoveryPreflight == true && (caps.maintenanceRecoveryPreflightVersions == nil || caps.maintenanceRecoveryPreflightVersions?.contains(1) == true || caps.maintenanceRecoveryPreflightVersions?.contains(2) == true)
             recoveryVersion = caps.maintenanceRecoveryPreflightVersions?.contains(2) == true ? 2 : 1
@@ -382,7 +392,8 @@ struct MaintenanceTaskDetailsView: View {
         if let label = fixed[blocker] { return label }
         let parts = blocker.split(separator: ":", maxSplits: 1).map(String.init)
         guard parts.count == 2 else { return blocker }
-        return parts[1] + " · " + (["pending_power": "原电源安排仍待处理", "completion_required": "电源联锁等待收尾", "unknown": "电源联锁未知"][parts[0]] ?? "状态未知")
+        let names = ["pending_power": "原电源安排仍待处理", "completion_required": "电源联锁等待收尾", "unknown": "电源联锁未知", "entry_open": "入口仍开放", "entry_unknown": "入口状态未知", "route_unknown": "路由状态未知", "route_production": "路由仍指向生产", "business_unknown": "业务活动未知", "business_active": "业务仍有活动", "service_unknown": "服务状态未知", "queue_unknown": "队列状态未知", "queue_active": "队列仍有请求", "queue_unverified": "队列口径待核实", "registered_service_unknown": "登记服务状态未知"]
+        return parts[1] + " · " + (names[parts[0]] ?? "状态未知")
     }
     private func inspectCompletion(_ node: String) async {
         guard !busy, completionPreviewSupported, let source, source.matchesIdentity(store), let plan, let latest, latest.status == "needs_attention", completionIntents[node] != nil else { return }
@@ -408,7 +419,7 @@ struct MaintenanceTaskDetailsView: View {
     }
     private func inspectRecoveryHistory() async {
         guard !busy, recoveryHistorySupported, let source, source.matchesIdentity(store), let plan, let latest else { return }
-        busy = true; recoveryHistory = nil; recoveryCandidate = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil; error = nil; defer { busy = false }
+        busy = true; recoveryHistory = nil; recoveryCandidate = nil; recoveryReadiness = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil; error = nil; defer { busy = false }
         do {
             let raw: [String: RPCValue] = try await ManagementClient(node: source.controller).call("maintenance.recovery.drafts", ["task_id": .string(latest.id)])
             try Task.checkCancellation()
@@ -419,7 +430,7 @@ struct MaintenanceTaskDetailsView: View {
     }
     private func inspectRecoveryCandidate(_ saved: MaintenanceRecoveryDraftHistory.Draft) async {
         guard !busy, recoveryPlanSupported, saved.policy == "approved_mode", let key = saved.requestKey, let source, source.matchesIdentity(store), let plan, let latest else { return }
-        busy = true; recoveryCandidate = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil; error = nil; defer { busy = false }; let started = ProcessInfo.processInfo.systemUptime
+        busy = true; recoveryCandidate = nil; recoveryReadiness = nil; recoveryCandidateUptime = nil; recoveryCandidateDraftID = nil; error = nil; defer { busy = false }; let started = ProcessInfo.processInfo.systemUptime
         do {
             let client = ManagementClient(node: source.controller)
             let draft: [String: RPCValue] = try await client.call("maintenance.recovery.draft.get", ["task_id": .string(latest.id), "draft_id": .string(saved.id)])
@@ -427,12 +438,14 @@ struct MaintenanceTaskDetailsView: View {
             let request = try RecoveryDraftRequest(taskID: latest.id, originalPlanSHA: plan.sha256, identity: source.identity, controller: source.controller, choice: choice, key: key)
             let receipt = try MaintenanceRecoveryDraftReceipt(raw: draft, original: plan, request: request)
             guard receipt.draftID == saved.id, receipt.createdAt == saved.createdAt, receipt.expiresAt == saved.expiresAt else { throw ValidationError("原草案编号或时间与历史摘要不一致") }
-            let raw: [String: RPCValue] = try await client.call("maintenance.recovery.plan", ["task_id": .string(latest.id), "draft_id": .string(saved.id)])
+            let hasReadiness = recoveryReadinessSupported
+            let raw: [String: RPCValue] = try await client.call(hasReadiness ? "maintenance.recovery.readiness" : "maintenance.recovery.plan", ["task_id": .string(latest.id), "draft_id": .string(saved.id)])
             try Task.checkCancellation()
-            guard source.matchesIdentity(store), self.latest?.id == latest.id, self.latest?.status == latest.status, self.plan?.sha256 == plan.sha256, recoveryPlanSupported else { return }
-            let candidate = try MaintenanceRecoveryCandidate(raw: raw, original: plan, request: request, draft: draft)
-            guard candidate.isFresh(at: Date()), (0...30).contains(ProcessInfo.processInfo.systemUptime - started) else { throw ValidationError("恢复候选采样已过期，请重新核对") }
-            recoveryCandidate = candidate; recoveryCandidateUptime = started; recoveryCandidateDraftID = saved.id
+            guard source.matchesIdentity(store), self.latest?.id == latest.id, self.latest?.status == latest.status, self.plan?.sha256 == plan.sha256, recoveryPlanSupported, recoveryReadinessSupported == hasReadiness else { return }
+            let readiness = try hasReadiness ? MaintenanceRecoveryReadiness(raw: raw, original: plan, request: request, draft: draft) : nil
+            let candidate = try readiness?.candidate ?? MaintenanceRecoveryCandidate(raw: raw, original: plan, request: request, draft: draft)
+            guard candidate.isFresh(at: Date()), readiness?.isFresh(at: Date()) ?? true, (0...(hasReadiness ? 90 : 30)).contains(ProcessInfo.processInfo.systemUptime - started) else { throw ValidationError("恢复候选采样已过期，请重新核对") }
+            recoveryCandidate = candidate; recoveryReadiness = readiness; recoveryCandidateUptime = ProcessInfo.processInfo.systemUptime; recoveryCandidateDraftID = saved.id
         } catch is CancellationError { }
         catch { if source.matchesIdentity(store) { self.error = "恢复候选未核对：" + error.localizedDescription } }
     }
